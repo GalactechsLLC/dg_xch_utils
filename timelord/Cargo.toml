@@ -9,7 +9,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
-dg_xch_core = { path = "../core", version = "3.0.0", default-features = false, features = ["bls"] }
+dg_xch_core = { path = "../core", version = "3.0.0", default-features = false, features = ["network", "aws-lc", "bls"] }
 dg_xch_servers = { path = "../servers" }
 dg_xch_vdf = { path = "../vdf" }
 dg_xch_pos = { path = "../proof_of_space" }

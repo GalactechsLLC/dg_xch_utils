@@ -11,7 +11,7 @@ repository.workspace = true
 # The database layer of the full node: owns the coin/block schema, migrations, and the
 # query-shaped repository traits. Depends only on core types and the wire codec.
 [dependencies]
-dg_xch_core = { path = "../core", version = "3.0.0", default-features = false, features = ["sqlite"] }
+dg_xch_core = { path = "../core", version = "3.0.0", default-features = false, features = ["network", "aws-lc", "sqlite"] }
 dg_xch_serialize = { path = "../serialize", version = "3.0.0" }
 async-trait = "0.1.89"
 log = "0.4.28"

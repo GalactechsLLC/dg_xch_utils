@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-dg_xch_core = { path = "../core", default-features = false }
+dg_xch_core = { path = "../core", default-features = false, features = ["network", "aws-lc"] }
 dg_xch_serialize = { path = "../serialize" }
 dg_xch_servers = { path = "../servers", features = ["discovery-postgres"] }
 futures-util = "0.3.32"
