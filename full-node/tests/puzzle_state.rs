@@ -1,6 +1,8 @@
 #![cfg(feature = "hint")]
 
 mod common;
+#[path = "puzzle_state/wallet_client.rs"]
+mod wallet_client;
 
 use async_trait::async_trait;
 use dg_full_node::{Backend, Config, FullNode, WalletUpdate};
@@ -113,9 +115,9 @@ fn push_capture_handlers() -> (HandlerMap, mpsc::Receiver<Arc<ChiaMessage>>) {
     (Arc::new(RwLock::new(map)), rx)
 }
 
-async fn dial_wallet(port: u16, handlers: HandlerMap) -> WsClient {
-    let cfg = Arc::new(WsClientConfig {
-        host: "127.0.0.1".to_string(),
+fn wallet_config(host: String, port: u16) -> Arc<WsClientConfig> {
+    Arc::new(WsClientConfig {
+        host,
         port,
         server_port: 0,
         network_id: "mainnet".to_string(),
@@ -124,9 +126,12 @@ async fn dial_wallet(port: u16, handlers: HandlerMap) -> WsClient {
         protocol_version: ChiaProtocolVersion::default(),
         additional_headers: None,
         rate_limited: false,
-    });
+    })
+}
+
+async fn dial_wallet(port: u16, handlers: HandlerMap) -> WsClient {
     WsClient::with_ca(
-        cfg,
+        wallet_config("127.0.0.1".to_string(), port),
         NodeType::Wallet,
         handlers,
         Arc::new(AtomicBool::new(true)),
@@ -140,7 +145,7 @@ async fn dial_wallet(port: u16, handlers: HandlerMap) -> WsClient {
 
 // A node at the mainnet-fixture peak serving the production handler stack, plus a dialed-in
 // wallet-type client with a push-capture channel.
-async fn rig(synced: bool) -> (Arc<FullNode>, WsClient, mpsc::Receiver<Arc<ChiaMessage>>) {
+async fn serve_wallet(synced: bool) -> (Arc<FullNode>, u16, PeerMap) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let listen = free_addr();
     let node = Arc::new(
@@ -150,11 +155,16 @@ async fn rig(synced: bool) -> (Arc<FullNode>, WsClient, mpsc::Receiver<Arc<ChiaM
     );
     common::seed_peak(&node.store).await;
     node.synced.store(synced, Ordering::Relaxed);
-    let (server, run, _peers) = node.build_peer_server().expect("peer server");
+    let (server, run, peers) = node.build_peer_server().expect("peer server");
     tokio::spawn(async move { server.run(run).await });
     common::network::wait_for_listener(listen.port()).await;
+    (node, listen.port(), peers)
+}
+
+async fn rig(synced: bool) -> (Arc<FullNode>, WsClient, mpsc::Receiver<Arc<ChiaMessage>>) {
+    let (node, port, _) = serve_wallet(synced).await;
     let (handlers, rx) = push_capture_handlers();
-    let client = dial_wallet(listen.port(), handlers).await;
+    let client = dial_wallet(port, handlers).await;
     (node, client, rx)
 }
 
