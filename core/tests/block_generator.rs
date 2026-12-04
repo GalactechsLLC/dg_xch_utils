@@ -17,7 +17,7 @@ use dg_xch_core::consensus::block_generator::{
     conditions_from_spend_bundle, execute_block_generator, execute_block_generator_result,
     fee_summary, removals_root, transactions_generator_refs_root, transactions_generator_root,
     transactions_info_hash, validate_block_aggregate_signature, validate_block_conditions,
-    validate_transaction_block,
+    validate_spend_bundle_conditions, validate_transaction_block,
 };
 use dg_xch_core::consensus::constants::MAINNET;
 use dg_xch_core::errors::ChiaError;
@@ -612,9 +612,31 @@ fn matching_coin_announcement_assertion_validates() {
         spend_output(announcing_parent, 100, &announcing_puzzle),
         spend_output(asserting_parent, 100, &asserting_puzzle),
     ])]);
-    let conds = execute_block_generator_result(&input(quoted_generator(output))).unwrap();
+    let mut conds = execute_block_generator_result(&input(quoted_generator(output))).unwrap();
 
     assert!(validate_block_conditions(&conds, &Default::default()).is_ok());
+    assert_eq!(validate_spend_bundle_conditions(&conds), Ok(()));
+
+    conds.spends[0].create_coin_announcements.clear();
+    assert_eq!(
+        validate_spend_bundle_conditions(&conds),
+        Err(ChiaError::AssertAnnounceConsumedFailed)
+    );
+}
+
+#[test]
+fn spend_bundle_validation_defers_time_locks_to_the_mempool() {
+    let mut conds = conds_for_solution(Bytes32::new([1; 32]), 1, vec![]);
+    conds.height_absolute = 100;
+    conds.before_height_absolute = Some(100);
+    conds.seconds_absolute = 50;
+    conds.spends[0].height_relative = Some(1);
+
+    assert_eq!(validate_spend_bundle_conditions(&conds), Ok(()));
+    assert_eq!(
+        validate_block_conditions(&conds, &height_ctx(100)),
+        Err(ChiaError::AssertHeightAbsoluteFailed)
+    );
 }
 
 #[test]
