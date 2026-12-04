@@ -131,6 +131,33 @@ async fn retired_ids_only_consume_block_replies() {
     );
 }
 
+#[test]
+fn cancelled_typed_request_recognizes_its_response_reject_and_protocol_error() {
+    use ProtocolMessageTypes::{
+        Error, RejectCoinState, RequestCoinState, RespondCoinState, RespondPuzzleState,
+    };
+    let pending = Arc::new(PendingRequests::default());
+    let request = PendingRequest::new(
+        pending.clone(),
+        super::ReplyFilter::Types(&[RespondCoinState, RejectCoinState, Error]),
+    )
+    .unwrap();
+    let id = request.id();
+    drop(request);
+    for kind in [RespondCoinState, RejectCoinState, Error] {
+        assert_eq!(
+            pending.deliver(id, msg(Some(id), kind)),
+            PendingDelivery::Retired
+        );
+    }
+    for kind in [RequestCoinState, RespondPuzzleState] {
+        assert_eq!(
+            pending.deliver(id, msg(Some(id), kind)),
+            PendingDelivery::Unmatched
+        );
+    }
+}
+
 #[tokio::test]
 async fn retired_id_history_is_bounded() {
     let pending = PendingRequests::default();
@@ -157,8 +184,8 @@ fn guarded_request_drop_releases_pending_and_v3_slots() {
     let v3 = pending.v3.clone();
     v3.activate(settings_from_configure(&configure_message()).expect("valid local settings"));
 
-    let first = PendingRequest::new(pending.clone(), None).unwrap();
-    let second = PendingRequest::new(pending.clone(), None).unwrap();
+    let first = PendingRequest::new(pending.clone(), super::ReplyFilter::Any).unwrap();
+    let second = PendingRequest::new(pending.clone(), super::ReplyFilter::Any).unwrap();
     assert_eq!(
         v3.out_acquire(ProtocolMessageTypes::RequestBlocks, first.id()),
         Ok(true)
@@ -168,7 +195,7 @@ fn guarded_request_drop_releases_pending_and_v3_slots() {
         Ok(true)
     );
 
-    let third = PendingRequest::new(pending.clone(), None).unwrap();
+    let third = PendingRequest::new(pending.clone(), super::ReplyFilter::Any).unwrap();
     assert_eq!(
         v3.out_acquire(ProtocolMessageTypes::RequestBlocks, third.id()),
         Err(()),
@@ -200,7 +227,9 @@ async fn wrong_response_type_does_not_consume_pending_request() {
         id: None,
         custom_fn: None,
     });
-    let (id, mut receiver) = pending.register_matching(Some(filter), false).unwrap();
+    let (id, mut receiver) = pending
+        .register_matching(super::ReplyFilter::Matching(filter), false)
+        .unwrap();
     assert_eq!(
         pending.deliver(id, msg(Some(id), ProtocolMessageTypes::RespondBlock)),
         PendingDelivery::Unmatched
@@ -273,7 +302,7 @@ async fn subscription_drop_removes_handler_after_lock_contention() {
 #[tokio::test]
 async fn delivered_guard_keeps_its_id_until_drop() {
     let pending = Arc::new(PendingRequests::default());
-    let old = PendingRequest::new(pending.clone(), None).unwrap();
+    let old = PendingRequest::new(pending.clone(), super::ReplyFilter::Any).unwrap();
     let id = old.id();
     assert_eq!(
         pending.deliver(id, msg(Some(id), ProtocolMessageTypes::RespondBlocks)),
@@ -281,11 +310,11 @@ async fn delivered_guard_keeps_its_id_until_drop() {
     );
 
     pending.inner.lock().unwrap().last_id = id - 1;
-    let mut other = PendingRequest::new(pending.clone(), None).unwrap();
+    let mut other = PendingRequest::new(pending.clone(), super::ReplyFilter::Any).unwrap();
     assert_ne!(other.id(), id);
     drop(old);
     pending.inner.lock().unwrap().last_id = id - 1;
-    let reused = PendingRequest::new(pending.clone(), None).unwrap();
+    let reused = PendingRequest::new(pending.clone(), super::ReplyFilter::Any).unwrap();
     assert_eq!(reused.id(), id);
     assert_eq!(
         pending.deliver(

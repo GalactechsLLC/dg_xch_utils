@@ -1,6 +1,8 @@
 #![cfg(feature = "hint")]
 
 mod common;
+#[path = "puzzle_state/wallet_bounds.rs"]
+mod wallet_bounds;
 #[path = "puzzle_state/wallet_client.rs"]
 mod wallet_client;
 
@@ -125,7 +127,7 @@ fn wallet_config(host: String, port: u16) -> Arc<WsClientConfig> {
         software_version: None,
         protocol_version: ChiaProtocolVersion::default(),
         additional_headers: None,
-        rate_limited: false,
+        rate_limited: true,
     })
 }
 

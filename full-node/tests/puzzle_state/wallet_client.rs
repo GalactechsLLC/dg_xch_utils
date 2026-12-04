@@ -38,6 +38,84 @@ async fn greeting(wallet: &WalletClient) -> NewPeakWallet {
     .expect("peak greeting")
 }
 
+#[tokio::test]
+async fn wallet_with_supplied_identity_pins_node_and_requests_a_header() {
+    use dg_xch_clients::websocket::{
+        ClientIdentity, ConnectError, ServerCertificate, WsClient, WsClientOptions,
+    };
+    use dg_xch_core::constants::{CHIA_CA_CRT, CHIA_CA_KEY};
+    use dg_xch_core::protocols::NodeType;
+    use dg_xch_core::ssl::generate_ca_signed_cert_data;
+    use dg_xch_core::utils::hash_256;
+
+    let (_, first, peers) = serve_wallet(true).await;
+    let (_, second, _) = serve_wallet(true).await;
+    let (cert, key) =
+        generate_ca_signed_cert_data(CHIA_CA_CRT.as_bytes(), CHIA_CA_KEY.as_bytes()).unwrap();
+    let identity = ClientIdentity::from_pem(&cert, &key).unwrap();
+    let client_id = Bytes32::from(hash_256(&identity.cert_chain[0]));
+    let mut cfg = wallet_config("127.0.0.1".into(), first);
+    // A supplied identity bypasses the configured certificate paths.
+    Arc::get_mut(&mut cfg).unwrap().ssl_info = Some(Default::default());
+    let client = WsClient::connect(
+        cfg,
+        NodeType::Wallet,
+        Default::default(),
+        Arc::new(AtomicBool::new(true)),
+        NETWORK_TIMEOUT.as_secs(),
+        WsClientOptions {
+            identity: Some(identity),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let pin = client.remote_node_id();
+    assert!(peers.read().await.contains_key(&client_id));
+    assert_ne!(pin, client_id);
+    let other = dial("127.0.0.1".into(), second).await;
+    assert_ne!(other.client.remote_node_id(), pin);
+
+    let connect = |port| {
+        let mut options = WsClientOptions {
+            identity: Some(
+                ClientIdentity::from_pem(CHIA_CA_CRT.as_bytes(), CHIA_CA_KEY.as_bytes()).unwrap(),
+            ),
+            server_certificate: ServerCertificate::Pinned(pin),
+            ..Default::default()
+        };
+        options.send_client_cert_header = false;
+        WalletClient::connect(
+            wallet_config("127.0.0.1".into(), port),
+            Arc::new(AtomicBool::new(true)),
+            NETWORK_TIMEOUT.as_secs(),
+            options,
+        )
+    };
+    let wallet = connect(first).await.unwrap();
+    assert_eq!(wallet.client.remote_node_id(), pin);
+    let header = wallet
+        .request_block_header(
+            &RequestBlockHeader {
+                height: common::PEAK_HEIGHT,
+            },
+            NETWORK_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        header.header_block.header_hash().unwrap(),
+        common::peak_record().header_hash
+    );
+    let error = connect(second).await.err().unwrap();
+    assert!(matches!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<ConnectError>()),
+        Some(ConnectError::PinMismatch)
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn typed_wallet_queries_and_rejects() {
     let (node, port, peers) = serve_wallet(true).await;
@@ -242,6 +320,154 @@ async fn cancelled_and_timed_out_requests_release_the_only_window_slot() {
 }
 
 #[tokio::test]
+async fn ordered_unsolicited_messages_exclude_peaks_handshake_and_late_replies() {
+    use dg_xch_clients::websocket::{WsClient, WsClientOptions};
+    use dg_xch_core::protocols::{ChiaMessageFilter, ChiaMessageHandler, NodeType};
+    use tokio::sync::mpsc;
+    use uuid::Uuid;
+
+    let (_node, port, peers) = serve_wallet(true).await;
+    let (tx, mut unsolicited) = mpsc::channel(16);
+    let (subscriptions, mut pushes) = super::push_capture_handlers();
+    let wallet = WalletClient {
+        client: WsClient::connect(
+            wallet_config("127.0.0.1".into(), port),
+            NodeType::Wallet,
+            subscriptions,
+            Arc::new(AtomicBool::new(true)),
+            NETWORK_TIMEOUT.as_secs(),
+            WsClientOptions {
+                unsolicited_handler: Some(Arc::new(super::PushCapture { tx })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+    };
+    let mut peak = greeting(&wallet).await;
+    let version = ChiaProtocolVersion::default();
+    let peer = peers.read().await.values().next().unwrap().clone();
+    let (tx, mut requests) = mpsc::channel(2);
+    {
+        let connection = peer.websocket.read().await;
+        connection.clear().await;
+        connection
+            .subscribe(
+                Uuid::new_v4(),
+                Arc::new(ChiaMessageHandler::new(
+                    Arc::new(ChiaMessageFilter {
+                        msg_type: Some(ProtocolMessageTypes::RequestChildren),
+                        id: None,
+                        custom_fn: None,
+                    }),
+                    Arc::new(super::PushCapture { tx }),
+                )),
+            )
+            .await;
+    }
+    let request = RequestChildren {
+        coin_name: Bytes32::default(),
+    };
+    let exercise = async {
+        assert_eq!(
+            pushes.recv().await.unwrap().msg_type,
+            ProtocolMessageTypes::NewPeakWallet
+        );
+        let deadline = Duration::from_secs(20);
+        let mut waiting = Box::pin(wallet.request_children(&request, deadline));
+        let id = tokio::select! {
+            req = requests.recv() => req.unwrap().id.unwrap(),
+            result = &mut waiting => panic!("request finished before peer saw it: {result:?}"),
+        };
+        tokio::time::pause();
+        tokio::time::advance(deadline).await;
+        assert!(
+            matches!(waiting.await, Err(WalletRequestError::Io(e)) if e.kind() == ErrorKind::TimedOut)
+        );
+        tokio::time::resume();
+
+        let children = RespondChildren {
+            coin_states: Vec::new(),
+        };
+        peer.send(
+            ChiaMessage::new(
+                ProtocolMessageTypes::RespondChildren,
+                version,
+                &children,
+                Some(id),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        for (kind, correlation) in [
+            (ProtocolMessageTypes::RequestChildren, Some(id)),
+            (ProtocolMessageTypes::RespondCoinState, Some(id)),
+            (ProtocolMessageTypes::CoinStateUpdate, None),
+            // Only the handshake that satisfied the constructor was solicited.
+            (ProtocolMessageTypes::Handshake, None),
+        ] {
+            peer.send(ChiaMessage::new(kind, version, &0u8, correlation).unwrap())
+                .await
+                .unwrap();
+        }
+        peak.height -= 1;
+        peer.send(
+            ChiaMessage::new(ProtocolMessageTypes::NewPeakWallet, version, &peak, None).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        // A successful correlated exchange is a barrier for all preceding wire frames.
+        let server = async {
+            let req = requests.recv().await.unwrap();
+            peer.send(
+                ChiaMessage::new(
+                    ProtocolMessageTypes::RespondChildren,
+                    version,
+                    &children,
+                    req.id,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        };
+        let ((), reply) = tokio::join!(server, wallet.request_children(&request, NETWORK_TIMEOUT));
+        assert!(reply.unwrap().coin_states.is_empty());
+        assert_eq!(wallet.latest_peak(), Some(peak));
+        let mut seen = Vec::new();
+        while let Ok(msg) = unsolicited.try_recv() {
+            seen.push((msg.msg_type, msg.id));
+        }
+        assert_eq!(
+            seen,
+            [
+                (ProtocolMessageTypes::RequestChildren, Some(id)),
+                (ProtocolMessageTypes::RespondCoinState, Some(id)),
+                (ProtocolMessageTypes::CoinStateUpdate, None),
+                (ProtocolMessageTypes::Handshake, None),
+            ]
+        );
+        let mut ordinary = [
+            pushes.recv().await.unwrap().msg_type,
+            pushes.recv().await.unwrap().msg_type,
+        ];
+        ordinary.sort_by_key(|kind| *kind as u8);
+        assert_eq!(
+            ordinary,
+            [
+                ProtocolMessageTypes::NewPeakWallet,
+                ProtocolMessageTypes::CoinStateUpdate
+            ]
+        );
+    };
+    tokio::time::timeout(NETWORK_TIMEOUT, exercise)
+        .await
+        .expect("wallet and loopback peer completed");
+}
+
+#[tokio::test]
 #[ignore = "manual mainnet check; requires a current peer CA and DGX_WALLET_PEER_HOST"]
 async fn mainnet_wallet_peer() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -353,6 +579,13 @@ async fn correlated_alternate_replies_and_clean_close() {
         let result = wallet.request_children(&children, NETWORK_TIMEOUT).await;
         assert!(
             matches!(result, Err(WalletRequestError::Io(e)) if e.kind() == ErrorKind::UnexpectedEof)
+        );
+        assert_eq!(
+            wallet.client.disconnect_reason(),
+            Some(&dg_xch_clients::websocket::DisconnectReason::Close {
+                code: None,
+                reason: String::new()
+            })
         );
         let result = wallet.request_children(&children, NETWORK_TIMEOUT).await;
         assert!(

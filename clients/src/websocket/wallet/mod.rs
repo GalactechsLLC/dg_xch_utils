@@ -1,4 +1,6 @@
-use crate::websocket::{WsClient, WsClientConfig, send_oneshot_request};
+use crate::websocket::{
+    ClientIdentity, WsClient, WsClientConfig, WsClientOptions, send_oneshot_request,
+};
 use async_trait::async_trait;
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::constants::{CHIA_CA_CRT, CHIA_CA_KEY};
@@ -106,8 +108,7 @@ macro_rules! wallet_request {
                 .exchange(
                     body,
                     ProtocolMessageTypes::$req,
-                    ProtocolMessageTypes::$resp,
-                    &[ProtocolMessageTypes::$reject $(, ProtocolMessageTypes::$alias)?],
+                    &[ProtocolMessageTypes::$resp, ProtocolMessageTypes::$reject $(, ProtocolMessageTypes::$alias)?, ProtocolMessageTypes::Error],
                     timeout,
                 )
                 .await?;
@@ -127,8 +128,7 @@ macro_rules! wallet_request {
                 .exchange(
                     body,
                     ProtocolMessageTypes::$req,
-                    ProtocolMessageTypes::$resp,
-                    &[],
+                    &[ProtocolMessageTypes::$resp, ProtocolMessageTypes::Error],
                     timeout,
                 )
                 .await?;
@@ -150,15 +150,28 @@ impl WalletClient {
         run: Arc<AtomicBool>,
         timeout: u64,
     ) -> Result<Self, Error> {
-        let handles = Arc::new(RwLock::new(HashMap::new()));
-        let client = WsClient::with_ca(
+        Self::connect(client_config, run, timeout, WsClientOptions::default()).await
+    }
+
+    /// Connect as a wallet. Without a supplied identity a leaf is generated from the Chia CA.
+    pub async fn connect(
+        client_config: Arc<WsClientConfig>,
+        run: Arc<AtomicBool>,
+        timeout: u64,
+        mut options: WsClientOptions,
+    ) -> Result<Self, Error> {
+        let identity = match options.identity.take() {
+            Some(identity) => identity,
+            None => ClientIdentity::signed_by(CHIA_CA_CRT.as_bytes(), CHIA_CA_KEY.as_bytes())?,
+        };
+        let client = WsClient::build(
             client_config,
             NodeType::Wallet,
-            handles,
+            Arc::new(RwLock::new(HashMap::new())),
             run,
-            CHIA_CA_CRT.as_bytes(),
-            CHIA_CA_KEY.as_bytes(),
+            identity,
             timeout,
+            options,
         )
         .await?;
         Ok(WalletClient { client })
@@ -180,20 +193,18 @@ impl WalletClient {
         &self,
         body: &T,
         request: ProtocolMessageTypes,
-        response: ProtocolMessageTypes,
-        rejects: &'static [ProtocolMessageTypes],
+        replies: &'static [ProtocolMessageTypes],
         timeout: Duration,
     ) -> Result<Arc<ChiaMessage>, WalletRequestError<R>> {
         let version = self.client.client_config.protocol_version;
         let msg = ChiaMessage::new(request, version, body, None)?;
-        let filter = Box::new(move |reply: &ChiaMessage| {
-            reply.msg_type == response
-                || rejects.contains(&reply.msg_type)
-                || reply.msg_type == ProtocolMessageTypes::Error
-        });
         let reply = tokio::time::timeout(timeout, async {
-            let mut pending =
-                send_oneshot_request(&self.client.connection, msg, Some(filter), version).await?;
+            let connection = &self.client.connection;
+            let mut pending = connection
+                .read()
+                .await
+                .register_guarded_request_types(replies)?;
+            send_oneshot_request(connection, msg, &pending, version).await?;
             pending.recv().await.map_err(|_| {
                 Error::new(ErrorKind::UnexpectedEof, "wallet peer closed before reply")
             })
