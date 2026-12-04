@@ -11,9 +11,10 @@
 
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::blockchain::spend_bundle::SpendBundle;
+use dg_xch_core::blockchain::spend_bundle_conditions::SpendBundleConditions;
 use dg_xch_core::blockchain::tx_status::TXStatus;
 use dg_xch_core::consensus::block_generator::{
-    conditions_from_spend_bundle, validate_block_authorization,
+    conditions_from_spend_bundle, validate_block_authorization, validate_spend_bundle_conditions,
 };
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::errors::ChiaError;
@@ -131,9 +132,26 @@ where
         }
         None => 0,
     };
+    let parsed = conditions_from_spend_bundle(&bundle, height, constants);
+    admit_parsed_bundle(store, mempool, constants, tx_announce, bundle, name, parsed).await
+}
+
+async fn admit_parsed_bundle<S: CoinStore + Sync + ?Sized>(
+    store: &S,
+    mempool: &Mutex<Mempool>,
+    constants: &ConsensusConstants,
+    tx_announce: &Mutex<Vec<NewTransaction>>,
+    bundle: SpendBundle,
+    name: Bytes32,
+    parsed: Result<SpendBundleConditions, ChiaError>,
+) -> Result<Bytes32, TxAdmissionError> {
     // A validation-class reject stays in the seen cache: known-invalid bundles are not
     // re-validated.
-    let conds = match conditions_from_spend_bundle(&bundle, height, constants) {
+    let validation = parsed.and_then(|conds| {
+        validate_spend_bundle_conditions(&conds)?;
+        Ok(conds)
+    });
+    let conds = match validation {
         Ok(conds) => conds,
         Err(e) => {
             mempool.lock().await.add_seen(name);
@@ -212,3 +230,7 @@ where
     });
     Ok(name)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/tx_admission.rs"]
+mod tests;
