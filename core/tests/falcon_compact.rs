@@ -2,7 +2,6 @@
 
 use dg_xch_core::{
     blockchain::{full_block::FullBlock, sized_bytes::Bytes32},
-    protocols::full_node::RespondBlocks,
     signatures::{
         extension::{AuthorizationExtension, FalconAuthorization},
         falcon::FalconSigner,
@@ -83,20 +82,24 @@ fn compact_headers_save_bytes_and_read_legacy_blocks_without_changing_identities
         assert_eq!(block.header_hash().unwrap(), bls.header_hash().unwrap());
 
         // Mix V1, V2 and bare BLS blocks in one native network message.
-        let response = RespondBlocks {
-            start_height: 0,
-            end_height: 2,
-            blocks: vec![block.clone(), bls.clone(), block.clone()],
-        };
-        let mut mixed = response.to_bytes(version).unwrap();
-        let offset = mixed.windows(8).position(|v| v == b"DGXAUT22").unwrap();
-        mixed.splice(offset..offset + compact.len(), old);
-        let mut cursor = Cursor::new(mixed.as_slice());
-        assert_eq!(
-            RespondBlocks::from_bytes(&mut cursor, version).unwrap(),
-            response
-        );
-        assert_eq!(cursor.position() as usize, mixed.len());
+        #[cfg(feature = "network")]
+        {
+            use dg_xch_core::protocols::full_node::RespondBlocks;
+            let response = RespondBlocks {
+                start_height: 0,
+                end_height: 2,
+                blocks: vec![block.clone(), bls.clone(), block.clone()],
+            };
+            let mut mixed = response.to_bytes(version).unwrap();
+            let offset = mixed.windows(8).position(|v| v == b"DGXAUT22").unwrap();
+            mixed.splice(offset..offset + compact.len(), old);
+            let mut cursor = Cursor::new(mixed.as_slice());
+            assert_eq!(
+                RespondBlocks::from_bytes(&mut cursor, version).unwrap(),
+                response
+            );
+            assert_eq!(cursor.position() as usize, mixed.len());
+        }
 
         // Transaction-only bundles keep their exact original wire bytes and IDs.
         let transaction_only = FalconAuthorization {

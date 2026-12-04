@@ -1,12 +1,9 @@
 use crate::blockchain::coin_record::CoinRecord;
 use crate::blockchain::sized_bytes::{Bytes32, Bytes48};
-use crate::clvm::program::Program;
-use crate::constants::{DELAY_PUZZLEHASH_IDENTIFIER, DELAY_TIME_IDENTIFIER};
-use crate::errors::ClvmError;
+pub use crate::pool::PlotNftExtraData;
 use crate::pool::PoolState;
 use crate::traits::SizedBytes;
 use hex::encode;
-use num_traits::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fmt::{Display, Formatter};
@@ -354,54 +351,4 @@ pub struct PlotNft {
     pub pool_state: PoolState,
     pub delay_time: i32,
     pub delay_puzzle_hash: Bytes32,
-}
-
-pub struct PlotNftExtraData {
-    pub pool_state: PoolState,
-    pub delay_time: i32,
-    pub delay_puzzle_hash: Bytes32,
-}
-impl PlotNftExtraData {
-    pub fn from_program(program: &Program) -> Result<Self, ClvmError> {
-        let pool_state = PoolState::from_extra_data_program(program)?;
-        let extra_data_program_list = program.as_list();
-        let delay_time_programs: Vec<&Program> = extra_data_program_list
-            .iter()
-            .filter(|p| {
-                if let Ok(f) = p.first()
-                    && let Ok(ai) = f.as_int()
-                    && let Some(au) = ai.to_u8()
-                {
-                    return char::from(au) == DELAY_TIME_IDENTIFIER;
-                }
-                false
-            })
-            .collect();
-        if delay_time_programs.is_empty() || delay_time_programs.len() > 1 {
-            return Err(ClvmError::InvalidInput("Invalid PlotNFT".to_string()));
-        }
-        let delay_time = delay_time_programs[0].rest()?.as_int()?;
-        let extra_data_programs: Vec<&Program> = extra_data_program_list
-            .iter()
-            .filter(|p| {
-                if let Ok(f) = p.first()
-                    && let Ok(ai) = f.as_int()
-                    && let Some(au) = ai.to_u8()
-                {
-                    return char::from(au) == DELAY_PUZZLEHASH_IDENTIFIER;
-                }
-                false
-            })
-            .collect();
-        if extra_data_programs.is_empty() || extra_data_programs.len() > 1 {
-            return Err(ClvmError::InvalidInput("Invalid PlotNFT".to_string()));
-        }
-        Ok(PlotNftExtraData {
-            pool_state,
-            delay_time: delay_time.to_i32().unwrap_or_default(),
-            delay_puzzle_hash: Bytes32::parse(
-                &extra_data_programs[0].rest()?.as_vec().unwrap_or_default(),
-            )?,
-        })
-    }
 }

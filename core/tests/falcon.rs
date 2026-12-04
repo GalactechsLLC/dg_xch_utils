@@ -246,6 +246,7 @@ fn falcon_wallet_signature_binds_destination_amount_coin_and_chain() {
     );
 }
 
+#[cfg(feature = "network")]
 #[test]
 fn native_authorization_wire_roundtrips_block_lists_and_rejects_bad_lengths() {
     use dg_xch_core::{
@@ -344,6 +345,7 @@ fn native_authorization_wire_roundtrips_block_lists_and_rejects_bad_lengths() {
     assert!(auth.as_ref().unwrap().verify(Bytes32::default()).is_err());
 }
 
+#[cfg(feature = "network")]
 #[test]
 fn native_wire_size_limits_are_profile_scoped_and_still_bounded() {
     use dg_xch_core::{

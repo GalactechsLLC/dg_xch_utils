@@ -21,7 +21,7 @@ cuda = ["dg_xch_pos/cuda"]
 async-trait = "0.1.89"
 blst = "0.3.16"
 dg_xch_clients = { path = "../clients", features = ["metrics"] }
-dg_xch_core = { path = "../core", default-features = false, features = ["metrics", "bls"] }
+dg_xch_core = { path = "../core", default-features = false, features = ["network", "aws-lc", "metrics", "bls"] }
 dg_xch_keys = { path = "../keys" }
 dg_xch_pos = { path = "../proof_of_space" }
 dg_xch_plotter = { path = "../plotter" }
