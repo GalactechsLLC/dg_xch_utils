@@ -650,6 +650,7 @@ impl ChiaMessageHandler {
 #[derive(Default)]
 pub struct PendingRequests {
     inner: std::sync::Mutex<PendingInner>,
+    v3: Arc<rate_limits_v3::V3Link>,
 }
 
 /// Cancellation-safe ownership of one outbound request correlation slot.
@@ -661,21 +662,18 @@ pub struct PendingRequest {
     id: u16,
     receiver: tokio::sync::oneshot::Receiver<Arc<ChiaMessage>>,
     pending: Arc<PendingRequests>,
-    v3: Arc<rate_limits_v3::V3Link>,
 }
 
 impl PendingRequest {
     fn new(
         pending: Arc<PendingRequests>,
-        v3: Arc<rate_limits_v3::V3Link>,
         filter: Option<Arc<ChiaMessageFilter>>,
     ) -> Result<Self, Error> {
-        let (id, receiver) = pending.register_matching(filter)?;
+        let (id, receiver) = pending.register_matching(filter, true)?;
         Ok(Self {
             id,
             receiver,
             pending,
-            v3,
         })
     }
 
@@ -693,8 +691,7 @@ impl PendingRequest {
 
 impl Drop for PendingRequest {
     fn drop(&mut self) {
-        self.pending.cancel(self.id);
-        self.v3.out_release(self.id);
+        self.pending.release(self.id, true);
     }
 }
 
@@ -702,6 +699,10 @@ impl Drop for PendingRequest {
 struct PendingInner {
     /// Last id handed out; the next allocation is `wrapping_add(1)`, skipping `0` and any live id.
     last_id: u16,
+    closed: bool,
+    /// A delivered request may still own its guard. Keep its ID reserved until
+    /// Drop so delayed cleanup can never touch a subsequent request's window.
+    guarded_ids: HashSet<u16>,
     waiters: HashMap<u16, PendingWaiter>,
     /// Recently cancelled request ids. A slow peer may still answer after the caller's timeout;
     /// retaining a bounded tombstone lets the read loop recognize and discard that valid-but-late
@@ -730,29 +731,43 @@ impl PendingRequests {
     pub fn register(
         &self,
     ) -> Result<(u16, tokio::sync::oneshot::Receiver<Arc<ChiaMessage>>), Error> {
-        self.register_matching(None)
+        self.register_matching(None, false)
     }
 
     fn register_matching(
         &self,
         filter: Option<Arc<ChiaMessageFilter>>,
+        guarded: bool,
     ) -> Result<(u16, tokio::sync::oneshot::Receiver<Arc<ChiaMessage>>), Error> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.closed {
+            return Err(Error::new(
+                ErrorKind::NotConnected,
+                "peer connection closed",
+            ));
+        }
         let mut available = None;
         for _ in 0..=u16::MAX {
             let cand = guard.last_id.wrapping_add(1);
             guard.last_id = cand;
-            if cand != 0 && !guard.waiters.contains_key(&cand) && !guard.retired.contains(&cand) {
+            if cand != 0
+                && !guard.waiters.contains_key(&cand)
+                && !guard.retired.contains(&cand)
+                && !guard.guarded_ids.contains(&cand)
+            {
                 available = Some(cand);
                 break;
             }
         }
         let id =
             available.ok_or_else(|| Error::new(ErrorKind::WouldBlock, "request IDs exhausted"))?;
+        if guarded {
+            guard.guarded_ids.insert(id);
+        }
         guard
             .waiters
             .insert(id, PendingWaiter { sender: tx, filter });
@@ -763,10 +778,18 @@ impl PendingRequests {
     /// tombstone so a late block reply is consumed by the correlation path rather than punished as
     /// unsolicited traffic.
     pub fn cancel(&self, id: u16) {
+        self.release(id, false);
+    }
+
+    fn release(&self, id: u16, drop_guard: bool) {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.v3.out_release(id);
+        if drop_guard {
+            guard.guarded_ids.remove(&id);
+        }
         if guard.waiters.remove(&id).is_none() || !guard.retired.insert(id) {
             return;
         }
@@ -776,6 +799,18 @@ impl PendingRequests {
         {
             guard.retired.remove(&expired);
         }
+    }
+
+    fn close(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.closed = true;
+        for id in inner.waiters.keys() {
+            self.v3.out_release(*id);
+        }
+        inner.waiters.clear();
     }
 
     /// Route `msg` to the single waiter that owns `id`, or recognize a block reply to a recently
@@ -796,6 +831,9 @@ impl PendingRequests {
                 return PendingDelivery::Unmatched;
             }
             let waiter = guard.waiters.remove(&id);
+            if waiter.is_some() {
+                self.v3.out_release(id);
+            }
             let retired = waiter.is_none()
                 && guard.retired.contains(&id)
                 && matches!(
@@ -1022,7 +1060,7 @@ impl WebsocketConnection {
     ) -> (Self, ReadStream) {
         let (write, read) = websocket.split();
         let pending = Arc::new(PendingRequests::default());
-        let v3 = Arc::new(rate_limits_v3::V3Link::default());
+        let v3 = pending.v3.clone();
         let websocket = WebsocketConnection {
             write,
             outbound_policy: None,
@@ -1032,6 +1070,7 @@ impl WebsocketConnection {
         };
         let stream = ReadStream {
             read,
+            ordered_handler: None,
             message_handlers,
             peer_id,
             peers,
@@ -1083,14 +1122,14 @@ impl WebsocketConnection {
     /// Register a request whose correlation and V3 window state are released
     /// even when its waiting future is cancelled by an outer timeout or abort.
     pub fn register_guarded_request(&self) -> Result<PendingRequest, Error> {
-        PendingRequest::new(self.pending.clone(), self.v3.clone(), None)
+        PendingRequest::new(self.pending.clone(), None)
     }
 
     pub fn register_guarded_request_matching(
         &self,
         filter: Arc<ChiaMessageFilter>,
     ) -> Result<PendingRequest, Error> {
-        PendingRequest::new(self.pending.clone(), self.v3.clone(), Some(filter))
+        PendingRequest::new(self.pending.clone(), Some(filter))
     }
 
     /// Release a reserved correlation id whose reply never arrived (timeout / send failure).
@@ -1098,7 +1137,6 @@ impl WebsocketConnection {
     /// timed-out request leaks its window slot forever.
     pub fn cancel_request(&self, id: u16) {
         self.pending.cancel(id);
-        self.v3.out_release(id);
     }
 
     pub async fn subscribe(&self, uuid: Uuid, handle: Arc<ChiaMessageHandler>) {
@@ -1135,6 +1173,7 @@ impl WebsocketConnection {
 }
 
 pub struct ReadStream {
+    ordered_handler: Option<Arc<ChiaMessageHandler>>,
     read: SplitStream<WebsocketMsgStream>,
     message_handlers: Arc<RwLock<HashMap<Uuid, Arc<ChiaMessageHandler>>>>,
     peer_id: Arc<Bytes32>,
@@ -1157,7 +1196,22 @@ pub struct ReadStream {
     connection_label: Arc<str>,
 }
 impl ReadStream {
+    /// Install a connection-local notification handler that runs in wire order.
+    /// It must finish promptly and never wait for another frame on this connection.
+    pub fn set_ordered_handler(&mut self, handler: Arc<ChiaMessageHandler>) {
+        self.ordered_handler = Some(handler);
+    }
+
     pub async fn run(&mut self, run: Arc<AtomicBool>) {
+        // All terminal paths, including cancellation of this read task, wake
+        // waiting requests and prevent registration on the closed connection.
+        struct ClosePending<'a>(&'a PendingRequests);
+        impl Drop for ClosePending<'_> {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        let _close = ClosePending(&self.pending);
         loop {
             let peer_self = self.peers.read().await.get(&self.peer_id).cloned();
             let protocol_version = if let Some(peer) = peer_self.as_ref() {
@@ -1343,9 +1397,6 @@ impl ReadStream {
                                             if let Some(id) = msg_arc.id {
                                                 match self.pending.deliver(id, msg_arc.clone()) {
                                                     PendingDelivery::Delivered => {
-                                                        // A solicited reply frees any v3 outbound-window
-                                                        // slot its request occupied.
-                                                        self.v3.out_release(id);
                                                         debug!(
                                                             "Routed reply id={id}: {:?}",
                                                             msg_arc.msg_type
@@ -1363,6 +1414,14 @@ impl ReadStream {
                                                 }
                                             }
                                             let mut matched = false;
+                                            if let Some(handler) = &self.ordered_handler
+                                                && handler.filter.matches(&msg_arc)
+                                            {
+                                                if let Err(e) = handler.handle.handle(msg_arc.clone(), self.peer_id.clone(), self.peers.clone()).await {
+                                                    error!("Error handling ordered notification {:?}: {e}", msg_arc.msg_type);
+                                                }
+                                                matched = true;
+                                            }
                                             for v in self.message_handlers.read().await.values()
                                                 .cloned().collect::<Vec<Arc<ChiaMessageHandler>>>() {
                                                 if v.filter.matches(msg_arc.as_ref()) {

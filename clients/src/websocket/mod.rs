@@ -87,6 +87,7 @@ fn test_version() {
 }
 
 pub struct WsClient {
+    wallet_peak: Option<Arc<wallet::PeakHandler>>,
     pub peer_peak: Arc<dg_xch_core::protocols::peer_peak::PeerPeak>,
     pub connection: Arc<RwLock<WebsocketConnection>>,
     pub client_config: Arc<WsClientConfig>,
@@ -268,6 +269,11 @@ impl WsClient {
                 client_config.host, client_config.port
             )),
         );
+        let wallet_peak = (node_type == NodeType::Wallet).then(|| {
+            let (peak, handler) = wallet::PeakHandler::new(client_config.protocol_version);
+            stream.set_ordered_handler(handler);
+            peak
+        });
         let v3 = ws_con.v3();
         let peer_peak = Arc::new(dg_xch_core::protocols::peer_peak::PeerPeak::default());
         let peer_capabilities = Arc::new(RwLock::new(Vec::new()));
@@ -290,6 +296,7 @@ impl WsClient {
         let handle_run = run.clone();
         let protocol_version = client_config.protocol_version;
         let mut ws_client = WsClient {
+            wallet_peak,
             peer_peak,
             connection,
             client_config,
@@ -514,32 +521,13 @@ async fn acquire_v3_out_window(
 
 pub async fn oneshot_message(
     connection: Arc<RwLock<WebsocketConnection>>,
-    mut msg: ChiaMessage,
+    msg: ChiaMessage,
     custom_fn: Option<dg_xch_core::protocols::FilterFunction>,
     _msg_id: Option<u16>,
     timeout: Option<u64>,
 ) -> Result<Arc<ChiaMessage>, Error> {
-    let mut request = connection
-        .read()
-        .await
-        .register_guarded_request_matching(Arc::new(ChiaMessageFilter {
-            msg_type: None,
-            id: None,
-            custom_fn,
-        }))?;
-    let id = request.id();
-    msg.id = Some(id);
-    acquire_v3_out_window(&connection, &msg, id).await?;
-    throttle_request(&connection, &msg).await?;
-    let frame = tokio_tungstenite::tungstenite::Message::Binary(
-        msg.to_bytes(ChiaProtocolVersion::default())?.into(),
-    );
-    if let Err(e) = connection.write().await.send(frame).await {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            format!("Failed to send data: {e:?}"),
-        ));
-    }
+    let mut request =
+        send_oneshot_request(&connection, msg, custom_fn, ChiaProtocolVersion::default()).await?;
     match tokio::time::timeout(
         Duration::from_millis(timeout.unwrap_or(15000)),
         request.recv(),
@@ -550,6 +538,34 @@ pub async fn oneshot_message(
         Ok(Err(_)) => Err(Error::other("Channel Closed before response received")),
         Err(_) => Err(Error::other("Timeout before oneshot_message completed")),
     }
+}
+
+async fn send_oneshot_request(
+    connection: &Arc<RwLock<WebsocketConnection>>,
+    mut msg: ChiaMessage,
+    custom_fn: Option<dg_xch_core::protocols::FilterFunction>,
+    version: ChiaProtocolVersion,
+) -> Result<dg_xch_core::protocols::PendingRequest, Error> {
+    let request = connection
+        .read()
+        .await
+        .register_guarded_request_matching(Arc::new(ChiaMessageFilter {
+            msg_type: None,
+            id: None,
+            custom_fn,
+        }))?;
+    let id = request.id();
+    msg.id = Some(id);
+    acquire_v3_out_window(connection, &msg, id).await?;
+    throttle_request(connection, &msg).await?;
+    let frame = tokio_tungstenite::tungstenite::Message::Binary(msg.to_bytes(version)?.into());
+    if let Err(e) = connection.write().await.send(frame).await {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("Failed to send data: {e:?}"),
+        ));
+    }
+    Ok(request)
 }
 
 pub async fn oneshot<R: ChiaSerialize>(
