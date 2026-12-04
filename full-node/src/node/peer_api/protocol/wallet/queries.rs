@@ -61,7 +61,7 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> StoreApi<S> {
                 TransactionAck {
                     txid,
                     status,
-                    error: Some(err_name.to_string()),
+                    error: Some(err_name),
                 }
             }
         }
