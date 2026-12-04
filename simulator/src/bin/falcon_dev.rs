@@ -15,7 +15,6 @@ use dg_xch_core::{
 use dg_xch_node::{Engine, falcon::FalconPrimitives};
 use dg_xch_simulator_lib::{
     chain::ChainBuilder,
-    error::SimError,
     falcon::{FalconFarming, FalconPlotKeys},
     pos2::PlotSet,
 };
@@ -496,19 +495,10 @@ async fn farm(
             let spend =
                 falcon_wallet::spend(&wallet, coin, reward, coin.amount, &constants, height)?;
             farming.admit_signatures(&spend, &constants, height)?;
-            match chain.farm_next_tx_with_bundle(spend.bundle).await {
-                Ok(outcome) => {
-                    spent = true;
-                    Ok(outcome)
-                }
-                Err(SimError::SubSlotExhausted) => chain.farm_next_slot().await,
-                other => other,
-            }
+            spent = true;
+            chain.farm_next_tx_with_bundle(spend.bundle).await
         } else {
-            match chain.farm_next_tx().await {
-                Err(SimError::SubSlotExhausted) => chain.farm_next_slot().await,
-                other => other,
-            }
+            chain.farm_next_tx().await
         };
         outcome.map_err(error)?;
         if let Some(delta) = chain.take_last_delta()

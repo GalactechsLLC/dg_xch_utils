@@ -10,7 +10,7 @@ pub mod server;
 pub mod sockets;
 pub mod tasks;
 pub mod trust;
-mod tx_admission;
+pub mod tx_admission;
 pub mod tx_queue;
 pub mod wallet;
 

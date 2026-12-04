@@ -1438,6 +1438,54 @@ fn spend_bundle_conditions_parse_and_charge_byte_cost() {
 }
 
 #[test]
+fn spend_bundle_reports_puzzle_execution_and_assert_my_failures() {
+    let wrong = Bytes32::new([7; 32]);
+    for (condition, expected) in [
+        (
+            ConditionWithArgs::AssertMyCoinId(wrong),
+            ChiaError::AssertMyCoinIdFailed,
+        ),
+        (
+            ConditionWithArgs::AssertMyParentId(wrong),
+            ChiaError::AssertMyParentIdFailed,
+        ),
+        (
+            ConditionWithArgs::AssertMyPuzzlehash(wrong),
+            ChiaError::AssertMyPuzzlehashFailed,
+        ),
+        (
+            ConditionWithArgs::AssertMyAmount(2),
+            ChiaError::AssertMyAmountFailed,
+        ),
+    ] {
+        let bundle = SpendBundle {
+            coin_spends: vec![easy_coin_spend(Bytes32::default(), 1, vec![condition])],
+            aggregated_signature: Default::default(),
+            authorization: Default::default(),
+        };
+        assert_eq!(
+            conditions_from_spend_bundle(&bundle, 1, &MAINNET),
+            Err(expected)
+        );
+    }
+
+    // (x), with the empty solution.
+    let raise = SerializedProgram::from_hex("ff0880").unwrap();
+    let mut spend = easy_coin_spend(Bytes32::default(), 1, vec![]);
+    spend.coin.puzzle_hash = Program::from_serial(&raise).unwrap().tree_hash();
+    spend.puzzle_reveal = raise;
+    let bundle = SpendBundle {
+        coin_spends: vec![spend],
+        aggregated_signature: Default::default(),
+        authorization: Default::default(),
+    };
+    assert_eq!(
+        conditions_from_spend_bundle(&bundle, 1, &MAINNET),
+        Err(ChiaError::GeneratorRuntimeError)
+    );
+}
+
+#[test]
 fn spend_bundle_rejects_wrong_puzzle_reveal() {
     let mut spend = easy_coin_spend(Bytes32::new([1; 32]), 1000, vec![]);
     spend.coin.puzzle_hash = Bytes32::new([0xEE; 32]);

@@ -4,9 +4,7 @@ use dg_xch_core::{
     signatures::falcon_block::FalconBlock,
 };
 use dg_xch_node::{Engine, NativePrimitives, falcon::FalconPrimitives};
-use dg_xch_simulator_lib::{
-    chain::ChainBuilder, error::SimError, falcon::FalconFarming, pos2::PlotSet,
-};
+use dg_xch_simulator_lib::{chain::ChainBuilder, falcon::FalconFarming, pos2::PlotSet};
 use dg_xch_stores::{SqliteStore, traits::BlockStore};
 use std::sync::Arc;
 
@@ -54,10 +52,7 @@ async fn falcon_chain_uses_native_consensus_and_rejects_bad_witnesses() {
         let outcome = if height == 0 {
             chain.farm_genesis().await
         } else {
-            match chain.farm_next_tx().await {
-                Err(SimError::SubSlotExhausted) => chain.farm_next_slot().await,
-                other => other,
-            }
+            chain.farm_next_tx().await
         };
         outcome.unwrap_or_else(|e| panic!("height {height}: {e}"));
         let context = chain.engine().primitives().block().unwrap().clone();
