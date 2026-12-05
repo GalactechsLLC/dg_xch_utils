@@ -36,8 +36,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{Cursor, Error, ErrorKind};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -665,10 +665,7 @@ pub struct PendingRequest {
 }
 
 impl PendingRequest {
-    fn new(
-        pending: Arc<PendingRequests>,
-        filter: Option<Arc<ChiaMessageFilter>>,
-    ) -> Result<Self, Error> {
+    fn new(pending: Arc<PendingRequests>, filter: ReplyFilter) -> Result<Self, Error> {
         let (id, receiver) = pending.register_matching(filter, true)?;
         Ok(Self {
             id,
@@ -704,16 +701,44 @@ struct PendingInner {
     /// Drop so delayed cleanup can never touch a subsequent request's window.
     guarded_ids: HashSet<u16>,
     waiters: HashMap<u16, PendingWaiter>,
-    /// Recently cancelled request ids. A slow peer may still answer after the caller's timeout;
-    /// retaining a bounded tombstone lets the read loop recognize and discard that valid-but-late
-    /// block reply instead of treating it as an unsolicited protocol violation.
+    /// Remember which replies can arrive late for each recently cancelled request.
     retired_order: VecDeque<u16>,
-    retired: HashSet<u16>,
+    retired: HashMap<u16, &'static [ProtocolMessageTypes]>,
 }
 
 struct PendingWaiter {
     sender: tokio::sync::oneshot::Sender<Arc<ChiaMessage>>,
-    filter: Option<Arc<ChiaMessageFilter>>,
+    filter: ReplyFilter,
+}
+
+enum ReplyFilter {
+    Any,
+    Matching(Arc<ChiaMessageFilter>),
+    Types(&'static [ProtocolMessageTypes]),
+}
+
+impl ReplyFilter {
+    fn matches(&self, msg: &ChiaMessage) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Matching(filter) => filter.matches(msg),
+            Self::Types(types) => types.contains(&msg.msg_type),
+        }
+    }
+
+    fn late_replies(&self) -> &'static [ProtocolMessageTypes] {
+        match self {
+            Self::Types(types) => types,
+            // Preserve the block-sync exception for legacy registrations. Never retain an
+            // arbitrary caller closure or treat every frame with this id as a late reply.
+            Self::Any | Self::Matching(_) => &[
+                ProtocolMessageTypes::RespondBlock,
+                ProtocolMessageTypes::RespondBlocks,
+                ProtocolMessageTypes::RejectBlock,
+                ProtocolMessageTypes::RejectBlocks,
+            ],
+        }
+    }
 }
 
 const RETIRED_REQUEST_CAP: usize = 4096;
@@ -731,12 +756,12 @@ impl PendingRequests {
     pub fn register(
         &self,
     ) -> Result<(u16, tokio::sync::oneshot::Receiver<Arc<ChiaMessage>>), Error> {
-        self.register_matching(None, false)
+        self.register_matching(ReplyFilter::Any, false)
     }
 
     fn register_matching(
         &self,
-        filter: Option<Arc<ChiaMessageFilter>>,
+        filter: ReplyFilter,
         guarded: bool,
     ) -> Result<(u16, tokio::sync::oneshot::Receiver<Arc<ChiaMessage>>), Error> {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -756,7 +781,7 @@ impl PendingRequests {
             guard.last_id = cand;
             if cand != 0
                 && !guard.waiters.contains_key(&cand)
-                && !guard.retired.contains(&cand)
+                && !guard.retired.contains_key(&cand)
                 && !guard.guarded_ids.contains(&cand)
             {
                 available = Some(cand);
@@ -775,7 +800,7 @@ impl PendingRequests {
     }
 
     /// Drop a waiter without delivery (its request timed out or the send failed). Keep a bounded
-    /// tombstone so a late block reply is consumed by the correlation path rather than punished as
+    /// tombstone so a late reply is consumed by the correlation path rather than punished as
     /// unsolicited traffic.
     pub fn cancel(&self, id: u16) {
         self.release(id, false);
@@ -790,9 +815,10 @@ impl PendingRequests {
         if drop_guard {
             guard.guarded_ids.remove(&id);
         }
-        if guard.waiters.remove(&id).is_none() || !guard.retired.insert(id) {
+        let Some(waiter) = guard.waiters.remove(&id) else {
             return;
-        }
+        };
+        guard.retired.insert(id, waiter.filter.late_replies());
         guard.retired_order.push_back(id);
         if guard.retired_order.len() > RETIRED_REQUEST_CAP
             && let Some(expired) = guard.retired_order.pop_front()
@@ -813,7 +839,7 @@ impl PendingRequests {
         inner.waiters.clear();
     }
 
-    /// Route `msg` to the single waiter that owns `id`, or recognize a block reply to a recently
+    /// Route `msg` to the single waiter that owns `id`, or recognize a reply to a recently
     /// retired request. Other ids are inbound requests to answer or genuinely unsolicited traffic.
     #[must_use]
     fn deliver(&self, id: u16, msg: Arc<ChiaMessage>) -> PendingDelivery {
@@ -822,12 +848,11 @@ impl PendingRequests {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.waiters.get(&id).is_some_and(|waiter| {
-                waiter
-                    .filter
-                    .as_ref()
-                    .is_some_and(|filter| !filter.matches(&msg))
-            }) {
+            if guard
+                .waiters
+                .get(&id)
+                .is_some_and(|waiter| !waiter.filter.matches(&msg))
+            {
                 return PendingDelivery::Unmatched;
             }
             let waiter = guard.waiters.remove(&id);
@@ -835,14 +860,10 @@ impl PendingRequests {
                 self.v3.out_release(id);
             }
             let retired = waiter.is_none()
-                && guard.retired.contains(&id)
-                && matches!(
-                    msg.msg_type,
-                    ProtocolMessageTypes::RespondBlock
-                        | ProtocolMessageTypes::RespondBlocks
-                        | ProtocolMessageTypes::RejectBlock
-                        | ProtocolMessageTypes::RejectBlocks
-                );
+                && guard
+                    .retired
+                    .get(&id)
+                    .is_some_and(|types| types.contains(&msg.msg_type));
             (waiter, retired)
         };
         if let Some(waiter) = waiter {
@@ -899,10 +920,8 @@ pub struct SocketPeer {
     /// evicts the peer AND enters its host into the list the accept path consults); `None` on
     /// outbound client links, which do not maintain a ban list of their own.
     pub bans: Option<Arc<ban::BanRegistry>>,
-    /// Optional per-connection OUTBOUND self-throttle. When present
-    /// (full-node links), a frequency-capped message is paced against the PEER's budget before it is
-    /// written, so a re-gossip burst cannot get US banned. `None` on non-full-node links, and on
-    /// `None` [`SocketPeer::send`] writes directly — identical to the pre-throttle behaviour.
+    /// Optional per-connection OUTBOUND self-throttle. When present, a frequency-capped message
+    /// is paced against the peer's budget before sending. Without it, [`SocketPeer::send`] writes directly.
     pub outbound_limiter: Option<Arc<outbound_limiter::OutboundLimiter>>,
     /// Per-connection RATE_LIMITS_V3 state — the same instance the link's
     /// [`WebsocketConnection`] and [`ReadStream`] hold, so the handshake arm (negotiation), the
@@ -1071,6 +1090,10 @@ impl WebsocketConnection {
         let stream = ReadStream {
             read,
             ordered_handler: None,
+            unsolicited_handler: None,
+            handshake_reply: None,
+            payload_limits: None,
+            disconnect_reason: Arc::default(),
             message_handlers,
             peer_id,
             peers,
@@ -1122,14 +1145,23 @@ impl WebsocketConnection {
     /// Register a request whose correlation and V3 window state are released
     /// even when its waiting future is cancelled by an outer timeout or abort.
     pub fn register_guarded_request(&self) -> Result<PendingRequest, Error> {
-        PendingRequest::new(self.pending.clone(), None)
+        PendingRequest::new(self.pending.clone(), ReplyFilter::Any)
     }
 
     pub fn register_guarded_request_matching(
         &self,
         filter: Arc<ChiaMessageFilter>,
     ) -> Result<PendingRequest, Error> {
-        PendingRequest::new(self.pending.clone(), Some(filter))
+        PendingRequest::new(self.pending.clone(), ReplyFilter::Matching(filter))
+    }
+
+    /// Register the reply-only types for this request. After cancellation, only these
+    /// types count as late replies while the connection retains the id.
+    pub fn register_guarded_request_types(
+        &self,
+        replies: &'static [ProtocolMessageTypes],
+    ) -> Result<PendingRequest, Error> {
+        PendingRequest::new(self.pending.clone(), ReplyFilter::Types(replies))
     }
 
     /// Release a reserved correlation id whose reply never arrived (timeout / send failure).
@@ -1172,8 +1204,63 @@ impl WebsocketConnection {
     }
 }
 
+/// Caller-supplied limits on the decoded payload length, in bytes.
+#[derive(Debug, Clone)]
+pub struct PayloadLimits {
+    pub default: usize,
+    pub by_type: HashMap<ProtocolMessageTypes, usize>,
+}
+
+/// Why the connection's read loop ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DisconnectReason {
+    /// The peer sent a WebSocket close frame, optionally with a close status.
+    Close {
+        code: Option<u16>,
+        reason: String,
+    },
+    /// The transport reset before the WebSocket closing handshake.
+    Reset,
+    Io {
+        kind: ErrorKind,
+        detail: String,
+    },
+    Tls(String),
+    WebSocket(String),
+    /// The transport stream ended without returning a frame or error.
+    EndOfStream,
+    UnknownMessageType,
+    /// The local run flag, termination signal or task cancellation stopped the loop.
+    LocalShutdown,
+    /// Tungstenite rejected a frame or an assembled WebSocket message.
+    WebSocketSize {
+        size: usize,
+        limit: usize,
+    },
+    /// The decoded Chia payload exceeded the caller's limit for its type.
+    PayloadSize {
+        msg_type: ProtocolMessageTypes,
+        size: usize,
+        limit: usize,
+    },
+    /// The inbound v1/v2 limiter rejected the message.
+    InboundRateLimit {
+        msg_type: ProtocolMessageTypes,
+        detail: String,
+    },
+    /// The peer exceeded a negotiated v3 receive window.
+    InboundWindow {
+        msg_type: ProtocolMessageTypes,
+    },
+}
+
 pub struct ReadStream {
+    payload_limits: Option<PayloadLimits>,
+    disconnect_reason: Arc<OnceLock<DisconnectReason>>,
     ordered_handler: Option<Arc<ChiaMessageHandler>>,
+    unsolicited_handler: Option<Arc<dyn MessageHandler + Send + Sync>>,
+    handshake_reply: Option<tokio::sync::oneshot::Sender<Arc<ChiaMessage>>>,
     read: SplitStream<WebsocketMsgStream>,
     message_handlers: Arc<RwLock<HashMap<Uuid, Arc<ChiaMessageHandler>>>>,
     peer_id: Arc<Bytes32>,
@@ -1185,8 +1272,7 @@ pub struct ReadStream {
     /// EVERY inbound message is charged against the composed limits BEFORE the correlation fast-path
     /// or the handler scan runs — so solicited replies (RespondBlocks bursts) count too.
     /// A violation closes the connection
-    /// and evicts the peer. `None` on non-full-node links
-    /// (harvester/farmer/wallet clients), which are left unpoliced.
+    /// and evicts the peer. `None` disables time-based inbound limits.
     limiter: Option<Arc<rate_limits::RateLimiter>>,
     /// Per-connection RATE_LIMITS_V3 state (shared with the [`WebsocketConnection`]): when the
     /// capability was negotiated, v3-tabled types bypass the time-based limiter and bounded
@@ -1196,23 +1282,91 @@ pub struct ReadStream {
     connection_label: Arc<str>,
 }
 impl ReadStream {
+    /// Check decoded Chia payloads before dispatch, including correlated replies.
+    pub fn set_payload_limits(&mut self, limits: Option<PayloadLimits>) {
+        self.payload_limits = limits;
+    }
+
+    #[must_use]
+    pub fn disconnect_reason_handle(&self) -> Arc<OnceLock<DisconnectReason>> {
+        self.disconnect_reason.clone()
+    }
+
+    async fn remove_peer(&self) -> Option<Arc<SocketPeer>> {
+        let mut peers = self.peers.write().await;
+        // A reconnect can replace the peer ID while this reader still owns the old socket.
+        if let std::collections::hash_map::Entry::Occupied(entry) = peers.entry(*self.peer_id)
+            && Arc::ptr_eq(&entry.get().v3, &self.v3)
+        {
+            Some(entry.remove())
+        } else {
+            None
+        }
+    }
+
+    async fn close_for_violation(&self, reason: &DisconnectReason) {
+        use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+        let (ban, frame) = match reason {
+            DisconnectReason::InboundRateLimit { .. } | DisconnectReason::InboundWindow { .. } => {
+                (Some(ban::BanCause::RateLimit), None)
+            }
+            DisconnectReason::WebSocketSize { .. } | DisconnectReason::PayloadSize { .. } => {
+                (None, None)
+            }
+            DisconnectReason::UnknownMessageType => (
+                Some(ban::BanCause::InternalProtocolError),
+                Some(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Protocol,
+                    reason: "INVALID_PROTOCOL_MESSAGE".into(),
+                }))),
+            ),
+            _ => return,
+        };
+        warn!("Closing connection to {}: {reason:?}", self.peer_id);
+        if let Some(peer) = self.remove_peer().await {
+            if let (Some(cause), Some(bans), Some(host)) = (ban, peer.bans.as_ref(), peer.host) {
+                bans.ban(host, cause);
+            }
+            let close = async { peer.websocket.write().await.close(frame).await };
+            if tokio::time::timeout(SEND_TIMEOUT, close).await.is_err() {
+                warn!("Timed out closing peer {}", self.peer_id);
+            }
+        }
+    }
+
     /// Install a connection-local notification handler that runs in wire order.
     /// It must finish promptly and never wait for another frame on this connection.
     pub fn set_ordered_handler(&mut self, handler: Arc<ChiaMessageHandler>) {
         self.ordered_handler = Some(handler);
     }
 
+    /// Receive the first otherwise-unclaimed handshake reply in wire order. Other subscriptions still
+    /// see the frame. If the stream ends first, dropping the sender wakes the handshake.
+    pub fn expect_handshake(&mut self) -> tokio::sync::oneshot::Receiver<Arc<ChiaMessage>> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.handshake_reply = Some(sender);
+        receiver
+    }
+
+    /// Observe frames left after request correlation, the initial handshake, and ordered
+    /// notifications. This handler runs on the read loop, before ordinary subscriptions.
+    pub fn set_unsolicited_handler(&mut self, handler: Arc<dyn MessageHandler + Send + Sync>) {
+        self.unsolicited_handler = Some(handler);
+    }
+
     pub async fn run(&mut self, run: Arc<AtomicBool>) {
+        let mut handshake_reply = self.handshake_reply.take();
         // All terminal paths, including cancellation of this read task, wake
         // waiting requests and prevent registration on the closed connection.
-        struct ClosePending<'a>(&'a PendingRequests);
+        struct ClosePending<'a>(&'a PendingRequests, &'a OnceLock<DisconnectReason>);
         impl Drop for ClosePending<'_> {
             fn drop(&mut self) {
+                self.1.get_or_init(|| DisconnectReason::LocalShutdown);
                 self.0.close();
             }
         }
-        let _close = ClosePending(&self.pending);
-        loop {
+        let close_pending = ClosePending(&self.pending, &self.disconnect_reason);
+        let reason = loop {
             let peer_self = self.peers.read().await.get(&self.peer_id).cloned();
             let protocol_version = if let Some(peer) = peer_self.as_ref() {
                 *peer.protocol_version.read().await
@@ -1220,7 +1374,7 @@ impl ReadStream {
                 ChiaProtocolVersion::default()
             };
             // Snapshot the peer's negotiated capabilities for the rate limiter's v1/v2 selection.
-            // Only paid for when a limiter is installed (full-node links).
+            // Only paid for when a limiter is installed.
             let peer_caps: shared::Capabilities = if self.limiter.is_some() {
                 if let Some(peer) = peer_self.as_ref() {
                     peer.capabilities.read().await.clone()
@@ -1239,6 +1393,14 @@ impl ReadStream {
                                     let mut cursor = Cursor::new(bin_data.as_ref());
                                     match ChiaMessage::from_bytes(&mut cursor, protocol_version) {
                                         Ok(chia_msg) => {
+                                            if let Some(limits) = &self.payload_limits {
+                                                let msg_type = chia_msg.msg_type;
+                                                let size = chia_msg.data.as_slice().len();
+                                                let limit = *limits.by_type.get(&msg_type).unwrap_or(&limits.default);
+                                                if size > limit {
+                                                    break DisconnectReason::PayloadSize { msg_type, size, limit };
+                                                }
+                                            }
                                             let msg_arc: Arc<ChiaMessage> = Arc::new(chia_msg);
                                             // An undefined message type disconnects the peer with
                                             // the short INTERNAL_PROTOCOL_ERROR ban and a
@@ -1253,34 +1415,7 @@ impl ReadStream {
                                                     "Disconnecting peer {} for unknown message type",
                                                     self.peer_id
                                                 );
-                                                if let Some(peer) = self
-                                                    .peers
-                                                    .write()
-                                                    .await
-                                                    .remove(self.peer_id.as_ref())
-                                                {
-                                                    if let (Some(bans), Some(host)) =
-                                                        (peer.bans.as_ref(), peer.host)
-                                                    {
-                                                        bans.ban(
-                                                            host,
-                                                            ban::BanCause::InternalProtocolError,
-                                                        );
-                                                    }
-                                                    let close_frame = Message::Close(Some(
-                                                        tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                                                            code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Protocol,
-                                                            reason: "INVALID_PROTOCOL_MESSAGE".into(),
-                                                        },
-                                                    ));
-                                                    let _ = peer
-                                                        .websocket
-                                                        .write()
-                                                        .await
-                                                        .close(Some(close_frame))
-                                                        .await;
-                                                }
-                                                return;
+                                                break DisconnectReason::UnknownMessageType;
                                             }
                                             // Once RATE_LIMITS_V3 is negotiated, v3-tabled types
                                             // are NOT subject to the time-based limiter; bounded
@@ -1312,32 +1447,9 @@ impl ReadStream {
                                                         }
                                                         Ok(false) => {}
                                                         Err(()) => {
-                                                            warn!(
-                                                                "Peer {} exceeded the v3 receive window for {:?}; closing connection",
-                                                                self.peer_id, msg_arc.msg_type
-                                                            );
-                                                            if let Some(peer) = self
-                                                                .peers
-                                                                .write()
-                                                                .await
-                                                                .remove(self.peer_id.as_ref())
-                                                            {
-                                                                if let (Some(bans), Some(host)) =
-                                                                    (peer.bans.as_ref(), peer.host)
-                                                                {
-                                                                    bans.ban(
-                                                                        host,
-                                                                        ban::BanCause::RateLimit,
-                                                                    );
-                                                                }
-                                                                let _ = peer
-                                                                    .websocket
-                                                                    .write()
-                                                                    .await
-                                                                    .close(None)
-                                                                    .await;
-                                                            }
-                                                            return;
+                                                            break DisconnectReason::InboundWindow {
+                                                                msg_type: msg_arc.msg_type,
+                                                            };
                                                         }
                                                     }
                                                 }
@@ -1357,35 +1469,10 @@ impl ReadStream {
                                                     size,
                                                     &peer_caps,
                                                 ) {
-                                                    warn!(
-                                                        "Rate limit exceeded by peer {}: {reason}; closing connection",
-                                                        self.peer_id
-                                                    );
-                                                    if let Some(peer) = self
-                                                        .peers
-                                                        .write()
-                                                        .await
-                                                        .remove(self.peer_id.as_ref())
-                                                    {
-                                                        // Enter this peer's REMOTE host into the
-                                                        // timed ban list so a reconnect within the
-                                                        // window is refused at the accept path — not
-                                                        // just this connection closed. No-op on links
-                                                        // without a registry (outbound client) or an
-                                                        // unknown host.
-                                                        if let (Some(bans), Some(host)) =
-                                                            (peer.bans.as_ref(), peer.host)
-                                                        {
-                                                            bans.ban(host, ban::BanCause::RateLimit);
-                                                        }
-                                                        let _ = peer
-                                                            .websocket
-                                                            .write()
-                                                            .await
-                                                            .close(None)
-                                                            .await;
-                                                    }
-                                                    return;
+                                                    break DisconnectReason::InboundRateLimit {
+                                                        msg_type: msg_arc.msg_type,
+                                                        detail: reason,
+                                                    };
                                                 }
                                             }
                                             // Correlation-id fast path: a reply carrying an id we have
@@ -1414,11 +1501,23 @@ impl ReadStream {
                                                 }
                                             }
                                             let mut matched = false;
+                                            if msg_arc.msg_type == ProtocolMessageTypes::Handshake
+                                                && let Some(sender) = handshake_reply.take()
+                                            {
+                                                let _ = sender.send(msg_arc.clone());
+                                                matched = true;
+                                            }
                                             if let Some(handler) = &self.ordered_handler
                                                 && handler.filter.matches(&msg_arc)
                                             {
                                                 if let Err(e) = handler.handle.handle(msg_arc.clone(), self.peer_id.clone(), self.peers.clone()).await {
                                                     error!("Error handling ordered notification {:?}: {e}", msg_arc.msg_type);
+                                                }
+                                                matched = true;
+                                            }
+                                            if !matched && let Some(handler) = &self.unsolicited_handler {
+                                                if let Err(e) = handler.handle(msg_arc.clone(), self.peer_id.clone(), self.peers.clone()).await {
+                                                    error!("Error handling unsolicited {:?}: {e}", msg_arc.msg_type);
                                                 }
                                                 matched = true;
                                             }
@@ -1467,7 +1566,11 @@ impl ReadStream {
                                         self.connection_label,
                                         self.peer_id
                                     );
-                                    return;
+                                    let (code, reason) = e.map_or_else(
+                                        || (None, String::new()),
+                                        |frame| (Some(frame.code.into()), frame.reason.to_string()),
+                                    );
+                                    break DisconnectReason::Close { code, reason };
                                 },
                                 _ => {
                                     error!("Invalid Message: {msg:?}");
@@ -1475,12 +1578,23 @@ impl ReadStream {
                             }
                         }
                         Some(Err(msg)) => {
-                            match msg {
+                            break match msg {
+                                tokio_tungstenite::tungstenite::Error::Capacity(
+                                    tokio_tungstenite::tungstenite::error::CapacityError::MessageTooLong { size, max_size },
+                                ) => {
+                                    DisconnectReason::WebSocketSize { size, limit: max_size }
+                                }
                                 tokio_tungstenite::tungstenite::Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
                                     warn!("Server Stream Closed without Handshake");
+                                    DisconnectReason::Reset
                                 },
                                 tokio_tungstenite::tungstenite::Error::Io(e) => {
                                     warn!("Server Stream Closed: {e}");
+                                    if e.kind() == ErrorKind::ConnectionReset {
+                                        DisconnectReason::Reset
+                                    } else {
+                                        DisconnectReason::Io { kind: e.kind(), detail: e.to_string() }
+                                    }
                                 },
                                 // Same class at the TLS layer: a peer dropping the socket
                                 // without sending close_notify is routine on a public
@@ -1504,22 +1618,23 @@ impl ReadStream {
                                     } else {
                                         debug!("Server Stream TLS close without close_notify: {e}");
                                     }
+                                    DisconnectReason::Tls(e.to_string())
                                 },
                                 others => {
                                     error!("Server Stream Error: {others:?}");
+                                    DisconnectReason::WebSocket(others.to_string())
                                 }
-                            }
-                            return;
+                            };
                         }
                         None => {
                             debug!("websocket stream ended connection={}", self.connection_label);
-                            return;
+                            break DisconnectReason::EndOfStream;
                         }
                     }
                 }
                 _ = await_termination() => {
                     debug!("Got Termination Signal for WS");
-                    return;
+                    break DisconnectReason::LocalShutdown;
                 }
                 () = async {
                     loop {
@@ -1529,10 +1644,15 @@ impl ReadStream {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 } => {
-                    return;
+                    break DisconnectReason::LocalShutdown;
                 }
             }
-        }
+        };
+        // Both kinds of waiter can inspect the reason before cleanup waits on a busy writer.
+        let _ = self.disconnect_reason.set(reason.clone());
+        drop(close_pending);
+        drop(handshake_reply);
+        self.close_for_violation(&reason).await;
     }
 }
 

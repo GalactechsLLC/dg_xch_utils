@@ -86,11 +86,13 @@ impl OutboundLimiter {
     /// cadence, bounded at [`MAX_ATTEMPTS`].
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            limiter: RateLimiter::new(false),
-            max_attempts: MAX_ATTEMPTS,
-            retry_delay: RETRY_DELAY,
-        }
+        Self::with_percentage(100)
+    }
+
+    /// Apply a percentage of the published budgets using the normal window and retry policy.
+    #[must_use]
+    pub fn with_percentage(percentage_of_limit: u32) -> Self {
+        Self::with_params(60, percentage_of_limit, MAX_ATTEMPTS, RETRY_DELAY)
     }
 
     /// Test/tuning constructor: override the window, the percentage, the attempt cap, and the cadence.
