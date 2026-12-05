@@ -156,7 +156,7 @@ impl FullnodeClient {
         Self::new_verified(host, port, timeout, ssl_path, additional_headers)
     }
     pub fn new_simulator(host: &str, port: u16, timeout: u64) -> Result<Self, Error> {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::http::install_http_provider();
         Ok(FullnodeClient {
             client: get_http_client(timeout)?,
             secure: false,
@@ -169,7 +169,7 @@ impl FullnodeClient {
     }
     pub fn dummy() -> Self {
         Self {
-            client: Default::default(),
+            client: crate::http::default_client(),
             secure: false,
             host: "localhost".to_string(),
             port: 8555,

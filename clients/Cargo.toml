@@ -12,16 +12,16 @@ repository.workspace = true
 zeroize = "1.9.1"
 async-trait = "0.1.89"
 blst = { version = "0.3.16", features = ["portable"] }
-dg_xch_core = {path = "../core", version = "3.0.0", default-features = false, features = ["network", "aws-lc", "bls"]}
+dg_xch_core = {path = "../core", version = "3.0.0", default-features = false, features = ["network", "bls"]}
 dg_xch_keys = {path = "../keys", version="3.0.0"}
-dg_xch_pos = {path = "../proof_of_space", version="3.0.0"}
+dg_xch_pos = {path = "../proof_of_space", version="3.0.0", default-features = false}
 dg_xch_serialize = {path = "../serialize", version="3.0.0"}
 futures-util = "0.3.32"
 hex = "0.4.3"
 log = "0.4.29"
 prometheus = {version="0.14.0", features=["protobuf"], optional = true}
-reqwest = {version="0.13.5", default-features = false, features = ["rustls", "json", "query"] }
-rustls = {version = "0.23.46", features = ["ring"] }
+reqwest = {version="0.13.5", default-features = false, features = ["rustls-no-provider", "json", "query"] }
+rustls = {version = "0.23.46", default-features = false, features = ["logging", "std", "tls12"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = {version = "1.54.1", features=["rt-multi-thread", "sync", "signal", "macros", "process", "time", "fs", "net"]}
@@ -31,4 +31,9 @@ uuid = {version="1.29.0", features=["v4"]}
 
 [features]
 metrics = ["dep:prometheus", "dg_xch_core/metrics"]
-default = []
+# AWS-LC retains RSA certificate generation and takes precedence if both
+# provider features are enabled by different consumers.
+aws-lc = ["dg_xch_core/aws-lc", "dg_xch_pos/aws-lc", "reqwest/rustls"]
+# ring can use existing TLS identities, but cannot generate fresh RSA keys.
+ring = ["dg_xch_core/ring", "dg_xch_pos/ring"]
+default = ["aws-lc"]

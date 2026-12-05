@@ -9,6 +9,9 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
+default = ["aws-lc"]
+aws-lc = ["dg_xch_core/aws-lc"]
+ring = ["dg_xch_core/ring"]
 cuda = ["dep:cudarc", "gpu"]
 vulkan = ["dep:ash", "gpu"]
 gpu = ["dep:bytemuck"]
@@ -19,7 +22,7 @@ bytemuck = { version = "1.25", features = ["derive"], optional = true }
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cuda-12060", "dynamic-loading"], optional = true }
 async-trait = "0.1.89"
 blake3 = { workspace = true }
-dg_xch_core = { workspace = true, features = ["network", "aws-lc"] }
+dg_xch_core = { workspace = true, features = ["network"] }
 dg_xch_pos_common = { path = "../pos_common", version = "3.0.0" }
 futures-util = "0.3.32"
 hex = "0.4.3"
