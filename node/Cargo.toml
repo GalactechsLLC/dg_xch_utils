@@ -9,7 +9,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
-dg_xch_core = { path = "../core", version = "3.0.0", default-features = false, features = ["bls"] }
+dg_xch_core = { path = "../core", version = "3.0.0", default-features = false, features = ["network", "aws-lc", "bls"] }
 dg_xch_serialize = { path = "../serialize", version = "3.0.0" }
 dg_xch_stores = { path = "../stores", version = "3.0.0" }
 dg_xch_vdf = { path = "../vdf", version = "3.0.0" }

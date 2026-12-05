@@ -1,29 +1,11 @@
 use crate::blockchain::proof_of_space::ProofOfSpace;
 use crate::blockchain::sized_bytes::{Bytes32, Bytes48, Bytes96};
+pub use crate::pool::PoolVersion;
 
 use crate::constants::{FARMING_TO_POOL, LEAVING_POOL, SELF_POOLING};
 use dg_xch_macros::ChiaSerial;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PoolVersion {
-    #[default]
-    V1,
-    V2,
-    Falcon,
-}
-
-impl PoolVersion {
-    pub const fn protocol_number(self) -> u8 {
-        match self {
-            Self::V1 => 1,
-            Self::V2 => 2,
-            Self::Falcon => 3,
-        }
-    }
-}
 
 #[derive(ChiaSerial, Copy, PartialEq, Eq, Clone, Debug, Serialize, Deserialize)]
 pub enum PoolSingletonState {

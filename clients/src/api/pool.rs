@@ -55,18 +55,27 @@ pub trait PoolClient {
     async fn get_pool_info(&self, pool_url: &str) -> Result<GetPoolInfoResponse, PoolError>;
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct DefaultPoolClient {
     pub client: Client,
     pub(super) v2_accounts: HashMap<Bytes32, super::pool_v2::V2Account>,
 }
+impl Default for DefaultPoolClient {
+    fn default() -> Self {
+        Self {
+            client: crate::http::default_client(),
+            v2_accounts: HashMap::new(),
+        }
+    }
+}
+
 impl DefaultPoolClient {
     pub fn new() -> Result<Self, Error> {
         Self::with_ca_certificates(&[])
     }
 
     pub fn with_ca_certificates(certificates: &[Vec<u8>]) -> Result<Self, Error> {
-        let mut builder = Client::builder()
+        let mut builder = crate::http::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(30));
         for certificate in certificates {

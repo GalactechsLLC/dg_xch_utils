@@ -225,11 +225,17 @@ impl WsClient {
                 Some(large_message_ws_config()),
                 false,
                 Some(Connector::Rustls(Arc::new(
-                    ClientConfig::builder()
-                        .dangerous()
-                        .with_custom_certificate_verifier(Arc::new(NoCertificateVerification {}))
-                        .with_client_auth_cert(certs, key)
-                        .map_err(|e| Error::other(format!("Error Building Client: {e:?}")))?,
+                    ClientConfig::builder_with_provider(
+                        rustls::crypto::CryptoProvider::get_default()
+                            .cloned()
+                            .unwrap_or_else(|| Arc::new(dg_xch_core::ssl::default_provider())),
+                    )
+                    .with_safe_default_protocol_versions()
+                    .map_err(Error::other)?
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(NoCertificateVerification {}))
+                    .with_client_auth_cert(certs, key)
+                    .map_err(|e| Error::other(format!("Error Building Client: {e:?}")))?,
                 ))),
             ),
         )
