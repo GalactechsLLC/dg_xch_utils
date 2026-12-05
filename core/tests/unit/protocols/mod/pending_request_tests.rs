@@ -3,7 +3,7 @@ use super::{
     RETIRED_REQUEST_CAP,
 };
 use crate::blockchain::unsized_bytes::UnsizedBytes;
-use crate::protocols::rate_limits_v3::{V3Link, configure_message, settings_from_configure};
+use crate::protocols::rate_limits_v3::{configure_message, settings_from_configure};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -154,11 +154,11 @@ async fn retired_id_history_is_bounded() {
 #[test]
 fn guarded_request_drop_releases_pending_and_v3_slots() {
     let pending = Arc::new(PendingRequests::default());
-    let v3 = Arc::new(V3Link::default());
+    let v3 = pending.v3.clone();
     v3.activate(settings_from_configure(&configure_message()).expect("valid local settings"));
 
-    let first = PendingRequest::new(pending.clone(), v3.clone(), None).unwrap();
-    let second = PendingRequest::new(pending.clone(), v3.clone(), None).unwrap();
+    let first = PendingRequest::new(pending.clone(), None).unwrap();
+    let second = PendingRequest::new(pending.clone(), None).unwrap();
     assert_eq!(
         v3.out_acquire(ProtocolMessageTypes::RequestBlocks, first.id()),
         Ok(true)
@@ -168,7 +168,7 @@ fn guarded_request_drop_releases_pending_and_v3_slots() {
         Ok(true)
     );
 
-    let third = PendingRequest::new(pending.clone(), v3.clone(), None).unwrap();
+    let third = PendingRequest::new(pending.clone(), None).unwrap();
     assert_eq!(
         v3.out_acquire(ProtocolMessageTypes::RequestBlocks, third.id()),
         Err(()),
@@ -200,7 +200,7 @@ async fn wrong_response_type_does_not_consume_pending_request() {
         id: None,
         custom_fn: None,
     });
-    let (id, mut receiver) = pending.register_matching(Some(filter)).unwrap();
+    let (id, mut receiver) = pending.register_matching(Some(filter), false).unwrap();
     assert_eq!(
         pending.deliver(id, msg(Some(id), ProtocolMessageTypes::RespondBlock)),
         PendingDelivery::Unmatched
@@ -268,4 +268,31 @@ async fn subscription_drop_removes_handler_after_lock_contention() {
     drop(read_guard);
     tokio::task::yield_now().await;
     assert!(handlers.read().await.is_empty());
+}
+
+#[tokio::test]
+async fn delivered_guard_keeps_its_id_until_drop() {
+    let pending = Arc::new(PendingRequests::default());
+    let old = PendingRequest::new(pending.clone(), None).unwrap();
+    let id = old.id();
+    assert_eq!(
+        pending.deliver(id, msg(Some(id), ProtocolMessageTypes::RespondBlocks)),
+        PendingDelivery::Delivered
+    );
+
+    pending.inner.lock().unwrap().last_id = id - 1;
+    let mut other = PendingRequest::new(pending.clone(), None).unwrap();
+    assert_ne!(other.id(), id);
+    drop(old);
+    pending.inner.lock().unwrap().last_id = id - 1;
+    let reused = PendingRequest::new(pending.clone(), None).unwrap();
+    assert_eq!(reused.id(), id);
+    assert_eq!(
+        pending.deliver(
+            other.id(),
+            msg(Some(other.id()), ProtocolMessageTypes::RespondBlocks)
+        ),
+        PendingDelivery::Delivered
+    );
+    assert_eq!(other.recv().await.unwrap().id, Some(other.id()));
 }
