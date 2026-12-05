@@ -35,6 +35,35 @@ impl ReconstructedPlot {
             return Err(Error::other("plot verification file budget exceeded"));
         }
         let mut input = File::open(path)?;
+        if let Some(id) = info.group_id {
+            let params =
+                ProofParams::for_group(id.into(), 0, info.meta_group, info.k, info.strength)?;
+            let plot = engine(params.clone(), limits, cancelled)?;
+            if plot.params() != &params {
+                return Err(crate::invalid(
+                    "proving engine returned incorrect group parameters",
+                ));
+            }
+            let mut reader =
+                crate::reader::PlotReader::from_reader(input, testnet, limits.memory_bytes)?;
+            let mut remaining = plot.witnesses();
+            for i in 0..info.chunks {
+                let entries = reader.chunk(i as usize, cancelled)?;
+                for fragment in entries {
+                    let count = remaining.partition_point(|w| w.fragment <= fragment);
+                    if count == 0 || remaining[0].fragment != fragment {
+                        return Err(crate::invalid(
+                            "plot differs from reconstructed group fragments",
+                        ));
+                    }
+                    remaining = &remaining[count..];
+                }
+            }
+            if !remaining.is_empty() {
+                return Err(crate::invalid("group is missing reconstructed fragments"));
+            }
+            return Ok(Self { info, plot });
+        }
         input.seek(SeekFrom::Start(43))?;
         let mut memo = zeroize::Zeroizing::new(vec![0u8; if info.portable { 112 } else { 128 }]);
         input.read_exact(&mut memo)?;

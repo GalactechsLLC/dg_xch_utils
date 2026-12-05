@@ -12,6 +12,8 @@ repository.workspace = true
 falcon = ["dg_xch_core/falcon"]
 labrador = ["falcon", "dg_xch_core/labrador"]
 vulkan = ["dg_xch_pos2/vulkan"]
+cuda = ["cuda-verify"]
+cuda-verify = ["dg_xch_pos1/cuda"]
 
 [dependencies]
 blst = { version = "0.3.16", features = ["portable"] }
@@ -19,6 +21,9 @@ dg_xch_core = { path = "../core", default-features = false, features = ["bls"] }
 dg_xch_keys = { path = "../keys" }
 dg_xch_pos2 = { path = "../proof_of_space/pos2" }
 dg_xch_pos_common = { path = "../proof_of_space/pos_common" }
+dg_xch_pos1 = { path = "../proof_of_space/pos1" }
+clap = { version = "4.5.60", features = ["derive"] }
+rayon = "1.11.0"
 hex = "0.4.3"
 rand = "0.10.3"
 tempfile = "3"

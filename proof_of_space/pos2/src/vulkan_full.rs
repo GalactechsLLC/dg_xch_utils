@@ -272,7 +272,7 @@ fn parameters(params: &ProofParams) -> [u32; 32] {
         .as_chunks_mut::<4>()
         .0
         .iter_mut()
-        .zip(device::fragment_round_keys(configuration))
+        .zip(configuration.fragment_keys)
     {
         *destination = keys;
     }

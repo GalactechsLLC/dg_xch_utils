@@ -85,13 +85,65 @@ async fn a_transaction_block_pays_and_claims_the_reward_coins() {
 }
 
 #[tokio::test]
+async fn reopening_sqlite_resumes_shared_mempool_farming_at_the_persisted_peak() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("chain.sqlite");
+    let plots = PlotSet::setup(dir.path(), 15, 12, K, STRENGTH, false).unwrap();
+    let c = constants();
+    let reward = Bytes32::from([0xAB; 32]);
+    let store = dg_xch_stores::SqliteStore::open(&db).await.unwrap();
+    let mut chain = ChainBuilder::new(store, c, plots.clone(), reward).with_clock(1_600_000_000, 7);
+    chain.farm_genesis().await.unwrap();
+    chain.advance_time(90).unwrap();
+    chain.farm_next_tx().await.unwrap();
+    chain.farm_next().await.unwrap();
+    let timestamp = chain.timestamp();
+    let peak = chain.tip.unwrap();
+    drop(chain);
+
+    let store = dg_xch_stores::SqliteStore::open(&db).await.unwrap();
+    let mut reopened = ChainBuilder::new(store, c, plots, reward).with_clock(1_700_000_000, 7);
+    assert_eq!(
+        reopened.farm_genesis().await.unwrap(),
+        AddBlockOutcome::AlreadyHave
+    );
+    assert_eq!(reopened.tip, Some(peak));
+    assert_eq!(reopened.timestamp(), timestamp);
+    assert_eq!(reopened.blocks().len(), 3);
+    assert!(reopened.take_last_delta().is_none());
+    let mempool = Arc::new(Mutex::new(Mempool::new(&c)));
+    assert_eq!(
+        reopened
+            .farm_next_from_shared_mempool(&mempool, true)
+            .await
+            .unwrap(),
+        AddBlockOutcome::Extended { height: 3 }
+    );
+    let extended = reopened.tip_record().unwrap();
+    assert_eq!(extended.prev_hash, peak);
+    assert_eq!(extended.timestamp, Some(timestamp + 7));
+    assert_eq!(
+        reopened.engine().store().get_peak().await.unwrap(),
+        Some((extended.header_hash, 3))
+    );
+}
+
+#[tokio::test]
 async fn a_reorg_replaces_the_chain_with_a_heavier_branch() {
     use dg_xch_stores::traits::BlockStore;
-    let dir = std::env::temp_dir().join("dgxch_sim_reorg");
-    let _ = std::fs::remove_dir_all(&dir);
-    let plots = PlotSet::setup(&dir, 17, 12, K, STRENGTH, false).expect("plots");
-    let mut chain = ChainBuilder::new(store().await, constants(), plots, Bytes32::from([0xAB; 32]));
+    let dir = tempfile::tempdir().unwrap();
+    let plots = PlotSet::setup(dir.path(), 17, 12, K, STRENGTH, false).expect("plots");
+    let mut c = constants();
+    c.num_sps_sub_slot = 4;
+    c.num_sp_intervals_extra = 2;
+    let start = 1_600_000_000;
+    let mut chain =
+        ChainBuilder::new(store().await, c, plots, Bytes32::from([0xAB; 32])).with_clock(start, 7);
     chain.farm_genesis().await.expect("genesis");
+    assert_eq!(chain.tip_record().unwrap().timestamp, Some(start));
+    chain.advance_time(31).expect("advance time");
+    assert_eq!(chain.mempool_frame().await.unwrap(), (1, 0, start));
+    assert!(chain.advance_time(u64::MAX).is_err());
     chain.farm_next().await.expect("b1");
     chain.farm_next().await.expect("b2");
     let (main_tip, main_h) = chain
@@ -102,6 +154,25 @@ async fn a_reorg_replaces_the_chain_with_a_heavier_branch() {
         .expect("peak")
         .expect("has peak");
     assert_eq!(main_h, 2);
+    assert_eq!(chain.timestamp(), start + 31 + 2 * 7);
+
+    chain.set_authorization_factory(Arc::new(|block| {
+        if block.reward_chain_block.height == 3 {
+            Err(std::io::Error::other("branch failure"))
+        } else {
+            Ok(NativePrimitives)
+        }
+    }));
+    assert!(chain.reorg(1, 3, 19).await.is_err());
+    assert_eq!(chain.tip, Some(main_tip));
+    assert_eq!(
+        chain.engine().store().get_peak().await.unwrap(),
+        Some((main_tip, main_h))
+    );
+    assert_eq!(chain.branch, 0);
+    assert_eq!(chain.timestamp(), start + 31 + 3 * 7);
+    chain.set_authorization_factory(Arc::new(|_| Ok(NativePrimitives)));
+    let branch_start = chain.blocks().len();
 
     // Fork at height 1 and farm three blocks on a seeded branch, reaching height 4 — heavier
     // than the height-2 incumbent, so the engine reorgs onto it.
@@ -122,7 +193,37 @@ async fn a_reorg_replaces_the_chain_with_a_heavier_branch() {
         .expect("has peak");
     assert_eq!(new_h, 4, "reorg did not reach the new height");
     assert_ne!(new_tip, main_tip, "the peak did not change");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        chain.blocks()[branch_start..]
+            .iter()
+            .any(|b| !b.finished_sub_slots.is_empty())
+    );
+    assert_eq!(chain.timestamp(), start + 31 + 6 * 7);
+
+    // The height-5 block takes over before the next block fails. Resume the committed branch.
+    chain.set_authorization_factory(Arc::new(|block| {
+        if block.reward_chain_block.height == 6 {
+            Err(std::io::Error::other("failure after takeover"))
+        } else {
+            Ok(NativePrimitives)
+        }
+    }));
+    assert!(chain.reorg(3, 3, 64).await.is_err());
+    let (peak, height) = chain.engine().store().get_peak().await.unwrap().unwrap();
+    assert_eq!(height, 5);
+    assert_eq!(chain.tip, Some(peak));
+    assert_eq!(chain.branch, 64);
+    chain.set_authorization_factory(Arc::new(|_| Ok(NativePrimitives)));
+    assert_eq!(
+        chain.farm_next().await.unwrap(),
+        AddBlockOutcome::Extended { height: 6 }
+    );
+    let extended = chain.tip_record().unwrap();
+    assert_eq!(extended.prev_hash, peak);
+    assert_eq!(
+        chain.engine().store().get_peak().await.unwrap(),
+        Some((extended.header_hash, 6))
+    );
 }
 
 #[tokio::test]
@@ -188,11 +289,10 @@ async fn a_difficulty_drought_farms_through_empty_sub_slots() {
     let mut widest = 0usize;
     let mut after_drought = 0u32;
     for next in 1..=24u32 {
-        let outcome = match chain.farm_next().await {
-            Err(SimError::SubSlotExhausted) => chain.farm_next_slot().await,
-            other => other,
-        }
-        .unwrap_or_else(|e| panic!("block {next} wedged the farm: {e}"));
+        let outcome = chain
+            .farm_next()
+            .await
+            .unwrap_or_else(|e| panic!("block {next} wedged the farm: {e}"));
         let height = match outcome {
             AddBlockOutcome::NewPeak { height } | AddBlockOutcome::Extended { height } => height,
             other => panic!("block {next} was not confirmed onto the peak: {other:?}"),
@@ -254,10 +354,7 @@ async fn a_chain_farms_through_two_sub_epoch_boundaries() {
         let outcome = if next.is_multiple_of(4) {
             chain.farm_next_slot().await
         } else {
-            match chain.farm_next().await {
-                Err(SimError::SubSlotExhausted) => chain.farm_next_slot().await,
-                other => other,
-            }
+            chain.farm_next().await
         }
         .unwrap_or_else(|e| panic!("block {next}: {e}"));
         let height = match outcome {
@@ -393,13 +490,15 @@ async fn a_transaction_block_spends_a_reward_coin() {
     use dg_xch_core::consensus::coinbase::create_farmer_coin;
     use dg_xch_stores::traits::CoinStore;
 
-    let dir = std::env::temp_dir().join("dgxch_sim_spend");
-    let _ = std::fs::remove_dir_all(&dir);
-    let plots = PlotSet::setup(&dir, 19, 12, K, STRENGTH, false).expect("plots");
+    let dir = tempfile::tempdir().unwrap();
+    let plots = PlotSet::setup(dir.path(), 19, 12, K, STRENGTH, false).expect("plots");
     // Reward coins pay the `1` identity puzzle, so the farmer reward is spendable: run with the
     // solution as its condition list.
     let identity_ph = Program::to(1_u8).tree_hash();
     let mut constants = constants();
+    // Only signage point four can produce the first transaction block within the genesis slot.
+    // The next transaction must cross a slot and retain its assembled generator.
+    constants.num_sps_sub_slot = 8;
     constants.genesis_pre_farm_farmer_puzzle_hash = identity_ph;
     let mut chain = ChainBuilder::new(store().await, constants, plots, identity_ph);
     chain.farm_genesis().await.expect("genesis");
@@ -446,6 +545,7 @@ async fn a_transaction_block_spends_a_reward_coin() {
         .farm_next_tx_with_bundle(bundle)
         .await
         .expect("spend block");
+    assert!(!chain.blocks().last().unwrap().finished_sub_slots.is_empty());
 
     // The reward coin is spent and the created coin is present and unspent.
     let spent = chain
@@ -470,7 +570,6 @@ async fn a_transaction_block_spends_a_reward_coin() {
         .expect("created coin record");
     assert!(!created.spent, "the created coin should be unspent");
     assert_eq!(created.coin.puzzle_hash, out_ph);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

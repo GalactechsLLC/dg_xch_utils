@@ -6,8 +6,10 @@ mod tests;
 mod vulkan;
 
 use crate::gigahorse_cpu::C30Table5Entry;
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::io::{Error, ErrorKind};
+use std::rc::Rc;
 
 const BUCKETS: usize = 18_188_177;
 const GENERATION_BATCH: usize = 65535 * 128;
@@ -326,9 +328,140 @@ trait Device {
     }
 }
 
+// Kernels use 32-bit word offsets even on devices with 64-bit pointers.
+fn allocation_bytes(words: usize) -> Result<u64, Error> {
+    if words > u32::MAX as usize {
+        return Err(Error::other(
+            "GigaHorse GPU allocation exceeds kernel addressability",
+        ));
+    }
+    Ok(words as u64 * 4)
+}
+
+struct MemoryBudget {
+    limit: u64,
+    used: Cell<u64>,
+}
+
+impl MemoryBudget {
+    fn reserve(&self, words: usize) -> Result<u64, Error> {
+        let bytes = allocation_bytes(words)?;
+        let total = self
+            .used
+            .get()
+            .checked_add(bytes)
+            .ok_or_else(|| Error::other("GigaHorse GPU allocation size overflow"))?;
+        if total > self.limit {
+            return Err(Error::other(format!(
+                "GigaHorse GPU needs {total} live buffer bytes; configured limit is {}",
+                self.limit
+            )));
+        }
+        self.used.set(total);
+        Ok(bytes)
+    }
+
+    fn release(&self, bytes: u64) {
+        self.used.set(self.used.get() - bytes);
+    }
+}
+
+struct BudgetBuffer<Memory> {
+    memory: Memory,
+    bytes: u64,
+    budget: Rc<MemoryBudget>,
+}
+
+impl<Memory: Buffer> Buffer for BudgetBuffer<Memory> {
+    fn address(&self) -> u64 {
+        self.memory.address()
+    }
+}
+
+impl<Memory> Drop for BudgetBuffer<Memory> {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
+
+struct BudgetDevice<'device, Backend> {
+    device: &'device Backend,
+    budget: Rc<MemoryBudget>,
+}
+
+impl<'device, Backend> BudgetDevice<'device, Backend> {
+    fn new(device: &'device Backend, limit: u64) -> Self {
+        Self {
+            device,
+            budget: Rc::new(MemoryBudget {
+                limit,
+                used: Cell::new(0),
+            }),
+        }
+    }
+}
+
+impl<Backend: Device> Device for BudgetDevice<'_, Backend> {
+    type Memory = BudgetBuffer<Backend::Memory>;
+    fn generation_threads(&self) -> usize {
+        self.device.generation_threads()
+    }
+    fn prefer_first_bitmap_summary(&self) -> bool {
+        self.device.prefer_first_bitmap_summary()
+    }
+    fn default_first_partitions(&self) -> usize {
+        self.device.default_first_partitions()
+    }
+    fn partition_second_threads(&self) -> usize {
+        self.device.partition_second_threads()
+    }
+    fn grouped_partition_scatter(&self) -> bool {
+        self.device.grouped_partition_scatter()
+    }
+    fn local_csr_threads(&self) -> usize {
+        self.device.local_csr_threads()
+    }
+    fn local_coarse_bits(&self) -> u32 {
+        self.device.local_coarse_bits()
+    }
+    #[cfg(test)]
+    fn partition_second_kernel_threads(&self) -> usize {
+        self.device.partition_second_kernel_threads()
+    }
+    fn prefer_coarse_histogram(&self) -> bool {
+        self.device.prefer_coarse_histogram()
+    }
+    fn allocate(&self, words: usize) -> Result<Self::Memory, Error> {
+        let bytes = self.budget.reserve(words)?;
+        match self.device.allocate(words) {
+            Ok(memory) => Ok(BudgetBuffer {
+                memory,
+                bytes,
+                budget: self.budget.clone(),
+            }),
+            Err(error) => {
+                self.budget.release(bytes);
+                Err(error)
+            }
+        }
+    }
+    fn upload(&self, buffer: &Self::Memory, words: &[u32]) -> Result<(), Error> {
+        self.device.upload(&buffer.memory, words)
+    }
+    fn download(&self, buffer: &Self::Memory, words: usize) -> Result<Vec<u32>, Error> {
+        self.device.download(&buffer.memory, words)
+    }
+    fn launch(&self, parameters: &Parameters, groups: usize) -> Result<(), Error> {
+        self.device.launch(parameters, groups)
+    }
+    fn launch_batch(&self, launches: &[(Parameters, usize)]) -> Result<(), Error> {
+        self.device.launch_batch(launches)
+    }
+}
+
 pub enum Engine {
     #[cfg(feature = "cuda")]
-    Cuda(cuda::Device),
+    Cuda(Box<cuda::Device>),
     #[cfg(feature = "vulkan")]
     Vulkan(vulkan::Device),
 }
@@ -337,7 +470,7 @@ impl Engine {
     pub fn cuda(device: usize) -> Result<Self, Error> {
         #[cfg(feature = "cuda")]
         {
-            Ok(Self::Cuda(cuda::Device::new(device)?))
+            Ok(Self::Cuda(Box::new(cuda::Device::new(device)?)))
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -371,9 +504,22 @@ impl Engine {
         memory_bytes: u64,
         check: &(impl Fn() -> Result<(), Error> + Sync),
     ) -> Result<Vec<C30Table5Entry>, Error> {
+        self.reconstruct_gh3(plot_id, bitmap, memory_bytes, check)
+    }
+
+    /// Reconstruct a canonical GH 3.0 C29-C33 bitmap within the live buffer budget.
+    pub fn reconstruct_gh3(
+        &mut self,
+        plot_id: &[u8; 32],
+        bitmap: &[u64],
+        memory_bytes: u64,
+        check: &(impl Fn() -> Result<(), Error> + Sync),
+    ) -> Result<Vec<C30Table5Entry>, Error> {
         match self {
             #[cfg(feature = "cuda")]
-            Self::Cuda(device) => reconstruct(device, plot_id, bitmap, memory_bytes, check),
+            Self::Cuda(device) => {
+                reconstruct(device.as_ref(), plot_id, bitmap, memory_bytes, check)
+            }
             #[cfg(feature = "vulkan")]
             Self::Vulkan(device) => reconstruct(device, plot_id, bitmap, memory_bytes, check),
         }
@@ -387,9 +533,28 @@ impl Engine {
     ) -> Result<Vec<Vec<u8>>, Error> {
         match self {
             #[cfg(feature = "cuda")]
-            Self::Cuda(device) => finish(device, entries, challenge, check),
+            Self::Cuda(device) => finish(device.as_ref(), entries, challenge, check),
             #[cfg(feature = "vulkan")]
             Self::Vulkan(device) => finish(device, entries, challenge, check),
+        }
+    }
+
+    pub fn finish_gh3(
+        &mut self,
+        entries: Vec<C30Table5Entry>,
+        challenge: &[u8; 32],
+        memory_bytes: u64,
+        check: &(impl Fn() -> Result<(), Error> + Sync),
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(device) => {
+                finish_budgeted(device.as_ref(), entries, challenge, memory_bytes, check)
+            }
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(device) => {
+                finish_budgeted(device, entries, challenge, memory_bytes, check)
+            }
         }
     }
 }
@@ -571,7 +736,37 @@ impl<'device, Backend: Device> Workspace<'device, Backend> {
         capacity: usize,
         check: &(impl Fn() -> Result<(), Error> + Sync),
     ) -> Result<Table<Backend::Memory>, Error> {
+        self.next_with_first_data(input, capacity, check, None)
+    }
+
+    fn consume_first(
+        &self,
+        mut input: Table<Backend::Memory>,
+        capacity: usize,
+        check: &(impl Fn() -> Result<(), Error> + Sync),
+    ) -> Result<Table<Backend::Memory>, Error> {
+        if input.number != 1 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Expected GigaHorse F1 table",
+            ));
+        }
         check()?;
+        // Keep the histogram/partition descriptors through matching, but retire
+        // F1's large data buffer once its packed matching index has been built.
+        let data = std::mem::replace(&mut input.data, self.device.allocate(1)?);
+        self.next_with_first_data(&input, capacity, check, Some(data))
+    }
+
+    fn next_with_first_data(
+        &self,
+        input: &Table<Backend::Memory>,
+        capacity: usize,
+        check: &(impl Fn() -> Result<(), Error> + Sync),
+        first_data: Option<Backend::Memory>,
+    ) -> Result<Table<Backend::Memory>, Error> {
+        check()?;
+        let input_address = first_data.as_ref().unwrap_or(&input.data).address();
         let started = std::time::Instant::now();
         let table = input.number + 1;
         let stride = if table == 2 { 4 } else { 8 };
@@ -664,7 +859,7 @@ impl<'device, Backend: Device> Workspace<'device, Backend> {
         self.device.upload(&self.status, &[0; 4])?;
         let mut parameters = Parameters::default();
         parameters.pointers[..6].copy_from_slice(&[
-            input.data.address(),
+            input_address,
             0,
             self.heads.address(),
             links.address(),
@@ -820,7 +1015,7 @@ impl<'device, Backend: Device> Workspace<'device, Backend> {
                 parameters.words[0] = 12;
                 parameters.words[1] = partitions.jobs as u32;
                 parameters.words[6] = 5;
-                parameters.pointers[8] = input.data.address();
+                parameters.pointers[8] = input_address;
                 self.device.launch(&parameters, partitions.jobs)?;
             } else {
                 parameters.words[0] = 13;
@@ -843,45 +1038,68 @@ impl<'device, Backend: Device> Workspace<'device, Backend> {
         drop(staging);
         drop(coarse);
         drop(jobs);
-        let output = self.device.allocate(capacity.max(1) * stride)?;
-        parameters.pointers[1] = output.address();
-        parameters.pointers[7] = 0;
-        parameters.pointers[8] = 0;
-        parameters.pointers[9] = 0;
-        parameters.words[0] = 3;
-        parameters.words[1] = active_count as u32;
-        parameters.words[2] = table;
-        parameters.words[3] = capacity as u32;
-        parameters.words[6] = matching_count as u32;
-        let (work_count, batch) = if table == 2 {
-            (active_count, MATCHING_BATCH)
-        } else if table == 3 {
-            (matching_count, MATCHING_BATCH)
-        } else {
-            (input.count, GENERATION_BATCH)
-        };
-        if table != 2 {
-            parameters.words[0] = if table == 3 { 15 } else { 7 };
-            parameters.words[1] = input.count as u32;
+        // Both regular and oversized F2 bucket matching read only `packed`.
+        // Later tables still need input metadata and use the borrowed path.
+        if first_data.is_some() {
+            parameters.pointers[0] = 0;
         }
-        for base in (0..work_count).step_by(batch) {
+        drop(first_data);
+        // F2+ density varies substantially across C29-C33. Retry only the
+        // matching output, preserving the already-built input indices.
+        let mut output_capacity = capacity.max(1).min(u32::MAX as usize / stride);
+        let (output, count) = loop {
             check()?;
-            parameters.words[4] = base as u32;
-            let work = (work_count - base).min(batch);
-            self.device.launch(
-                &parameters,
-                if table <= 3 { work } else { work.div_ceil(128) },
-            )?;
-            self.status()?;
-        }
-        let count = self.status()?[0] as usize;
+            let output = self.device.allocate(output_capacity * stride)?;
+            self.device.upload(&self.status, &[0; 4])?;
+            parameters.pointers[1] = output.address();
+            parameters.pointers[7] = 0;
+            parameters.pointers[8] = 0;
+            parameters.pointers[9] = 0;
+            parameters.words[0] = 3;
+            parameters.words[1] = active_count as u32;
+            parameters.words[2] = table;
+            parameters.words[3] = output_capacity as u32;
+            parameters.words[6] = matching_count as u32;
+            let (work_count, batch) = if table == 2 {
+                (active_count, MATCHING_BATCH)
+            } else if table == 3 {
+                (matching_count, MATCHING_BATCH)
+            } else {
+                (input.count, GENERATION_BATCH)
+            };
+            if table != 2 {
+                parameters.words[0] = if table == 3 { 15 } else { 7 };
+                parameters.words[1] = input.count as u32;
+            }
+            let mut overflow = false;
+            for base in (0..work_count).step_by(batch) {
+                check()?;
+                parameters.words[4] = base as u32;
+                let work = (work_count - base).min(batch);
+                self.device.launch(
+                    &parameters,
+                    if table <= 3 { work } else { work.div_ceil(128) },
+                )?;
+                let status = self.device.download(&self.status, 4)?;
+                if status[2] == 1 {
+                    overflow = true;
+                    break;
+                }
+                validate_status(&status)?;
+            }
+            if !overflow {
+                break (output, self.status()?[0] as usize);
+            }
+            drop(output);
+            output_capacity = grow_output_capacity(output_capacity, stride)?;
+        };
         drop(packed);
         drop(active);
         if table == 2 && self.device.partition_second_threads() != 0 {
             if let Some(partitioned) = self.partition_second(
                 &output,
                 count,
-                capacity,
+                partitioned_second_capacity(count).min(output_capacity),
                 self.device.partition_second_threads(),
                 parse_bool_override(
                     std::env::var_os("GH_GPU_F2_SOA").as_deref(),
@@ -985,6 +1203,31 @@ fn first_partition_ranges(bitmap: &[u64], regions: usize) -> Vec<u32> {
         offset += capacity;
     }
     ranges
+}
+
+fn hashed_output_capacity(input_count: usize) -> usize {
+    // After F2, y values are uniformly hashed over the K32 domain. This is an
+    // initial estimate only; matching retries with larger bounded buffers.
+    let expected = (input_count as u128 * input_count as u128 * 3).div_ceil(1_u128 << 33);
+    expected.max(65536).min(u32::MAX as u128 / 8) as usize
+}
+
+fn partitioned_second_capacity(count: usize) -> usize {
+    // F2 hashes are spread over 64 regions. Reserve headroom for skew without
+    // carrying forward the much larger F1-based matching capacity. If a region
+    // overflows, partition_second already falls back to the original output.
+    count.saturating_add(count / 4).saturating_add(64 * 128)
+}
+
+fn grow_output_capacity(capacity: usize, stride: usize) -> Result<usize, Error> {
+    let maximum = u32::MAX as usize / stride;
+    let next = capacity.saturating_mul(2).min(maximum);
+    if next <= capacity {
+        return Err(Error::other(
+            "GigaHorse GPU matching exceeds kernel addressability",
+        ));
+    }
+    Ok(next)
 }
 
 fn first_bitmap_summary(words: &[u32]) -> Vec<u32> {
@@ -1281,39 +1524,38 @@ fn reconstruct<Backend: Device>(
     memory_bytes: u64,
     check: &(impl Fn() -> Result<(), Error> + Sync),
 ) -> Result<Vec<C30Table5Entry>, Error> {
+    let bounded = BudgetDevice::new(device, memory_bytes);
+    reconstruct_gh3(&bounded, plot_id, bitmap, check)
+}
+
+fn reconstruct_gh3<Backend: Device>(
+    device: &Backend,
+    plot_id: &[u8; 32],
+    bitmap: &[u64],
+    check: &(impl Fn() -> Result<(), Error> + Sync),
+) -> Result<Vec<C30Table5Entry>, Error> {
     check()?;
     if bitmap.len() != 8192 {
         return Err(Error::new(
             ErrorKind::InvalidInput,
-            "GigaHorse C30 bitmap requires 524288 bits",
+            "GigaHorse GH 3.0 bitmap requires 524288 bits",
         ));
     }
     let selected: usize = bitmap.iter().map(|word| word.count_ones() as usize).sum();
-    if selected > 32768 {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "GigaHorse bitmap exceeds reconstruction limits",
-        ));
-    }
     if selected == 0 {
         return Ok(Vec::new());
     }
     let capacity = (selected * 8192 * 17 / 16 * 5 / 4).max(65536);
+    allocation_bytes(
+        capacity
+            .checked_mul(2)
+            .ok_or_else(|| Error::other("GigaHorse GPU F1 capacity overflow"))?,
+    )?;
     let regions = parse_first_partitions(
         std::env::var_os("GH_GPU_F1_PARTITIONS").as_deref(),
         device.default_first_partitions(),
     )?;
     let partition_ranges = (regions != 0).then(|| first_partition_ranges(bitmap, regions));
-    let regional_capacity = partition_ranges.as_ref().map_or(0, |ranges| {
-        ranges[ranges.len() - 3] as usize + ranges[ranges.len() - 2] as usize
-    });
-    let required =
-        capacity.max(regional_capacity) as u64 * 40 + BUCKETS as u64 * 16 + 512 * 1024 * 1024;
-    if required > memory_bytes {
-        return Err(Error::other(format!(
-            "GigaHorse GPU needs at least {required} bytes for this bitmap"
-        )));
-    }
     let workspace = Workspace::new(device)?;
     let started = std::time::Instant::now();
     let bitmap_summary = parse_bool_override(
@@ -1344,16 +1586,13 @@ fn reconstruct<Backend: Device>(
         first.count,
         started.elapsed().as_secs_f64()
     );
-    let second = workspace.next(&first, capacity, check)?;
-    drop(first);
-    let third = workspace.next(&second, (second.count / 16).max(65536), check)?;
-    let fourth = workspace.next(&third, (third.count / 64).max(65536), check)?;
-    let fifth = workspace.next(&fourth, (fourth.count * 2).max(65536), check)?;
+    let second_capacity = first.count.saturating_mul(5) / 4;
+    let second = workspace.consume_first(first, second_capacity, check)?;
+    let third = workspace.next(&second, hashed_output_capacity(second.count), check)?;
+    let fourth = workspace.next(&third, hashed_output_capacity(third.count), check)?;
+    let fifth = workspace.next(&fourth, hashed_output_capacity(fourth.count), check)?;
     if fifth.count == 0 {
         return Ok(Vec::new());
-    }
-    if fifth.count > 65536 {
-        return Err(Error::other("GigaHorse GPU F5 output exceeds limit"));
     }
     let output = device.allocate(fifth.count * 22)?;
     let mut parameters = Parameters::default();
@@ -1397,11 +1636,49 @@ fn finish<Backend: Device>(
     check: &(impl Fn() -> Result<(), Error> + Sync),
 ) -> Result<Vec<Vec<u8>>, Error> {
     check()?;
+    if entries.len() > 262144 {
+        return Err(Error::other("GigaHorse GPU proof candidate limit exceeded"));
+    }
+    finish_impl(device, entries, challenge, check)
+}
+
+fn finish_budgeted<Backend: Device>(
+    device: &Backend,
+    entries: Vec<C30Table5Entry>,
+    challenge: &[u8; 32],
+    memory_bytes: u64,
+    check: &(impl Fn() -> Result<(), Error> + Sync),
+) -> Result<Vec<Vec<u8>>, Error> {
+    check()?;
     if entries.is_empty() {
         return Ok(Vec::new());
     }
-    if entries.len() > 262144 {
-        return Err(Error::other("GigaHorse GPU proof candidate limit exceeded"));
+    let bounded = BudgetDevice::new(device, memory_bytes);
+    // Reject insufficient budgets before duplicating the candidate data on host.
+    let node_words = entries
+        .len()
+        .checked_mul(8)
+        .ok_or_else(|| Error::other("GH node size overflow"))?;
+    let leaf_words = entries
+        .len()
+        .checked_mul(22)
+        .ok_or_else(|| Error::other("GH leaf size overflow"))?;
+    bounded.budget.reserve(node_words)?;
+    bounded.budget.reserve(leaf_words)?;
+    bounded.budget.reserve(BUCKETS + 4)?;
+    bounded.budget.used.set(0);
+    finish_impl(&bounded, entries, challenge, check)
+}
+
+fn finish_impl<Backend: Device>(
+    device: &Backend,
+    entries: Vec<C30Table5Entry>,
+    challenge: &[u8; 32],
+    check: &(impl Fn() -> Result<(), Error> + Sync),
+) -> Result<Vec<Vec<u8>>, Error> {
+    check()?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
     }
     if entries.iter().any(|entry| entry.f_value >= 1 << 38) {
         return Err(Error::new(

@@ -15,7 +15,6 @@ use dg_xch_core::{
 use dg_xch_node::{Engine, falcon::FalconPrimitives};
 use dg_xch_simulator_lib::{
     chain::ChainBuilder,
-    error::SimError,
     falcon::{FalconFarming, FalconPlotKeys},
     pos2::PlotSet,
 };
@@ -237,7 +236,7 @@ fn prepare(root: &Path, plots: &Path) -> Result<(), Error> {
         .constants()
         .map_err(error)?;
     let (keys, _) = load_keys(root, constants.genesis_challenge, &FalconFarming::default())?;
-    let set = PlotSet::setup_keys(plots, keys, constants.plot_size_v2, 2, constants.is_testnet)?;
+    let set = PlotSet::setup_keys_for_constants(plots, keys, 2, &constants)?;
     println!("Falcon native plots ready: {}", set.plots.len());
     Ok(())
 }
@@ -462,13 +461,7 @@ async fn farm(
     let farming = FalconFarming::default();
     let (keys, wallet) = load_keys(&root, constants.genesis_challenge, &farming)?;
     let reward = falcon_wallet::puzzle(&wallet.public_key()).tree_hash();
-    let plots = PlotSet::setup_keys(
-        &plots,
-        keys,
-        constants.plot_size_v2,
-        2,
-        constants.is_testnet,
-    )?;
+    let plots = PlotSet::setup_keys_for_constants(&plots, keys, 2, &constants)?;
     let scratch = tempfile::tempdir()?;
     let store = Arc::new(
         SqliteStore::open(&scratch.path().join("farmer.sqlite"))
@@ -496,19 +489,10 @@ async fn farm(
             let spend =
                 falcon_wallet::spend(&wallet, coin, reward, coin.amount, &constants, height)?;
             farming.admit_signatures(&spend, &constants, height)?;
-            match chain.farm_next_tx_with_bundle(spend.bundle).await {
-                Ok(outcome) => {
-                    spent = true;
-                    Ok(outcome)
-                }
-                Err(SimError::SubSlotExhausted) => chain.farm_next_slot().await,
-                other => other,
-            }
+            spent = true;
+            chain.farm_next_tx_with_bundle(spend.bundle).await
         } else {
-            match chain.farm_next_tx().await {
-                Err(SimError::SubSlotExhausted) => chain.farm_next_slot().await,
-                other => other,
-            }
+            chain.farm_next_tx().await
         };
         outcome.map_err(error)?;
         if let Some(delta) = chain.take_last_delta()

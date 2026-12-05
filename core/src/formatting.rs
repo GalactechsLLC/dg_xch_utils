@@ -39,27 +39,21 @@ pub fn number_from_slice(v: &[u8]) -> BigInt {
 
 #[must_use]
 pub fn u64_to_bytes(v: u64) -> Vec<u8> {
-    let mut rtn = Vec::new();
-    if v.leading_zeros() == 0 {
-        rtn.push(u8::MIN);
-        let ary = v.to_be_bytes();
-        rtn.extend_from_slice(&ary);
-        rtn
-    } else {
-        let mut trim: bool = true;
-        for b in v.to_be_bytes() {
-            if trim {
-                if b == u8::MIN {
-                    continue;
-                }
-                rtn.push(b);
-                trim = false;
-            } else {
-                rtn.push(b);
-            }
-        }
-        rtn
+    unsigned_clvm_bytes(&v.to_be_bytes())
+}
+
+pub(crate) fn unsigned_clvm_bytes(raw: &[u8]) -> Vec<u8> {
+    let Some(start) = raw.iter().position(|byte| *byte != 0) else {
+        return Vec::new();
+    };
+    let magnitude = &raw[start..];
+    let sign_byte = magnitude[0] & 0x80 != 0;
+    let mut bytes = Vec::with_capacity(magnitude.len() + usize::from(sign_byte));
+    if sign_byte {
+        bytes.push(0);
     }
+    bytes.extend_from_slice(magnitude);
+    bytes
 }
 
 #[allow(clippy::cast_possible_truncation)]

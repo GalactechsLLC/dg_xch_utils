@@ -1,3 +1,4 @@
+/* Modified by DGX to keep the projection products within the CRT reconstruction range. */
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -318,6 +319,46 @@ static void ldd_addcheck_commit(
   }
 }
 
+/* Add the challenge times the aggregated JL matrix in R_q. Matrix coefficients
+ * can sum 512 centered 38-bit terms. Splitting the challenge in radix 2^19
+ * bounds each 256-term negacyclic product below 2^73, within the centered
+ * six-prime CRT range. Reduce the high product modulo q before scaling it. */
+static void ldd_add_projection(polxvec sum, const polxvec challenge,
+                               const polxvec projection)
+{
+  enum { RADIX = 1 << 19, CHUNK = 32 };
+  int64_t low[N], high[N];
+  polz centered;
+  polx low_digit, high_digit;
+  polxvec scratch, high_product, output, matrix;
+
+  polzvec_frompolxvec(&centered, challenge, 0, 1, 1);
+  polz_center(centered);
+  for(size_t i = 0; i < N; i++){
+    zz coefficient;
+    polz_getcoeff(coefficient, centered, i);
+    const int64_t value = int64_fromzz(coefficient);
+    low[i] = value % RADIX;
+    high[i] = value / RADIX;
+  }
+  polx_fromint64vec(low_digit, low, (double)RADIX * RADIX);
+  polx_fromint64vec(high_digit, high, (double)RADIX * RADIX);
+
+  polxvec_init(scratch, MIN(CHUNK, sum->len), 1);
+  for(size_t offset = 0; offset < sum->len; offset += CHUNK){
+    const size_t length = MIN(CHUNK, sum->len - offset);
+    polxvec_init_subvec2(high_product, scratch, 0, 1, length);
+    polxvec_init_subvec2(output, sum, offset, 1, length);
+    polxvec_init_subvec2(matrix, projection, offset, 1, length);
+    polxvec_polx_mul(high_product, high_digit, matrix);
+    polxvec_refresh(high_product);
+    polxvec_scale_add(output, high_product, RADIX);
+    polxvec_polx_mul_add(output, low_digit, matrix);
+    polxvec_refresh(output);
+  }
+  polxvec_free(scratch);
+}
+
 static void ldd_addcheck_ling(
   sparsecnst c,
   const lab_params pp,
@@ -347,6 +388,7 @@ static void ldd_addcheck_ling(
 
   // add contribution of the projection matrices to phi
 
+  polxvec_refresh(c->lin->phi[0]);
   polxvec_init(acc1, 1, 1);
   polxvec_init(acc2, 1, 1);
 
@@ -368,9 +410,7 @@ static void ldd_addcheck_ling(
         polxvec_polx_mul_add(acc2, chalx_amortize[i], acc1);
       }
     }
-    polxvec_refresh(acc2);
-    polxvec_mul_add(c->lin->phi[0], acc2, jlmat_agg[k]);
-    polxvec_refresh(c->lin->phi[0]); // acc2 in LOGQ bits, jlmat_agg in 40 bits
+    ldd_add_projection(c->lin->phi[0], acc2, jlmat_agg[k]);
   }
 
   if(pp->fz == 2){

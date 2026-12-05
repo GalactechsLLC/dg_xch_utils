@@ -153,8 +153,7 @@ pub fn depth_within_budget(depth: usize, window_bytes_ewma: u64, byte_budget: u6
 pub(crate) fn approx_block_bytes(block: &FullBlock) -> u64 {
     BLOCK_OVERHEAD_BYTES
         + block
-            .transactions_generator
-            .as_ref()
+            .generator_program()
             .map_or(0, |g| g.buffer().as_ref().len() as u64)
 }
 

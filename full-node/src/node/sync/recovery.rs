@@ -33,11 +33,12 @@ async fn recovery_source(
 }
 
 fn verified_seed_generator(
+    constants: &dg_xch_core::consensus::constants::ConsensusConstants,
     block: &FullBlock,
     height: u32,
 ) -> Option<(Bytes32, dg_xch_core::clvm::program::SerializedProgram)> {
     use dg_xch_core::consensus::block_generator::{
-        transactions_generator_root, transactions_info_hash,
+        BlockGeneratorFlags, transactions_generator_root_for_flags, transactions_info_hash,
     };
     use dg_xch_core::utils::hash_256;
     use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
@@ -47,13 +48,22 @@ fn verified_seed_generator(
     }
     let info = block.transactions_info.as_ref()?;
     let foliage = block.foliage_transaction_block.as_ref()?;
-    let generator = block.transactions_generator.as_ref()?;
+    let generator = block.generator_program()?;
     let version = ChiaProtocolVersion::default();
-    if transactions_generator_root(generator) != info.generator_root
+    if transactions_generator_root_for_flags(
+        generator,
+        &BlockGeneratorFlags::for_block_version(constants, height, block.version),
+        constants,
+    )
+    .ok()?
+        != info.generator_root
         || transactions_info_hash(info).ok()? != foliage.transactions_info_hash
         || Some(Bytes32::from(hash_256(foliage.to_bytes(version).ok()?)))
             != block.foliage.foliage_transaction_block_hash
-        || Bytes32::from(hash_256(block.reward_chain_block.to_bytes(version).ok()?))
+        || block
+            .reward_chain_block
+            .hash_for_constants(&constants.proof_rules_for_block_version(block.version))
+            .ok()?
             != block.foliage.reward_block_hash
     {
         return None;
@@ -87,7 +97,7 @@ async fn fetch_seed_refs<S: BlockStore + CoinStore + Send + Sync + 'static>(
                 };
                 let Some((header_hash, generator)) = fetched
                     .iter()
-                    .find_map(|block| verified_seed_generator(block, h))
+                    .find_map(|block| verified_seed_generator(&node.constants, block, h))
                 else {
                     warn!(
                         "recovery peer served no generator for ref block height={}",
@@ -112,7 +122,9 @@ async fn fetch_seed_refs<S: BlockStore + CoinStore + Send + Sync + 'static>(
                             witness.fetch_range(h, h).await.ok().is_some_and(|blocks| {
                                 blocks
                                     .iter()
-                                    .filter_map(|block| verified_seed_generator(block, h))
+                                    .filter_map(|block| {
+                                        verified_seed_generator(&node.constants, block, h)
+                                    })
                                     .any(|(hash, bytes)| hash == header_hash && bytes == generator)
                             });
                         if !corroborated {

@@ -181,6 +181,24 @@ async fn extend_peak_on(
 
 #[async_trait]
 impl BlockStore for PostgresStore {
+    async fn get_mmr_checkpoint(&self, hash: &Bytes32) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(
+            sqlx::query_scalar("SELECT peaks FROM header_mmr_checkpoint WHERE header_hash = $1")
+                .bind(*hash)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+    async fn put_mmr_checkpoint_in(
+        &self,
+        batch: &mut BatchHandle,
+        hash: &Bytes32,
+        peaks: &[u8],
+    ) -> Result<(), StoreError> {
+        sqlx::query("INSERT INTO header_mmr_checkpoint (header_hash, peaks) VALUES ($1, $2) ON CONFLICT(header_hash) DO NOTHING")
+           .bind(*hash).bind(peaks.to_vec()).execute(batch.pg_conn()?).await?;
+        Ok(())
+    }
     async fn get_block_record(&self, hh: &Bytes32) -> Result<Option<BlockRecord>, StoreError> {
         let row = sqlx::query("SELECT record FROM block_record WHERE header_hash = $1")
             .bind(*hh)
@@ -262,7 +280,9 @@ impl BlockStore for PostgresStore {
                 let body: Vec<u8> = r.try_get("body")?;
                 let raw = zstd::decode_all(&body[..])?;
                 let block = FullBlock::from_bytes(&mut Cursor::new(&raw[..]), VERSION)?;
-                Ok(block.transactions_generator)
+                Ok(block
+                    .transactions_generator
+                    .or(block.transactions_generator_buffer))
             }
             None => Ok(None),
         }

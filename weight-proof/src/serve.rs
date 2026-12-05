@@ -237,13 +237,14 @@ where
         }
 
         // The genesis record opens the first sub-epoch's weight band.
-        let mut prev_ses_block = self
+        let genesis = self
             .store
             .get_block_record_by_height(0)
             .await?
             .ok_or(ServeError::MissingBlock(0))?;
+        let mut prev_ses_block = &genesis;
 
-        let mut sub_epochs: Vec<SubEpochData> = Vec::new();
+        let mut sub_epochs: Vec<SubEpochData> = Vec::with_capacity(ses_blocks.len());
         for ses_block in &ses_blocks {
             if ses_block.height > tip_rec.height {
                 break;
@@ -311,7 +312,7 @@ where
                                     challenge_segments: self
                                         .create_sub_epoch_segments(
                                             ses_block,
-                                            &prev_ses_block,
+                                            prev_ses_block,
                                             sub_epoch_n,
                                         )
                                         .await?,
@@ -333,7 +334,7 @@ where
                 };
                 sub_epoch_segments.extend(segs.iter().cloned());
             }
-            prev_ses_block = ses_block.clone();
+            prev_ses_block = ses_block;
         }
 
         debug!("sub_epochs sub_epochs={}", sub_epochs.len());
@@ -393,7 +394,7 @@ where
         let span = usize::try_from(tip_height - min_height + 1)
             .map_err(|_| ServeError::Build("recent chain span overflow".into()))?;
         let mut headers: Vec<HeaderBlock> = Vec::with_capacity(span);
-        let mut records: Vec<BlockRecord> = Vec::with_capacity(span);
+        let mut includes_summary = Vec::with_capacity(span);
         for h in min_height..=tip_height {
             let rec = self
                 .store
@@ -406,42 +407,33 @@ where
                 .await?
                 .ok_or(ServeError::MissingBlock(h))?;
             headers.push(block.get_block_header());
-            records.push(rec);
+            includes_summary.push(rec.sub_epoch_summary_included.is_some());
         }
         let at = |h: u32| usize::try_from(h - min_height).expect("span bounded above");
 
         // Walk down from the tip until two summaries are collected,
         // then prepend one more block (the block before the second summary).
-        let mut recent_chain: VecDeque<HeaderBlock> = VecDeque::new();
         let mut ses_count = 0usize;
         let mut curr_height = tip_height;
         while ses_count < 2 {
             if curr_height == 0 {
                 break;
             }
-            recent_chain.push_front(headers[at(curr_height)].clone());
-            if records[at(curr_height)]
-                .sub_epoch_summary_included
-                .is_some()
-            {
+            if includes_summary[at(curr_height)] {
                 ses_count += 1;
             }
             curr_height -= 1;
         }
-        recent_chain.push_front(headers[at(curr_height)].clone());
+        // The retained headers are already in chain order. Move them into the proof
+        // without cloning their sub-slots, proofs, and transaction data.
+        headers.drain(..at(curr_height));
 
         debug!(
             "recent chain start={} end={}",
-            recent_chain
-                .front()
-                .map(HeaderBlock::height)
-                .unwrap_or_default(),
-            recent_chain
-                .back()
-                .map(HeaderBlock::height)
-                .unwrap_or_default()
+            headers.first().map(HeaderBlock::height).unwrap_or_default(),
+            headers.last().map(HeaderBlock::height).unwrap_or_default()
         );
-        Ok(recent_chain.into())
+        Ok(headers)
     }
 
     /// The height
@@ -970,6 +962,7 @@ fn blue_boxed_end_of_slot(sub_slot: &EndOfSubSlotBundle) -> bool {
 
 fn create_sub_epoch_data(ses: &SubEpochSummary) -> SubEpochData {
     SubEpochData {
+        challenge_merkle_root: ses.challenge_merkle_root,
         reward_chain_hash: ses.reward_chain_hash,
         num_blocks_overflow: ses.num_blocks_overflow,
         new_sub_slot_iters: ses.new_sub_slot_iters,

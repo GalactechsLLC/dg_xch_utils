@@ -29,7 +29,6 @@ use dg_xch_core::consensus::difficulty_adjustment::get_next_sub_slot_iters_and_d
 use dg_xch_core::consensus::make_sub_epoch_summary::next_sub_epoch_summary;
 use dg_xch_core::consensus::producer::{
     RewardBlockClaim, has_valid_pool_sig, splice_farmer_foliage_signatures,
-    unfinished_block_to_full_block,
 };
 use dg_xch_core::errors::ChiaError;
 use dg_xch_core::protocols::farmer::{
@@ -79,7 +78,6 @@ use dg_xch_node::engine::BlockDelta;
 use dg_xch_node::farmer::{
     AcceptedProof, CandidateBlockStore, CandidatePrev, DeclareVerdict, ProofCandidateStore,
     assemble_candidate, candidate_difficulty_and_ssi, new_signage_point_for_farmers,
-    resolve_candidate_iters,
 };
 use dg_xch_node::slots::{PeakSlotContext, SlotState};
 use dg_xch_node::sync::queue::BlockQueue;
@@ -90,7 +88,7 @@ use dg_xch_node::sync::{WpForkPoint, wp_fork_point};
 use dg_xch_node::unfinished::UnfinishedCache;
 use dg_xch_node::{
     BlockRecordCache, ChainPrimitives, Chaser, ConfirmedDelta, Engine, Mempool, NodeError,
-    ReorgWalletDelta, SyncConfig, SyncError, SyncMetrics, validate_unfinished_block_body,
+    ReorgWalletDelta, SyncConfig, SyncError, SyncMetrics, validate_unfinished_block_body_at_sp,
 };
 #[cfg(test)]
 use dg_xch_p2p::P2pSettings;

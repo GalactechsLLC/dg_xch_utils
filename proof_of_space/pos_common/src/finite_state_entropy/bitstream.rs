@@ -258,6 +258,7 @@ impl BitCStream {
         Self::default()
     }
 
+    #[inline]
     pub fn add_bits(&mut self, value: usize, nb_bits: u32) {
         self.bit_container |= (value & BIT_MASK[nb_bits as usize] as usize) << self.bit_pos;
         self.bit_pos += nb_bits;
@@ -265,6 +266,7 @@ impl BitCStream {
 
     /// Move whole bytes out of the register. The caller is responsible for flushing often enough
     /// that the register never has to hold more than `usize::BITS` bits.
+    #[inline]
     pub fn flush_bits(&mut self) {
         let nb_bytes = (self.bit_pos >> 3) as usize;
         let bytes = self.bit_container.to_le_bytes();

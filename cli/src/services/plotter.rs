@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 #[derive(Parser)]
-#[command(about = "Native Rust PoS2 development plotter")]
+#[command(about = "Native PoS2 and CUDA Gigahorse C30 plotting")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -160,6 +160,47 @@ impl Resources {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(
+        name = "create-gh3",
+        visible_alias = "create-c30",
+        about = "Create a Gigahorse 3.0 C29–C33 k32 OG plot with CUDA"
+    )]
+    CreateC30 {
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u8).range(29..=33))]
+        level: u8,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        scratch: PathBuf,
+        #[arg(long)]
+        fast_scratch: Option<PathBuf>,
+        #[arg(long, requires = "fast_scratch")]
+        secondary_scratch: Option<PathBuf>,
+        #[arg(long)]
+        farmer_key: String,
+        #[arg(long)]
+        pool_key: String,
+        #[arg(long)]
+        cuda_helper: Option<PathBuf>,
+        /// RAM cache in MiB; defaults to available RAM minus 6 GiB, capped at 38 GiB.
+        /// Only overflow spills to disk. Set 0 for the resumable disk pipeline.
+        #[arg(long)]
+        memory_mib: Option<u64>,
+        #[arg(long, default_value_t = 0)]
+        device: usize,
+    },
+    #[command(
+        name = "check-gh3",
+        visible_alias = "check-c30",
+        about = "Recover and independently verify C29–C33 k32 proofs"
+    )]
+    CheckC30 {
+        path: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        device: usize,
+        #[arg(long, default_value_t = 32)]
+        challenges: u64,
+    },
     #[command(about = "List hardware Vulkan devices; software adapters are excluded")]
     Devices,
     #[command(
@@ -177,6 +218,10 @@ enum Command {
         engine: Engine,
     },
     Create {
+        /// Number of plots in a public .gplot group.
+        #[arg(long, default_value_t = 1)]
+        group_size: u16,
+        /// Write a Chia beta group to .gplot or a native plot to .plot.
         #[arg(env = "DGX_PLOTTER_OUTPUT", long)]
         output: PathBuf,
         #[arg(
@@ -272,6 +317,46 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
     )
     .command
     {
+        Command::CreateC30 {
+            level,
+            output,
+            scratch,
+            fast_scratch,
+            secondary_scratch,
+            farmer_key,
+            pool_key,
+            cuda_helper,
+            memory_mib,
+            device,
+        } => {
+            dg_xch_plotter::gh3::create(
+                level,
+                &dg_xch_plotter::c30::Request {
+                    farmer_public_key: bytes(&farmer_key)?,
+                    pool_public_key: bytes(&pool_key)?,
+                    output,
+                    scratch,
+                    fast_scratch,
+                    secondary_scratch,
+                    cuda_helper,
+                    memory_mib: match memory_mib {
+                        Some(value) => value,
+                        None => dg_xch_plotter::gh3::default_memory_mib()?,
+                    },
+                    device,
+                },
+            )?;
+        }
+        Command::CheckC30 {
+            path,
+            device,
+            challenges,
+        } => {
+            println!(
+                "Verified {} GH3 k32 proofs",
+                dg_xch_plotter::gh3::check(&path, device, challenges)?
+            );
+        }
         Command::Devices => {
             #[cfg(feature = "vulkan")]
             {
@@ -326,6 +411,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             }
         }
         Command::Create {
+            group_size,
             output,
             farmer_key,
             falcon_key_file,
@@ -341,6 +427,13 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             resources,
             engine,
         } => {
+            if group_size == 0
+                || (group_size != 1 && !output.extension().is_some_and(|ext| ext == "gplot"))
+            {
+                return Err(Error::other(
+                    "group size must be positive; multiple members require .gplot output",
+                ));
+            }
             if k != 28 && !experimental_size {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
@@ -377,13 +470,34 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                         meta_group,
                         testnet,
                     };
-                    let info = dg_xch_plotter::falcon::create_with_engine(
-                        &request,
-                        &output,
-                        resources.limits()?,
-                        &cancelled,
-                        |params, limits, cancelled| engine.compact(params, limits, cancelled),
-                    )?;
+                    let info = if group_size > 1 {
+                        let request = PlotRequest {
+                            farmer_public_key: request.plot_public_key_id,
+                            pool: request.pool,
+                            k,
+                            strength,
+                            index,
+                            meta_group,
+                            testnet,
+                        };
+                        dg_xch_plotter::create_group_for_profile_with_engine(
+                            &request,
+                            dg_xch_plotter::SignatureProfile::FnDsa512V2,
+                            &output,
+                            group_size,
+                            resources.limits()?,
+                            &cancelled,
+                            |params, limits, cancelled| engine.compact(params, limits, cancelled),
+                        )?
+                    } else {
+                        dg_xch_plotter::falcon::create_with_engine(
+                            &request,
+                            &output,
+                            resources.limits()?,
+                            &cancelled,
+                            |params, limits, cancelled| engine.compact(params, limits, cancelled),
+                        )?
+                    };
                     println!("{info:?}");
                     return Ok(());
                 }
@@ -401,22 +515,29 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             eprintln!(
                 "Compact in-memory pipeline; set explicit memory, entry and work budgets for large plots. Network mode is not stored in the plot."
             );
-            let info = engine.create(
-                &PlotRequest {
-                    farmer_public_key: bytes(
-                        &farmer_key.ok_or_else(|| Error::other("missing farmer public key"))?,
-                    )?,
-                    pool,
-                    k,
-                    strength,
-                    index,
-                    meta_group,
-                    testnet,
-                },
-                &output,
-                resources.limits()?,
-                &cancelled,
-            )?;
+            let request = PlotRequest {
+                farmer_public_key: bytes(
+                    &farmer_key.ok_or_else(|| Error::other("missing farmer public key"))?,
+                )?,
+                pool,
+                k,
+                strength,
+                index,
+                meta_group,
+                testnet,
+            };
+            let info = if group_size > 1 {
+                dg_xch_plotter::create_group_with_engine(
+                    &request,
+                    &output,
+                    group_size,
+                    resources.limits()?,
+                    &cancelled,
+                    |params, limits, cancelled| engine.compact(params, limits, cancelled),
+                )?
+            } else {
+                engine.create(&request, &output, resources.limits()?, &cancelled)?
+            };
             println!("{info:?}");
         }
         Command::Inspect { path } => println!("{:?}", dg_xch_plotter::inspect(&path)?),

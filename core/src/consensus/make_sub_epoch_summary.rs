@@ -15,8 +15,8 @@ use crate::consensus::pot_iterations::{calculate_ip_iters, calculate_sp_iters, i
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
 
-// dg_xch's SubEpochSummary is the mainnet-active 5-field form (no challenge_merkle_root); do not add the
-// 6th field until it activates.
+use crate::consensus::challenge_tree::{challenge_merkle_root, challenge_start_height};
+use crate::consensus::get_block_challenge::post_hard_fork2;
 pub fn make_sub_epoch_summary(
     constants: &ConsensusConstants,
     blocks: &HashMap<Bytes32, BlockRecord>,
@@ -24,6 +24,67 @@ pub fn make_sub_epoch_summary(
     prev_prev_block: &BlockRecord,
     new_difficulty: Option<u64>,
     new_sub_slot_iters: Option<u64>,
+) -> Result<SubEpochSummary, Error> {
+    make_summary(
+        constants,
+        blocks,
+        blocks_included_height,
+        prev_prev_block,
+        new_difficulty,
+        new_sub_slot_iters,
+        None,
+    )
+}
+
+/// Build the summary against the same branch and trigger that the candidate block references.
+#[allow(clippy::too_many_arguments)]
+pub fn make_sub_epoch_summary_for_trigger(
+    constants: &ConsensusConstants,
+    blocks: &HashMap<Bytes32, BlockRecord>,
+    blocks_included_height: u32,
+    prev_prev_block: &BlockRecord,
+    trigger: &BlockRecord,
+    new_difficulty: Option<u64>,
+    new_sub_slot_iters: Option<u64>,
+) -> Result<SubEpochSummary, Error> {
+    let active = post_hard_fork2(
+        constants,
+        blocks,
+        trigger.prev_hash,
+        trigger.signage_point_index,
+        trigger
+            .finished_challenge_slot_hashes
+            .as_ref()
+            .map_or(0, Vec::len),
+    )?;
+    let end = if active {
+        Some((
+            trigger,
+            challenge_start_height(constants, blocks, trigger, None)?,
+        ))
+    } else {
+        None
+    };
+    make_summary(
+        constants,
+        blocks,
+        blocks_included_height,
+        prev_prev_block,
+        new_difficulty,
+        new_sub_slot_iters,
+        end,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_summary(
+    constants: &ConsensusConstants,
+    blocks: &HashMap<Bytes32, BlockRecord>,
+    blocks_included_height: u32,
+    prev_prev_block: &BlockRecord,
+    new_difficulty: Option<u64>,
+    new_sub_slot_iters: Option<u64>,
+    end: Option<(&BlockRecord, u32)>,
 ) -> Result<SubEpochSummary, Error> {
     if prev_prev_block.height != blocks_included_height.wrapping_sub(2) {
         return Err(Error::new(
@@ -37,6 +98,7 @@ pub fn make_sub_epoch_summary(
         <= 1
     {
         return Ok(SubEpochSummary {
+            challenge_merkle_root: None,
             prev_subepoch_summary_hash: constants.genesis_challenge,
             reward_chain_hash: constants.genesis_challenge,
             num_blocks_overflow: 0,
@@ -69,7 +131,17 @@ pub fn make_sub_epoch_summary(
                 "previous sub-epoch-summary block has no finished reward-slot hashes",
             )
         })?;
+    let root = if let Some((tip, end)) = end {
+        let previous_trigger = blocks
+            .get(&prev_ses_block.prev_hash)
+            .ok_or_else(|| missing(prev_ses_block.prev_hash))?;
+        let start = challenge_start_height(constants, blocks, previous_trigger, None)?;
+        Some(challenge_merkle_root(blocks, tip, start, end)?)
+    } else {
+        None
+    };
     Ok(SubEpochSummary {
+        challenge_merkle_root: root,
         prev_subepoch_summary_hash: included.hash()?,
         reward_chain_hash: *reward_slot_hashes.last().ok_or_else(|| {
             Error::new(
@@ -252,12 +324,52 @@ pub fn next_sub_epoch_summary(
         )?);
     }
 
-    Ok(Some(make_sub_epoch_summary(
+    let included_height = prev_b
+        .height
+        .checked_add(2)
+        .ok_or_else(|| Error::other("invalid summary height"))?;
+    let active = post_hard_fork2(
         constants,
         blocks,
-        prev_b.height + 2,
+        prev_header_hash,
+        signage_point_index,
+        num_finished_sub_slots,
+    )?;
+    let first = (u64::from(included_height) + u64::from(constants.max_sub_slot_blocks))
+        / u64::from(constants.sub_epoch_blocks)
+        <= 1;
+    let end = if active && !first {
+        let end = challenge_start_height(
+            constants,
+            blocks,
+            prev_b,
+            Some(block.reward_chain_block.pos_ss_cc_challenge_hash),
+        )?;
+        if prev_b.overflow && overflow {
+            let mut prev_ses = prev_b;
+            while prev_ses.sub_epoch_summary_included.is_none() {
+                prev_ses = blocks
+                    .get(&prev_ses.prev_hash)
+                    .ok_or_else(|| missing(prev_ses.prev_hash))?;
+            }
+            let trigger = blocks
+                .get(&prev_ses.prev_hash)
+                .ok_or_else(|| missing(prev_ses.prev_hash))?;
+            if challenge_start_height(constants, blocks, trigger, None)? == end && can_finish_soon {
+                return Ok(None);
+            }
+        }
+        Some((prev_b, end))
+    } else {
+        None
+    };
+    Ok(Some(make_summary(
+        constants,
+        blocks,
+        included_height,
         prev_b,
         next_difficulty,
         next_sub_slot_iters,
+        end,
     )?))
 }

@@ -97,29 +97,28 @@ pub async fn history(app: State<App>, query: Query<HistoryQuery>) -> Result<Resp
     )
 }
 pub async fn chain(app: State<App>) -> Result<Response, PortfuError> {
-    json(&app.0.chain().await.map_err(PortfuError::Io)?)
+    let snapshot = app.0.chain_snapshot().await.map_err(PortfuError::Io)?;
+    json(snapshot.as_ref())
 }
 pub async fn insights(
     app: State<App>,
     query: Query<HistoryQuery>,
 ) -> Result<Response, PortfuError> {
-    json(
-        &app.0
-            .insights(query.0.days)
-            .await
-            .map_err(PortfuError::Io)?,
-    )
+    let snapshot = app
+        .0
+        .insights_snapshot(query.0.days)
+        .await
+        .map_err(PortfuError::Io)?;
+    json(snapshot.as_ref())
 }
 pub async fn metrics(app: State<App>) -> Result<Response, PortfuError> {
     let mut text = exposition::render(&app.0.summary().await.map_err(PortfuError::Io)?)
         .map_err(PortfuError::Io)?;
+    let insights = app.0.insights_snapshot(1).await.map_err(PortfuError::Io)?;
+    let chain = app.0.chain_snapshot().await.map_err(PortfuError::Io)?;
     text.push_str(
-        &exposition::observatory(
-            &app.0.config.network,
-            &app.0.insights(1).await.map_err(PortfuError::Io)?,
-            &app.0.chain().await.map_err(PortfuError::Io)?,
-        )
-        .map_err(PortfuError::Io)?,
+        &exposition::observatory(&app.0.config.network, insights.as_ref(), chain.as_ref())
+            .map_err(PortfuError::Io)?,
     );
     Ok(response(text, "text/plain; version=0.0.4; charset=utf-8"))
 }

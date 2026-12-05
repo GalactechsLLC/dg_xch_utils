@@ -54,7 +54,7 @@ pub fn build_ctable(
 
     // Symbol start positions. A -1 count is a low probability symbol: it gets one slot, taken from
     // the top of the table rather than from the spread below.
-    let mut cumul = vec![0u32; max_sv1 + 1];
+    let mut cumul = [0u32; (FSE_MAX_SYMBOL_VALUE + 2) as usize];
     let mut table_symbol = vec![0u8; table_size];
     let mut high_threshold = table_size as i64 - 1;
     for u in 1..=max_sv1 {

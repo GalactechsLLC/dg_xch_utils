@@ -4,6 +4,7 @@ use dg_xch_core::blockchain::coin::Coin;
 use dg_xch_core::blockchain::coin_record::CoinRecord;
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::consensus::constants::SIMULATOR;
+use dg_xch_core::traits::SizedBytes;
 use dg_xch_core::utils::hash_256;
 use dg_xch_wallet::accounts::{WalletSession, WalletSnapshot};
 use dg_xch_wallet::memory_wallet::MemoryWallet;
@@ -104,6 +105,36 @@ async fn failed_commit_keeps_previous_complete_snapshot() {
     assert_eq!(restored.snapshot.height, Some(42));
     assert_eq!(restored.derivations, 40);
     assert_eq!(restored.snapshot.coins.len(), 1);
+}
+
+#[tokio::test]
+async fn batched_coin_save_preserves_order_and_rolls_back_late_duplicates() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("wallet.sqlite");
+    let mut database = WalletDatabase::open(&path, &identity(), genesis())
+        .await
+        .unwrap();
+    let mut snapshot = state();
+    snapshot.snapshot.coins = (1..=600)
+        .rev()
+        .map(|amount| {
+            let mut record = coin(amount);
+            record.confirmed_block_index = (amount % 7) as u32;
+            record
+        })
+        .collect();
+    database.save(&snapshot).await.unwrap();
+    let mut expected = snapshot.snapshot.coins.clone();
+    expected.sort_by_key(|record| (record.confirmed_block_index, record.coin.name().bytes()));
+    let restored = database.load().await.unwrap().unwrap();
+    assert_eq!(restored.snapshot.coins, expected);
+
+    snapshot.derivations += 1;
+    snapshot.snapshot.coins.push(snapshot.snapshot.coins[0]);
+    assert!(database.save(&snapshot).await.is_err());
+    let restored = database.load().await.unwrap().unwrap();
+    assert_eq!(restored.snapshot.coins, expected);
+    assert_eq!(restored.derivations, snapshot.derivations - 1);
 }
 
 #[tokio::test]

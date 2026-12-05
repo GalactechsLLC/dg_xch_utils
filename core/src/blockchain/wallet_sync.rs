@@ -7,3 +7,10 @@ pub struct WalletSync {
     pub synced: bool,
     pub syncing: bool,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SyncMode {
+    #[default]
+    Trusted,
+    Untrusted,
+}

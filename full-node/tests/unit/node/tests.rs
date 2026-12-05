@@ -602,6 +602,7 @@ async fn caught_up_driver_continues_servicing_production_and_gossip() {
         signage_point_index: 0,
         peak_height: 0,
         last_tx_height: 0,
+        filter_challenge: None,
         sp_source_data: None,
     });
     let driver = tokio::spawn(sync_driver(
@@ -1846,7 +1847,7 @@ async fn infusion_point_finishes_cached_genesis_unfinished_block() {
 
     // It must equal the independent unfinished_block_to_full_block construction (prev None ⇒ genesis
     // tx block, height 0, weight == difficulty_starting, empty finished sub-slots).
-    let expected = unfinished_block_to_full_block(
+    let expected = dg_xch_core::consensus::producer::unfinished_block_to_full_block(
         &ub,
         req.challenge_chain_ip_vdf,
         req.challenge_chain_ip_proof.clone(),
@@ -2031,7 +2032,6 @@ impl dg_xch_stores::CoinStore for FaultStore {
     ) -> Result<(), dg_xch_stores::StoreError> {
         self.inner.apply_hints(pairs).await
     }
-    #[cfg(feature = "hint")]
     async fn get_coins_for_hint(
         &self,
         hint: &Bytes32,

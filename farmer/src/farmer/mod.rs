@@ -320,7 +320,11 @@ where
                     ssl_ca_crt_path: ssl_path.join(CA_PUBLIC_CRT).to_string_lossy().to_string(),
                 }),
                 software_version: None,
-                protocol_version: PROTOCOL_VERSION,
+                protocol_version: if config.constants()?.uses_chia_hf2() {
+                    dg_xch_serialize::ChiaProtocolVersion::Chia0_0_39
+                } else {
+                    PROTOCOL_VERSION
+                },
                 additional_headers: None,
                 server_port: 0,
                 rate_limited: true,

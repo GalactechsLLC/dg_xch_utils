@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let blocks = source.fetch_range(window_start, window_end).await?;
             let tx_blocks = blocks
                 .iter()
-                .filter(|b| b.transactions_generator.is_some())
+                .filter(|b| b.generator_program().is_some())
                 .count();
             println!(
                 "captured {window_start}..={window_end}: {} blocks ({tx_blocks} with generators)",

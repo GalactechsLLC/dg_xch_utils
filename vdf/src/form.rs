@@ -824,8 +824,9 @@ pub fn fast_pow_form_pair_with(
 
 pub fn get_b(discriminant: &BigInt, x: &Form, y: &Form) -> Result<BigInt> {
     let d_bits = bit_len(discriminant);
-    let mut bytes = x.serialize(d_bits)?.to_vec();
-    bytes.extend_from_slice(&y.serialize(d_bits)?);
+    let mut bytes = [0; FORM_SIZE * 2];
+    bytes[..FORM_SIZE].copy_from_slice(&x.serialize(d_bits)?);
+    bytes[FORM_SIZE..].copy_from_slice(&y.serialize(d_bits)?);
     Ok(hash_prime(&bytes, B_BITS, &[B_BITS - 1]))
 }
 

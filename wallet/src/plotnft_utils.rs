@@ -525,9 +525,7 @@ pub async fn scrounge_for_plotnfts(
     let mut thread_pool: JoinSet<Result<(), Error>> = JoinSet::new();
     let counter = Arc::new(Mutex::new(0usize));
     let total = spent.len();
-    let first_10: Vec<CoinRecord> = (0..std::cmp::min(10, total))
-        .map(|_| spent.remove(0))
-        .collect();
+    let first_10: Vec<CoinRecord> = spent.drain(..std::cmp::min(10, total)).collect();
     info!("Loading {total} Coin Spends");
     for spent_coin in first_10 {
         let plotnfts = plotnfts.clone();

@@ -98,7 +98,7 @@ pub fn build_dtable(
     table_log: u32,
 ) -> Result<DTable, Error> {
     let mut dt = create_dtable(table_log);
-    let mut symbol_next = vec![0u16; (FSE_MAX_SYMBOL_VALUE + 1) as usize];
+    let mut symbol_next = [0u16; (FSE_MAX_SYMBOL_VALUE + 1) as usize];
     let max_sv1 = max_symbol_value + 1;
     let table_size = 1 << table_log;
 
@@ -189,6 +189,21 @@ pub fn fse_decompress_using_dtable_generic(
     dt: Arc<DTable>,
     fast: bool,
 ) -> Result<usize, Error> {
+    if fast {
+        decompress_symbols(dst, dst_size, src, src_size, dt, FastDecodeSymbol {})
+    } else {
+        decompress_symbols(dst, dst_size, src, src_size, dt, DecodeSymbol {})
+    }
+}
+
+fn decompress_symbols(
+    dst: &mut [u8],
+    dst_size: usize,
+    src: &[u8],
+    src_size: usize,
+    dt: Arc<DTable>,
+    symbol_fn: impl SymbolFn,
+) -> Result<usize, Error> {
     if dst_size < 3 || dst_size > dst.len() || src_size > src.len() {
         return Err(Error::new(
             ErrorKind::InvalidInput,
@@ -206,11 +221,6 @@ pub fn fse_decompress_using_dtable_generic(
     let limit = dst_size - 3;
     let mut state1 = DState::new(&mut bit_d, dt.clone());
     let mut state2 = DState::new(&mut bit_d, dt);
-    let symbol_fn: Box<dyn SymbolFn> = if fast {
-        Box::new(FastDecodeSymbol {})
-    } else {
-        Box::new(DecodeSymbol {})
-    };
     /* 4 symbols per loop */
     while bit_d.reload().eq(BitDstreamStatus::Unfinished) & (index < limit) {
         dst[index] = symbol_fn.decode_symbol(&mut state1, &mut bit_d);
@@ -279,6 +289,89 @@ impl SymbolFn for FastDecodeSymbol {
 #[cfg(test)]
 mod bounds_tests {
     use super::*;
+    use crate::finite_state_entropy::compress::{build_ctable, compress_using_ctable};
+
+    #[test]
+    fn both_decoder_modes_round_trip_tail_boundaries() {
+        let mut cases = vec![(vec![1i16; 256], 8)];
+        for log in [5, 9, 14] {
+            cases.push((vec![(1 << log) - 1, 1], log));
+            cases.push((vec![(1 << log) - 1, 0, -1], log));
+        }
+        for (counts, log) in cases {
+            let maximum = counts.len() as u32 - 1;
+            let encoder = build_ctable(&counts, maximum, log).unwrap();
+            let decoder = Arc::new(build_dtable(&counts, maximum, log).unwrap());
+            let symbols: Vec<u8> = counts
+                .iter()
+                .enumerate()
+                .filter(|(_, count)| **count != 0)
+                .map(|(symbol, _)| symbol as u8)
+                .collect();
+            for length in (3..=80).chain([127, 128, 255, 256, 1023, 65_537]) {
+                let source: Vec<u8> = (0..length)
+                    .map(|index| symbols[(index * 73) % symbols.len()])
+                    .collect();
+                let encoded = compress_using_ctable(&source, &encoder).unwrap();
+                for fast in [false, true] {
+                    if fast && decoder.header.fast_mode == 0 {
+                        continue;
+                    }
+                    let mut decoded = vec![0; length + 4];
+                    decoded[length..].fill(0xa5);
+                    assert_eq!(
+                        fse_decompress_using_dtable_generic(
+                            &mut decoded,
+                            length,
+                            &encoded,
+                            encoded.len(),
+                            decoder.clone(),
+                            fast,
+                        )
+                        .unwrap(),
+                        length
+                    );
+                    assert_eq!(&decoded[..length], source);
+                    assert_eq!(&decoded[length..], &[0xa5; 4]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_decoder_modes_reject_missing_end_marks_and_small_buffers() {
+        let counts = [8, 8, 8, 8];
+        let encoder = build_ctable(&counts, 3, 5).unwrap();
+        let decoder = Arc::new(build_dtable(&counts, 3, 5).unwrap());
+        let source: Vec<u8> = (0..100).map(|index| (index % 4) as u8).collect();
+        let encoded = compress_using_ctable(&source, &encoder).unwrap();
+        for fast in [false, true] {
+            for src in [&[][..], &[0][..], &[1, 2, 3, 0][..]] {
+                assert!(
+                    fse_decompress_using_dtable_generic(
+                        &mut [0; 100],
+                        100,
+                        src,
+                        src.len(),
+                        decoder.clone(),
+                        fast,
+                    )
+                    .is_err()
+                );
+            }
+            assert!(
+                fse_decompress_using_dtable_generic(
+                    &mut [0; 3],
+                    3,
+                    &encoded,
+                    encoded.len(),
+                    decoder.clone(),
+                    fast,
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn plot_decoder_rejects_small_or_mismatched_buffers() {

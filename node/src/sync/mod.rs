@@ -589,6 +589,10 @@ where
         &self.engine
     }
 
+    pub fn engine_mut(&mut self) -> &mut Engine<S, P> {
+        &mut self.engine
+    }
+
     #[must_use]
     pub fn metrics(&self) -> &Arc<SyncMetrics> {
         &self.metrics
@@ -1207,7 +1211,7 @@ where
     ) -> Vec<u32> {
         let in_span: std::collections::HashSet<u32> = blocks
             .iter()
-            .filter(|b| b.transactions_generator.is_some())
+            .filter(|b| b.generator_program().is_some())
             .map(FullBlock::height)
             .collect();
         let mut missing = std::collections::BTreeSet::new();
@@ -1246,7 +1250,7 @@ where
     ) -> std::collections::HashMap<u32, dg_xch_core::clvm::program::SerializedProgram> {
         let in_span: std::collections::HashSet<u32> = blocks
             .iter()
-            .filter(|b| b.transactions_generator.is_some())
+            .filter(|b| b.generator_program().is_some())
             .map(FullBlock::height)
             .collect();
         let mut out = std::collections::HashMap::new();
@@ -1382,7 +1386,7 @@ where
             )> = Vec::new();
             let mut tx_total = 0u64;
             for block in &blocks {
-                if !block.is_transaction_block() || block.transactions_generator.is_none() {
+                if !block.is_transaction_block() || block.generator_program().is_none() {
                     continue;
                 }
                 tx_total += 1;
@@ -1404,7 +1408,7 @@ where
                 for (i, r) in block.transactions_generator_ref_list.iter().enumerate() {
                     let generator = match by_height
                         .get(r)
-                        .and_then(|b| b.transactions_generator.clone())
+                        .and_then(|b| b.generator_program().cloned())
                     {
                         Some(g) => Some(g),
                         None => match self.engine.staged_generator(*r) {
@@ -2283,7 +2287,7 @@ pub fn precompute_window_bodies_standalone<P: crate::primitives::ConsensusPrimit
         bool,
     )> = Vec::new();
     for block in blocks {
-        if !block.is_transaction_block() || block.transactions_generator.is_none() {
+        if !block.is_transaction_block() || block.generator_program().is_none() {
             continue;
         }
         if block.transactions_generator_ref_list.len()
@@ -2296,7 +2300,7 @@ pub fn precompute_window_bodies_standalone<P: crate::primitives::ConsensusPrimit
         for (i, r) in block.transactions_generator_ref_list.iter().enumerate() {
             match by_height
                 .get(r)
-                .and_then(|b| b.transactions_generator.clone())
+                .and_then(|b| b.generator_program().cloned())
                 .or_else(|| extra.get(r).cloned())
             {
                 Some(g) => refs.push(

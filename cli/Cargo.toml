@@ -17,6 +17,8 @@ name = "dgx"
 path = "src/main.rs"
 
 [dependencies]
+zeroize = "1.9.1"
+tempfile = "3"
 dg_xch_gui = { path = "../gui", optional = true }
 dg_xch_farmer = { path = "../farmer" }
 dg_xch_plotter = { path = "../plotter" }
@@ -36,7 +38,7 @@ dashmap = "6.1.0"
 dialoguer = "0.12.0"
 dg_logger = { path="../logging", version="3.0.0" }
 dg_xch_clients = {path = "../clients", version="3.0.0"}
-dg_xch_core = {path = "../core", version = "3.0.0", default-features = false, features = ["bls"]}
+dg_xch_core = {path = "../core", version = "3.0.0", default-features = false, features = ["network", "aws-lc", "bls"]}
 dg_xch_keys = {path = "../keys", version="3.0.0"}
 dg_xch_p2p = { path = "../p2p", version = "3.0.0", optional = true }
 dg_xch_puzzles = {path = "../puzzles", version="3.0.0"}
@@ -61,9 +63,11 @@ tikv-jemallocator = { version = "0.7.0", optional = true }
 [features]
 falcon = ["dg_xch_core/falcon", "dg_xch_farmer/falcon", "dg_xch_pool/falcon", "dg_full_node?/falcon", "dg_xch_timelord?/falcon", "dg_xch_wallet/falcon", "dg_xch_gui?/falcon", "dg_xch_plotter/falcon", "dg_xch_crawler/falcon", "dg_xch_introducer/falcon"]
 labrador = ["falcon", "dg_xch_core/labrador", "dg_full_node?/labrador", "dg_xch_wallet/labrador", "dg_xch_gui?/labrador", "dg_xch_farmer/labrador", "dg_xch_pool/labrador", "dg_xch_timelord?/labrador", "dg_xch_plotter/labrador", "dg_xch_crawler/labrador", "dg_xch_introducer/labrador"]
-default = ["hint", "desktop", "vulkan", "timelord"]
+default = ["hint", "desktop", "vulkan", "farmer-cuda", "timelord"]
 desktop = ["dep:dg_xch_gui"]
 vulkan = ["dg_xch_farmer/vulkan", "dg_xch_plotter/vulkan", "dg_xch_pos2/vulkan"]
+farmer-cuda = ["dg_xch_farmer/cuda", "dg_xch_plotter/cuda-verify"]
+cuda = ["farmer-cuda", "dg_xch_plotter/cuda"]
 timelord = ["dep:dg_xch_timelord", "dep:dg_xch_vdf"]
 # Wallet and RPC consumers can omit the validating node and its native dependencies.
 full-node = ["dep:dg_full_node", "dep:dg_xch_p2p", "dep:tikv-jemallocator"]
@@ -74,5 +78,3 @@ postgres = ["full-node", "dg_full_node/postgres"]
 mmap = ["full-node", "dg_full_node/mmap"]
 rocksdb = ["full-node", "dg_full_node/rocksdb"]
 profiling = ["full-node", "dg_full_node/profiling", "tikv-jemallocator/profiling"]
-[dev-dependencies]
-tempfile = "3"

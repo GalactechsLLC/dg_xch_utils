@@ -610,6 +610,7 @@ async fn fill_mempool_to_capacity(node: &Arc<FullNode>) {
             before_seconds_absolute: None,
             agg_sig_unsafe: vec![],
             falcon_signatures: vec![],
+            amount_encoding: None,
             cost: 5_500_000_000,
             removal_amount: u128::from(u64::MAX / 2),
             addition_amount: u128::from(u64::MAX / 2) - u128::from(fee),

@@ -203,6 +203,7 @@ fn slot_bundle() -> SubSlotBundle {
 
 fn ses(n: u8) -> SubEpochSummary {
     SubEpochSummary {
+        challenge_merkle_root: None,
         prev_subepoch_summary_hash: h32(u32::from(n)),
         reward_chain_hash: h32(1000 + u32::from(n)),
         num_blocks_overflow: n,
@@ -282,6 +283,7 @@ fn build_chain(spec: &ChainSpec) -> MemStore {
                 reward_chain_sp_signature: Bytes96::default(),
                 reward_chain_ip_vdf: zero_vdf_info(),
                 infused_challenge_chain_ip_vdf: None,
+                header_mmr_root: None,
                 is_transaction_block: false,
             },
             challenge_chain_sp_proof: None,
@@ -310,6 +312,8 @@ fn build_chain(spec: &ChainSpec) -> MemStore {
             transactions_info: None,
             transactions_generator: None,
             transactions_generator_ref_list: Vec::new(),
+            transactions_generator_buffer: None,
+            version: 0,
         };
         let header_hash = block.header_hash().expect("hash fake block");
         let record = BlockRecord {
@@ -423,9 +427,9 @@ async fn recent_chain_spans_block_before_second_last_ses_to_tip() {
         ses_heights: vec![(400, ses(0)), (800, ses(1))],
         challenge_heights: vec![],
     };
-    let store = build_chain(&spec);
+    let store = Arc::new(build_chain(&spec));
     let ses_blocks = vec![store.by_height[&400].clone(), store.by_height[&800].clone()];
-    let server = WeightProofServer::new(Arc::new(store), MAINNET);
+    let server = WeightProofServer::new(Arc::clone(&store), MAINNET);
     let chain = server
         .get_recent_chain(&ses_blocks, 1050)
         .await
@@ -433,7 +437,12 @@ async fn recent_chain_spans_block_before_second_last_ses_to_tip() {
     assert_eq!(chain.first().map(HeaderBlock::height), Some(399));
     assert_eq!(chain.last().map(HeaderBlock::height), Some(1050));
     assert_eq!(chain.len(), 652);
-    for header in &chain {
+    for (height, header) in (399..=1050).zip(&chain) {
+        let record = &store.by_height[&height];
+        assert_eq!(
+            header,
+            &store.blocks[&record.header_hash].get_block_header()
+        );
         assert_eq!(
             header.transactions_filter.as_slice(),
             &[0u8],
@@ -575,6 +584,7 @@ async fn builds_one_segment_per_challenge_block_with_hand_derived_shape() {
 #[tokio::test]
 async fn built_proof_passes_validator_phase2_summary_anchor() {
     let ses0 = SubEpochSummary {
+        challenge_merkle_root: None,
         prev_subepoch_summary_hash: MAINNET.genesis_challenge,
         reward_chain_hash: h32(1000),
         num_blocks_overflow: 3,
@@ -582,6 +592,7 @@ async fn built_proof_passes_validator_phase2_summary_anchor() {
         new_sub_slot_iters: None,
     };
     let ses1 = SubEpochSummary {
+        challenge_merkle_root: None,
         prev_subepoch_summary_hash: ses0.hash().expect("hash ses0"),
         reward_chain_hash: h32(1001),
         num_blocks_overflow: 5,

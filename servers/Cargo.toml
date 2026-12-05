@@ -12,7 +12,7 @@ repository.workspace = true
 directories = "6.0.0"
 async-trait = "0.1.89"
 blst = { version = "0.3.16", features = ["portable"] }
-dg_xch_core = {path = "../core", version = "3.0.0", default-features = false, features = ["bls"] }
+dg_xch_core = {path = "../core", version = "3.0.0", default-features = false, features = ["network", "aws-lc", "bls"] }
 dg_xch_clients = {path = "../clients", version = "3.0.0" }
 dg_xch_keys = {path = "../keys", version = "3.0.0" }
 dg_xch_pos = {path = "../proof_of_space", version = "3.0.0" }
@@ -34,10 +34,10 @@ tokio-rustls = { version = "0.26.6" }
 tokio-tungstenite = {version = "0.30.0", features = ["rustls", "rustls-tls-webpki-roots"] }
 uuid = {version="1.29.0", features=["v4"]}
 
-hex = { version = "0.4.3", optional = true }
+hex = "0.4.3"
 sqlx = { version = "0.9.0", optional = true, default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "json", "uuid"] }
 
 [features]
 metrics = [ "dg_xch_core/metrics", "dg_xch_clients/metrics"]
-discovery-postgres = ["dep:sqlx", "dep:hex"]
+discovery-postgres = ["dep:sqlx"]
 default = []

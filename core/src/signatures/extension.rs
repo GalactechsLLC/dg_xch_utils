@@ -190,7 +190,7 @@ impl FalconAuthorization {
         if block.height() == 0 && block.foliage.foliage_block_data.pool_signature.is_some() {
             return Err(Error::other("unexpected genesis pool authorization"));
         }
-        self.check_generator(block.transactions_generator.is_some())?;
+        self.check_generator(block.generator_program().is_some())?;
         self.check_coverage(
             &block.foliage,
             [
@@ -206,7 +206,7 @@ impl FalconAuthorization {
         genesis: Bytes32,
     ) -> Result<VerifiedFalconAuthorization, Error> {
         let verified = self.verified(genesis)?;
-        self.check_generator(block.transactions_generator.is_some())?;
+        self.check_generator(block.generator_program().is_some())?;
         self.check_coverage(
             &block.foliage,
             [
