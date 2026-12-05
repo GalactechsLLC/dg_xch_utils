@@ -1,6 +1,4 @@
-use crate::websocket::{
-    ClientIdentity, WsClient, WsClientConfig, WsClientOptions, send_oneshot_request,
-};
+use crate::websocket::{ClientIdentity, WsClient, WsClientConfig, WsClientOptions};
 use async_trait::async_trait;
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::constants::{CHIA_CA_CRT, CHIA_CA_KEY};
@@ -14,7 +12,7 @@ use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt::{Debug, Display, Formatter};
-use std::io::{Error, ErrorKind};
+use std::io::Error;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -105,11 +103,13 @@ macro_rules! wallet_request {
             timeout: Duration,
         ) -> Result<$resp, WalletRequestError<$reject>> {
             let reply = self
+                .client
                 .exchange(
                     body,
                     ProtocolMessageTypes::$req,
                     &[ProtocolMessageTypes::$resp, ProtocolMessageTypes::$reject $(, ProtocolMessageTypes::$alias)?, ProtocolMessageTypes::Error],
                     timeout,
+                    "wallet peer closed before reply",
                 )
                 .await?;
             let version = self.client.client_config.protocol_version;
@@ -125,11 +125,13 @@ macro_rules! wallet_request {
     ($method:ident, $req:ident, $resp:ident) => {
         pub async fn $method(&self, body: &$req, timeout: Duration) -> Result<$resp, WalletRequestError> {
             let reply = self
+                .client
                 .exchange(
                     body,
                     ProtocolMessageTypes::$req,
                     &[ProtocolMessageTypes::$resp, ProtocolMessageTypes::Error],
                     timeout,
+                    "wallet peer closed before reply",
                 )
                 .await?;
             Ok($resp::from_bytes_exact(
@@ -187,37 +189,6 @@ impl WalletClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-    }
-
-    async fn exchange<T: ChiaSerialize, R>(
-        &self,
-        body: &T,
-        request: ProtocolMessageTypes,
-        replies: &'static [ProtocolMessageTypes],
-        timeout: Duration,
-    ) -> Result<Arc<ChiaMessage>, WalletRequestError<R>> {
-        let version = self.client.client_config.protocol_version;
-        let msg = ChiaMessage::new(request, version, body, None)?;
-        let reply = tokio::time::timeout(timeout, async {
-            let connection = &self.client.connection;
-            let mut pending = connection
-                .read()
-                .await
-                .register_guarded_request_types(replies)?;
-            send_oneshot_request(connection, msg, &pending, version).await?;
-            pending.recv().await.map_err(|_| {
-                Error::new(ErrorKind::UnexpectedEof, "wallet peer closed before reply")
-            })
-        })
-        .await
-        .map_err(|_| Error::new(ErrorKind::TimedOut, format!("{request:?} timed out")))??;
-        if reply.msg_type == ProtocolMessageTypes::Error {
-            return Err(WalletRequestError::Peer(ErrorMessage::from_bytes_exact(
-                reply.data.as_slice(),
-                version,
-            )?));
-        }
-        Ok(reply)
     }
 
     wallet_request!(
