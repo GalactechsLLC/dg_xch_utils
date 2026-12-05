@@ -11,7 +11,7 @@ use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::constants::{CHIA_CA_CRT, CHIA_CA_KEY};
 use dg_xch_core::protocols::outbound_limiter::{OutboundLimiter, ThrottleOutcome};
 use dg_xch_core::protocols::rate_limits::{Limit, RateLimiter, composed_limit};
-use dg_xch_core::protocols::shared::{CAPABILITIES, Handshake};
+use dg_xch_core::protocols::shared::{CAPABILITIES, ErrorMessage, Handshake};
 use dg_xch_core::protocols::{
     ChiaMessage, ChiaMessageFilter, ChiaMessageHandler, MessageHandler, NodeType, SocketPeer,
     WebsocketConnection,
@@ -38,6 +38,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use uuid::Uuid;
+pub use wallet::WalletRequestError as PeerRequestError;
 
 fn _version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -326,6 +327,39 @@ impl WsClient {
             return Ok(());
         }
         self.connection.write().await.send(msg.into()).await
+    }
+
+    async fn exchange<T: ChiaSerialize, R>(
+        &self,
+        body: &T,
+        request: ProtocolMessageTypes,
+        replies: &'static [ProtocolMessageTypes],
+        timeout: Duration,
+        closed_message: &'static str,
+    ) -> Result<Arc<ChiaMessage>, PeerRequestError<R>> {
+        let version = self.client_config.protocol_version;
+        let msg = ChiaMessage::new(request, version, body, None)?;
+        let reply = tokio::time::timeout(timeout, async {
+            let mut pending = self
+                .connection
+                .read()
+                .await
+                .register_guarded_request_types(replies)?;
+            send_oneshot_request(&self.connection, msg, &pending, version).await?;
+            pending
+                .recv()
+                .await
+                .map_err(|_| Error::new(ErrorKind::UnexpectedEof, closed_message))
+        })
+        .await
+        .map_err(|_| Error::new(ErrorKind::TimedOut, format!("{request:?} timed out")))??;
+        if reply.msg_type == ProtocolMessageTypes::Error {
+            return Err(PeerRequestError::Peer(ErrorMessage::from_bytes_exact(
+                reply.data.as_slice(),
+                version,
+            )?));
+        }
+        Ok(reply)
     }
 
     async fn perform_handshake(

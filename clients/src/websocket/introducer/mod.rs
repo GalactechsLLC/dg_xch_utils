@@ -1,10 +1,10 @@
-use crate::websocket::{WsClient, WsClientConfig};
+use crate::websocket::{PeerRequestError, WsClient, WsClientConfig};
 use async_trait::async_trait;
 use dg_xch_core::blockchain::peer_info::TimestampedPeerInfo;
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::blockchain::unsized_bytes::UnsizedBytes;
 use dg_xch_core::constants::{CHIA_CA_CRT, CHIA_CA_KEY};
-use dg_xch_core::protocols::introducer::RespondPeersIntroducer;
+use dg_xch_core::protocols::introducer::{RequestPeersIntroducer, RespondPeersIntroducer};
 use dg_xch_core::protocols::{
     ChiaMessage, ChiaMessageFilter, ChiaMessageHandler, MessageHandler, NodeType, PeerMap,
     ProtocolMessageTypes,
@@ -16,10 +16,44 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Error, ErrorKind};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
+
+impl WsClient {
+    /// Ask the connected introducer for its peer list using a connection-assigned ID.
+    ///
+    /// Open the connection with [`WsClient::connect`] using a client role supported by
+    /// the introducer. To supply your own TLS identity, set
+    /// [`WsClientOptions::identity`](super::WsClientOptions::identity).
+    /// The timeout covers sending the request and waiting for its correlated reply.
+    ///
+    /// A protocol error arrives as [`PeerRequestError::Peer`]. An expired deadline
+    /// arrives as [`PeerRequestError::Io`] with [`ErrorKind::TimedOut`].
+    pub async fn request_peers_introducer(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<TimestampedPeerInfo>, PeerRequestError> {
+        let reply = self
+            .exchange(
+                &RequestPeersIntroducer {},
+                ProtocolMessageTypes::RequestPeersIntroducer,
+                &[
+                    ProtocolMessageTypes::RespondPeersIntroducer,
+                    ProtocolMessageTypes::Error,
+                ],
+                timeout,
+                "introducer peer closed before reply",
+            )
+            .await?;
+        Ok(RespondPeersIntroducer::from_bytes_exact(
+            reply.data.as_slice(),
+            self.client_config.protocol_version,
+        )?
+        .peer_list)
+    }
+}
 
 #[derive(Default)]
 pub struct IntroducerState {
