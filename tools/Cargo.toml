@@ -25,7 +25,7 @@ zeroize = "1.9.1"
 async-trait = "0.1.89"
 clap = { version = "4.5.60", features = ["derive", "env"] }
 dg_xch_clients = { path = "../clients", version = "3.0.0" }
-dg_xch_core = { path = "../core", version = "3.0.0", default-features = false, features = ["bls", "sqlite", "postgres"] }
+dg_xch_core = { path = "../core", version = "3.0.0", default-features = false, features = ["network", "aws-lc", "bls", "sqlite", "postgres"] }
 dg_xch_node = { path = "../node", version = "3.0.0" }
 dg_full_node = { path = "../full-node", version = "3.0.0" }
 dg_xch_p2p = { path = "../p2p", version = "3.0.0" }

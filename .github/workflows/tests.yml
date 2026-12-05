@@ -30,6 +30,20 @@ jobs:
       - name: Checkout submodules
         run: git submodule update --init --recursive
       - uses: ./.github/actions/setup-native-deps
+      - name: Test standalone CLVM and ring-only TLS
+        run: |
+          cargo test -p dg_xch_core --locked --no-default-features --features bls --lib --test clvm
+          cargo test -p dg_xch_core --locked --no-default-features --features network,ring --test peer_tls_signatures
+          cargo tree -p dg_xch_core --locked --no-default-features --features bls -e normal --prefix none > "$RUNNER_TEMP/core-bls.tree"
+          cargo tree -p dg_xch_core --locked --no-default-features --features network,ring -e normal --prefix none > "$RUNNER_TEMP/core-ring.tree"
+          if grep -E '^(hyper|hyper-util|tokio|tokio-tungstenite|rustls|rcgen|rayon|ring|aws-lc-rs|aws-lc-sys) v' "$RUNNER_TEMP/core-bls.tree"; then exit 1; fi
+          if grep -E '^aws-lc-(rs|sys) v' "$RUNNER_TEMP/core-ring.tree"; then exit 1; fi
+      - name: Check SQLx TLS with defaults disabled
+        run: |
+          for profile in sqlx postgres mysql sqlite network,ring,postgres; do
+            cargo tree -p dg_xch_core --locked --no-default-features --features "$profile" -e normal,features --prefix none > "$RUNNER_TEMP/core-sql.tree"
+            grep -F 'sqlx feature "tls-rustls-aws-lc-rs"' "$RUNNER_TEMP/core-sql.tree" > /dev/null
+          done
       - name: Run workspace tests
         run: |
           cargo test --workspace --exclude dg_xch_p2p --locked

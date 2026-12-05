@@ -238,7 +238,12 @@ pub fn op_sha256<D: Dialect>(
     // software throughput on x86 without SHA-NI and edges it on aarch64 NEON — and cost-maxed
     // mainnet blocks exist that hash ~5 GiB through this one operator (2 cost/byte), where that
     // ratio is the whole body-validation wall clock.
+    #[cfg(feature = "network")]
     let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    #[cfg(not(feature = "network"))]
+    use sha2::Digest;
+    #[cfg(not(feature = "network"))]
+    let mut hasher = sha2::Sha256::new();
     let mut cursor = ArgCursor::new(args);
     while let Some(arg) = cursor.next(arena) {
         cost += SHA256_COST_PER_ARG;
@@ -249,7 +254,11 @@ pub fn op_sha256<D: Dialect>(
         hasher.update(blob.as_ref());
     }
     cost += byte_count as u64 * SHA256_COST_PER_BYTE;
+    #[cfg(feature = "network")]
     let digest = hasher.finish();
+    #[cfg(not(feature = "network"))]
+    let digest = hasher.finalize();
+    let digest: &[u8] = digest.as_ref();
     // DGXCH_TRACE_SHA256=1 logs every sha256 call's args + digest. Checked once per
     // process; a per-call env read would serialize across replay workers.
     static TRACE_SHA256: std::sync::LazyLock<bool> =
@@ -269,13 +278,12 @@ pub fn op_sha256<D: Dialect>(
             "sha256_trace:{} ->{}",
             dump,
             digest
-                .as_ref()
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()
         );
     }
-    new_atom_and_cost(cost, digest.as_ref())
+    new_atom_and_cost(cost, digest)
 }
 
 fn arithmetic_operand(

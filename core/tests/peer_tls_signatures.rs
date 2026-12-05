@@ -8,7 +8,10 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 
 #[test]
 fn peer_identity_requires_possession_of_the_certificate_key() {
+    #[cfg(feature = "aws-lc")]
     let provider = rustls::crypto::aws_lc_rs::default_provider();
+    #[cfg(all(feature = "ring", not(feature = "aws-lc")))]
+    let provider = rustls::crypto::ring::default_provider();
     let secret = load_private_key_from_bytes(CHIA_CA_KEY.as_bytes()).unwrap();
     let key = provider.key_provider.load_private_key(secret).unwrap();
     let signer = key

@@ -13,7 +13,7 @@ maxminddb = "0.32.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
 dg_xch_clients = { path = "../clients", version = "3.0.0" }
 portfu = { git = "https://github.com/GalactechsLLC/portfu.git", rev = "8cebf34added647488756b15fbeae3c608ab75f5", default-features = false, features = ["endpoint"] }
-dg_xch_core = { path = "../core", version = "3.0.0", default-features = false }
+dg_xch_core = { path = "../core", version = "3.0.0", default-features = false, features = ["network", "aws-lc"] }
 dg_xch_servers = { path = "../servers", version = "3.0.0", features = ["discovery-postgres"] }
 dg_xch_serialize = { path = "../serialize", version = "3.0.0" }
 futures-util = "0.3.32"

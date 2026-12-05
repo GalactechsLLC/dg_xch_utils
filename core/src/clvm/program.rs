@@ -1,6 +1,7 @@
 use crate::blockchain::sized_bytes::{
     Bytes4, Bytes8, Bytes32, Bytes48, Bytes96, Bytes100, Bytes480,
 };
+#[cfg(feature = "network")]
 use crate::clvm::assemble::assemble_text;
 use crate::clvm::curry_utils::curry;
 use crate::clvm::parser::{sexp_from_bytes, sexp_from_bytes_backrefs, sexp_to_bytes};
@@ -24,6 +25,7 @@ use std::fmt::{Debug, Display, Formatter};
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::io::{Cursor, Error, ErrorKind};
+#[cfg(feature = "network")]
 use std::path::Path;
 
 pub struct Program<'a> {
@@ -46,6 +48,7 @@ impl Program<'static> {
             sexp: SExpSource::Borrowed(sexp),
         }
     }
+    #[cfg(feature = "network")]
     pub async fn from_file(path: &Path) -> Result<Program<'static>, ClvmError> {
         if path.ends_with("bin") {
             let serial_program = SerializedProgram::from_bytes(
