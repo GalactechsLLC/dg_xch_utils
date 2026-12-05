@@ -2,6 +2,7 @@ pub mod farmer;
 pub mod full_node;
 pub mod harvester;
 pub mod introducer;
+mod tls;
 pub mod wallet;
 
 use crate::ClientSSLConfig;
@@ -9,47 +10,35 @@ use async_trait::async_trait;
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::constants::{CHIA_CA_CRT, CHIA_CA_KEY};
 use dg_xch_core::protocols::outbound_limiter::{OutboundLimiter, ThrottleOutcome};
-use dg_xch_core::protocols::rate_limits::RateLimiter;
-use dg_xch_core::protocols::shared::{CAPABILITIES, Handshake, NoCertificateVerification};
+use dg_xch_core::protocols::rate_limits::{Limit, RateLimiter, composed_limit};
+use dg_xch_core::protocols::shared::{CAPABILITIES, ErrorMessage, Handshake};
 use dg_xch_core::protocols::{
     ChiaMessage, ChiaMessageFilter, ChiaMessageHandler, MessageHandler, NodeType, SocketPeer,
     WebsocketConnection,
 };
+pub use dg_xch_core::protocols::{DisconnectReason, PayloadLimits};
 use dg_xch_core::protocols::{PeerMap, ProtocolMessageTypes, WebsocketMsgStream};
-use dg_xch_core::ssl::{
-    generate_ca_signed_cert_data, load_certs, load_certs_from_bytes, load_private_key,
-    load_private_key_from_bytes,
-};
-use dg_xch_core::traits::SizedBytes;
-use dg_xch_core::utils::hash_256;
 use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
 use log::debug;
 use reqwest::header::{HeaderName, HeaderValue};
-use rustls::ClientConfig;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::env;
 use std::io::{Cursor, Error, ErrorKind};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use std::{env, fs};
+pub use tls::{ClientIdentity, ConnectError, ServerCertificate};
 use tokio::sync::RwLock;
 use tokio::sync::mpsc::Sender;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::{Connector, MaybeTlsStream, connect_async_tls_with_config};
 
-fn large_message_ws_config() -> WebSocketConfig {
-    WebSocketConfig::default()
-        .max_message_size(Some(64 << 20))
-        .max_frame_size(Some(64 << 20))
-}
-use urlencoding::encode;
 use uuid::Uuid;
+pub use wallet::WalletRequestError as PeerRequestError;
 
 fn _version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -87,6 +76,9 @@ fn test_version() {
 }
 
 pub struct WsClient {
+    remote_node_id: Bytes32,
+    disconnect_reason: Arc<OnceLock<DisconnectReason>>,
+    wallet_peak: Option<Arc<wallet::PeakHandler>>,
     pub peer_peak: Arc<dg_xch_core::protocols::peer_peak::PeerPeak>,
     pub connection: Arc<RwLock<WebsocketConnection>>,
     pub client_config: Arc<WsClientConfig>,
@@ -102,52 +94,47 @@ impl WsClient {
         run: Arc<AtomicBool>,
         timeout: u64,
     ) -> Result<Self, Error> {
-        if let Some(ssl_info) = &client_config.ssl_info {
-            Self::build(
-                client_config.clone(),
-                node_type,
-                message_handlers,
-                run,
-                load_certs(&ssl_info.ssl_crt_path)?,
-                load_private_key(&ssl_info.ssl_key_path)?,
-                &fs::read(&ssl_info.ssl_crt_path)?,
-                timeout,
-            )
-            .await
-        } else if let (Some(crt), Some(key)) = (
-            env::var("PRIVATE_CA_CRT").ok(),
-            env::var("PRIVATE_CA_KEY").ok(),
-        ) {
-            let (cert_bytes, key_bytes) =
-                generate_ca_signed_cert_data(crt.as_bytes(), key.as_bytes())
-                    .map_err(|e| Error::other(format!("OpenSSL Errors: {e:?}")))?;
-            Self::build(
-                client_config,
-                node_type,
-                message_handlers,
-                run,
-                load_certs_from_bytes(&cert_bytes)?,
-                load_private_key_from_bytes(&key_bytes)?,
-                &cert_bytes,
-                timeout,
-            )
-            .await
+        Self::connect(
+            client_config,
+            node_type,
+            message_handlers,
+            run,
+            timeout,
+            WsClientOptions::default(),
+        )
+        .await
+    }
+
+    /// Connect with per-connection options. A supplied identity bypasses configured paths
+    /// and environment variables.
+    pub async fn connect(
+        client_config: Arc<WsClientConfig>,
+        node_type: NodeType,
+        message_handlers: Arc<RwLock<HashMap<Uuid, Arc<ChiaMessageHandler>>>>,
+        run: Arc<AtomicBool>,
+        timeout: u64,
+        mut options: WsClientOptions,
+    ) -> Result<Self, Error> {
+        let identity = if let Some(identity) = options.identity.take() {
+            identity
+        } else if let Some(ssl_info) = &client_config.ssl_info {
+            ClientIdentity::from_files(ssl_info)?
+        } else if let (Ok(crt), Ok(key)) = (env::var("PRIVATE_CA_CRT"), env::var("PRIVATE_CA_KEY"))
+        {
+            ClientIdentity::signed_by(crt.as_bytes(), key.as_bytes())?
         } else {
-            let (cert_bytes, key_bytes) =
-                generate_ca_signed_cert_data(CHIA_CA_CRT.as_bytes(), CHIA_CA_KEY.as_bytes())
-                    .map_err(|e| Error::other(format!("OpenSSL Errors: {e:?}")))?;
-            Self::build(
-                client_config,
-                node_type,
-                message_handlers,
-                run,
-                load_certs_from_bytes(&cert_bytes)?,
-                load_private_key_from_bytes(&key_bytes)?,
-                &cert_bytes,
-                timeout,
-            )
-            .await
-        }
+            ClientIdentity::signed_by(CHIA_CA_CRT.as_bytes(), CHIA_CA_KEY.as_bytes())?
+        };
+        Self::build(
+            client_config,
+            node_type,
+            message_handlers,
+            run,
+            identity,
+            timeout,
+            options,
+        )
+        .await
     }
     pub async fn with_ca(
         client_config: Arc<WsClientConfig>,
@@ -158,94 +145,69 @@ impl WsClient {
         key_data: &[u8],
         timeout: u64,
     ) -> Result<Self, Error> {
-        let (cert_bytes, key_bytes) = generate_ca_signed_cert_data(cert_data, key_data)
-            .map_err(|e| Error::other(format!("OpenSSL Errors: {e:?}")))?;
         Self::build(
             client_config,
             node_type,
             message_handlers,
             run,
-            load_certs_from_bytes(&cert_bytes)?,
-            load_private_key_from_bytes(&key_bytes)?,
-            &cert_bytes,
+            ClientIdentity::signed_by(cert_data, key_data)?,
             timeout,
+            WsClientOptions::default(),
         )
         .await
     }
-    #[allow(clippy::too_many_arguments)]
     async fn build(
         client_config: Arc<WsClientConfig>,
         node_type: NodeType,
         message_handlers: Arc<RwLock<HashMap<Uuid, Arc<ChiaMessageHandler>>>>,
         run: Arc<AtomicBool>,
-        certs: Vec<CertificateDer<'static>>,
-        key: PrivateKeyDer<'static>,
-        cert_str: &[u8],
+        identity: ClientIdentity,
         timeout_secs: u64,
+        options: WsClientOptions,
     ) -> Result<Self, Error> {
+        if client_config.rate_limited
+            && let Limit::Rl(rule) = composed_limit(ProtocolMessageTypes::Handshake, false)
+            && u64::from(rule.frequency) * u64::from(options.outbound_limit_percentage) < 100
+        {
+            return Err(ConnectError::Handshake(Error::new(
+                ErrorKind::InvalidInput,
+                "outbound limit percentage permits fewer than one handshake per window",
+            ))
+            .into());
+        }
         let mut request = format!("wss://{}:{}/ws", client_config.host, client_config.port)
             .into_client_request()
-            .map_err(|e| {
-                Error::new(
-                    ErrorKind::InvalidData,
-                    format!("Failed to Parse Request: {e}"),
-                )
-            })?;
+            .map_err(ConnectError::WebSocket)?;
         if let Some(m) = &client_config.additional_headers {
             for (k, v) in m {
                 request.headers_mut().insert(
-                    HeaderName::from_str(k).map_err(|e| {
-                        Error::new(
-                            ErrorKind::InvalidData,
-                            format!("Failed to Parse Header Name {k},\r\n {e}"),
-                        )
-                    })?,
-                    HeaderValue::from_str(v).map_err(|e| {
-                        Error::new(
-                            ErrorKind::InvalidData,
-                            format!("Failed to Parse Header value {k},\r\n {e}"),
-                        )
-                    })?,
+                    HeaderName::from_str(k).map_err(ConnectError::invalid_header)?,
+                    HeaderValue::from_str(v).map_err(ConnectError::invalid_header)?,
                 );
             }
         }
-        request.headers_mut().insert(
-            "chia-client-cert",
-            HeaderValue::from_str(&encode(&String::from_utf8_lossy(cert_str))).map_err(|e| {
-                Error::new(
-                    ErrorKind::InvalidData,
-                    format!("Failed to Parse Header value CHIA_CA_CRT,\r\n {e}"),
-                )
-            })?,
-        );
-        let (stream, _) = timeout(
+        if options.send_client_cert_header {
+            request.headers_mut().insert(
+                "chia-client-cert",
+                identity.header_value().map_err(ConnectError::Tls)?,
+            );
+        } else {
+            request.headers_mut().remove("chia-client-cert");
+        }
+        let (stream, remote_node_id) = timeout(
             Duration::from_secs(timeout_secs),
-            connect_async_tls_with_config(
+            tls::connect(
                 request,
-                Some(large_message_ws_config()),
-                false,
-                Some(Connector::Rustls(Arc::new(
-                    ClientConfig::builder()
-                        .dangerous()
-                        .with_custom_certificate_verifier(Arc::new(NoCertificateVerification {}))
-                        .with_client_auth_cert(certs, key)
-                        .map_err(|e| Error::other(format!("Error Building Client: {e:?}")))?,
-                ))),
+                WebSocketConfig::default()
+                    .max_message_size(Some(options.max_message_size))
+                    .max_frame_size(Some(options.max_frame_size)),
+                identity,
+                options.server_certificate,
             ),
         )
         .await
-        .map_err(|_| Error::other("Timeout Connecting Client"))?
-        .map_err(|e| Error::other(format!("Error Connecting Client: {e:?}")))?;
-        // Identify the remote node by its TLS leaf certificate, just as inbound peers
-        // are identified. Our own client certificate cannot identify a dialed peer.
-        let certificate = match stream.get_ref() {
-            MaybeTlsStream::Rustls(tls) => {
-                tls.get_ref().1.peer_certificates().and_then(|c| c.first())
-            }
-            _ => None,
-        }
-        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "peer TLS certificate is missing"))?;
-        let peer_id = Arc::new(Bytes32::new(hash_256(certificate.as_ref())));
+        .map_err(|_| ConnectError::TimedOut)??;
+        let peer_id = Arc::new(remote_node_id);
         let peers = Arc::new(RwLock::new(HashMap::new()));
         let limiter = if client_config.rate_limited {
             Some(Arc::new(RateLimiter::new(true)))
@@ -253,7 +215,9 @@ impl WsClient {
             None
         };
         let outbound_limiter = if client_config.rate_limited {
-            Some(Arc::new(OutboundLimiter::new()))
+            Some(Arc::new(OutboundLimiter::with_percentage(
+                options.outbound_limit_percentage,
+            )))
         } else {
             None
         };
@@ -268,6 +232,16 @@ impl WsClient {
                 client_config.host, client_config.port
             )),
         );
+        stream.set_payload_limits(options.payload_limits);
+        let handshake_reply = stream.expect_handshake();
+        if let Some(handler) = options.unsolicited_handler {
+            stream.set_unsolicited_handler(handler);
+        }
+        let wallet_peak = (node_type == NodeType::Wallet).then(|| {
+            let (peak, handler) = wallet::PeakHandler::new(client_config.protocol_version);
+            stream.set_ordered_handler(handler);
+            peak
+        });
         let v3 = ws_con.v3();
         let peer_peak = Arc::new(dg_xch_core::protocols::peer_peak::PeerPeak::default());
         let peer_capabilities = Arc::new(RwLock::new(Vec::new()));
@@ -290,6 +264,9 @@ impl WsClient {
         let handle_run = run.clone();
         let protocol_version = client_config.protocol_version;
         let mut ws_client = WsClient {
+            remote_node_id,
+            disconnect_reason: stream.disconnect_reason_handle(),
+            wallet_peak,
             peer_peak,
             connection,
             client_config,
@@ -298,16 +275,25 @@ impl WsClient {
             run,
         };
         ws_client
-            .perform_handshake(node_type, protocol_version)
-            .await
-            .map_err(|error| Error::other(format!("Chia handshake failed: {error}")))?;
-        // The server's handshake reply is consumed by the oneshot correlation path, not the handler,
-        // so record its advertised capabilities on our own peer entry here — this is what the read
-        // loop's rate limiter reads to pick the v1/v2 numbers for the peer we dialed.
+            .perform_handshake(node_type, protocol_version, handshake_reply)
+            .await?;
+        // Record the advertised capabilities for the read loop's v1/v2 limit selection.
         if let Some(hs) = ws_client.handshake.as_ref() {
             *peer_capabilities.write().await = hs.capabilities.clone();
         }
         Ok(ws_client)
+    }
+
+    /// SHA-256 of the remote TLS leaf's DER, as used to identify inbound peers.
+    #[must_use]
+    pub fn remote_node_id(&self) -> Bytes32 {
+        self.remote_node_id
+    }
+
+    /// The terminal reason recorded by the connection's read loop, when available.
+    #[must_use]
+    pub fn disconnect_reason(&self) -> Option<&DisconnectReason> {
+        self.disconnect_reason.get()
     }
 
     pub async fn shutdown(&mut self) -> Result<(), Error> {
@@ -343,32 +329,82 @@ impl WsClient {
         self.connection.write().await.send(msg.into()).await
     }
 
+    async fn exchange<T: ChiaSerialize, R>(
+        &self,
+        body: &T,
+        request: ProtocolMessageTypes,
+        replies: &'static [ProtocolMessageTypes],
+        timeout: Duration,
+        closed_message: &'static str,
+    ) -> Result<Arc<ChiaMessage>, PeerRequestError<R>> {
+        let version = self.client_config.protocol_version;
+        let msg = ChiaMessage::new(request, version, body, None)?;
+        let reply = tokio::time::timeout(timeout, async {
+            let mut pending = self
+                .connection
+                .read()
+                .await
+                .register_guarded_request_types(replies)?;
+            send_oneshot_request(&self.connection, msg, &pending, version).await?;
+            pending
+                .recv()
+                .await
+                .map_err(|_| Error::new(ErrorKind::UnexpectedEof, closed_message))
+        })
+        .await
+        .map_err(|_| Error::new(ErrorKind::TimedOut, format!("{request:?} timed out")))??;
+        if reply.msg_type == ProtocolMessageTypes::Error {
+            return Err(PeerRequestError::Peer(ErrorMessage::from_bytes_exact(
+                reply.data.as_slice(),
+                version,
+            )?));
+        }
+        Ok(reply)
+    }
+
     async fn perform_handshake(
         &mut self,
         node_type: NodeType,
         chia_protocol_version: ChiaProtocolVersion,
-    ) -> Result<(), Error> {
-        let handshake = oneshot::<Handshake>(
-            self.connection.clone(),
-            ChiaMessage::new(
-                ProtocolMessageTypes::Handshake,
-                chia_protocol_version,
-                &outbound_handshake(&self.client_config, node_type, chia_protocol_version),
-                None,
-            )?,
-            Some(ProtocolMessageTypes::Handshake),
+        reply: tokio::sync::oneshot::Receiver<Arc<ChiaMessage>>,
+    ) -> Result<(), ConnectError> {
+        let msg = ChiaMessage::new(
+            ProtocolMessageTypes::Handshake,
             chia_protocol_version,
+            &outbound_handshake(&self.client_config, node_type, chia_protocol_version),
             None,
-            Some(15000),
         )
-        .await?;
+        .map_err(ConnectError::Handshake)?;
+        let transport_error = |error| {
+            self.disconnect_reason().cloned().map_or(
+                ConnectError::Handshake(error),
+                ConnectError::HandshakeClosed,
+            )
+        };
+        throttle_request(&self.connection, &msg)
+            .await
+            .map_err(ConnectError::Handshake)?;
+        self.connection
+            .write()
+            .await
+            .send(msg.into())
+            .await
+            .map_err(transport_error)?;
+        let reply = timeout(Duration::from_secs(15), reply)
+            .await
+            .map_err(|_| {
+                ConnectError::Handshake(Error::new(ErrorKind::TimedOut, "Chia handshake timed out"))
+            })?
+            .map_err(|e| transport_error(Error::new(ErrorKind::UnexpectedEof, e)))?;
+        let handshake = Handshake::from_bytes_exact(reply.data.as_slice(), chia_protocol_version)
+            .map_err(ConnectError::Handshake)?;
         if handshake.network_id != self.client_config.network_id
             || NodeType::from(handshake.node_type) == NodeType::Unknown
         {
-            return Err(Error::new(
+            return Err(ConnectError::Handshake(Error::new(
                 ErrorKind::InvalidData,
                 "Peer handshake has an invalid network or node type",
-            ));
+            )));
         }
         self.handshake = Some(handshake);
         Ok(())
@@ -378,6 +414,43 @@ impl WsClient {
 impl Drop for WsClient {
     fn drop(&mut self) {
         self.handle.abort();
+    }
+}
+
+/// Options for one outbound connection. Existing constructors use the defaults.
+pub struct WsClientOptions {
+    /// When supplied, use this identity directly for TLS client authentication.
+    pub identity: Option<ClientIdentity>,
+    pub server_certificate: ServerCertificate,
+    /// Include the public certificate chain as URL-encoded PEM in the upgrade request.
+    pub send_client_cert_header: bool,
+    /// Maximum assembled inbound WebSocket message size in bytes, including the Chia envelope.
+    pub max_message_size: usize,
+    /// Maximum inbound WebSocket frame payload size in bytes.
+    pub max_frame_size: usize,
+    /// Optional per-type Chia payload limits, applied inside the WebSocket limits.
+    pub payload_limits: Option<PayloadLimits>,
+    /// Percentage of the peer's time-based budgets to use when rate limiting is enabled.
+    /// Must allow at least one handshake per window (currently 20% or more).
+    pub outbound_limit_percentage: u32,
+    /// Called in wire order for messages other than solicited or recognized late replies,
+    /// the initial handshake, and wallet peak notifications. This runs on the read loop:
+    /// finish promptly and never wait for another frame on the same connection.
+    pub unsolicited_handler: Option<Arc<dyn MessageHandler + Send + Sync>>,
+}
+
+impl Default for WsClientOptions {
+    fn default() -> Self {
+        Self {
+            identity: None,
+            server_certificate: ServerCertificate::AcceptAny,
+            send_client_cert_header: true,
+            max_message_size: 64 << 20,
+            max_frame_size: 64 << 20,
+            payload_limits: None,
+            outbound_limit_percentage: 100,
+            unsolicited_handler: None,
+        }
     }
 }
 
@@ -394,8 +467,7 @@ pub struct WsClientConfig {
     pub software_version: Option<String>,
     pub protocol_version: ChiaProtocolVersion,
     pub additional_headers: Option<HashMap<String, String>>,
-    /// Install the per-connection inbound rate limiter on this link.
-    /// Set by the p2p full-node dialer; false for harvester/farmer/wallet client roles.
+    /// Install the per-connection inbound limiter and outbound self-throttle for any client role.
     pub rate_limited: bool,
 }
 
@@ -514,7 +586,7 @@ async fn acquire_v3_out_window(
 
 pub async fn oneshot_message(
     connection: Arc<RwLock<WebsocketConnection>>,
-    mut msg: ChiaMessage,
+    msg: ChiaMessage,
     custom_fn: Option<dg_xch_core::protocols::FilterFunction>,
     _msg_id: Option<u16>,
     timeout: Option<u64>,
@@ -527,19 +599,7 @@ pub async fn oneshot_message(
             id: None,
             custom_fn,
         }))?;
-    let id = request.id();
-    msg.id = Some(id);
-    acquire_v3_out_window(&connection, &msg, id).await?;
-    throttle_request(&connection, &msg).await?;
-    let frame = tokio_tungstenite::tungstenite::Message::Binary(
-        msg.to_bytes(ChiaProtocolVersion::default())?.into(),
-    );
-    if let Err(e) = connection.write().await.send(frame).await {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            format!("Failed to send data: {e:?}"),
-        ));
-    }
+    send_oneshot_request(&connection, msg, &request, ChiaProtocolVersion::default()).await?;
     match tokio::time::timeout(
         Duration::from_millis(timeout.unwrap_or(15000)),
         request.recv(),
@@ -550,6 +610,26 @@ pub async fn oneshot_message(
         Ok(Err(_)) => Err(Error::other("Channel Closed before response received")),
         Err(_) => Err(Error::other("Timeout before oneshot_message completed")),
     }
+}
+
+async fn send_oneshot_request(
+    connection: &Arc<RwLock<WebsocketConnection>>,
+    mut msg: ChiaMessage,
+    request: &dg_xch_core::protocols::PendingRequest,
+    version: ChiaProtocolVersion,
+) -> Result<(), Error> {
+    let id = request.id();
+    msg.id = Some(id);
+    acquire_v3_out_window(connection, &msg, id).await?;
+    throttle_request(connection, &msg).await?;
+    let frame = tokio_tungstenite::tungstenite::Message::Binary(msg.to_bytes(version)?.into());
+    if let Err(e) = connection.write().await.send(frame).await {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("Failed to send data: {e:?}"),
+        ));
+    }
+    Ok(())
 }
 
 pub async fn oneshot<R: ChiaSerialize>(
@@ -645,7 +725,10 @@ pub async fn oneshot<R: ChiaSerialize>(
     match tokio::time::timeout(Duration::from_millis(timeout.unwrap_or(15000)), rx.recv()).await {
         Ok(Some(bytes)) => decode_oneshot_reply(&bytes, protocol_version),
         Ok(None) => Err(Error::other("Channel Closed before response received")),
-        Err(_) => Err(Error::other("Timeout before oneshot completed")),
+        Err(_) => Err(Error::new(
+            ErrorKind::TimedOut,
+            "Timeout before oneshot completed",
+        )),
     }
 }
 
