@@ -17,7 +17,9 @@ use dg_xch_core::blockchain::sized_bytes::{Bytes32, Bytes48};
 use dg_xch_core::blockchain::spend_bundle::SpendBundle;
 use dg_xch_core::blockchain::subslot_bundle::SubSlotBundle;
 use dg_xch_core::blockchain::subslot_proofs::SubSlotProofs;
-use dg_xch_core::consensus::block_generator::conditions_from_spend_bundle;
+use dg_xch_core::consensus::block_generator::{
+    conditions_from_spend_bundle, validate_spend_bundle_conditions,
+};
 use dg_xch_core::consensus::block_rewards::{calculate_base_farmer_reward, calculate_pool_reward};
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::consensus::deficit::calculate_deficit;
@@ -308,6 +310,8 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
         let mut mempool = Mempool::new(&self.constants);
         mempool.set_peak(peak_height, self.timestamp);
         let conds = conditions_from_spend_bundle(&bundle, next_height, &self.constants)
+            .map_err(|e| SimError::Invariant(format!("bundle conditions: {e:?}")))?;
+        validate_spend_bundle_conditions(&conds)
             .map_err(|e| SimError::Invariant(format!("bundle conditions: {e:?}")))?;
         mempool
             .admit(self.engine.store(), bundle, conds)

@@ -912,6 +912,19 @@ pub fn validate_block_conditions(
         }
     }
 
+    validate_spends(&conds.spends, Some(ctx))
+}
+
+/// Check the conditions that must be satisfied within one submitted spend bundle.
+/// Mempool admission evaluates time locks separately against its peak and coin records.
+pub fn validate_spend_bundle_conditions(conds: &SpendBundleConditions) -> Result<(), ChiaError> {
+    validate_spends(&conds.spends, None)
+}
+
+fn validate_spends(
+    spends: &[Spend],
+    ctx: Option<&ConditionValidationContext>,
+) -> Result<(), ChiaError> {
     let mut spent = HashSet::new();
     let mut spent_puzzles = HashSet::<Bytes32>::new();
     let mut coin_index = HashMap::<Bytes32, usize>::new();
@@ -921,16 +934,16 @@ pub fn validate_block_conditions(
     let mut asserted_coin_announcements = Vec::<Bytes32>::new();
     let mut asserted_puzzle_announcements = Vec::<Bytes32>::new();
 
-    // NO announcement-count cap here: the 1024-announcement limit is a MEMPOOL rule —
-    // consensus accepts announcement-heavy blocks. The mempool-side cap lives in
-    // `spend_bundle` validation.
-    for (index, spend) in conds.spends.iter().enumerate() {
+    // Consensus accepts announcement-heavy blocks. A mempool-specific cap belongs at admission.
+    for (index, spend) in spends.iter().enumerate() {
         if !spent.insert(spend.coin_id) {
             return Err(ChiaError::DoubleSpend);
         }
         spent_puzzles.insert(spend.puzzle_hash);
         coin_index.insert(spend.coin_id, index);
-        if let Some(context) = ctx.coin_context.get(&spend.coin_id) {
+        if let Some(ctx) = ctx
+            && let Some(context) = ctx.coin_context.get(&spend.coin_id)
+        {
             validate_spend_context(spend, *context, ctx)?;
         }
         for coin in &spend.create_coin {
@@ -968,7 +981,7 @@ pub fn validate_block_conditions(
     // CHIP-25 messages (SEND_MESSAGE 66 / RECEIVE_MESSAGE 67) are keyed by
     // (source-commitment, destination-commitment, message) and must net to zero.
     let mut message_counts = HashMap::<Vec<u8>, i64>::new();
-    for spend in &conds.spends {
+    for spend in spends {
         for coin_id in &spend.assert_concurrent_spend {
             if !spent.contains(coin_id) {
                 return Err(ChiaError::AssertConcurrentSpendFailed);
@@ -979,7 +992,7 @@ pub fn validate_block_conditions(
                 return Err(ChiaError::AssertConcurrentPuzzleFailed);
             }
         }
-        if spend.assert_ephemeral && !is_ephemeral(spend, &coin_index, &conds.spends) {
+        if spend.assert_ephemeral && !is_ephemeral(spend, &coin_index, spends) {
             return Err(ChiaError::AssertEphemeralFailed);
         }
         for message in &spend.sent_messages {
