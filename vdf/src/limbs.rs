@@ -61,13 +61,16 @@ impl<const N: usize> Sw<N> {
 
     #[must_use]
     pub fn from_bigint(v: &BigInt) -> Self {
-        let digits = v.magnitude().to_u64_digits();
-        assert!(digits.len() <= N, "value exceeds fixed limb width");
+        let digits = v.magnitude().iter_u64_digits();
+        let len = digits.len();
+        assert!(len <= N, "value exceeds fixed limb width");
         let mut d = [0u64; N];
-        d[..digits.len()].copy_from_slice(&digits);
+        for (destination, digit) in d.iter_mut().zip(digits) {
+            *destination = digit;
+        }
         Self {
             neg: v.sign() == Sign::Minus,
-            len: digits.len(),
+            len,
             d,
         }
     }

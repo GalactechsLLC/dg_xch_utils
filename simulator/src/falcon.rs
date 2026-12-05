@@ -25,6 +25,7 @@ pub struct FalconPlotKeys {
     plot: Arc<FalconSigner>,
     pool: Arc<FalconSigner>,
     genesis: Bytes32,
+    grouped: bool,
     proofs: HeaderProofs,
 }
 impl fmt::Debug for FalconPlotKeys {
@@ -50,6 +51,20 @@ impl FalconPlotKeys {
     }
 }
 impl PlotSigning for FalconPlotKeys {
+    fn with_group_format(mut self) -> Result<Self, Error> {
+        self.grouped = true;
+        Ok(self)
+    }
+    fn group_id(&self, strength: u8) -> Option<Bytes32> {
+        self.grouped.then(|| {
+            dg_xch_core::blockchain::proof_of_space::calculate_plot_group_id_v2(
+                strength,
+                self.plot_public_key(),
+                Some(self.pool_public_key()),
+                None,
+            )
+        })
+    }
     fn plot_public_key(&self) -> Bytes48 {
         public_key_id(&self.plot.public_key())
     }
@@ -123,6 +138,7 @@ impl FalconFarming {
             plot: Arc::new(plot),
             pool: Arc::new(pool),
             genesis,
+            grouped: false,
             proofs: self.proofs.clone(),
         }
     }
@@ -132,6 +148,7 @@ impl FalconFarming {
             plot: Arc::new(FalconSigner::generate().map_err(Error::other)?),
             pool: Arc::new(FalconSigner::generate().map_err(Error::other)?),
             genesis,
+            grouped: false,
             proofs: self.proofs.clone(),
         })
     }
@@ -169,7 +186,7 @@ impl FalconFarming {
             .map_err(|_| Error::other("transaction signing context poisoned"))?;
         let mut transactions = Vec::new();
         let mut used = Vec::new();
-        if let Some(program) = &block.transactions_generator {
+        if let Some(program) = block.generator_program() {
             use dg_xch_core::consensus::block_generator::{
                 BlockGeneratorFlags, BlockGeneratorInput, execute_block_generator_result,
             };

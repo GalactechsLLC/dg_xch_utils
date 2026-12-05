@@ -8,7 +8,7 @@ use dg_xch_core::traits::SizedBytes;
 use dg_xch_core::utils::hash_256;
 use dg_xch_puzzles::p2_delegated_puzzle_or_hidden_puzzle::puzzle_hash_for_pk;
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::io::{Error, ErrorKind};
 use std::mem::size_of;
 use std::str::FromStr;
@@ -62,17 +62,19 @@ fn ikm_to_lamport_sk(ikm: &[u8], salt: &[u8]) -> Result<[u8; 8160], Error> {
 fn parent_sk_to_lamport_pk(parent_sk: &SecretKey, index: u32) -> Result<Bytes32, Error> {
     let salt = index.to_be_bytes();
     let ikm = parent_sk.to_bytes();
-    let not_ikm: Vec<u8> = ikm.into_iter().map(|e| e ^ 0xFF).collect();
-    let lamport0 = ikm_to_lamport_sk(&ikm, &salt)?;
-    let lamport1 = ikm_to_lamport_sk(&not_ikm, &salt)?;
-    let mut lamport_pk = Vec::with_capacity(lamport0.len() + lamport1.len());
-    for i in 0..255 {
-        lamport_pk.extend(hash_256(&lamport0[i * 32..(i + 1) * 32]));
+    let not_ikm = ikm.map(|byte| !byte);
+    let mut lamport0 = ikm_to_lamport_sk(&ikm, &salt)?;
+    let mut lamport1 = ikm_to_lamport_sk(&not_ikm, &salt)?;
+    let mut lamport_pk = Sha256::new();
+    for lamport in [&mut lamport0, &mut lamport1] {
+        // Reuse the expansion buffers for their hashes instead of allocating a
+        // separate 16 KiB concatenation of the Lamport public key.
+        for chunk in lamport.as_chunks_mut::<32>().0 {
+            *chunk = hash_256(*chunk);
+        }
+        lamport_pk.update(lamport);
     }
-    for i in 0..255 {
-        lamport_pk.extend(hash_256(&lamport1[i * 32..(i + 1) * 32]));
-    }
-    Ok(Bytes32::new(hash_256(&lamport_pk)))
+    Ok(Bytes32::new(lamport_pk.finalize().into()))
 }
 
 fn derive_child_sk(key: &SecretKey, index: u32) -> Result<SecretKey, Error> {
@@ -82,10 +84,10 @@ fn derive_child_sk(key: &SecretKey, index: u32) -> Result<SecretKey, Error> {
 }
 
 fn derive_child_sk_unhardened(key: &SecretKey, index: u32) -> Result<SecretKey, Error> {
-    let mut buf = vec![];
-    buf.extend(key.sk_to_pk().to_bytes());
-    buf.extend(index.to_be_bytes());
-    let hash = hash_256(&buf);
+    let mut buf = [0; 52];
+    buf[..48].copy_from_slice(&key.sk_to_pk().to_bytes());
+    buf[48..].copy_from_slice(&index.to_be_bytes());
+    let hash = hash_256(buf);
     let kb = key.to_bytes();
     let mut out = [0u8; 32];
     let mut o = blst_scalar::default();
@@ -104,10 +106,10 @@ fn derive_child_sk_unhardened(key: &SecretKey, index: u32) -> Result<SecretKey, 
 pub fn derive_child_pk_unhardened(key: &PublicKey, index: u32) -> Result<PublicKey, Error> {
     key.validate()
         .map_err(|e| Error::new(ErrorKind::InvalidInput, format!("{e:?}")))?;
-    let mut input = Vec::with_capacity(52);
-    input.extend_from_slice(&key.to_bytes());
-    input.extend_from_slice(&index.to_be_bytes());
-    let hash = hash_256(&input);
+    let mut input = [0; 52];
+    input[..48].copy_from_slice(&key.to_bytes());
+    input[48..].copy_from_slice(&index.to_be_bytes());
+    let hash = hash_256(input);
     let mut scalar = blst_scalar::default();
     let mut bytes = [0u8; 32];
     unsafe {
@@ -141,67 +143,72 @@ fn public_derivation_matches_secret_derivation() {
 }
 
 pub fn derive_path(key: &SecretKey, paths: Vec<u32>) -> Result<SecretKey, Error> {
+    derive_path_indices(key, &paths)
+}
+
+fn derive_path_indices(key: &SecretKey, paths: &[u32]) -> Result<SecretKey, Error> {
     let mut key: SecretKey = key.clone();
-    for index in paths {
+    for &index in paths {
         key = derive_child_sk(&key, index)?;
     }
     Ok(key)
 }
 
 pub fn derive_path_unhardened(key: &SecretKey, paths: Vec<u32>) -> Result<SecretKey, Error> {
+    derive_path_unhardened_indices(key, &paths)
+}
+
+fn derive_path_unhardened_indices(key: &SecretKey, paths: &[u32]) -> Result<SecretKey, Error> {
     let mut key: SecretKey = key.clone();
-    for index in paths {
+    for &index in paths {
         key = derive_child_sk_unhardened(&key, index)?;
     }
     Ok(key)
 }
 
 pub fn master_sk_to_farmer_sk(key: &SecretKey) -> Result<SecretKey, Error> {
-    derive_path(
+    derive_path_indices(
         key,
-        vec![BLS_SPEC_NUMBER, CHIA_BLOCKCHAIN_NUMBER, FARMER_PATH, 0],
+        &[BLS_SPEC_NUMBER, CHIA_BLOCKCHAIN_NUMBER, FARMER_PATH, 0],
     )
 }
 
 pub fn master_sk_to_pool_sk(key: &SecretKey) -> Result<SecretKey, Error> {
-    derive_path(
+    derive_path_indices(
         key,
-        vec![BLS_SPEC_NUMBER, CHIA_BLOCKCHAIN_NUMBER, POOL_PATH, 0],
+        &[BLS_SPEC_NUMBER, CHIA_BLOCKCHAIN_NUMBER, POOL_PATH, 0],
     )
 }
 
 fn master_sk_to_wallet_sk_intermediate(key: &SecretKey) -> Result<SecretKey, Error> {
-    derive_path(
-        key,
-        vec![BLS_SPEC_NUMBER, CHIA_BLOCKCHAIN_NUMBER, WALLET_PATH],
-    )
+    derive_path_indices(key, &[BLS_SPEC_NUMBER, CHIA_BLOCKCHAIN_NUMBER, WALLET_PATH])
 }
 
 pub fn master_sk_to_wallet_sk(key: &SecretKey, index: u32) -> Result<SecretKey, Error> {
     let intermediate = master_sk_to_wallet_sk_intermediate(key)?;
-    derive_path(&intermediate, vec![index])
+    derive_child_sk(&intermediate, index)
 }
 
 pub fn master_sk_to_wallet_sk_unhardened_intermediate(key: &SecretKey) -> Result<SecretKey, Error> {
-    derive_path_unhardened(key, vec![12381, 8444, 2])
+    derive_path_unhardened_indices(key, &[BLS_SPEC_NUMBER, CHIA_BLOCKCHAIN_NUMBER, WALLET_PATH])
 }
 
 pub fn master_sk_to_wallet_sk_unhardened(key: &SecretKey, index: u32) -> Result<SecretKey, Error> {
     let intermediate = master_sk_to_wallet_sk_unhardened_intermediate(key)?;
-    derive_path_unhardened(&intermediate, vec![index])
+    derive_child_sk_unhardened(&intermediate, index)
 }
 
 pub fn master_sk_to_local_sk(key: &SecretKey) -> Result<SecretKey, Error> {
-    derive_path(
+    derive_path_indices(
         key,
-        vec![BLS_SPEC_NUMBER, CHIA_BLOCKCHAIN_NUMBER, LOCAL_PATH, 0],
+        &[BLS_SPEC_NUMBER, CHIA_BLOCKCHAIN_NUMBER, LOCAL_PATH, 0],
     )
 }
 
 pub fn master_sk_to_backup_sk(key: &SecretKey) -> Result<SecretKey, Error> {
-    derive_path(
+    derive_path_indices(
         key,
-        vec![BLS_SPEC_NUMBER, CHIA_BLOCKCHAIN_NUMBER, BACKUP_PATH, 0],
+        &[BLS_SPEC_NUMBER, CHIA_BLOCKCHAIN_NUMBER, BACKUP_PATH, 0],
     )
 }
 
@@ -209,9 +216,9 @@ pub fn master_sk_to_singleton_owner_sk(
     key: &SecretKey,
     pool_wallet_index: u32,
 ) -> Result<SecretKey, Error> {
-    derive_path(
+    derive_path_indices(
         key,
-        vec![
+        &[
             BLS_SPEC_NUMBER,
             CHIA_BLOCKCHAIN_NUMBER,
             SINGLETON_PATH,
@@ -225,15 +232,119 @@ pub fn master_sk_to_pooling_authentication_sk(
     pool_wallet_index: u32,
     index: u32,
 ) -> Result<SecretKey, Error> {
-    derive_path(
+    derive_path_indices(
         key,
-        vec![
+        &[
             BLS_SPEC_NUMBER,
             CHIA_BLOCKCHAIN_NUMBER,
             POOL_AUTH_PATH,
             pool_wallet_index * 10000 + index,
         ],
     )
+}
+
+#[cfg(test)]
+mod derivation_tests {
+    use super::*;
+
+    fn master_key() -> SecretKey {
+        SecretKey::from_bytes(
+            &hex::decode("11da8b4a2874a49dc42984b6aa127b68ef73adddc333319c36fd0446705204a9")
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn child_derivation_matches_reference_vectors() {
+        let key = master_key();
+        // Captured from the original implementation; the hardened results were
+        // also checked using an independent Python hashlib/hmac implementation.
+        for (index, hardened, unhardened) in [
+            (
+                0,
+                "28eaaeb25677c38fbbaa61adb0804efe1bddae420109702eca2dbd5dcaa8dffd",
+                "25c9fe50c999c3d4fc57d3de21b6d7652dffb1070dbecc22537ce5c90d0d3fc8",
+            ),
+            (
+                1,
+                "323790b081ef1806d016becbedec850f7255f5934164d61d78cba91fbf6d9061",
+                "6c28182d97ff786cbc2bf06f35e1ea617ecd955cf8dfda745e791eccd0d00f7d",
+            ),
+            (
+                12381,
+                "29d1da83d3b06a053dd7253ad58d244e4a6d4a28b4103c330204c89ab3fd3ce6",
+                "6d0f9c677eab862bffa48700d70c34e22256ee09e48296bf8af165b21ddae78b",
+            ),
+            (
+                u32::MAX,
+                "31ead887e6fef699a9dbff734377219389999d4a4ba43801137fd1dde0ec7759",
+                "119e51f7453135611014325a01a6a96b6f1e5db28abb559b402739cb0c90c426",
+            ),
+        ] {
+            assert_eq!(
+                hex::encode(derive_path(&key, vec![index]).unwrap().to_bytes()),
+                hardened
+            );
+            assert_eq!(
+                hex::encode(
+                    derive_path_unhardened(&key, vec![index])
+                        .unwrap()
+                        .to_bytes()
+                ),
+                unhardened
+            );
+        }
+        assert_eq!(
+            derive_path(&key, vec![]).unwrap().to_bytes(),
+            key.to_bytes()
+        );
+        assert_eq!(
+            derive_path_unhardened(&key, vec![]).unwrap().to_bytes(),
+            key.to_bytes()
+        );
+    }
+
+    #[test]
+    fn standard_paths_match_reference_vectors() {
+        let key = master_key();
+        for (derived, expected) in [
+            (
+                master_sk_to_farmer_sk(&key),
+                "0513b3945dc02ff4b9dd50037b756ec40bed9580bdd478292936da02be64b0a2",
+            ),
+            (
+                master_sk_to_pool_sk(&key),
+                "058a79bc8db1684cfab5e5a1749d6753596fd22ead31b1382d578be97f6dce07",
+            ),
+            (
+                master_sk_to_wallet_sk(&key, 42),
+                "67837f5fa391c6b58479077915e257106f9a5b6e88551d0a62cde3f92868c66b",
+            ),
+            (
+                master_sk_to_wallet_sk_unhardened(&key, 42),
+                "3b31619715241e9a20654acc84205e4465b43f58a9f8ae09a55fc7d254677e4b",
+            ),
+            (
+                master_sk_to_local_sk(&key),
+                "49a5040171e6f44dada8f1369d0dd0dd8592f4c0333482687102681450b265e5",
+            ),
+            (
+                master_sk_to_backup_sk(&key),
+                "298cf5b32335d2f3bf03b899aa781bbe7208455b638241322976e5c205741da9",
+            ),
+            (
+                master_sk_to_singleton_owner_sk(&key, 42),
+                "13684975470c20fc4f5f02bbe47ce934c5e94399ba66993afe840ae18670e596",
+            ),
+            (
+                master_sk_to_pooling_authentication_sk(&key, 42, 7),
+                "3a163dbf62a06388c814c7686cd17119728314ba9334a83bc9d493e0fadf8d31",
+            ),
+        ] {
+            assert_eq!(hex::encode(derived.unwrap().to_bytes()), expected);
+        }
+    }
 }
 
 /// Recover the BIP39 seed without deriving a signature-scheme-specific key.

@@ -7,15 +7,18 @@ use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Fields, Index, parse_macro_input};
 
-#[proc_macro_derive(ChiaSerial, attributes(chia_skip_sexp))]
+#[proc_macro_derive(
+    ChiaSerial,
+    attributes(chia_skip_sexp, chia_optional_with_previous, chia_generator_fields)
+)]
 pub fn derive_chia_serial(input: TokenStream) -> TokenStream {
     let input: DeriveInput = parse_macro_input!(input);
-    let generics = input.generics.clone();
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let name = input.ident;
-    let (to_bytes, from_bytes) = create_to_bytes(&input.data);
-    let from_sexp = create_sexp_from(input.data);
+    let (to_bytes, from_bytes) = create_to_bytes(&input.data, &format_ident!("append_bytes"));
+    let (digest_bytes, _) = create_to_bytes(&input.data, &format_ident!("append_digest_bytes"));
     let core = resolve_crate_path("dg_xch_core");
+    let from_sexp = create_sexp_from(&input.data, &core);
     let generated = quote! {
         impl #impl_generics dg_xch_serialize::ChiaSerialize for #name #ty_generics #where_clause {
             fn to_bytes(&self, macro_chia_protocol_version: dg_xch_serialize::ChiaProtocolVersion) -> Result<Vec<u8>, std::io::Error> {
@@ -25,6 +28,9 @@ pub fn derive_chia_serial(input: TokenStream) -> TokenStream {
             }
             fn append_bytes(&self, bytes: &mut Vec<u8>, macro_chia_protocol_version: dg_xch_serialize::ChiaProtocolVersion) -> Result<(), std::io::Error> {
                 #to_bytes
+            }
+            fn append_digest_bytes(&self, bytes: &mut Vec<u8>, macro_chia_protocol_version: dg_xch_serialize::ChiaProtocolVersion) -> Result<(), std::io::Error> {
+                #digest_bytes
             }
             fn from_bytes(bytes: &mut std::io::Cursor<&[u8]>, macro_chia_protocol_version: dg_xch_serialize::ChiaProtocolVersion) -> Result<Self, std::io::Error>
             where
@@ -47,23 +53,61 @@ pub fn derive_chia_serial(input: TokenStream) -> TokenStream {
     generated.into()
 }
 
-fn create_to_bytes(data: &Data) -> (TokenStream2, TokenStream2) {
+fn create_to_bytes(data: &Data, append: &syn::Ident) -> (TokenStream2, TokenStream2) {
     match data {
         Data::Struct(s) => {
             match s.fields {
                 Fields::Named(ref fields) => {
-                    let to_bytes = fields.named.iter().map(|f| {
-                        let name = &f.ident;
-                        quote_spanned! {f.span()=>
-                            dg_xch_serialize::ChiaSerialize::append_bytes(&self.#name, bytes, macro_chia_protocol_version)?;
+                    let mut to_bytes = Vec::new();
+                    let mut names = Vec::new();
+                    let mut members = fields.named.iter().peekable();
+                    while let Some(field) = members.next() {
+                        let name = &field.ident;
+                        if field
+                            .attrs
+                            .iter()
+                            .any(|attr| attr.path().is_ident("chia_generator_fields"))
+                        {
+                            let core = resolve_crate_path("dg_xch_core");
+                            let mut following = members.by_ref().take(3).map(|field| &field.ident);
+                            let (Some(refs), Some(buffer), Some(block_version)) =
+                                (following.next(), following.next(), following.next())
+                            else {
+                                let error = quote_spanned!(field.span()=>compile_error!("expected generator, references, raw buffer and version fields"););
+                                return (error.clone(), error);
+                            };
+                            to_bytes.push(quote_spanned! {field.span()=>
+                                #core::blockchain::block_generator_fields::append(self.#name.as_ref(), &self.#refs, self.#buffer.as_ref(), self.#block_version, bytes, macro_chia_protocol_version)?;
+                            });
+                            names.push(quote_spanned! {field.span()=>
+                                let (#name, #refs, #buffer, #block_version) = #core::blockchain::block_generator_fields::read(bytes, macro_chia_protocol_version)?;
+                            });
+                        } else if let Some(paired) = members.next_if(|next| {
+                            next.attrs
+                                .iter()
+                                .any(|attr| attr.path().is_ident("chia_optional_with_previous"))
+                        }) {
+                            let second = &paired.ident;
+                            let helper = if append == "append_bytes" {
+                                format_ident!("append_option_pair")
+                            } else {
+                                format_ident!("append_digest_option_pair")
+                            };
+                            to_bytes.push(quote_spanned! {field.span()=>
+                                dg_xch_serialize::#helper(self.#name.as_ref(), self.#second.as_ref(), bytes, macro_chia_protocol_version)?;
+                            });
+                            names.push(quote_spanned! {field.span()=>
+                                let (#name, #second) = dg_xch_serialize::read_option_pair(bytes, macro_chia_protocol_version)?;
+                            });
+                        } else {
+                            to_bytes.push(quote_spanned! {field.span()=>
+                                dg_xch_serialize::ChiaSerialize::#append(&self.#name, bytes, macro_chia_protocol_version)?;
+                            });
+                            names.push(quote_spanned! {field.span()=>
+                                let #name = dg_xch_serialize::ChiaSerialize::from_bytes(bytes, macro_chia_protocol_version)?;
+                            });
                         }
-                    });
-                    let names = fields.named.iter().map(|f| {
-                        let name = &f.ident;
-                        quote_spanned! {f.span()=>
-                            let #name = dg_xch_serialize::ChiaSerialize::from_bytes(bytes, macro_chia_protocol_version)?;
-                        }
-                    });
+                    }
                     let assign = fields.named.iter().map(|f| {
                         let name = &f.ident;
                         quote_spanned! {f.span()=>
@@ -87,7 +131,7 @@ fn create_to_bytes(data: &Data) -> (TokenStream2, TokenStream2) {
                     let to_bytes = fields.unnamed.iter().enumerate().map(|(i, f)| {
                         let index = Index::from(i);
                         quote_spanned! {f.span()=>
-                            dg_xch_serialize::ChiaSerialize::append_bytes(&self.#index, bytes, macro_chia_protocol_version)?;
+                            dg_xch_serialize::ChiaSerialize::#append(&self.#index, bytes, macro_chia_protocol_version)?;
                         }
                     });
 
@@ -143,8 +187,7 @@ fn create_to_bytes(data: &Data) -> (TokenStream2, TokenStream2) {
     }
 }
 
-fn create_sexp_from(data: Data) -> TokenStream2 {
-    let core = resolve_crate_path("dg_xch_core");
+fn create_sexp_from(data: &Data, core: &TokenStream2) -> TokenStream2 {
     match data {
         Data::Struct(s) => {
             match s.fields {
@@ -166,11 +209,7 @@ fn create_sexp_from(data: Data) -> TokenStream2 {
                                     #core::clvm::sexp::SExp::from(&val.#name),
                                 }
                             });
-                        quote! {
-                            (&[
-                                #(#to_sexp)*
-                            ]).into()
-                        }
+                        create_sexp_list(to_sexp, core)
                     }
                 }
                 Fields::Unnamed(ref fields) => {
@@ -180,11 +219,7 @@ fn create_sexp_from(data: Data) -> TokenStream2 {
                             #core::clvm::sexp::SExp::from(&val.#index),
                         }
                     });
-                    quote! {
-                        (&[
-                            #(#to_sexp)*
-                        ]).into()
-                    }
+                    create_sexp_list(to_sexp, core)
                 }
                 Fields::Unit => {
                     // Unit structs cannot own more than 0 bytes of heap memory.
@@ -197,6 +232,30 @@ fn create_sexp_from(data: Data) -> TokenStream2 {
         },
         Data::Union(_u) => {
             todo!()
+        }
+    }
+}
+
+fn create_sexp_list(
+    fields: impl Iterator<Item = TokenStream2>,
+    core: &TokenStream2,
+) -> TokenStream2 {
+    let fields: Vec<_> = fields.collect();
+    let count = fields.len();
+    if count == 0 {
+        return quote! { #core::constants::NULL_SEXP };
+    }
+    quote! {
+        {
+            // Evaluate field conversions in declaration order, then consume the array
+            // backwards to avoid the temporary Vec and clones in borrowed-array conversion.
+            let macro_chia_sexp_fields: [#core::clvm::sexp::SExp<'_>; #count] = [
+                #(#fields)*
+            ];
+            ::std::iter::IntoIterator::into_iter(macro_chia_sexp_fields)
+                .rev()
+                .map(|field| field.to_owned())
+                .fold(#core::constants::NULL_SEXP, |tail, field| field.cons(tail))
         }
     }
 }

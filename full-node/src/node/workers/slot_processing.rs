@@ -166,6 +166,7 @@ pub(in crate::node) fn farmer_announce_for_eos(
         signage_point_index: 0,
         peak_height,
         last_tx_height,
+        filter_challenge: None,
         sp_source_data: Some(SignagePointSourceData {
             sub_slot_data: Some(SPSubSlotSourceData {
                 cc_sub_slot: eos.challenge_chain,
@@ -233,9 +234,11 @@ pub(in crate::node) async fn update_slot_state_on_peak<
         if let Some(a) = announce_for_eos(eos) {
             announces.push(a);
         }
-        if let Some(fa) =
+        if let Some(mut fa) =
             farmer_announce_for_eos(eos, next_diff, next_ssi, peak_height, last_tx_height)
         {
+            fa.filter_challenge =
+                state.filter_challenge(&fa.challenge_hash, fa.signage_point_index);
             state.set_latest_farmer_signage_point(fa.clone());
             farmer_announces.push(fa);
         }
@@ -244,9 +247,11 @@ pub(in crate::node) async fn update_slot_state_on_peak<
         if let Some(a) = announce_for_sp(&state, *index, sp) {
             announces.push(a);
         }
-        if let Some(fa) =
+        if let Some(mut fa) =
             farmer_announce_for_sp(sp, *index, next_diff, next_ssi, peak_height, last_tx_height)
         {
+            fa.filter_challenge =
+                state.filter_challenge(&fa.challenge_hash, fa.signage_point_index);
             state.set_latest_farmer_signage_point(fa.clone());
             farmer_announces.push(fa);
         }
@@ -338,7 +343,7 @@ pub(in crate::node) async fn process_sp_inbox<S: BlockStore + CoinStore + Send +
                     if let Some(a) = announce_for_sp(&state, sp.index_from_challenge, &point) {
                         announces.push(a);
                     }
-                    if let Some(fa) = farmer_announce_for_sp(
+                    if let Some(mut fa) = farmer_announce_for_sp(
                         &point,
                         sp.index_from_challenge,
                         next_diff,
@@ -346,6 +351,8 @@ pub(in crate::node) async fn process_sp_inbox<S: BlockStore + CoinStore + Send +
                         peak_height,
                         last_tx_height,
                     ) {
+                        fa.filter_challenge =
+                            state.filter_challenge(&fa.challenge_hash, fa.signage_point_index);
                         state.set_latest_farmer_signage_point(fa.clone());
                         farmer_announces.push(fa);
                     }
@@ -370,13 +377,15 @@ pub(in crate::node) async fn process_sp_inbox<S: BlockStore + CoinStore + Send +
                     if let Some(a) = announce_for_eos(&eos.end_of_slot_bundle) {
                         announces.push(a);
                     }
-                    if let Some(fa) = farmer_announce_for_eos(
+                    if let Some(mut fa) = farmer_announce_for_eos(
                         &eos.end_of_slot_bundle,
                         next_diff,
                         next_ssi,
                         peak_height,
                         last_tx_height,
                     ) {
+                        fa.filter_challenge =
+                            state.filter_challenge(&fa.challenge_hash, fa.signage_point_index);
                         state.set_latest_farmer_signage_point(fa.clone());
                         farmer_announces.push(fa);
                     }

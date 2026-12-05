@@ -1,6 +1,46 @@
 use super::*;
 
 #[test]
+fn moving_averages_decay_each_bucket_in_every_horizon() {
+    for (periods, decay, scale) in [
+        (SHORT_BLOCK_PERIOD, SHORT_DECAY, SHORT_SCALE),
+        (MED_BLOCK_PERIOD, MED_DECAY, MED_SCALE),
+        (LONG_BLOCK_PERIOD, LONG_DECAY, LONG_SCALE),
+    ] {
+        let mut stat = FeeStat::new(init_buckets(), periods, decay, scale);
+        for (row, values) in stat.confirmed_average.iter_mut().enumerate() {
+            for (column, value) in values.iter_mut().enumerate() {
+                *value = (row * 1000 + column) as f64 + 0.25;
+                stat.failed_average[row][column] = *value + 0.5;
+            }
+        }
+        for column in 0..stat.buckets.len() {
+            stat.tx_ct_avg[column] = column as f64 + 0.125;
+            stat.m_fee_rate_avg[column] = column as f64 + 0.875;
+        }
+        let mut confirmed = stat.confirmed_average.clone();
+        let mut failed = stat.failed_average.clone();
+        let mut counts = stat.tx_ct_avg.clone();
+        let mut fees = stat.m_fee_rate_avg.clone();
+        for _ in 0..10 {
+            for column in 0..stat.buckets.len() {
+                for row in 0..periods {
+                    confirmed[row][column] *= decay;
+                    failed[row][column] *= decay;
+                }
+                counts[column] *= decay;
+                fees[column] *= decay;
+            }
+            stat.update_moving_averages();
+            assert_eq!(stat.confirmed_average, confirmed);
+            assert_eq!(stat.failed_average, failed);
+            assert_eq!(stat.tx_ct_avg, counts);
+            assert_eq!(stat.m_fee_rate_avg, fees);
+        }
+    }
+}
+
+#[test]
 fn buckets_span_initial_to_infinite() {
     let b = init_buckets();
     assert!(b.len() > 1);

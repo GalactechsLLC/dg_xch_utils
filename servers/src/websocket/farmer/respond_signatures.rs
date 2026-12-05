@@ -4,7 +4,6 @@ use blst::BLST_ERROR;
 use blst::min_pk::{AggregateSignature, SecretKey};
 use dg_xch_clients::websocket::farmer::FarmerClient;
 use dg_xch_core::blockchain::pool_target::PoolTarget;
-use dg_xch_core::blockchain::proof_of_space::{generate_plot_public_key, generate_taproot_sk};
 use dg_xch_core::blockchain::sized_bytes::{Bytes32, Bytes48};
 use dg_xch_core::clvm::bls_bindings::{sign, sign_prepend};
 use dg_xch_core::consensus::constants::ChiaNetwork::Mainnet;
@@ -18,7 +17,7 @@ use dg_xch_core::protocols::farmer::{
 use dg_xch_core::protocols::harvester::RespondSignatures;
 use dg_xch_core::protocols::{ChiaMessage, MessageHandler, PeerMap, ProtocolMessageTypes};
 use dg_xch_core::traits::SizedBytes;
-use dg_xch_pos::verify_and_get_quality_string;
+use dg_xch_pos::verify_at_signage_point;
 use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
 use hyper_tungstenite::tungstenite::Message;
 use log::{debug, error, info, warn};
@@ -55,28 +54,32 @@ impl<T: Sync + Send + 'static> MessageHandler for RespondSignaturesHandle<T> {
             ChiaProtocolVersion::default()
         };
         let response = RespondSignatures::from_bytes(&mut cursor, protocol_version)?;
-        if let Some(sps) = self.signage_points.read().await.get(&response.sp_hash) {
+        // Release the shared cache before signature work and outbound network waits.
+        let signage_points = self
+            .signage_points
+            .read()
+            .await
+            .get(&response.sp_hash)
+            .cloned();
+        if let Some(sps) = signage_points {
             if sps.is_empty() {
                 error!("Missing Signage Points for {}", response.sp_hash);
             } else {
-                let sp_index = sps
-                    .first()
-                    .expect("Sps was empty, Should have been caught above")
-                    .signage_point_index;
-                let mut is_sp_signatures = false;
-                let mut found_sp_hash_debug = false;
-                let peak_height = sps[0].peak_height;
-                for sp_candidate in sps {
-                    if response.sp_hash == response.message_signatures[0].0 {
-                        found_sp_hash_debug = true;
-                        if sp_candidate.reward_chain_sp == response.message_signatures[1].0 {
-                            is_sp_signatures = true;
-                        }
-                    }
-                }
-                if found_sp_hash_debug {
-                    assert!(is_sp_signatures);
-                }
+                let [first, second] = response.message_signatures.as_slice() else {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "expected two signatures",
+                    ));
+                };
+                let is_sp_signatures = first.0 == response.sp_hash;
+                let Some(signage_point) = sps.iter().find(|sp| {
+                    sp.challenge_hash == response.challenge_hash
+                        && sp.challenge_chain_sp == response.sp_hash
+                        && (!is_sp_signatures || sp.reward_chain_sp == second.0)
+                }) else {
+                    return Ok(());
+                };
+                let sp_index = signage_point.signage_point_index;
                 let mut pospace = None;
                 if let Some(proofs) = self.proofs_of_space.read().await.get(&response.sp_hash) {
                     for (plot_identifier, candidate_pospace) in proofs {
@@ -90,16 +93,11 @@ impl<T: Sync + Send + 'static> MessageHandler for RespondSignaturesHandle<T> {
                     return Ok(());
                 }
                 if let Some(pospace) = pospace {
-                    let include_taproot = pospace.pool_contract_puzzle_hash.is_some();
                     let constants = CONSENSUS_CONSTANTS
                         [ChiaNetwork::from_str(&self.config.network).unwrap_or(Mainnet) as usize];
-                    if let Some(computed_quality_string) = verify_and_get_quality_string(
-                        &pospace,
-                        &constants,
-                        response.challenge_hash,
-                        response.sp_hash,
-                        peak_height,
-                    ) {
+                    if let Some(computed_quality_string) =
+                        verify_at_signage_point(&pospace, &constants, signage_point)
+                    {
                         if is_sp_signatures {
                             let (challenge_chain_sp, challenge_chain_sp_harv_sig) =
                                 &response.message_signatures[0];
@@ -112,8 +110,12 @@ impl<T: Sync + Send + 'static> MessageHandler for RespondSignaturesHandle<T> {
                             for sk in self.farmer_private_keys.values() {
                                 let pk = sk.sk_to_pk();
                                 if pk.to_bytes() == response.farmer_pk.bytes() {
-                                    let agg_pk =
-                                        generate_plot_public_key(&local_pk, &pk, include_taproot)?;
+                                    let (agg_pk, taproot) = pospace.signing_plot_keys(
+                                        &constants
+                                            .proof_rules_at_height(signage_point.last_tx_height),
+                                        &local_pk,
+                                        &pk,
+                                    )?;
                                     if agg_pk.to_bytes() != pospace.plot_public_key.bytes() {
                                         warn!(
                                             "Key Mismatch {:?} != {:?}",
@@ -122,8 +124,7 @@ impl<T: Sync + Send + 'static> MessageHandler for RespondSignaturesHandle<T> {
                                         return Ok(());
                                     }
                                     let (taproot_share_cc_sp, taproot_share_rc_sp) =
-                                        if include_taproot {
-                                            let taproot_sk = generate_taproot_sk(&local_pk, &pk)?;
+                                        if let Some(taproot_sk) = taproot {
                                             (
                                                 Some(sign_prepend(
                                                     &taproot_sk,
@@ -319,13 +320,16 @@ impl<T: Sync + Send + 'static> MessageHandler for RespondSignaturesHandle<T> {
                             for sk in self.farmer_private_keys.values() {
                                 let pk = sk.sk_to_pk();
                                 if pk.to_bytes() == response.farmer_pk.bytes() {
-                                    let agg_pk =
-                                        generate_plot_public_key(&local_pk, &pk, include_taproot)?;
+                                    let (agg_pk, taproot) = pospace.signing_plot_keys(
+                                        &constants
+                                            .proof_rules_at_height(signage_point.last_tx_height),
+                                        &local_pk,
+                                        &pk,
+                                    )?;
                                     let (
                                         foliage_sig_taproot,
                                         foliage_transaction_block_sig_taproot,
-                                    ) = if include_taproot {
-                                        let taproot_sk = generate_taproot_sk(&local_pk, &pk)?;
+                                    ) = if let Some(taproot_sk) = taproot {
                                         (
                                             Some(sign_prepend(
                                                 &taproot_sk,

@@ -77,6 +77,10 @@ name = "compute_single_worker"
 required-features = ["network"]
 
 [[test]]
+name = "farming_protocol"
+required-features = ["network"]
+
+[[test]]
 name = "list_limited_decode"
 required-features = ["network"]
 

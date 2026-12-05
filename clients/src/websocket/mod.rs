@@ -284,7 +284,7 @@ impl WsClient {
             Arc::new(SocketPeer {
                 peer_peak: peer_peak.clone(),
                 node_type: Arc::new(RwLock::new(NodeType::Harvester)),
-                protocol_version: Arc::new(RwLock::new(ChiaProtocolVersion::default())),
+                protocol_version: Arc::new(RwLock::new(client_config.protocol_version)),
                 capabilities: peer_capabilities.clone(),
                 websocket: connection.clone(),
                 host: client_config.host.parse::<std::net::IpAddr>().ok(),
@@ -388,6 +388,7 @@ impl Drop for WsClient {
     }
 }
 
+#[derive(Clone)]
 pub struct WsClientConfig {
     pub host: String,
     /// Remote WebSocket port to dial.
@@ -404,6 +405,18 @@ pub struct WsClientConfig {
     /// Install the per-connection inbound rate limiter on this link.
     /// Set by the p2p full-node dialer; false for harvester/farmer/wallet client roles.
     pub rate_limited: bool,
+}
+
+impl WsClientConfig {
+    fn with_farming_protocol(
+        mut config: Arc<Self>,
+        constants: &dg_xch_core::consensus::constants::ConsensusConstants,
+    ) -> Arc<Self> {
+        if constants.uses_chia_hf2() && config.protocol_version == ChiaProtocolVersion::default() {
+            Arc::make_mut(&mut config).protocol_version = ChiaProtocolVersion::Chia0_0_39;
+        }
+        config
+    }
 }
 
 #[cfg(test)]
@@ -441,7 +454,7 @@ pub struct HandshakeResp {
 
 pub struct OneShotHandler {
     pub id: Uuid,
-    channel: Sender<Vec<u8>>,
+    channel: Sender<Arc<ChiaMessage>>,
 }
 #[async_trait]
 impl MessageHandler for OneShotHandler {
@@ -451,7 +464,7 @@ impl MessageHandler for OneShotHandler {
         _peer_id: Arc<Bytes32>,
         _peers: PeerMap,
     ) -> Result<(), Error> {
-        let _ = self.channel.try_send(msg.data.bytes.clone());
+        let _ = self.channel.try_send(msg);
         Ok(())
     }
 }
@@ -634,7 +647,7 @@ pub async fn oneshot<R: ChiaSerialize>(
         };
     }
     let handle_uuid = Uuid::new_v4();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Arc<ChiaMessage>>(1);
     let handle = OneShotHandler {
         id: handle_uuid,
         channel: tx,
@@ -659,7 +672,7 @@ pub async fn oneshot<R: ChiaSerialize>(
         )
     })?;
     match tokio::time::timeout(Duration::from_millis(timeout.unwrap_or(15000)), rx.recv()).await {
-        Ok(Some(bytes)) => decode_oneshot_reply(&bytes, protocol_version),
+        Ok(Some(reply)) => decode_oneshot_reply(reply.data.as_slice(), protocol_version),
         Ok(None) => Err(Error::other("Channel Closed before response received")),
         Err(_) => Err(Error::other("Timeout before oneshot completed")),
     }
@@ -683,6 +696,35 @@ fn decode_oneshot_reply<R: ChiaSerialize>(
 #[cfg(test)]
 mod oneshot_decode_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oneshot_handler_forwards_shared_response_without_copying_payload() {
+        let (channel, mut replies) = tokio::sync::mpsc::channel(1);
+        let handler = OneShotHandler {
+            id: Uuid::new_v4(),
+            channel,
+        };
+        let reply = Arc::new(
+            ChiaMessage::new(
+                ProtocolMessageTypes::Handshake,
+                ChiaProtocolVersion::default(),
+                &vec![42u8; 1024 * 1024],
+                None,
+            )
+            .unwrap(),
+        );
+        handler
+            .handle(
+                reply.clone(),
+                Arc::new(Bytes32::default()),
+                Arc::new(RwLock::new(HashMap::new())),
+            )
+            .await
+            .unwrap();
+        let received = replies.recv().await.unwrap();
+        assert!(Arc::ptr_eq(&reply, &received));
+        assert_eq!(received.data.as_slice(), reply.data.as_slice());
+    }
 
     #[test]
     fn reply_decoding_rejects_trailing_data() {

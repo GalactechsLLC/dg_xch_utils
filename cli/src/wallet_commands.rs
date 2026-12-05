@@ -25,7 +25,6 @@ use dg_xch_puzzles::p2_delegated_puzzle_or_hidden_puzzle::{
 use log::{debug, error, info};
 use std::collections::{HashMap, HashSet};
 use std::io::{Error, ErrorKind, IsTerminal, Write};
-use std::ops::Add;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -98,21 +97,20 @@ pub fn keys_for_coinspends(
 ) -> Result<HashMap<Bytes48, SecretKey>, Error> {
     let mut key_cache: HashMap<Bytes48, SecretKey> = HashMap::new();
     let mut puz_key_cache: HashSet<Bytes32> = HashSet::new();
-    let mut last_key_index = 0;
+    let mut key_indices = 0..max_pub_keys;
     for c in coin_spends {
         if puz_key_cache.contains(&c.coin.puzzle_hash) {
             continue;
         }
-        for ki in last_key_index..max_pub_keys {
+        for ki in key_indices.by_ref() {
             let sec_key = master_sk_to_wallet_sk(master_sk, ki)?;
             let pub_key = sec_key.sk_to_pk();
             let puz_hash = puzzle_hash_for_pk(pub_key.into())?;
             let synthetic_secret_key =
                 calculate_synthetic_secret_key(&sec_key, DEFAULT_HIDDEN_PUZZLE_TREE_HASH)?;
-            key_cache.insert(pub_key.into(), synthetic_secret_key.clone());
+            key_cache.insert(pub_key.into(), synthetic_secret_key);
             puz_key_cache.insert(puz_hash);
             if c.coin.puzzle_hash == puz_hash {
-                last_key_index = ki;
                 break;
             }
         }
@@ -328,28 +326,46 @@ async fn wait_for_plot_nft_ready_state(
 }
 
 async fn wait_for_num_blocks(client: Arc<FullnodeClient>, height: u32, timeout_seconds: u64) {
+    wait_for_num_blocks_with(
+        height,
+        Duration::from_secs(timeout_seconds),
+        Duration::from_secs(10),
+        || async {
+            Ok(client
+                .get_blockchain_state()
+                .await?
+                .peak
+                .map(|peak| peak.height))
+        },
+    )
+    .await;
+}
+
+async fn wait_for_num_blocks_with<F, Fut>(
+    height: u32,
+    timeout: Duration,
+    poll_interval: Duration,
+    mut fetch_peak: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<u32>, Error>>,
+{
     let mut start_height = None;
-    let end_time = Instant::now().add(Duration::from_secs(timeout_seconds));
+    let end_time = Instant::now() + timeout;
     loop {
-        let now = Instant::now();
-        if now >= end_time {
+        if Instant::now() >= end_time {
             break;
         }
-        match client.get_blockchain_state().await {
-            Ok(state) => {
-                if let Some(peak) = state.peak {
+        match fetch_peak().await {
+            Ok(peak) => {
+                if let Some(peak_height) = peak {
                     if let Some(start) = start_height {
-                        if peak.height > start + height {
+                        if peak_height > start + height {
                             break;
                         }
-                        info!("Waiting for {} more blocks", start + height - peak.height);
-                        tokio::time::sleep(std::cmp::min(
-                            end_time.duration_since(now),
-                            Duration::from_secs(10),
-                        ))
-                        .await;
+                        info!("Waiting for {} more blocks", start + height - peak_height);
                     } else {
-                        start_height = Some(peak.height);
+                        start_height = Some(peak_height);
                     }
                 }
             }
@@ -357,6 +373,12 @@ async fn wait_for_num_blocks(client: Arc<FullnodeClient>, height: u32, timeout_s
                 error!("Error Checking PlotNFT State, Waiting and Trying again. {e:?}");
             }
         }
+        // Missing peaks and failed requests must also yield before retrying.
+        tokio::time::sleep(std::cmp::min(
+            end_time.saturating_duration_since(Instant::now()),
+            poll_interval,
+        ))
+        .await;
     }
 }
 
@@ -431,12 +453,14 @@ pub async fn get_plotnft_ready_state(
     launcher_id: Bytes32,
     last_known_coin_name: Option<Bytes32>,
 ) -> Result<bool, Error> {
-    let mut peak = None;
-    while peak.is_none() {
-        peak = client.get_blockchain_state().await?.peak;
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    }
-    let peak = peak.unwrap();
+    let peak_height = wait_for_peak_height(|| async {
+        Ok(client
+            .get_blockchain_state()
+            .await?
+            .peak
+            .map(|peak| peak.height))
+    })
+    .await?;
     match get_plotnft_by_launcher_id(client, launcher_id, last_known_coin_name).await? {
         None => {
             error!("Failed to find PlotNFT with LauncherID: {launcher_id}");
@@ -450,14 +474,31 @@ pub async fn get_plotnft_ready_state(
             info!(
                 "Ready to move {}: {}, current_height: {}, target_height {}",
                 plotnft.launcher_id,
-                peak.height >= test_height,
-                peak.height,
+                peak_height >= test_height,
+                peak_height,
                 test_height
             );
-            Ok(peak.height >= test_height)
+            Ok(peak_height >= test_height)
         }
     }
 }
+
+async fn wait_for_peak_height<F, Fut>(mut fetch_peak: F) -> Result<u32, Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<u32>, Error>>,
+{
+    loop {
+        if let Some(height) = fetch_peak().await? {
+            return Ok(height);
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/wallet_commands.rs"]
+mod tests;
 
 #[cfg(test)]
 mod cold_wallet_output_tests {

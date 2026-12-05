@@ -25,13 +25,17 @@ pub async fn route(
                 (None, Some(cost)) => cost,
                 (Some(bundle), None) => {
                     let height = match node.store.get_peak().await? {
-                        Some((header_hash, _)) => {
-                            node.store
-                                .get_block_record(&header_hash)
-                                .await?
-                                .map_or(0, |record| record.height)
-                                + 1
-                        }
+                        Some((header_hash, _)) => node
+                            .store
+                            .get_block_record(&header_hash)
+                            .await?
+                            .map_or(0, |record| {
+                                dg_xch_core::consensus::block_generator::mempool_execution_height(
+                                    &node.constants,
+                                    record.height.saturating_add(1),
+                                    record.latest_transaction_height(),
+                                )
+                            }),
                         None => 0,
                     };
                     conditions_from_spend_bundle(&bundle, height, &node.constants)

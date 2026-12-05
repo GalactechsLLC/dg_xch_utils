@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, dev, staging]
   pull_request:
-    branches: [main, dev, staging]
+    branches: [main, dev, staging, api_endpoints]
   workflow_dispatch:
 
 concurrency:
@@ -15,8 +15,8 @@ env:
   CARGO_TERM_COLOR: always
   # Bound concurrent debug RSA key generation on shared runners.
   RUST_TEST_THREADS: 2
-  # Reserve network integration and CPU plotting workloads for main PRs or manual runs.
-  RUN_EXTENDED_TESTS: ${{ (github.event_name == 'pull_request' && github.base_ref == 'main') || github.event_name == 'workflow_dispatch' }}
+  # Exercise full integration on the release and PoS2 integration branches.
+  RUN_EXTENDED_TESTS: ${{ (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'api_endpoints')) || github.event_name == 'workflow_dispatch' }}
 
 jobs:
   test:
@@ -83,7 +83,10 @@ jobs:
         env:
           DGX_FALCON_TEST_BLOCKS: 105
           RAYON_NUM_THREADS: 2
-        run: cargo test -p dg_xch_simulator --release --features falcon --test falcon_chain --locked -- --ignored
+        run: |
+          cargo test -p dg_xch_simulator --release --features falcon --test falcon_chain --locked -- --ignored
+          DGX_FALCON_TEST_HF2_HEIGHT=2 DGX_FALCON_TEST_BLOCKS=8 \
+            cargo test -p dg_xch_simulator --release --features falcon --test falcon_chain --locked -- --ignored
       - name: Test chain initialization
         env:
           RAYON_NUM_THREADS: 2

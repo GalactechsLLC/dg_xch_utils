@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use num_bigint::{BigInt, BigUint, Sign};
 use num_integer::Integer;
-use num_traits::{One, Signed, Zero};
+use num_traits::{One, Signed};
 use sha2::{Digest, Sha256};
 
 const MAX_DISCRIMINANT_SIZE_BITS: usize = 1024;
@@ -426,18 +426,15 @@ pub(crate) fn bigint_from_le(bytes: &[u8]) -> BigInt {
 }
 
 pub(crate) fn bit_len(value: &BigInt) -> usize {
-    if value.is_zero() {
-        0
-    } else {
-        value.abs().to_biguint().expect("abs is nonnegative").bits() as usize
-    }
+    value.bits() as usize
 }
 
 pub(crate) fn u64_low_word(value: &BigInt) -> u64 {
-    value
-        .to_biguint()
-        .and_then(|v| v.iter_u64_digits().next())
-        .unwrap_or(0)
+    if value.is_negative() {
+        0
+    } else {
+        value.magnitude().iter_u64_digits().next().unwrap_or(0)
+    }
 }
 
 #[cfg(test)]

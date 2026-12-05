@@ -427,3 +427,61 @@ fn old_development_key_file_magic_is_rejected_without_modifying_the_file() {
     assert!(error.to_string().contains("regenerate development keys"));
     assert_eq!(std::fs::read(&path).unwrap(), b"DGXKEY01");
 }
+
+#[test]
+fn private_falcon_amount_signatures_switch_only_at_activation() {
+    use dg_xch_core::{
+        blockchain::{coin::Coin, coin_spend::CoinSpend, spend_bundle::SpendBundle},
+        clvm::{program::Program, sexp::SExp},
+        consensus::{
+            block_generator::{conditions_from_spend_bundle, validate_block_authorization},
+            chain_definition::ChainDefinition,
+        },
+        signatures::AuthorizationWitness,
+    };
+    let mut definition = ChainDefinition::falcon_development("amount suffix".into());
+    definition.chia_hf2_activation_height = Some(100);
+    let constants = definition.constants().unwrap();
+    let signer = FalconSigner::generate().unwrap();
+    let puzzle = Program::to(1u8);
+    let coin = Coin {
+        parent_coin_info: [7; 32].into(),
+        puzzle_hash: puzzle.tree_hash(),
+        amount: 0x80,
+    };
+    let condition = SExp::from(vec![
+        45u8.into(),
+        signer.public_key().to_vec().into(),
+        vec![0x42u8].into(),
+        SExp::default(),
+    ]);
+    let bundle = SpendBundle {
+        coin_spends: vec![CoinSpend {
+            coin,
+            puzzle_reveal: puzzle.serialized().unwrap(),
+            solution: Program::to(vec![condition]).serialized().unwrap(),
+        }],
+        ..SpendBundle::empty()
+    };
+    let legacy = conditions_from_spend_bundle(&bundle, 99, &constants).unwrap();
+    let upgraded = conditions_from_spend_bundle(&bundle, 100, &constants).unwrap();
+    assert_eq!(
+        legacy.amount_encoding,
+        Some(dg_xch_core::blockchain::utils::AggSigAmountEncoding::LegacyDgx)
+    );
+    assert_eq!(
+        upgraded.amount_encoding,
+        Some(dg_xch_core::blockchain::utils::AggSigAmountEncoding::Chia)
+    );
+    for (chosen, other, prefix) in [
+        (&legacy, &upgraded, &[0x42, 0x80][..]),
+        (&upgraded, &legacy, &[0x42, 0, 0x80][..]),
+    ] {
+        let message = chosen.falcon_signatures[0].message.as_slice();
+        assert_eq!(&message[..message.len() - 32], prefix);
+        let signatures = [signer.sign_message(message).unwrap()];
+        let witness = AuthorizationWitness::FalconDirect(&signatures);
+        validate_block_authorization(chosen, &witness, &constants).unwrap();
+        assert!(validate_block_authorization(other, &witness, &constants).is_err());
+    }
+}

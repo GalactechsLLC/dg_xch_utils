@@ -67,10 +67,71 @@ pub fn fee_for_solution(
     Ok(total)
 }
 
+/// High-bit amount suffixes differed on DGX chains before their Chia-format upgrade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum AggSigAmountEncoding {
+    Chia,
+    LegacyDgx,
+}
+
+impl AggSigAmountEncoding {
+    pub fn at_height(constants: &ConsensusConstants, height: u32) -> Self {
+        if constants.uses_chia_pos2_at(height) {
+            Self::Chia
+        } else {
+            Self::LegacyDgx
+        }
+    }
+
+    /// Domain-only callers can identify the two public chains. Upgraded custom chain callers
+    /// supply their chain constants and execution height to `at_height`.
+    pub fn for_domain(additional_data: &[u8]) -> Self {
+        use crate::consensus::constants::{MAINNET, TESTNET_11};
+        if [
+            MAINNET.agg_sig_me_additional_data,
+            TESTNET_11.agg_sig_me_additional_data,
+        ]
+        .iter()
+        .any(|domain| domain.const_bytes().as_slice() == additional_data)
+        {
+            Self::Chia
+        } else {
+            Self::LegacyDgx
+        }
+    }
+
+    /// Legacy DGX omitted the positive sign byte on amounts shorter than eight bytes.
+    pub fn differs_for(amount: u64) -> bool {
+        matches!(amount.leading_zeros(), 8 | 16 | 24 | 32 | 40 | 48 | 56)
+    }
+
+    pub fn encode(self, amount: u64) -> Vec<u8> {
+        let mut bytes = u64_to_bytes(amount);
+        if self == Self::LegacyDgx && Self::differs_for(amount) {
+            bytes.remove(0);
+        }
+        bytes
+    }
+}
+
 pub fn pkm_pairs_for_conditions(
     conditions: &[ConditionWithArgs],
     coin: Coin,
     additional_data: &[u8],
+) -> Result<Vec<(ConditionOpcode, Bytes48, Message)>, ClvmError> {
+    pkm_pairs_for_conditions_with_encoding(
+        conditions,
+        coin,
+        additional_data,
+        AggSigAmountEncoding::for_domain(additional_data),
+    )
+}
+
+pub fn pkm_pairs_for_conditions_with_encoding(
+    conditions: &[ConditionWithArgs],
+    coin: Coin,
+    additional_data: &[u8],
+    amount_encoding: AggSigAmountEncoding,
 ) -> Result<Vec<(ConditionOpcode, Bytes48, Message)>, ClvmError> {
     let mut ret = vec![];
     let additional_data = Bytes32::parse(additional_data)?;
@@ -92,21 +153,21 @@ pub fn pkm_pairs_for_conditions(
             }
             ConditionWithArgs::AggSigAmount(key, message) => {
                 let mut msg = message.data().to_vec();
-                msg.extend_from_slice(&u64_to_bytes(coin.amount));
+                msg.extend_from_slice(&amount_encoding.encode(coin.amount));
                 msg.extend_from_slice(agg_sig_additional_data.as_ref());
                 ret.push((condition.op_code(), *key, Message::new(msg)?));
             }
             ConditionWithArgs::AggSigPuzzleAmount(key, message) => {
                 let mut msg = message.data().to_vec();
                 msg.extend_from_slice(coin.puzzle_hash.as_ref());
-                msg.extend_from_slice(&u64_to_bytes(coin.amount));
+                msg.extend_from_slice(&amount_encoding.encode(coin.amount));
                 msg.extend_from_slice(agg_sig_additional_data.as_ref());
                 ret.push((condition.op_code(), *key, Message::new(msg)?));
             }
             ConditionWithArgs::AggSigParentAmount(key, message) => {
                 let mut msg = message.data().to_vec();
                 msg.extend_from_slice(coin.parent_coin_info.as_ref());
-                msg.extend_from_slice(&u64_to_bytes(coin.amount));
+                msg.extend_from_slice(&amount_encoding.encode(coin.amount));
                 msg.extend_from_slice(agg_sig_additional_data.as_ref());
                 ret.push((condition.op_code(), *key, Message::new(msg)?));
             }

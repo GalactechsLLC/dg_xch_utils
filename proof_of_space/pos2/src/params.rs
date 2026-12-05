@@ -24,6 +24,7 @@ impl Range {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofParams {
     plot_id: Bytes32,
+    group_id: Option<Bytes32>,
     k: u8,
     strength: u8,
     testnet: bool,
@@ -51,6 +52,7 @@ impl ProofParams {
         }
         let params = Self {
             plot_id,
+            group_id: None,
             k,
             strength,
             testnet,
@@ -70,6 +72,33 @@ impl ProofParams {
             ));
         }
         Ok(params)
+    }
+
+    /// Parameters for the grouped plots introduced in Chia 3.0.0-b1.
+    pub fn for_group(
+        group_id: Bytes32,
+        plot_index: u16,
+        meta_group: u8,
+        k: u8,
+        strength: u8,
+    ) -> Result<Self, Error> {
+        if k > 28 || strength > 17 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "grouped plots require k <= 28 and strength <= 17",
+            ));
+        }
+        let plot_id = dg_xch_core::blockchain::proof_of_space::plot_id_from_group(
+            group_id, plot_index, meta_group,
+        );
+        let mut params = Self::new(plot_id, k, strength, false)?;
+        params.group_id = Some(group_id);
+        Ok(params)
+    }
+
+    #[must_use]
+    pub fn group_id(&self) -> Option<Bytes32> {
+        self.group_id
     }
 
     #[must_use]

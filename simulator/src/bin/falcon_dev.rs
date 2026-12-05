@@ -236,7 +236,7 @@ fn prepare(root: &Path, plots: &Path) -> Result<(), Error> {
         .constants()
         .map_err(error)?;
     let (keys, _) = load_keys(root, constants.genesis_challenge, &FalconFarming::default())?;
-    let set = PlotSet::setup_keys(plots, keys, constants.plot_size_v2, 2, constants.is_testnet)?;
+    let set = PlotSet::setup_keys_for_constants(plots, keys, 2, &constants)?;
     println!("Falcon native plots ready: {}", set.plots.len());
     Ok(())
 }
@@ -461,13 +461,7 @@ async fn farm(
     let farming = FalconFarming::default();
     let (keys, wallet) = load_keys(&root, constants.genesis_challenge, &farming)?;
     let reward = falcon_wallet::puzzle(&wallet.public_key()).tree_hash();
-    let plots = PlotSet::setup_keys(
-        &plots,
-        keys,
-        constants.plot_size_v2,
-        2,
-        constants.is_testnet,
-    )?;
+    let plots = PlotSet::setup_keys_for_constants(&plots, keys, 2, &constants)?;
     let scratch = tempfile::tempdir()?;
     let store = Arc::new(
         SqliteStore::open(&scratch.path().join("farmer.sqlite"))

@@ -254,7 +254,7 @@ pub(crate) async fn generator_input_for_block<S: CoinStore + BlockStore + ?Sized
     constants: &ConsensusConstants,
     block: &FullBlock,
 ) -> Result<BlockGeneratorInput, RpcError> {
-    let Some(generator) = block.transactions_generator.clone() else {
+    let Some(generator) = block.generator_program().cloned() else {
         return Err(RpcError::BadRequest(
             "block carries no transactions generator".to_string(),
         ));
@@ -273,12 +273,20 @@ pub(crate) async fn generator_input_for_block<S: CoinStore + BlockStore + ?Sized
             generator: g,
         });
     }
+    let pre_sp = dg_xch_node::engine::generator_rule_height(constants, block, |hash| async move {
+        Ok(store.get_block_record(&hash).await?)
+    })
+    .await
+    .map_err(|err| match err {
+        dg_xch_node::NodeError::Store(e) => RpcError::Store(e),
+        other => RpcError::Corrupt(other.to_string()),
+    })?;
     Ok(BlockGeneratorInput {
         transactions_generator: generator,
         generator_refs,
         constants: *constants,
         height: block.height(),
-        flags: BlockGeneratorFlags::for_height(constants, block.height()),
+        flags: BlockGeneratorFlags::for_block(constants, block.height(), pre_sp),
     })
 }
 
@@ -315,7 +323,7 @@ pub async fn puzzle_and_solution_coin_spend<S: CoinStore + BlockStore + ?Sized>(
         .get_block(&record.header_hash)
         .await?
         .ok_or_else(|| RpcError::BadRequest(format!("block {} has no body", record.header_hash)))?;
-    if block.transactions_generator.is_none() {
+    if block.generator_program().is_none() {
         return Err(RpcError::BadRequest(format!(
             "block at height {height} carries no transactions generator"
         )));

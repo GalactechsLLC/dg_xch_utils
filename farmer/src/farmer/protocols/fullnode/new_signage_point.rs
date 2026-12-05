@@ -11,11 +11,10 @@ use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::protocols::farmer::{FarmerPoolState, MostRecentSignagePoint, NewSignagePoint};
 use dg_xch_core::protocols::harvester::{NewSignagePointHarvester, PoolDifficulty};
 use dg_xch_core::protocols::{ChiaMessage, MessageHandler, PeerMap};
-use dg_xch_serialize::ChiaSerialize;
 use log::{debug, error, warn};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::io::{Cursor, Error};
+use std::io::Error;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::RwLock;
@@ -72,12 +71,17 @@ where
     async fn handle(
         &self,
         msg: Arc<ChiaMessage>,
-        _peer_id: Arc<Bytes32>,
-        _peers: PeerMap,
+        peer_id: Arc<Bytes32>,
+        peers: PeerMap,
     ) -> Result<(), Error> {
         debug!("NewSignagePoint Message. Starting Deserialization.");
-        let mut cursor = Cursor::new(msg.data.as_slice());
-        let sp = NewSignagePoint::from_bytes(&mut cursor, PROTOCOL_VERSION)?;
+        let peer = peers.read().await.get(&peer_id).cloned();
+        let version = if let Some(peer) = peer {
+            *peer.protocol_version.read().await
+        } else {
+            PROTOCOL_VERSION
+        };
+        let sp = NewSignagePoint::from_peer_bytes(msg.data.as_slice(), version)?;
         debug!("NewSignagePoint Message. Finished Deserialization.");
         if !insert_signage_point(&mut *self.signage_points.write().await, sp.clone()) {
             return Ok(());
@@ -133,6 +137,8 @@ where
         let filter_prefix_bits = calculate_prefix_bits(&self.constants, sp.peak_height);
         let sp_hash = sp.challenge_chain_sp;
         let harvester_point = Arc::new(NewSignagePointHarvester {
+            peak_height: sp.peak_height,
+            filter_challenge: sp.filter_challenge,
             challenge_hash: sp.challenge_hash,
             difficulty: sp.difficulty,
             sub_slot_iters: sp.sub_slot_iters,
@@ -182,6 +188,7 @@ mod cache_tests {
     fn repeated_signage_points_do_not_duplicate_work() {
         let mut points = HashMap::new();
         let mut point = NewSignagePoint {
+            filter_challenge: None,
             challenge_hash: [1; 32].into(),
             challenge_chain_sp: [2; 32].into(),
             reward_chain_sp: [3; 32].into(),

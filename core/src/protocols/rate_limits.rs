@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 const MIB: u64 = 1024 * 1024;
 const KIB: u64 = 1024;
+pub const MAX_PARTIAL_PROOFS_BYTES: u64 = 3 * KIB;
 
 /// A time-based rate limit for one message type. Counts and sizes are per
 /// `reset_seconds` (60s) window.
@@ -250,7 +251,7 @@ fn v1_limit(t: ProtocolMessageTypes) -> Limit {
         P::ConfigureWindowSizes => rl_total(true, 5, KIB, KIB),
         P::Solve => rl(false, 120, KIB),
         P::SolutionResponse => rl(false, 120, KIB),
-        P::PartialProofs => rl(false, 120, 3 * KIB),
+        P::PartialProofs => rl(false, 120, MAX_PARTIAL_PROOFS_BYTES),
         // The Unknown sentinel (an undefined message code): a conservative aggregate-limited
         // default, so an unhandled code can never be a limit bypass. The read loop disconnects
         // on it before the limiter ever matters.

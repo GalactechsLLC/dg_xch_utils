@@ -130,4 +130,15 @@ impl ConsensusPrimitives for FalconPrimitives {
     ) -> Option<Bytes32> {
         NativePrimitives.proof_of_space_quality(proof, constants, challenge, signage, height)
     }
+    fn proof_of_space_quality_with_context(
+        &self,
+        pos: &ProofOfSpace,
+        constants: &ConsensusConstants,
+        challenge: Bytes32,
+        signage: Bytes32,
+        context: dg_xch_core::consensus::block_header_validation::ProofValidationContext,
+    ) -> Option<Bytes32> {
+        NativePrimitives
+            .proof_of_space_quality_with_context(pos, constants, challenge, signage, context)
+    }
 }

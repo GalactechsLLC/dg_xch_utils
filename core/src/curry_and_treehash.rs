@@ -1,6 +1,7 @@
 use crate::blockchain::sized_bytes::Bytes32;
 use crate::utils::hash_256;
 use once_cell::sync::Lazy;
+use sha2::{Digest, Sha256};
 
 pub const NULL: [u8; 0] = [];
 pub const ONE: [u8; 1] = [0x01];
@@ -11,12 +12,20 @@ pub const C_KW: [u8; 1] = [0x04];
 
 #[must_use]
 pub fn shatree_atom(atom: &[u8]) -> Bytes32 {
-    hash_256([ONE.as_slice(), atom].concat()).into()
+    let mut hasher = Sha256::new();
+    hasher.update(ONE);
+    hasher.update(atom);
+    let hash: [u8; 32] = hasher.finalize().into();
+    hash.into()
 }
 
 #[must_use]
 pub fn shatree_pair(left_hash: &Bytes32, right_hash: &Bytes32) -> Bytes32 {
-    hash_256([TWO.as_slice(), left_hash.as_ref(), right_hash.as_ref()].concat()).into()
+    let mut input = [0; 65];
+    input[0] = TWO[0];
+    input[1..33].copy_from_slice(left_hash.as_ref());
+    input[33..].copy_from_slice(right_hash.as_ref());
+    hash_256(input).into()
 }
 
 pub static Q_KW_TREEHASH: Lazy<Bytes32> = Lazy::new(|| shatree_atom(&Q_KW));
@@ -27,17 +36,18 @@ pub static NULL_TREEHASH: Lazy<Bytes32> = Lazy::new(|| shatree_atom(&NULL));
 
 #[must_use]
 pub fn curried_values_tree_hash(arguments: &[Bytes32]) -> Bytes32 {
-    if arguments.is_empty() {
-        *ONE_TREEHASH
-    } else {
-        shatree_pair(
-            &C_KW_TREEHASH,
-            &shatree_pair(
-                &shatree_pair(&Q_KW_TREEHASH, &arguments[0]),
-                &shatree_pair(&curried_values_tree_hash(&arguments[1..]), &NULL_TREEHASH),
-            ),
-        )
-    }
+    arguments
+        .iter()
+        .rev()
+        .fold(*ONE_TREEHASH, |rest, argument| {
+            shatree_pair(
+                &C_KW_TREEHASH,
+                &shatree_pair(
+                    &shatree_pair(&Q_KW_TREEHASH, argument),
+                    &shatree_pair(&rest, &NULL_TREEHASH),
+                ),
+            )
+        })
 }
 
 #[must_use]

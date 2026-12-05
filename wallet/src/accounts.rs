@@ -992,6 +992,17 @@ impl WalletSession {
         receive: crate::offers::OfferAmount,
         fee: u64,
     ) -> Result<String, Error> {
+        self.create_offer_with_id(give, receive, fee)
+            .await
+            .map(|(_, text)| text)
+    }
+
+    pub async fn create_offer_with_id(
+        &mut self,
+        give: crate::offers::OfferAmount,
+        receive: crate::offers::OfferAmount,
+        fee: u64,
+    ) -> Result<(Bytes32, String), Error> {
         self.sync().await?;
         let reserved = self.stored.reserved_coins();
         let prepared = crate::offers::OfferInputs {
@@ -1004,6 +1015,7 @@ impl WalletSession {
         }
         .make(give, receive, fee)
         .await?;
+        let id = prepared.maker_bundle.name()?;
         let mut next = self.stored.clone();
         next.transactions.push(StoredTransaction {
             bundle: prepared.maker_bundle,
@@ -1019,7 +1031,7 @@ impl WalletSession {
         self.database.save(&next).await?;
         self.stored = next;
         self.restore_signer_coins().await;
-        Ok(prepared.text)
+        Ok((id, prepared.text))
     }
 
     pub async fn take_offer(&mut self, text: &str, fee: u64) -> Result<Bytes32, Error> {

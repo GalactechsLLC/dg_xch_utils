@@ -9,7 +9,9 @@ use crate::blockchain::spend::{ELIGIBLE_FOR_DEDUP, ELIGIBLE_FOR_FF, NewCoin, Spe
 use crate::blockchain::spend_bundle_conditions::SpendBundleConditions;
 use crate::blockchain::transactions_info::TransactionsInfo;
 use crate::blockchain::unsized_bytes::UnsizedBytes;
-use crate::blockchain::utils::{pkm_pairs_for_conditions, verify_agg_sig_unsafe_message};
+use crate::blockchain::utils::{
+    AggSigAmountEncoding, pkm_pairs_for_conditions_with_encoding, verify_agg_sig_unsafe_message,
+};
 use crate::clvm::arena::{Arena, NodeKind, NodePtr};
 use crate::clvm::parser::{sexp_from_bytes, sexp_to_bytes};
 use crate::clvm::program::{Program, SerializedProgram};
@@ -21,7 +23,9 @@ use crate::clvm::utils::{
     LIMITS, NEW_COST_MODEL, RELAXED_BLS,
 };
 use crate::consensus::constants::ConsensusConstants;
-use crate::consensus::generator_puzzles::ROM_BOOTSTRAP_GENERATOR_HEX;
+use crate::consensus::generator_puzzles::{
+    CHIALISP_DESERIALISATION_HEX, ROM_BOOTSTRAP_GENERATOR_HEX,
+};
 use crate::consensus::{AGG_SIG_COST, CREATE_COIN_COST};
 use crate::errors::{ChiaError, ClvmError};
 use crate::signatures::{
@@ -40,10 +44,14 @@ pub struct GeneratorReference {
     pub generator: SerializedProgram,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlockGeneratorFlags {
     pub clvm_flags: u32,
+    /// Use the direct generator runner introduced by the first hard fork.
     pub simple_generator: bool,
+    /// On public Chia the direct runner accepted executable generators and references until SF9.
+    pub allow_complex_generator: bool,
+    pub interned_spend_list: bool,
 }
 
 impl BlockGeneratorFlags {
@@ -75,10 +83,45 @@ impl BlockGeneratorFlags {
             }
         }
 
+        if constants.chia_hf2_active(height) {
+            clvm_flags |= crate::clvm::utils::CHIA_HF2_OPS;
+        }
         Self {
             clvm_flags,
             simple_generator: height >= constants.hard_fork_height,
+            allow_complex_generator: constants.uses_chia_pos2_at(height)
+                && height < constants.soft_fork9_height,
+            interned_spend_list: constants.chia_hf2_active(height),
         }
+    }
+    /// Fork flags follow the last transaction block before the signage
+    /// point. Only the historical ROM switch uses the candidate block height.
+    #[must_use]
+    pub fn for_block(
+        constants: &ConsensusConstants,
+        block_height: u32,
+        pre_sp_tx_height: u32,
+    ) -> Self {
+        let mut flags = Self::for_height(constants, pre_sp_tx_height);
+        flags.simple_generator = block_height >= constants.hard_fork_height;
+        flags
+    }
+    /// For a decoded block, the independently validated version selects the HF2 generator.
+    /// The legacy ROM switch remains keyed to the block's own height.
+    #[must_use]
+    pub fn for_block_version(constants: &ConsensusConstants, height: u32, version: u8) -> Self {
+        let mut flags = Self::for_height(constants, height);
+        if constants.uses_chia_hf2() && height >= constants.chia_hf2_height() {
+            let rules_height = if version == 1 {
+                constants.chia_hf2_height()
+            } else {
+                constants.chia_hf2_height().saturating_sub(1)
+            };
+            flags = Self::for_height(constants, rules_height);
+            flags.simple_generator = height >= constants.hard_fork_height;
+        }
+        flags.interned_spend_list = version == 1;
+        flags
     }
 }
 
@@ -172,7 +215,11 @@ pub fn validate_transaction_block(
     if sf9 && conds.spends.len() > MAX_SPENDS_PER_BLOCK {
         return Err(ChiaError::TooManySpends);
     }
-    let generator_root = transactions_generator_root(&input.generator_input.transactions_generator);
+    let generator_root = transactions_generator_root_for_flags(
+        &input.generator_input.transactions_generator,
+        &input.generator_input.flags,
+        &input.generator_input.constants,
+    )?;
     if generator_root != input.transactions_info.generator_root {
         return Err(ChiaError::InvalidTransactionsGeneratorHash);
     }
@@ -224,7 +271,7 @@ pub fn validate_transaction_block(
     }
 
     if let Some(ctx) = input.condition_context {
-        validate_block_conditions(&conds, ctx)?;
+        validate_block_conditions_for_chain(&conds, ctx, &input.generator_input.constants)?;
     }
 
     Ok(TransactionBlockValidationResult {
@@ -239,6 +286,67 @@ pub fn validate_transaction_block(
 
 pub fn transactions_generator_root(generator: &SerializedProgram) -> Bytes32 {
     Bytes32::new(hash_256(generator.as_ref()))
+}
+
+pub fn transactions_generator_root_for_flags(
+    generator: &SerializedProgram,
+    flags: &BlockGeneratorFlags,
+    constants: &ConsensusConstants,
+) -> Result<Bytes32, ChiaError> {
+    if flags.interned_spend_list {
+        let max = crate::clvm::serde_2026::max_blob_size(
+            constants.max_block_cost_clvm,
+            constants.cost_per_byte,
+        );
+        return crate::clvm::serde_2026::decode(generator.as_ref(), max)
+            .map(|d| d.tree_hash)
+            .map_err(|_| ChiaError::InvalidTransactionsGeneratorHash);
+    }
+    Ok(transactions_generator_root(generator))
+}
+
+fn interned_output(input: &BlockGeneratorInput) -> Result<(Program<'static>, u64), ChiaError> {
+    if !input.generator_refs.is_empty() {
+        return Err(ChiaError::TooManyGeneratorRefs);
+    }
+    let limit = crate::clvm::serde_2026::max_blob_size(
+        input.constants.max_block_cost_clvm,
+        input.constants.cost_per_byte,
+    );
+    let decoded = crate::clvm::serde_2026::decode(input.transactions_generator.as_ref(), limit)
+        .map_err(|_| ChiaError::GeneratorRuntimeError)?;
+    let cost = decoded
+        .vbytes
+        .checked_mul(input.constants.cost_per_byte)
+        .filter(|cost| *cost <= input.constants.max_block_cost_clvm)
+        .ok_or(ChiaError::BlockCostExceedsMax)?;
+    // Only the first element of the wrapper is the spend list. Its tail is
+    // reserved for extensions. The spend list itself must be nil-terminated.
+    let mut list = decoded
+        .tree
+        .maybe_pair()
+        .ok_or(ChiaError::GeneratorRuntimeError)?
+        .first();
+    let mut count = 0;
+    while let Some(node) = list.maybe_pair() {
+        count += 1;
+        if count > MAX_SPENDS_PER_BLOCK && input.height >= input.constants.soft_fork9_height {
+            return Err(ChiaError::TooManySpends);
+        }
+        let mut fields = node.first();
+        for n in 0..4 {
+            let pair = fields.maybe_pair().ok_or(ChiaError::InvalidBlockSolution)?;
+            if (n == 0 || n == 2) && pair.first().maybe_atom().is_none() {
+                return Err(ChiaError::InvalidBlockSolution);
+            }
+            fields = pair.rest();
+        }
+        list = node.rest();
+    }
+    if !list.nullp() {
+        return Err(ChiaError::GeneratorRuntimeError);
+    }
+    Ok((Program::new(decoded.tree), cost))
 }
 
 pub fn transactions_generator_refs_root(ref_heights: &[u32]) -> Result<Bytes32, ChiaError> {
@@ -266,24 +374,23 @@ pub fn transactions_info_hash(transactions_info: &TransactionsInfo) -> Result<By
 pub fn execute_block_generator_result(
     input: &BlockGeneratorInput,
 ) -> Result<SpendBundleConditions, ChiaError> {
+    if input.flags.interned_spend_list {
+        let (output, byte_cost) = interned_output(input)?;
+        let hashes = output_reveal_hashes(output.sexp());
+        return conditions_from_generator_output(
+            output.sexp(),
+            byte_cost,
+            input.constants.max_block_cost_clvm,
+            input.flags.clvm_flags,
+            &input.constants,
+            hashes.as_deref(),
+        )
+        .map_err(map_condition_error);
+    }
     if input.transactions_generator.as_ref().len() > input.constants.max_generator_size as usize {
         return Err(ChiaError::InvalidTransactionsGeneratorHash);
     }
-    if input.generator_refs.len() > input.constants.max_generator_ref_list_size as usize {
-        return Err(ChiaError::TooManyGeneratorRefs);
-    }
-    for generator_ref in &input.generator_refs {
-        if generator_ref.height >= input.height {
-            return Err(ChiaError::FutureGeneratorRefs);
-        }
-        generator_ref
-            .generator
-            .to_program_backrefs()
-            .map_err(|_| ChiaError::GeneratorRefHasNoGenerator)?;
-    }
-    if input.flags.simple_generator && !input.generator_refs.is_empty() {
-        return Err(ChiaError::TooManyGeneratorRefs);
-    }
+    validate_generator_refs(input)?;
 
     let generator = input
         .transactions_generator
@@ -295,9 +402,6 @@ pub fn execute_block_generator_result(
             );
             ChiaError::InvalidBlockSolution
         })?;
-    if input.flags.simple_generator {
-        check_simple_generator(&input.transactions_generator, &generator)?;
-    }
     let max_cost = input.constants.max_block_cost_clvm;
     let byte_cost = (input.transactions_generator.as_ref().len() as u64)
         .checked_mul(input.constants.cost_per_byte)
@@ -306,13 +410,7 @@ pub fn execute_block_generator_result(
         .checked_sub(byte_cost)
         .ok_or(ChiaError::BlockCostExceedsMax)?;
     let (cost, output) = if input.flags.simple_generator {
-        generator
-            .run(
-                cost_left,
-                input.flags.clvm_flags | DISABLE_PRINTS,
-                &Program::default(),
-            )
-            .map_err(generator_run_error)?
+        run_direct_generator(input, &generator, cost_left)?
     } else {
         // (ROM path: reveal hashes are computed inside the CLVM bootstrap, not here.)
         let rom_serial = SerializedProgram::from_hex(ROM_BOOTSTRAP_GENERATOR_HEX)
@@ -331,12 +429,13 @@ pub fn execute_block_generator_result(
         .checked_add(cost)
         .ok_or(ChiaError::InvalidCostResult)?;
     if input.flags.simple_generator {
-        // Dedup puzzle-reveal tree-hashing within the block. The generator is a
-        // verified `(q . REST)`, so the run's output is REST verbatim — spend i of the
-        // PARSED tree is spend i of the output. The parsed tree still carries the
-        // back-reference `Arc` sharing the serializer put there, so the reveal hashes
-        // are computed on the parsed tree with a pointer-keyed cache.
-        let reveal_hashes = simple_generator_reveal_hashes(generator.sexp());
+        // For a quote, the parsed tree retains the serializer's shared subtrees.
+        // An executable generator can construct different reveals at run time.
+        let reveal_hashes = if input.transactions_generator.as_ref().starts_with(&[0xff, 0x01]) {
+            simple_generator_reveal_hashes(generator.sexp())
+        } else {
+            output_reveal_hashes(output.sexp())
+        };
         conditions_from_generator_output(
             output.sexp(),
             cost,
@@ -394,6 +493,58 @@ fn map_condition_error(error: ClvmError) -> ChiaError {
     }
 }
 
+fn validate_generator_refs(input: &BlockGeneratorInput) -> Result<(), ChiaError> {
+    if input.generator_refs.len() > input.constants.max_generator_ref_list_size as usize {
+        return Err(ChiaError::TooManyGeneratorRefs);
+    }
+    for generator_ref in &input.generator_refs {
+        if generator_ref.height >= input.height {
+            return Err(ChiaError::FutureGeneratorRefs);
+        }
+        generator_ref
+            .generator
+            .to_program_backrefs()
+            .map_err(|_| ChiaError::GeneratorRefHasNoGenerator)?;
+    }
+    if input.flags.simple_generator
+        && !input.flags.allow_complex_generator
+        && !input.generator_refs.is_empty()
+    {
+        return Err(ChiaError::TooManyGeneratorRefs);
+    }
+
+    Ok(())
+}
+
+fn run_direct_generator(
+    input: &BlockGeneratorInput,
+    generator: &Program,
+    cost_left: u64,
+) -> Result<(u64, Program<'static>), ChiaError> {
+    let args = if input.flags.allow_complex_generator
+        && !input
+            .transactions_generator
+            .as_ref()
+            .starts_with(&[0xff, 0x01])
+    {
+        // Before SF9 a generator receives (DESERIALIZER (referenced-generator-bytes ...)).
+        // Quotes ignore their environment and can use the same fast path as later blocks.
+        let deserializer = SerializedProgram::from_hex(CHIALISP_DESERIALISATION_HEX)
+            .and_then(|p| p.to_program_backrefs())
+            .map_err(|_| ChiaError::GeneratorRuntimeError)?;
+        Program::to(vec![
+            deserializer.sexp().to_owned(),
+            generator_ref_atoms(input),
+        ])
+    } else {
+        check_simple_generator(&input.transactions_generator, generator)?;
+        Program::default()
+    };
+    generator
+        .run(cost_left, input.flags.clvm_flags | DISABLE_PRINTS, &args)
+        .map_err(generator_run_error)
+}
+
 fn check_simple_generator(
     serialized: &SerializedProgram,
     generator: &Program,
@@ -419,14 +570,27 @@ fn check_simple_generator(
 // missing hash, and it falls back to a direct `tree_hash()` for any index not covered.
 fn simple_generator_reveal_hashes(generator: &SExp) -> Option<Vec<Bytes32>> {
     let (_operator, rest) = generator.split().ok()?;
-    let all_spends = rest.first().ok()?;
+    output_reveal_hashes(rest)
+}
+
+// The remaining tail is extension data. Its size can exceed the four
+// mandatory fields and multiple spends may share it.
+fn spend_fields<'a>(spend: &'a SExp<'a>) -> Option<[&'a SExp<'a>; 4]> {
+    let first = spend.maybe_pair()?;
+    let second = first.rest().maybe_pair()?;
+    let third = second.rest().maybe_pair()?;
+    let fourth = third.rest().maybe_pair()?;
+    Some([first.first(), second.first(), third.first(), fourth.first()])
+}
+
+fn output_reveal_hashes(output: &SExp) -> Option<Vec<Bytes32>> {
+    let all_spends = output.first().ok()?;
     let spends = all_spends.ref_list();
     let mut reveals = Vec::with_capacity(spends.len());
     for spend in &spends {
-        let parts = spend.ref_list();
-        if parts.len() < 4 {
+        let Some(parts) = spend_fields(spend) else {
             break;
-        }
+        };
         reveals.push(parts[1]);
     }
     let mut cache = TreeHashCache::default();
@@ -514,13 +678,17 @@ pub fn bls_requirements_for_conditions(
             message: message.data().to_vec(),
         });
     }
+    let encoding = conds
+        .amount_encoding
+        .filter(|_| constants.chia_hf2_activation_height.is_some())
+        .unwrap_or_else(|| AggSigAmountEncoding::at_height(constants, 0));
     for spend in &conds.spends {
         let coin = Coin {
             parent_coin_info: spend.parent_id,
             puzzle_hash: spend.puzzle_hash,
             amount: spend.coin_amount,
         };
-        for (_, public_key, message) in pkm_pairs_for_spend(spend, coin, constants)? {
+        for (_, public_key, message) in pkm_pairs_for_spend(spend, coin, constants, encoding)? {
             requirements.push(SignatureRequirement::Bls {
                 public_key,
                 message: message.data().to_vec(),
@@ -585,6 +753,37 @@ pub fn hints_for_conditions(conds: &SpendBundleConditions) -> Vec<(Bytes32, Byte
     out
 }
 
+// clvmr node_to_bytes bounds each classic CLVM response at two million bytes.
+const RPC_PROGRAM_SIZE_LIMIT: usize = 2_000_000;
+
+fn simple_output(input: &BlockGeneratorInput) -> Result<(Program<'static>, u64), ChiaError> {
+    if input.flags.interned_spend_list {
+        let (output, cost) = interned_output(input)?;
+        return Ok((output, input.constants.max_block_cost_clvm - cost));
+    }
+    if !input.flags.simple_generator {
+        // Pre-hard-fork ROM generators do not surface puzzle reveals; see the doc comment.
+        return Err(ChiaError::GeneratorRuntimeError);
+    }
+    if input.transactions_generator.as_ref().len() > input.constants.max_generator_size as usize {
+        return Err(ChiaError::InvalidTransactionsGeneratorHash);
+    }
+    validate_generator_refs(input)?;
+    let generator = input
+        .transactions_generator
+        .to_program_backrefs()
+        .map_err(|_| ChiaError::InvalidBlockSolution)?;
+    let max_cost = input.constants.max_block_cost_clvm;
+    let byte_cost = (input.transactions_generator.as_ref().len() as u64)
+        .checked_mul(input.constants.cost_per_byte)
+        .ok_or(ChiaError::InvalidCostResult)?;
+    let cost_left = max_cost
+        .checked_sub(byte_cost)
+        .ok_or(ChiaError::BlockCostExceedsMax)?;
+    let (cost, output) = run_direct_generator(input, &generator, cost_left)?;
+    Ok((output, cost_left - cost))
+}
+
 /// Extract the [`CoinSpend`] (coin + raw puzzle reveal + solution) for `coin_id` from a block's
 /// transactions generator, reusing the exact CLVM run the body validator drives — no second VM.
 ///
@@ -606,41 +805,15 @@ pub fn coin_spend_from_generator(
     input: &BlockGeneratorInput,
     coin_id: &Bytes32,
 ) -> Result<Option<CoinSpend>, ChiaError> {
-    if !input.flags.simple_generator {
-        // Pre-hard-fork ROM generators do not surface puzzle reveals; see the doc comment.
-        return Err(ChiaError::GeneratorRuntimeError);
-    }
-    if input.transactions_generator.as_ref().len() > input.constants.max_generator_size as usize {
-        return Err(ChiaError::InvalidTransactionsGeneratorHash);
-    }
-    let generator = input
-        .transactions_generator
-        .to_program_backrefs()
-        .map_err(|_| ChiaError::InvalidBlockSolution)?;
-    check_simple_generator(&input.transactions_generator, &generator)?;
-    let max_cost = input.constants.max_block_cost_clvm;
-    let byte_cost = (input.transactions_generator.as_ref().len() as u64)
-        .checked_mul(input.constants.cost_per_byte)
-        .ok_or(ChiaError::InvalidCostResult)?;
-    let cost_left = max_cost
-        .checked_sub(byte_cost)
-        .ok_or(ChiaError::BlockCostExceedsMax)?;
-    let (_cost, output) = generator
-        .run(
-            cost_left,
-            input.flags.clvm_flags | DISABLE_PRINTS,
-            &Program::default(),
-        )
-        .map_err(generator_run_error)?;
+    let (output, _) = simple_output(input)?;
+    let reveal_hashes =
+        output_reveal_hashes(output.sexp()).ok_or(ChiaError::InvalidBlockSolution)?;
     let out_sexp = output.sexp();
     let all_spends = out_sexp
         .first()
         .map_err(|_| ChiaError::InvalidBlockSolution)?;
-    for spend_sexp in all_spends.ref_list() {
-        let parts = spend_sexp.ref_list();
-        if parts.len() < 4 {
-            return Err(ChiaError::InvalidBlockSolution);
-        }
+    for (index, spend_sexp) in all_spends.ref_list().into_iter().enumerate() {
+        let parts = spend_fields(spend_sexp).ok_or(ChiaError::InvalidBlockSolution)?;
         let parent_id =
             Bytes32::parse_atom(parts[0]).map_err(|_| ChiaError::InvalidBlockSolution)?;
         let puzzle_reveal = Program::new_ref(parts[1]);
@@ -651,19 +824,25 @@ pub fn coin_spend_from_generator(
             .ok_or(ChiaError::InvalidBlockSolution)?;
         let coin = Coin {
             parent_coin_info: parent_id,
-            puzzle_hash: puzzle_reveal.tree_hash(),
+            puzzle_hash: *reveal_hashes
+                .get(index)
+                .ok_or(ChiaError::InvalidBlockSolution)?,
             amount,
         };
         if coin.name() == *coin_id {
             let solution = Program::new_ref(parts[3]);
             return Ok(Some(CoinSpend {
                 coin,
-                puzzle_reveal: puzzle_reveal
-                    .serialized()
-                    .map_err(|_| ChiaError::InvalidBlockSolution)?,
-                solution: solution
-                    .serialized()
-                    .map_err(|_| ChiaError::InvalidBlockSolution)?,
+                puzzle_reveal: crate::clvm::parser::sexp_to_bytes_limited(
+                    puzzle_reveal.sexp(),
+                    RPC_PROGRAM_SIZE_LIMIT,
+                )
+                .map_err(|_| ChiaError::InvalidBlockSolution)?,
+                solution: crate::clvm::parser::sexp_to_bytes_limited(
+                    solution.sexp(),
+                    RPC_PROGRAM_SIZE_LIMIT,
+                )
+                .map_err(|_| ChiaError::InvalidBlockSolution)?,
             }));
         }
     }
@@ -718,42 +897,16 @@ fn run_simple_generator_spends(
     input: &BlockGeneratorInput,
     with_conditions: bool,
 ) -> Result<Vec<(CoinSpend, Vec<RawCondition>)>, ChiaError> {
-    if !input.flags.simple_generator {
-        // Pre-hard-fork ROM generators do not surface puzzle reveals; see coin_spend_from_generator.
-        return Err(ChiaError::GeneratorRuntimeError);
-    }
-    if input.transactions_generator.as_ref().len() > input.constants.max_generator_size as usize {
-        return Err(ChiaError::InvalidTransactionsGeneratorHash);
-    }
-    let generator = input
-        .transactions_generator
-        .to_program_backrefs()
-        .map_err(|_| ChiaError::InvalidBlockSolution)?;
-    check_simple_generator(&input.transactions_generator, &generator)?;
-    let max_cost = input.constants.max_block_cost_clvm;
-    let byte_cost = (input.transactions_generator.as_ref().len() as u64)
-        .checked_mul(input.constants.cost_per_byte)
-        .ok_or(ChiaError::InvalidCostResult)?;
-    let cost_left = max_cost
-        .checked_sub(byte_cost)
-        .ok_or(ChiaError::BlockCostExceedsMax)?;
-    let (_cost, output) = generator
-        .run(
-            cost_left,
-            input.flags.clvm_flags | DISABLE_PRINTS,
-            &Program::default(),
-        )
-        .map_err(generator_run_error)?;
+    let (output, cost_left) = simple_output(input)?;
+    let reveal_hashes =
+        output_reveal_hashes(output.sexp()).ok_or(ChiaError::InvalidBlockSolution)?;
     let out_sexp = output.sexp();
     let all_spends = out_sexp
         .first()
         .map_err(|_| ChiaError::InvalidBlockSolution)?;
     let mut out = Vec::new();
-    for spend_sexp in all_spends.ref_list() {
-        let parts = spend_sexp.ref_list();
-        if parts.len() < 4 {
-            return Err(ChiaError::InvalidBlockSolution);
-        }
+    for (index, spend_sexp) in all_spends.ref_list().into_iter().enumerate() {
+        let parts = spend_fields(spend_sexp).ok_or(ChiaError::InvalidBlockSolution)?;
         let parent_id =
             Bytes32::parse_atom(parts[0]).map_err(|_| ChiaError::InvalidBlockSolution)?;
         let puzzle_reveal = Program::new_ref(parts[1]);
@@ -764,7 +917,9 @@ fn run_simple_generator_spends(
             .ok_or(ChiaError::InvalidBlockSolution)?;
         let coin = Coin {
             parent_coin_info: parent_id,
-            puzzle_hash: puzzle_reveal.tree_hash(),
+            puzzle_hash: *reveal_hashes
+                .get(index)
+                .ok_or(ChiaError::InvalidBlockSolution)?,
             amount,
         };
         let solution = Program::new_ref(parts[3]);
@@ -784,12 +939,16 @@ fn run_simple_generator_spends(
         out.push((
             CoinSpend {
                 coin,
-                puzzle_reveal: puzzle_reveal
-                    .serialized()
-                    .map_err(|_| ChiaError::InvalidBlockSolution)?,
-                solution: solution
-                    .serialized()
-                    .map_err(|_| ChiaError::InvalidBlockSolution)?,
+                puzzle_reveal: crate::clvm::parser::sexp_to_bytes_limited(
+                    puzzle_reveal.sexp(),
+                    RPC_PROGRAM_SIZE_LIMIT,
+                )
+                .map_err(|_| ChiaError::InvalidBlockSolution)?,
+                solution: crate::clvm::parser::sexp_to_bytes_limited(
+                    solution.sexp(),
+                    RPC_PROGRAM_SIZE_LIMIT,
+                )
+                .map_err(|_| ChiaError::InvalidBlockSolution)?,
             },
             conditions,
         ));
@@ -866,11 +1025,7 @@ pub fn hash_coin_ids(coin_ids: &[[u8; 32]]) -> [u8; 32] {
     }
     let mut sorted = coin_ids.to_vec();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
-    let mut buf = Vec::with_capacity(32 * sorted.len());
-    for coin_id in &sorted {
-        buf.extend_from_slice(coin_id);
-    }
-    hash_256(buf)
+    hash_256(sorted.as_flattened())
 }
 
 pub fn fee_summary(conds: &SpendBundleConditions) -> Result<BlockFeeSummary, ChiaError> {
@@ -893,6 +1048,26 @@ pub fn validate_block_conditions(
     conds: &SpendBundleConditions,
     ctx: &ConditionValidationContext,
 ) -> Result<(), ChiaError> {
+    validate_block_conditions_with_locks(conds, ctx, None)
+}
+
+/// Apply the relative-lock arithmetic selected by the previous transaction block.
+pub fn validate_block_conditions_for_chain(
+    conds: &SpendBundleConditions,
+    ctx: &ConditionValidationContext,
+    constants: &ConsensusConstants,
+) -> Result<(), ChiaError> {
+    let nowrap = constants
+        .uses_chia_pos2_at(ctx.block_height)
+        .then(|| constants.chia_hf2_active(ctx.block_height));
+    validate_block_conditions_with_locks(conds, ctx, nowrap)
+}
+
+fn validate_block_conditions_with_locks(
+    conds: &SpendBundleConditions,
+    ctx: &ConditionValidationContext,
+    nowrap: Option<bool>,
+) -> Result<(), ChiaError> {
     if conds.height_absolute > ctx.block_height {
         return Err(ChiaError::AssertHeightAbsoluteFailed);
     }
@@ -912,7 +1087,7 @@ pub fn validate_block_conditions(
         }
     }
 
-    validate_spends(&conds.spends, Some(ctx))
+    validate_spends(&conds.spends, Some((ctx, nowrap)))
 }
 
 /// Check the conditions that must be satisfied within one submitted spend bundle.
@@ -923,7 +1098,7 @@ pub fn validate_spend_bundle_conditions(conds: &SpendBundleConditions) -> Result
 
 fn validate_spends(
     spends: &[Spend],
-    ctx: Option<&ConditionValidationContext>,
+    ctx: Option<(&ConditionValidationContext, Option<bool>)>,
 ) -> Result<(), ChiaError> {
     let mut spent = HashSet::new();
     let mut spent_puzzles = HashSet::<Bytes32>::new();
@@ -941,10 +1116,10 @@ fn validate_spends(
         }
         spent_puzzles.insert(spend.puzzle_hash);
         coin_index.insert(spend.coin_id, index);
-        if let Some(ctx) = ctx
+        if let Some((ctx, nowrap)) = ctx
             && let Some(context) = ctx.coin_context.get(&spend.coin_id)
         {
-            validate_spend_context(spend, *context, ctx)?;
+            validate_spend_context(spend, *context, ctx, nowrap)?;
         }
         for coin in &spend.create_coin {
             let created_coin = Coin {
@@ -1173,7 +1348,31 @@ pub fn compressed_solution_generator_from_coin_spends(
         .map_err(|e| ClvmError::SerializationError(e.to_string()))
 }
 
-#[must_use]
+pub fn interned_solution_generator_from_coin_spends(
+    spends: &[CoinSpend],
+) -> Result<SerializedProgram, ClvmError> {
+    let reversed: Vec<_> = spends.iter().rev().cloned().collect();
+    let generator = build_generator_tree(&reversed)?;
+    Ok(crate::clvm::serde_2026::encode(generator.rest()?)?.into())
+}
+
+pub fn spend_bundle_byte_cost(
+    spends: &[CoinSpend],
+    flags: &BlockGeneratorFlags,
+    constants: &ConsensusConstants,
+) -> Result<u64, ChiaError> {
+    let bytes = if flags.interned_spend_list {
+        let reversed: Vec<_> = spends.iter().rev().cloned().collect();
+        let tree = build_generator_tree(&reversed).map_err(generator_run_error)?;
+        crate::clvm::serde_2026::vbytes(tree.rest().map_err(generator_run_error)?)
+            .map_err(generator_run_error)?
+    } else {
+        (spend_bundle_generator_length(spends) - 2) as u64
+    };
+    bytes
+        .checked_mul(constants.cost_per_byte)
+        .ok_or(ChiaError::InvalidCostResult)
+}
 pub fn spend_bundle_generator_length(spends: &[crate::blockchain::coin_spend::CoinSpend]) -> usize {
     fn clvm_bytes_len(val: u64) -> usize {
         if val < 0x80 {
@@ -1208,6 +1407,21 @@ pub fn spend_bundle_generator_length(spends: &[crate::blockchain::coin_spend::Co
     size
 }
 
+/// Chia mempool execution follows the latest confirmed transaction block.
+/// Unscheduled private chains retain their next-block admission rules.
+#[must_use]
+pub fn mempool_execution_height(
+    constants: &ConsensusConstants,
+    next_height: u32,
+    transaction_peak_height: u32,
+) -> u32 {
+    if constants.uses_chia_hf2() {
+        transaction_peak_height
+    } else {
+        next_height
+    }
+}
+
 /// Conditions for a SPEND BUNDLE run standalone — mempool admission's analog of the block
 /// generator run: each spend's puzzle runs against its
 /// solution under the height's flag ladder plus MEMPOOL_MODE, the puzzle reveal must hash to
@@ -1227,10 +1441,9 @@ pub fn conditions_from_spend_bundle(
     let flags = BlockGeneratorFlags::for_height(constants, height);
     let clvm_flags = flags.clvm_flags | crate::clvm::utils::MEMPOOL_MODE | DISABLE_PRINTS;
     let max_cost = constants.max_block_cost_clvm;
-    const QUOTE_BYTES: usize = 2;
-    let byte_cost = (spend_bundle_generator_length(&bundle.coin_spends) - QUOTE_BYTES) as u64
-        * constants.cost_per_byte;
+    let byte_cost = spend_bundle_byte_cost(&bundle.coin_spends, &flags, constants)?;
     let mut conds = SpendBundleConditions {
+        amount_encoding: private_amount_encoding(constants, flags.interned_spend_list),
         spends: Vec::new(),
         reserve_fee: 0,
         height_absolute: 0,
@@ -1246,6 +1459,7 @@ pub fn conditions_from_spend_bundle(
     let mut spent = HashSet::<Bytes32>::new();
     let mut created = HashSet::<Bytes32>::new();
     let mut conditions_cost = 0_u64;
+    let mut has_encoding_specific_signature = false;
     // Bundles repeat puzzle reveals (dust); the serialized reveal bytes are in
     // hand here, so dedup the tree-hash exact-bytes-keyed — identical bytes parse to
     // the identical tree, hence the identical sha256tree.
@@ -1281,7 +1495,7 @@ pub fn conditions_from_spend_bundle(
             .cost
             .checked_add(puzzle_cost)
             .ok_or(ChiaError::BlockCostExceedsMax)?;
-        let mut spend = if constants.signature_profile.is_bls() {
+        let mut spend = if constants.signature_profile.is_bls() && !flags.interned_spend_list {
             let conditions = puzzle_output
                 .sexp()
                 .try_into()
@@ -1309,9 +1523,27 @@ pub fn conditions_from_spend_bundle(
                 &mut conditions_cost,
                 max_cost,
                 true,
+                flags.interned_spend_list,
             )
             .map_err(map_condition_error)?
         };
+        if !has_encoding_specific_signature
+            && conds.amount_encoding.is_some()
+            && AggSigAmountEncoding::differs_for(coin_spend.coin.amount)
+        {
+            has_encoding_specific_signature = if constants.signature_profile.is_bls() {
+                !spend.agg_sig_amount.is_empty()
+                    || !spend.agg_sig_parent_amount.is_empty()
+                    || !spend.agg_sig_puzzle_amount.is_empty()
+            } else {
+                puzzle_output.sexp().iter().any(|condition| {
+                    condition
+                        .maybe_pair()
+                        .and_then(|p| p.first().atom().ok())
+                        .is_some_and(|op| matches!(op.as_ref(), [45..=47]))
+                })
+            };
+        }
         spend.execution_cost = puzzle_cost;
         for created_coin in &spend.create_coin {
             let coin = Coin {
@@ -1335,6 +1567,10 @@ pub fn conditions_from_spend_bundle(
     if conds.cost > max_cost {
         return Err(ChiaError::BlockCostExceedsMax);
     }
+    // The mempool can carry all other signatures unchanged across a private migration.
+    if !has_encoding_specific_signature {
+        conds.amount_encoding = None;
+    }
     // bundle-level fast-forward disqualifiers
     clear_ff_for_bundle_commitments(&mut conds);
     Ok(conds)
@@ -1352,6 +1588,10 @@ fn conditions_from_generator_output(
     reveal_hashes: Option<&[Bytes32]>,
 ) -> Result<SpendBundleConditions, ClvmError> {
     let mut conds = SpendBundleConditions {
+        amount_encoding: private_amount_encoding(
+            constants,
+            clvm_flags & crate::clvm::utils::CHIA_HF2_OPS != 0,
+        ),
         spends: Vec::new(),
         reserve_fee: 0,
         height_absolute: 0,
@@ -1370,13 +1610,9 @@ fn conditions_from_generator_output(
     let all_spends = output.first()?;
     let mut runtime = ClvmRuntime::new(max_cost, clvm_flags | DISABLE_PRINTS);
     for (spend_index, spend_sexp) in all_spends.ref_list().into_iter().enumerate() {
-        let spend_parts = spend_sexp.ref_list();
-        if spend_parts.len() < 4 {
-            return Err(ClvmError::InvalidSpendbundle(
-                "generator spend must be (parent puzzle_reveal amount solution . extra)"
-                    .to_string(),
-            ));
-        }
+        let spend_parts = spend_fields(spend_sexp).ok_or_else(|| {
+            ClvmError::InvalidSpendbundle("generator spend requires four fields".into())
+        })?;
         let parent_id = Bytes32::parse_atom(spend_parts[0])?;
         let puzzle_reveal = Program::new_ref(spend_parts[1]);
         let puzzle_hash = match reveal_hashes.and_then(|hashes| hashes.get(spend_index)) {
@@ -1422,6 +1658,7 @@ fn conditions_from_generator_output(
             &mut conditions_cost,
             max_cost,
             false,
+            clvm_flags & crate::clvm::utils::CHIA_HF2_OPS != 0,
         )?;
         spend.execution_cost = puzzle_cost;
         for created_coin in &spend.create_coin {
@@ -1453,6 +1690,7 @@ fn conditions_from_processed_generator_output(
     constants: &ConsensusConstants,
 ) -> Result<SpendBundleConditions, ClvmError> {
     let mut conds = SpendBundleConditions {
+        amount_encoding: private_amount_encoding(constants, false),
         spends: Vec::new(),
         reserve_fee: 0,
         height_absolute: 0,
@@ -1931,6 +2169,31 @@ fn export_bounded_condition(arena: &Arena, cond_ptr: NodePtr) -> Result<SExp<'st
 // charged and the block-cost ceiling is enforced INCREMENTALLY (bail before the next condition is
 // parsed), and a duplicate CREATE_COIN fails at the first duplicate — none of which requires the
 // whole output to exist at once.
+// Chia assigns two-byte extension opcodes 100*(17/16)^low_byte,
+// rounded down to three significant digits by this integer recurrence.
+const UNKNOWN_CONDITION_COSTS: [u64; 256] = {
+    let mut costs = [0u64; 256];
+    let (mut n, mut d) = (100u64, 1u64);
+    let mut idx = 0;
+    while idx < 256 {
+        let value = n / d;
+        let mut scale = 1000;
+        while scale < value {
+            scale *= 10;
+        }
+        scale /= 1000;
+        costs[idx] = value / scale * scale;
+        n *= 17;
+        d *= 16;
+        while n > (1 << 59) {
+            n >>= 5;
+            d >>= 5;
+        }
+        idx += 1;
+    }
+    costs
+};
+
 #[allow(clippy::too_many_arguments)]
 fn parse_and_apply_spend_from_arena(
     arena: &Arena,
@@ -1941,8 +2204,14 @@ fn parse_and_apply_spend_from_arena(
     extra_cost: &mut u64,
     max_cost: u64,
     mempool: bool,
+    hf2: bool,
 ) -> Result<Spend, ClvmError> {
     let condition_cost_start = *extra_cost;
+    if hf2 {
+        *extra_cost = extra_cost
+            .checked_add(CREATE_COIN_COST / 4)
+            .ok_or_else(|| ClvmError::Overflow("spend cost".into()))?;
+    }
     let mut spend = new_spend(coin, mempool);
     conds.removal_amount = conds
         .removal_amount
@@ -1954,13 +2223,17 @@ fn parse_and_apply_spend_from_arena(
     while let Some((cond_ptr, rest)) = arena.next(cursor) {
         cursor = rest;
         if falcon
-            && let Some(requirement) = crate::signatures::falcon_condition::from_arena(
-                arena,
-                cond_ptr,
-                coin,
-                condition_index,
-                constants,
-            )?
+            && let Some(requirement) =
+                crate::signatures::falcon_condition::from_arena_with_encoding(
+                    arena,
+                    cond_ptr,
+                    coin,
+                    condition_index,
+                    constants,
+                    conds
+                        .amount_encoding
+                        .unwrap_or_else(|| AggSigAmountEncoding::at_height(constants, 0)),
+                )?
         {
             if conds.falcon_signatures.len()
                 >= crate::signatures::falcon_block::MAX_TRANSACTION_SIGNATURES
@@ -1975,7 +2248,44 @@ fn parse_and_apply_spend_from_arena(
             conds.falcon_signatures.push(requirement);
             spend.flags = 0;
         } else {
-            let Some(condition) = arena_condition(arena, cond_ptr)? else {
+            let parsed = if hf2 {
+                let (op, _) = arena.next(cond_ptr).ok_or_else(|| {
+                    ClvmError::InvalidSpendbundle("condition must be a pair".into())
+                })?;
+                let opcode = arena.atom(op);
+                let bytes = opcode.as_ref().map(|v| v.as_ref()).unwrap_or(&[]);
+                let (cost, known) = match bytes {
+                    [43..=51] => (0, true),
+                    [60..=67] => (700, true),
+                    [n] if ConditionOpcode::from(*n) != ConditionOpcode::Unknown => (200, true),
+                    [prefix, idx] if *prefix != 0 => {
+                        (200 + UNKNOWN_CONDITION_COSTS[*idx as usize], false)
+                    }
+                    _ => (200, false),
+                };
+                if !known && mempool {
+                    return Err(ClvmError::InvalidSpendbundle(
+                        "unknown mempool condition".into(),
+                    ));
+                }
+                *extra_cost = extra_cost
+                    .checked_add(cost)
+                    .ok_or_else(|| ClvmError::Overflow("condition cost".into()))?;
+                if conds.cost.saturating_add(*extra_cost) > max_cost {
+                    return Err(ClvmError::CostExceeded(
+                        max_cost,
+                        conds.cost.saturating_add(*extra_cost),
+                    ));
+                }
+                if known {
+                    arena_condition(arena, cond_ptr)?
+                } else {
+                    Some(ConditionWithArgs::Unknown)
+                }
+            } else {
+                arena_condition(arena, cond_ptr)?
+            };
+            let Some(condition) = parsed else {
                 if falcon {
                     condition_index += 1;
                 }
@@ -1990,6 +2300,7 @@ fn parse_and_apply_spend_from_arena(
                 constants,
                 extra_cost,
                 mempool,
+                hf2,
             )?;
         }
         let running = conds
@@ -2001,7 +2312,7 @@ fn parse_and_apply_spend_from_arena(
         }
         condition_index += 1;
     }
-    if falcon && !arena.atom(cursor).is_some_and(|a| a.as_ref().is_empty()) {
+    if (hf2 || falcon) && !arena.atom(cursor).is_some_and(|a| a.as_ref().is_empty()) {
         return Err(ClvmError::InvalidSpendbundle(
             "improper Falcon condition list".into(),
         ));
@@ -2035,6 +2346,7 @@ fn spend_from_conditions(
             constants,
             extra_cost,
             mempool,
+            false,
         )?;
     }
     finalize_spend(&mut spend, *extra_cost, condition_cost_start, mempool);
@@ -2057,6 +2369,7 @@ fn apply_parsed_condition(
     constants: &ConsensusConstants,
     extra_cost: &mut u64,
     mempool: bool,
+    hf2: bool,
 ) -> Result<(), ClvmError> {
     if mempool {
         clear_eligibility_for_condition(&mut spend.flags, &condition, condition_index);
@@ -2079,7 +2392,11 @@ fn apply_parsed_condition(
     match condition {
         ConditionWithArgs::CreateCoin(puzzle_hash, amount, memos) => {
             *extra_cost = extra_cost
-                .checked_add(CREATE_COIN_COST)
+                .checked_add(if hf2 {
+                    CREATE_COIN_COST - CREATE_COIN_COST / 4
+                } else {
+                    CREATE_COIN_COST
+                })
                 .ok_or_else(|| ClvmError::Overflow("create coin cost overflow".to_string()))?;
             conds.addition_amount = conds
                 .addition_amount
@@ -2358,10 +2675,25 @@ fn clear_ff_for_bundle_commitments(conds: &mut SpendBundleConditions) {
     }
 }
 
+fn private_amount_encoding(
+    constants: &ConsensusConstants,
+    grouped: bool,
+) -> Option<AggSigAmountEncoding> {
+    constants.chia_hf2_activation_height.map(|activation| {
+        let height = if grouped {
+            activation
+        } else {
+            activation.saturating_sub(1)
+        };
+        AggSigAmountEncoding::at_height(constants, height)
+    })
+}
+
 fn pkm_pairs_for_spend(
     spend: &Spend,
     coin: Coin,
     constants: &ConsensusConstants,
+    amount_encoding: AggSigAmountEncoding,
 ) -> Result<Vec<(ConditionOpcode, Bytes48, Message)>, ChiaError> {
     let mut conditions = Vec::<ConditionWithArgs>::new();
     for (pk, msg) in &spend.agg_sig_me {
@@ -2406,10 +2738,11 @@ fn pkm_pairs_for_spend(
             Message::new(msg.as_slice().to_vec()).map_err(|_| ChiaError::InvalidCondition)?,
         ));
     }
-    pkm_pairs_for_conditions(
+    pkm_pairs_for_conditions_with_encoding(
         &conditions,
         coin,
         constants.agg_sig_me_additional_data.as_ref(),
+        amount_encoding,
     )
     .map_err(|_| ChiaError::InvalidCondition)
 }
@@ -2418,7 +2751,18 @@ fn validate_spend_context(
     spend: &Spend,
     context: CoinSpendContext,
     block_context: &ConditionValidationContext,
+    nowrap: Option<bool>,
 ) -> Result<(), ChiaError> {
+    let add_height = |start: u32, delay: u32| match nowrap {
+        Some(true) => Some(start.saturating_add(delay)),
+        Some(false) => Some(start.wrapping_add(delay)),
+        None => start.checked_add(delay),
+    };
+    let add_seconds = |start: u64, delay: u64| match nowrap {
+        Some(true) => Some(start.saturating_add(delay)),
+        Some(false) => Some(start.wrapping_add(delay)),
+        None => start.checked_add(delay),
+    };
     if let Some(expected) = spend.birth_height
         && context.birth_height != Some(expected)
     {
@@ -2432,7 +2776,7 @@ fn validate_spend_context(
     if let Some(relative) = spend.height_relative
         && context
             .spent_height
-            .and_then(|height| height.checked_add(relative))
+            .and_then(|height| add_height(height, relative))
             .is_some_and(|required| block_context.block_height < required)
     {
         return Err(ChiaError::AssertHeightRelativeFailed);
@@ -2440,7 +2784,7 @@ fn validate_spend_context(
     if let Some(before_relative) = spend.before_height_relative
         && context
             .spent_height
-            .and_then(|height| height.checked_add(before_relative))
+            .and_then(|height| add_height(height, before_relative))
             .is_some_and(|before| block_context.block_height >= before)
     {
         return Err(ChiaError::AssertHeightRelativeFailed);
@@ -2449,7 +2793,7 @@ fn validate_spend_context(
         if let Some(relative) = spend.seconds_relative
             && context
                 .spent_seconds
-                .and_then(|seconds| seconds.checked_add(relative))
+                .and_then(|seconds| add_seconds(seconds, relative))
                 .is_some_and(|required| timestamp < required)
         {
             return Err(ChiaError::AssertSecondsRelativeFailed);
@@ -2457,7 +2801,7 @@ fn validate_spend_context(
         if let Some(before_relative) = spend.before_seconds_relative
             && context
                 .spent_seconds
-                .and_then(|seconds| seconds.checked_add(before_relative))
+                .and_then(|seconds| add_seconds(seconds, before_relative))
                 .is_some_and(|before| timestamp >= before)
         {
             return Err(ChiaError::AssertSecondsRelativeFailed);

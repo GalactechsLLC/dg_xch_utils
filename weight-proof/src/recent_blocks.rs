@@ -11,15 +11,18 @@ use dg_xch_core::blockchain::sub_epoch_summary::SubEpochSummary;
 use dg_xch_core::blockchain::vdf_info::VdfInfo;
 use dg_xch_core::blockchain::vdf_proof::VdfProof;
 use dg_xch_core::consensus::block_header_validation::{
-    HeaderValidationVerifier, ValidationState, validate_finished_header_block,
-    validate_pospace_and_get_required_iters,
+    HeaderValidationVerifier, ProofValidationContext, ValidationState, required_iters_with_context,
+    validate_weight_proof_header_block,
 };
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::consensus::deficit::calculate_deficit;
 use dg_xch_core::consensus::full_block_to_block_record::header_block_to_sub_block_record;
 use dg_xch_core::consensus::get_block_challenge::pre_sp_tx_block_height;
 use dg_xch_core::consensus::pot_iterations::is_overflow_block;
-use dg_xch_pos::verify_and_get_quality_string;
+use dg_xch_pos::{
+    verify_and_get_quality_string, verify_and_get_quality_string_with_context,
+    verify_and_get_quality_string_without_activation,
+};
 use dg_xch_vdf::validate_vdf_info;
 
 use crate::{WeightProofError, hash_of};
@@ -51,6 +54,34 @@ impl HeaderValidationVerifier for RecentChainVerifier {
     ) -> Option<Bytes32> {
         verify_and_get_quality_string(proof_of_space, constants, challenge, cc_sp_hash, height)
     }
+
+    fn pospace_quality_with_context(
+        &self,
+        constants: &ConsensusConstants,
+        proof: &ProofOfSpace,
+        challenge: Bytes32,
+        cc_sp_hash: Bytes32,
+        context: ProofValidationContext,
+    ) -> Option<Bytes32> {
+        if constants.uses_chia_pos2_at(context.pre_sp_tx_height) && proof.version == 1 {
+            verify_and_get_quality_string_without_activation(
+                proof,
+                &constants.proof_rules_at_height(context.pre_sp_tx_height),
+                challenge,
+                cc_sp_hash,
+                context.height,
+            )
+        } else {
+            verify_and_get_quality_string_with_context(
+                proof,
+                constants,
+                challenge,
+                cc_sp_hash,
+                context.height,
+                context.pre_sp_tx_height,
+            )
+        }
+    }
 }
 
 // _validate_pospace_recent_chain (weight_proof.py:1338) — the light path.
@@ -77,17 +108,21 @@ fn validate_pospace_recent_chain(
         block.finished_sub_slots.len(),
     )
     .map_err(|_| e("pre_sp_tx_block_height"))?;
-    validate_pospace_and_get_required_iters(
+    let challenge = if overflow { prev_challenge } else { challenge };
+    required_iters_with_context(
         &RecentChainVerifier,
         c,
         &rcb.proof_of_space,
-        if overflow { prev_challenge } else { challenge },
+        challenge,
         cc_sp_hash,
-        block.height(),
         diff,
-        pre_sp_tx_h,
+        ProofValidationContext {
+            height: block.height(),
+            pre_sp_tx_height: pre_sp_tx_h,
+            filter: None,
+        },
+        c.uses_chia_pos2_at(pre_sp_tx_h) && rcb.proof_of_space.version == 1,
     )
-    .map_err(|_| e("validate_pospace_and_get_required_iters"))?
     .ok_or(e("INVALID_POSPACE (recent chain)"))
 }
 
@@ -224,7 +259,7 @@ pub(crate) fn validate_recent_blocks(
                         ssi,
                         difficulty: diff,
                     };
-                    required_iters = validate_finished_header_block(
+                    required_iters = validate_weight_proof_header_block(
                         c,
                         &RecentChainVerifier,
                         &sub_blocks,

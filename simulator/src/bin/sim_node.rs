@@ -67,7 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "generating {plot_count} plots in {}...",
         plots_dir.display()
     );
-    let plots = PlotSet::setup(&plots_dir, 1, plot_count, 18, 2, false)?;
+    let plots = PlotSet::setup_for_constants(&plots_dir, 1, plot_count, 2, &constants)?;
 
     let server = SimulatorServer::start(
         &db,

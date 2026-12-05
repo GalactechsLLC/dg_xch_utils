@@ -407,7 +407,7 @@ pub(in crate::node) async fn broadcast_ub_timelord_announcements<
         debug!(
             "unfinished block announced to timelord peers event={} partial={:?} peer_type={} timelords={}",
             "producer.ub.broadcast",
-            ann.reward_chain_block.hash().ok(),
+            ann.foliage.foliage_block_data.unfinished_reward_block_hash,
             "timelord",
             timelords.len()
         );

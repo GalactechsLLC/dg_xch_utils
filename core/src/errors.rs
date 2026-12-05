@@ -214,6 +214,8 @@ pub enum ChiaError {
     ComplexGeneratorReceived = 148,
     // TOO_MANY_SPENDS: the SF9 6,000-spend block limit.
     TooManySpends = 149,
+    InvalidHeaderMmrRoot = 150,
+    InvalidBlockVersion = 151,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

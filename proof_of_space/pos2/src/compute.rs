@@ -129,11 +129,22 @@ impl HashEngine for CpuHasher {
 }
 
 pub fn config(params: &ProofParams) -> Config {
+    let k = u32::from(params.k());
+    let cipher = if params.group_id().is_some() {
+        crate::FeistelCipher::for_group_plot(params.plot_id(), k)
+    } else {
+        crate::FeistelCipher::new(params.plot_id(), k)
+    }
+    .expect("ProofParams validates the cipher size");
     Config {
         plot_id: *AsRef::<[u8; 32]>::as_ref(&params.plot_id()),
         k: u32::from(params.k()),
         strength: u32::from(params.strength()),
         testnet: u32::from(params.is_testnet()),
+        fragment_keys: std::array::from_fn(|i| {
+            let [b, c, d] = cipher.round_key(i);
+            [b as u32, c as u32, d as u32, 0]
+        }),
     }
 }
 

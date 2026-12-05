@@ -14,7 +14,8 @@ use dg_xch_core::blockchain::spend_bundle::SpendBundle;
 use dg_xch_core::blockchain::spend_bundle_conditions::SpendBundleConditions;
 use dg_xch_core::blockchain::tx_status::TXStatus;
 use dg_xch_core::consensus::block_generator::{
-    conditions_from_spend_bundle, validate_block_authorization, validate_spend_bundle_conditions,
+    conditions_from_spend_bundle, mempool_execution_height, validate_block_authorization,
+    validate_spend_bundle_conditions,
 };
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::errors::ChiaError;
@@ -95,7 +96,7 @@ fn chia_validation_err_name(e: &ChiaError) -> String {
     name
 }
 
-/// Validate `bundle` at next-block height and admit it to the mempool, queueing the
+/// Validate `bundle` using the chain's mempool rules and admit it, queueing the
 /// `NewTransaction` announce iff it became NEWLY resident. Returns the bundle name (the txid the
 /// caller acks/serves). Idempotent: an already-resident bundle is success with no re-validation
 /// and no duplicate announce.
@@ -134,13 +135,16 @@ where
     }
     let height = match store.get_peak().await.map_err(TxAdmissionError::Store)? {
         Some((hh, _)) => {
-            store
+            let peak = store
                 .get_block_record(&hh)
                 .await
                 .map_err(TxAdmissionError::Store)?
-                .ok_or_else(|| TxAdmissionError::Corrupt(format!("peak record {hh} missing")))?
-                .height
-                + 1
+                .ok_or_else(|| TxAdmissionError::Corrupt(format!("peak record {hh} missing")))?;
+            mempool_execution_height(
+                constants,
+                peak.height.saturating_add(1),
+                peak.latest_transaction_height(),
+            )
         }
         None => 0,
     };

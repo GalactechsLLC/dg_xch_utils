@@ -22,7 +22,6 @@ use num_traits::{One, Zero};
 use rayon::prelude::*;
 use std::cmp::{max, min};
 use std::collections::VecDeque;
-use std::hint::spin_loop;
 use std::io::{Error, ErrorKind};
 use std::mem::swap;
 use std::num::NonZeroUsize;
@@ -31,7 +30,7 @@ use std::ptr::copy_nonoverlapping;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::available_parallelism;
-use std::time::Instant;
+use std::time::Duration;
 
 #[derive(Debug)]
 pub struct ProofContext {
@@ -168,6 +167,7 @@ pub struct GpuContext {}
 pub struct DecompressorPool {
     depth: u8,
     pool: Arc<tokio::sync::Mutex<VecDeque<Decompressor>>>,
+    available: tokio::sync::Notify,
 }
 impl DecompressorPool {
     #[inline]
@@ -186,18 +186,20 @@ impl DecompressorPool {
         DecompressorPool {
             depth,
             pool: Arc::new(tokio::sync::Mutex::new(pool)),
+            available: tokio::sync::Notify::new(),
         }
     }
     #[inline]
     pub async fn init(&mut self, depth: u8) {
         match self.depth.cmp(&depth) {
-            std::cmp::Ordering::Greater => {
+            std::cmp::Ordering::Less => {
                 while self.depth < depth {
                     self.pool.lock().await.push_back(Decompressor::default());
                     self.depth += 1;
                 }
+                self.available.notify_waiters();
             }
-            std::cmp::Ordering::Less => {
+            std::cmp::Ordering::Greater => {
                 self.pool.lock().await.truncate(depth as usize);
                 self.depth = depth;
             }
@@ -214,22 +216,94 @@ impl DecompressorPool {
     }
     #[inline]
     pub async fn pull_wait(&self, timeout_millis: usize) -> Result<Decompressor, Error> {
-        let start = Instant::now();
-        loop {
-            if let Some(v) = self.pool.lock().await.pop_back() {
-                return Ok(v);
-            } else if Instant::now().duration_since(start).as_millis() > timeout_millis as u128 {
-                return Err(Error::new(
-                    ErrorKind::TimedOut,
-                    "Timed out waiting for Decompressor",
-                ));
+        let wait = async {
+            loop {
+                // Register before checking the queue so a concurrent return
+                // cannot be missed while acquiring the mutex.
+                let notified = self.available.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(value) = self.pool.lock().await.pop_back() {
+                    return value;
+                }
+                notified.await;
             }
-            spin_loop();
-        }
+        };
+        tokio::time::timeout(Duration::from_millis(timeout_millis as u64), wait)
+            .await
+            .map_err(|_| Error::new(ErrorKind::TimedOut, "Timed out waiting for Decompressor"))
     }
     #[inline]
     pub async fn push(&self, t: Decompressor) {
         self.pool.lock().await.push_back(t);
+        // Wake all registered waiters: cancellation of one waiter must not
+        // strand the returned decompressor while other waiters remain asleep.
+        self.available.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pool_resizes_in_both_directions() {
+        let mut pool = DecompressorPool::new(0, 1);
+        for depth in [2, 1, 1, 3, 0] {
+            pool.init(depth).await;
+            assert_eq!(pool.depth, depth);
+            assert_eq!(pool.len().await, usize::from(depth));
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_waits_without_blocking_returns_and_observes_timeout() {
+        let pool = DecompressorPool::new(0, 1);
+        assert_eq!(
+            pool.pull_wait(0).await.unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        let (received, ()) = tokio::join!(pool.pull_wait(1000), async {
+            tokio::task::yield_now().await;
+            pool.push(Decompressor::default()).await;
+        });
+        pool.push(received.unwrap()).await;
+        // An immediately available decompressor still succeeds with no wait.
+        assert!(pool.pull_wait(0).await.is_ok());
+        assert!(pool.is_empty().await);
+    }
+
+    #[tokio::test]
+    async fn pool_wakes_multiple_waiters_without_losing_returns() {
+        let pool = Arc::new(DecompressorPool::new(0, 1));
+        let first = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.pull_wait(1000).await })
+        };
+        let second = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.pull_wait(1000).await })
+        };
+        tokio::task::yield_now().await;
+        pool.push(Decompressor::default()).await;
+        pool.push(Decompressor::default()).await;
+        assert!(first.await.unwrap().is_ok());
+        assert!(second.await.unwrap().is_ok());
+        assert!(pool.is_empty().await);
+    }
+
+    #[tokio::test]
+    async fn pool_cancelled_waiter_does_not_consume_a_returned_item() {
+        let pool = Arc::new(DecompressorPool::new(0, 1));
+        let cancelled = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.pull_wait(1000).await })
+        };
+        tokio::task::yield_now().await;
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        pool.push(Decompressor::default()).await;
+        assert!(pool.pull_wait(0).await.is_ok());
     }
 }
 

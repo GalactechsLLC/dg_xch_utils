@@ -8,7 +8,6 @@ use eframe::egui::{self, Color32, RichText, Ui};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -63,6 +62,7 @@ fn offer_amount_label(amount: &dg_xch_wallet::offers::OfferAmount) -> String {
             format_mojos(u128::from(amount.amount)),
             amount.amount
         ),
+        dg_xch_wallet::offers::OfferAsset::Nft1(id) => format!("NFT {id}"),
         dg_xch_wallet::offers::OfferAsset::Cat2(asset) => {
             format!("{} base units of CAT2 {asset}", amount.amount)
         }
@@ -91,6 +91,7 @@ pub struct Desktop {
     paths: AppPaths,
     settings: Settings,
     settings_draft: Settings,
+    applied_theme: Option<(Theme, egui::Theme)>,
     page: Page,
     selected_account: Option<String>,
     account_name: String,
@@ -165,6 +166,7 @@ impl Desktop {
             backend,
             paths,
             settings_draft: settings.clone(),
+            applied_theme: None,
             settings,
             page: Page::Overview,
             selected_account: None,
@@ -938,11 +940,8 @@ impl Desktop {
                 }
             });
         }
-        for (path, description) in &state.inventory {
-            ui.group(|ui| {
-                ui.label(path.display().to_string());
-                ui.weak(description);
-            });
+        if !state.inventory.is_empty() {
+            plot_inventory(ui, &state.inventory);
         }
         ui.weak("PoS1 and PoS2 farming follow the selected network's activation rules. Loaded plots alone do not guarantee eligible proofs or rewards.");
     }
@@ -1193,7 +1192,7 @@ impl Desktop {
                     self.selected_account = Some(account.account.id.clone());
                 }
             }
-            ui.weak("Native coin and standard CAT2 offers are supported. NFT trades and restricted CATs are not supported yet. Amounts are integer base units, not display token units.");
+            ui.weak("Native coin, CAT2 and standard NFT1 offers are supported. Use nft: followed by the launcher ID for NFTs, with amount 1. NFT bids require known NFT metadata. Restricted CATs are not supported.");
             field(ui, "Transaction fee (coins)", &mut self.offer_form.fee);
         });
         let selected = self.selected_account.clone();
@@ -1212,7 +1211,7 @@ impl Desktop {
         section(ui, "Create offer", |ui| {
             field(
                 ui,
-                "Give asset (blank for native coins, otherwise CAT2 ID)",
+                "Give asset (blank for native coins, CAT2 ID or nft:ID)",
                 &mut self.offer_form.give_asset,
             );
             field(
@@ -1222,7 +1221,7 @@ impl Desktop {
             );
             field(
                 ui,
-                "Receive asset (blank for native coins, otherwise CAT2 ID)",
+                "Receive asset (blank for native coins, CAT2 ID or nft:ID)",
                 &mut self.offer_form.receive_asset,
             );
             field(
@@ -1239,6 +1238,8 @@ impl Desktop {
                         |asset: &str, amount: &str| -> Result<OfferAmount, std::io::Error> {
                             let asset = if asset.trim().is_empty() {
                                 OfferAsset::Xch
+                            } else if let Some(id) = asset.trim().strip_prefix("nft:") {
+                                OfferAsset::Nft1(dg_xch_wallet::assets::parse_asset_hash(id)?)
                             } else {
                                 OfferAsset::Cat2(dg_xch_wallet::assets::parse_asset_hash(asset)?)
                             };
@@ -1259,8 +1260,35 @@ impl Desktop {
                     if give.asset == receive.asset {
                         return Err(std::io::Error::other("choose two different assets"));
                     }
+                    let royalty = if let OfferAsset::Nft1(id) = receive.asset {
+                        let snapshot = state
+                            .accounts
+                            .iter()
+                            .find(|a| Some(&a.account.id) == selected.as_ref())
+                            .and_then(|a| a.snapshot.as_ref())
+                            .ok_or_else(|| {
+                                std::io::Error::other("wallet snapshot is unavailable")
+                            })?;
+                        let asset = dg_xch_wallet::offers::latest_known_nft(&snapshot.assets, id)?;
+                        let amount = u64::try_from(
+                            u128::from(give.amount)
+                                * u128::from(asset.royalty_basis_points.unwrap_or(0))
+                                / 10000,
+                        )
+                        .map_err(std::io::Error::other)?;
+                        format!(
+                            "\nAdditional royalty: {} to {}",
+                            offer_amount_label(&OfferAmount {
+                                asset: give.asset,
+                                amount
+                            }),
+                            asset.royalty_puzzle_hash.unwrap_or_default()
+                        )
+                    } else {
+                        String::new()
+                    };
                     let description = format!(
-                        "Give: {}\nReceive: {}",
+                        "Give: {}\nReceive: {}{royalty}",
                         offer_amount_label(&give),
                         offer_amount_label(&receive)
                     );
@@ -1289,7 +1317,7 @@ impl Desktop {
                         action = Some((
                             OfferAction::Take(self.offer_form.imported.clone()),
                             format!(
-                                "You receive:\n{}\nYou pay:\n{}\nReview does not prove the offer is still spendable; the node validates the completed transaction.",
+                                "You receive:\n{}\nYou pay:\n{}\nRoyalties:\n{}\nReview does not prove the offer is still spendable; the node validates the completed transaction.",
                                 terms
                                     .offered
                                     .iter()
@@ -1300,6 +1328,21 @@ impl Desktop {
                                     .requested
                                     .iter()
                                     .map(offer_amount_label)
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                                terms
+                                    .royalties
+                                    .iter()
+                                    .map(|royalty| format!(
+                                        "{} to {} ({})",
+                                        offer_amount_label(&royalty.payment),
+                                        royalty.destination,
+                                        if royalty.additional_taker_payment {
+                                            "additional payment"
+                                        } else {
+                                            "funded by maker"
+                                        }
+                                    ))
                                     .collect::<Vec<_>>()
                                     .join("\n")
                             ),
@@ -2068,7 +2111,7 @@ impl Desktop {
     }
 
     fn payout_settings(&mut self, ui: &mut Ui) {
-        let state = self.backend.snapshot();
+        let (state, _) = self.backend.ui_snapshot();
         ui.label("Farmer payout address");
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("payout_wallet")
@@ -2237,8 +2280,8 @@ impl eframe::App for Desktop {
             *frame += 1;
             context.request_repaint();
         }
-        context.request_repaint_after(Duration::from_millis(500));
-        let state = self.backend.snapshot();
+        let (state, refresh_after) = self.backend.ui_snapshot();
+        context.request_repaint_after(refresh_after);
         if self.payout_pending
             && let Some((id, index, address)) = &state.payout_address
             && self.payout_wallet.as_ref() == Some(id)
@@ -2282,16 +2325,20 @@ impl eframe::App for Desktop {
                     .unwrap_or_default();
                 self.converter_result = None;
             }
-            self.settings = settings.clone();
+            if self.settings != *settings {
+                self.settings.clone_from(settings);
+            }
         }
-        crate::theme::apply(
-            &context,
-            if self.page == Page::Settings && self.smoke_test.is_none() {
-                self.settings_draft.theme
-            } else {
-                self.settings.theme
-            },
-        );
+        let theme = if self.page == Page::Settings && self.smoke_test.is_none() {
+            self.settings_draft.theme
+        } else {
+            self.settings.theme
+        };
+        let theme_key = (theme, context.theme());
+        if self.applied_theme != Some(theme_key) {
+            crate::theme::apply(&context, theme);
+            self.applied_theme = Some(theme_key);
+        }
         egui::Panel::left("navigation")
             .resizable(false)
             .exact_size(220.0)
@@ -2776,6 +2823,33 @@ fn card(ui: &mut Ui, title: &str, value: &str) {
         });
 }
 
+fn plot_inventory(
+    ui: &mut Ui,
+    inventory: &[(PathBuf, String)],
+) -> egui::scroll_area::ScrollAreaOutput<std::ops::Range<usize>> {
+    let frame = egui::Frame::group(ui.style());
+    let row_height = ui.text_style_height(&egui::TextStyle::Body) * 2.0
+        + ui.spacing().item_spacing.y
+        + frame.total_margin().sum().y;
+    egui::ScrollArea::vertical()
+        .id_salt("plot_inventory")
+        .max_height(400.0)
+        .auto_shrink([false, true])
+        .show_rows(ui, row_height, inventory.len(), |ui, rows| {
+            for (path, description) in &inventory[rows.clone()] {
+                frame.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let path = path.display().to_string();
+                    ui.add(egui::Label::new(&path).truncate())
+                        .on_hover_text(path);
+                    ui.add(egui::Label::new(RichText::new(description).weak()).truncate())
+                        .on_hover_text(description);
+                });
+            }
+            rows
+        })
+}
+
 fn compact_grid(id: &str) -> egui::Grid {
     egui::Grid::new(id)
         .num_columns(2)
@@ -3051,6 +3125,41 @@ fn node_metric_help(label: &str) -> &'static str {
 #[cfg(test)]
 mod node_view_tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn large_plot_inventory_only_lays_out_visible_rows() {
+        let inventory = vec![
+            (
+                PathBuf::from(format!("/plots/{}.plot", "long-plot-name".repeat(30))),
+                "PoS2 · k28 · strength 2 · 1000000 bytes".to_string(),
+            );
+            100_000
+        ];
+        let context = egui::Context::default();
+        crate::theme::apply(&context, Theme::Daylight);
+        for _ in 0..3 {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(480.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let available = ui.available_width();
+                    let inventory_view = plot_inventory(ui, &inventory);
+                    assert_eq!(inventory_view.inner.start, 0);
+                    assert!(inventory_view.inner.len() < 20);
+                    assert!(inventory_view.content_size.y > inventory.len() as f32 * 20.0);
+                    assert!(inventory_view.content_size.x <= available + 2.0);
+                    assert!(inventory_view.inner_rect.height() <= 400.0);
+                },
+            );
+            output.textures_delta.clear();
+        }
+    }
 
     #[test]
     fn only_expected_chain_changes_are_presented_as_sync_retries() {

@@ -48,6 +48,7 @@ pub struct FarmerService {
     pub state: Arc<FarmerSharedState<()>>,
     config: Arc<RwLock<Config<()>>>,
     pos2: Arc<harvesters::Pos2Harvester>,
+    harvester: Arc<UnifiedHarvester<()>>,
     tasks: JoinSet<()>,
     monitor: Option<dg_xch_servers::observability::Monitor>,
 }
@@ -138,6 +139,25 @@ impl FarmerService {
             difficulty,
         )
         .await
+    }
+
+    pub async fn inventory(&self) -> serde_json::Value {
+        let classic = self.harvester.plots.lock().await;
+        let classic_count = classic.len();
+        let classic_bytes: u64 = classic.values().map(|plot| plot.file_size).sum();
+        drop(classic);
+        let gh = match &self.harvester.gigahorse {
+            Some(backend) => backend.inventory().await,
+            None => serde_json::Value::Null,
+        };
+        let pos2 = self.pos2.status();
+        serde_json::json!({
+            "classic": {"loaded_plots": classic_count, "file_bytes": classic_bytes},
+            "gigahorse": gh,
+            "pos2": pos2,
+            "total_loaded_plots": classic_count as u64 + gh["loaded_plots"].as_u64().unwrap_or(0) + pos2.loaded_plots,
+            "total_file_bytes": classic_bytes + gh["file_bytes"].as_u64().unwrap_or(0) + self.pos2.file_bytes().await,
+        })
     }
 
     pub fn pos2_status(&self) -> harvesters::Pos2Status {
@@ -293,6 +313,7 @@ impl FarmerService {
             tasks,
             monitor,
             pos2: harvester.pos2.clone(),
+            harvester,
         })
     }
 

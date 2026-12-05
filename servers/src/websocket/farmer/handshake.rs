@@ -38,11 +38,10 @@ impl MessageHandler for HandshakeHandle {
         };
         let handshake = Handshake::from_bytes(&mut cursor, protocol_version)?;
         debug!("New Peer: {}", peer_id);
-        if let Some(peer) = peers.read().await.get(&peer_id).cloned() {
-            let (network_id, server_port) = {
-                let cfg = self.config.clone();
-                (cfg.network.clone(), cfg.websocket.port)
-            };
+        let peer = peers.read().await.get(&peer_id).cloned();
+        if let Some(peer) = peer {
+            let (network_id, server_port) =
+                (self.config.network.clone(), self.config.websocket.port);
             *peer.node_type.write().await = NodeType::from(handshake.node_type);
             let protocol_version = ChiaProtocolVersion::from_str(&handshake.protocol_version)
                 .expect("ChiaProtocolVersion::from_str is Infallible");
