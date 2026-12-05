@@ -76,7 +76,10 @@ pub struct ChainBuilder<S, K = PlotKeys, P = NativePrimitives> {
     farmer_reward_puzzle_hash: Bytes32,
     records: HashMap<Bytes32, BlockRecord>,
     tip: Option<Bytes32>,
+    /// The engine's last committed peak and the seed used to farm its branch.
+    canonical_tip: Option<(Bytes32, u64)>,
     timestamp: u64,
+    block_time: u64,
     blocks: Vec<FullBlock>,
     branch: u64,
     last_delta: Option<BlockDelta>,
@@ -111,11 +114,36 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
             farmer_reward_puzzle_hash,
             records: HashMap::new(),
             tip: None,
+            canonical_tip: None,
             timestamp: 1_700_000_000,
+            block_time: 20,
             blocks: Vec::new(),
             branch: 0,
             last_delta: None,
         }
+    }
+
+    /// Before farming genesis, configure its timestamp and the seconds per confirmed successor.
+    #[must_use]
+    pub fn with_clock(mut self, start_timestamp: u64, block_time: u64) -> Self {
+        self.timestamp = start_timestamp;
+        self.block_time = block_time;
+        self
+    }
+
+    /// Current simulated time, in Unix seconds.
+    #[must_use]
+    pub fn timestamp(&self) -> u64 {
+        self.timestamp
+    }
+
+    /// Advance the simulated clock without farming. The next successor also adds its block time.
+    pub fn advance_time(&mut self, seconds: u64) -> Result<(), SimError> {
+        self.timestamp = self
+            .timestamp
+            .checked_add(seconds)
+            .ok_or_else(|| SimError::Invariant("simulator timestamp overflow".to_string()))?;
+        Ok(())
     }
 
     /// Supply immutable per-block authorization alongside the shared producer output.
@@ -123,7 +151,8 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
         self.prepare_primitives = Some(factory);
     }
 
-    /// Every block confirmed so far, in height order — the corpus a fresh node syncs.
+    /// The canonical blocks loaded on startup, followed by blocks in confirmation order
+    /// (including blocks on competing branches).
     #[must_use]
     pub fn blocks(&self) -> &[FullBlock] {
         &self.blocks
@@ -162,16 +191,26 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
             .add_block_with_delta(&block)
             .await
             .map_err(SimError::Consensus)?;
+        // New blocks carry their record in the committed delta. Only AlreadyHave needs a lookup.
+        let record = match &delta {
+            Some(delta) => delta.record.clone(),
+            None => self
+                .engine
+                .store()
+                .get_block_record(&header_hash)
+                .await
+                .map_err(|e| SimError::Invariant(format!("store: {e}")))?
+                .ok_or_else(|| SimError::Invariant(format!("no record for {header_hash}")))?,
+        };
+        match outcome {
+            AddBlockOutcome::NewPeak { .. }
+            | AddBlockOutcome::Extended { .. }
+            | AddBlockOutcome::Reorg { .. } => {
+                self.canonical_tip = Some((header_hash, self.branch));
+            }
+            AddBlockOutcome::AlreadyHave | AddBlockOutcome::Orphan { .. } => {}
+        }
         self.last_delta = delta;
-        // Read the record by its own header hash, not by height: during a competing branch build a
-        // height lookup would return the incumbent chain's block, not the one just added.
-        let record = self
-            .engine
-            .store()
-            .get_block_record(&header_hash)
-            .await
-            .map_err(|e| SimError::Invariant(format!("store: {e}")))?
-            .ok_or_else(|| SimError::Invariant(format!("no record for {header_hash}")))?;
         self.tip = Some(record.header_hash);
         self.records.insert(record.header_hash, record);
         self.blocks.push(block);
@@ -233,6 +272,9 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
     /// Reorg: fork at `fork_height` and farm `new_blocks` on a competing branch seeded by `seed`.
     /// The branch differs from the incumbent and, being longer, outweighs it, so the engine reorgs
     /// onto it.
+    /// On a farming error the builder resumes at the engine's committed peak with that branch's
+    /// seed. A takeover that has already committed survives a later error. Each confirmed block
+    /// counts toward simulated time.
     pub async fn reorg(
         &mut self,
         fork_height: u32,
@@ -249,7 +291,16 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
         // engine reports as a reorg; later blocks extend the now-winning branch. Surface the reorg.
         let mut result = AddBlockOutcome::AlreadyHave;
         for _ in 0..new_blocks {
-            let outcome = self.farm_next_inner(None, None, None).await?;
+            let outcome = match self.farm_next_or_cross(None, None).await {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    if let Some((peak, branch)) = self.canonical_tip {
+                        self.tip = Some(peak);
+                        self.branch = branch;
+                    }
+                    return Err(e);
+                }
+            };
             if matches!(result, AddBlockOutcome::Reorg { .. }) {
                 continue;
             }
@@ -258,8 +309,25 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
         Ok(result)
     }
 
-    /// Farm and confirm the genesis block.
+    /// Farm genesis in an empty store or resume the canonical chain in a populated store.
+    /// After reopening, new blocks use the configured reward address with branch seed zero.
+    /// The clock resumes from the latest transaction timestamp plus one configured step per
+    /// subsequent non-transaction block. Only transaction blocks persist timestamps.
     pub async fn farm_genesis(&mut self) -> Result<AddBlockOutcome, SimError> {
+        if self.tip.is_some() {
+            self.last_delta = None;
+            return Ok(AddBlockOutcome::AlreadyHave);
+        }
+        if let Some((peak, height)) = self
+            .engine
+            .store()
+            .get_peak()
+            .await
+            .map_err(|e| SimError::Invariant(format!("peak: {e}")))?
+        {
+            self.restore_chain(peak, height).await?;
+            return Ok(AddBlockOutcome::AlreadyHave);
+        }
         let farmed = farm_genesis(
             &self.constants,
             &self.plots,
@@ -276,19 +344,86 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
         self.confirm(full).await
     }
 
-    /// Farm and confirm the next block within the current sub-slot, as a non-transaction block.
-    ///
-    /// The successor keeps the sub-slot challenge, advances the signage point, chains the
-    /// challenge-chain VDF from the previous block's output and starts the reward-chain VDF from the
-    /// previous block's reward-infusion challenge.
+    async fn restore_chain(&mut self, peak: Bytes32, height: u32) -> Result<(), SimError> {
+        let store = self.engine.store();
+        let mut records = HashMap::new();
+        let mut blocks = Vec::new();
+        let mut hash = peak;
+        let mut latest_tx = None;
+        for expected_height in (0..=height).rev() {
+            let record = store
+                .get_block_record(&hash)
+                .await
+                .map_err(|e| SimError::Invariant(format!("store: {e}")))?
+                .ok_or_else(|| SimError::Invariant(format!("missing canonical record {hash}")))?;
+            if record.height != expected_height || record.header_hash != hash {
+                return Err(SimError::Invariant(format!(
+                    "invalid canonical record at height {expected_height}"
+                )));
+            }
+            if latest_tx.is_none()
+                && let Some(ts) = record.timestamp
+            {
+                latest_tx = Some((record.height, ts));
+            }
+            let block = store
+                .get_block(&hash)
+                .await
+                .map_err(|e| SimError::Invariant(format!("store: {e}")))?
+                .ok_or_else(|| SimError::Invariant(format!("missing canonical block {hash}")))?;
+            blocks.push(block);
+            hash = record.prev_hash;
+            records.insert(record.header_hash, record);
+        }
+        if hash != self.constants.genesis_challenge {
+            return Err(SimError::Invariant(
+                "stored chain has a different genesis challenge".into(),
+            ));
+        }
+        let (tx_height, ts) = latest_tx.ok_or_else(|| {
+            SimError::Invariant("missing transaction timestamp in stored chain".into())
+        })?;
+        let timestamp = u64::from(height - tx_height)
+            .checked_mul(self.block_time)
+            .and_then(|elapsed| ts.checked_add(elapsed))
+            .ok_or_else(|| SimError::Invariant("simulator timestamp overflow".into()))?;
+        blocks.reverse();
+        self.records = records;
+        self.blocks = blocks;
+        self.timestamp = timestamp;
+        self.tip = Some(peak);
+        self.canonical_tip = Some((peak, self.branch));
+        Ok(())
+    }
+
+    /// Farm and confirm a non-transaction block within the current sub-slot if possible.
+    /// When the sub-slot is exhausted, confirm the first eligible block in the next sub-slot.
     pub async fn farm_next(&mut self) -> Result<AddBlockOutcome, SimError> {
-        self.farm_next_inner(Some(false), None, None).await
+        self.farm_next_or_cross(Some(false), None).await
     }
 
     /// Farm and confirm the next block as a transaction block. It incorporates the reward coins of
     /// the previous transaction block and any non-transaction blocks since, and any mempool spends.
     pub async fn farm_next_tx(&mut self) -> Result<AddBlockOutcome, SimError> {
-        self.farm_next_inner(Some(true), None, None).await
+        self.farm_next_or_cross(Some(true), None).await
+    }
+
+    // A manual clock advance or a non-transaction block cannot change the mempool's lock frame.
+    pub(crate) async fn mempool_frame(&self) -> Result<(u32, u32, u64), SimError> {
+        let (hash, height) = self
+            .engine
+            .store()
+            .get_peak()
+            .await
+            .map_err(|e| SimError::Invariant(format!("peak: {e:?}")))?
+            .ok_or_else(|| SimError::Invariant("farm genesis before spending".to_string()))?;
+        let (tx_height, timestamp) = self
+            .records
+            .get(&hash)
+            .and_then(|peak| self.prev_transaction_block(peak))
+            .and_then(|tx| tx.timestamp.map(|timestamp| (tx.height, timestamp)))
+            .ok_or_else(|| SimError::Invariant("missing peak transaction block".to_string()))?;
+        Ok((height + 1, tx_height, timestamp))
     }
 
     /// Farm and confirm the next transaction block, carrying a real spend bundle. The bundle is
@@ -299,16 +434,9 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
         &mut self,
         bundle: SpendBundle,
     ) -> Result<AddBlockOutcome, SimError> {
-        let (_, peak_height) = self
-            .engine
-            .store()
-            .get_peak()
-            .await
-            .map_err(|e| SimError::Invariant(format!("peak: {e:?}")))?
-            .ok_or_else(|| SimError::Invariant("farm genesis before spending".to_string()))?;
-        let next_height = peak_height + 1;
+        let (next_height, tx_height, timestamp) = self.mempool_frame().await?;
         let mut mempool = Mempool::new(&self.constants);
-        mempool.set_peak(peak_height, self.timestamp);
+        mempool.set_peak(tx_height, timestamp);
         let conds = conditions_from_spend_bundle(&bundle, next_height, &self.constants)
             .map_err(|e| SimError::Invariant(format!("bundle conditions: {e:?}")))?;
         validate_spend_bundle_conditions(&conds)
@@ -320,7 +448,7 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
         let tx = mempool
             .create_block_generator(&self.constants, next_height, Duration::from_secs(10))
             .ok_or_else(|| SimError::Invariant("mempool yielded no block generator".to_string()))?;
-        self.farm_next_inner(Some(true), Some(tx), None).await
+        self.farm_next_or_cross(Some(true), Some(&tx)).await
     }
 
     /// The `BlockDelta` of the most recently confirmed block (the coin additions/removals + peak
@@ -339,26 +467,29 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
         mempool: &Arc<Mutex<Mempool>>,
         guarantee_tx: bool,
     ) -> Result<AddBlockOutcome, SimError> {
-        let (_, peak_height) = self
-            .engine
-            .store()
-            .get_peak()
-            .await
-            .map_err(|e| SimError::Invariant(format!("peak: {e:?}")))?
-            .ok_or_else(|| SimError::Invariant("farm genesis before serving".to_string()))?;
-        let next_height = peak_height + 1;
+        let (next_height, tx_height, timestamp) = self.mempool_frame().await?;
         let tx = {
             let mut mp = mempool.lock().await;
-            mp.set_peak(peak_height, self.timestamp);
+            mp.set_peak(tx_height, timestamp);
             mp.create_block_generator(&self.constants, next_height, Duration::from_secs(10))
         };
         // A transaction only seals into a transaction block; on a non-transaction block it stays in
         // the mempool (create_block_generator only reads it) for the next one. `guarantee_tx` filters
         // to a transaction position; otherwise the block type is left to the signage point.
-        let prefer = guarantee_tx.then_some(true);
-        let result = self.farm_next_inner(prefer, tx, None).await;
-        match result {
-            Err(SimError::SubSlotExhausted) => self.farm_next_slot().await,
+        self.farm_next_or_cross(guarantee_tx.then_some(true), tx.as_ref())
+            .await
+    }
+
+    async fn farm_next_or_cross(
+        &mut self,
+        prefer: Option<bool>,
+        tx: Option<&BlockTransactions>,
+    ) -> Result<AddBlockOutcome, SimError> {
+        match self.farm_next_inner(prefer, tx, None).await {
+            Err(SimError::SubSlotExhausted) => {
+                // Crossing into a fresh slot can make a transaction block mandatory.
+                self.farm_next_slot_with(prefer == Some(true), tx).await
+            }
             other => other,
         }
     }
@@ -371,6 +502,14 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
     /// closed empty and carried in the same block's finished list — the chain's own shape for a
     /// proof drought — up to a bound.
     pub async fn farm_next_slot(&mut self) -> Result<AddBlockOutcome, SimError> {
+        self.farm_next_slot_with(false, None).await
+    }
+
+    async fn farm_next_slot_with(
+        &mut self,
+        guarantee_tx: bool,
+        tx: Option<&BlockTransactions>,
+    ) -> Result<AddBlockOutcome, SimError> {
         const MAX_EMPTY_SUB_SLOTS: usize = 32;
         let prev = self
             .tip_record()
@@ -389,7 +528,10 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
                 icc_challenge,
                 base,
             };
-            match self.farm_next_inner(None, None, Some(cross)).await {
+            match self
+                .farm_next_inner(guarantee_tx.then_some(true), tx, Some(cross))
+                .await
+            {
                 Err(SimError::SubSlotExhausted) if finished.len() < MAX_EMPTY_SUB_SLOTS => {
                     let (ssi, _) = self.retarget(&prev, true)?;
                     let last = finished.last().expect("the closing bundle");
@@ -613,7 +755,7 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
     async fn farm_next_inner(
         &mut self,
         prefer: Option<bool>,
-        tx: Option<BlockTransactions>,
+        tx: Option<&BlockTransactions>,
         cross: Option<CrossSlot>,
     ) -> Result<AddBlockOutcome, SimError> {
         let prev = self
@@ -645,7 +787,10 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
         };
         let prefix_bits = calculate_prefix_bits_v2(c, 0);
         let sp_interval_iters = calculate_sp_interval_iters(c, ssi).map_err(SimError::Io)?;
-        self.timestamp += 20;
+        let timestamp = self
+            .timestamp
+            .checked_add(self.block_time)
+            .ok_or_else(|| SimError::Invariant("simulator timestamp overflow".to_string()))?;
 
         // Advance the signage point until a plot wins in range with a later infusion than the tip.
         for sp_index in sp_start..(c.num_sps_sub_slot as u8) {
@@ -707,7 +852,8 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
             // is_transaction_block is determined by position: the block is a transaction block iff
             // its signage-point total iters exceed the previous transaction block's total iters.
             let our_sp_total_iters = base + u128::from(sp_iters);
-            let prev_tx_total = self.prev_transaction_block_total_iters(&prev).unwrap_or(0);
+            let prev_tx = self.prev_transaction_block(&prev);
+            let prev_tx_total = prev_tx.map_or(0, |tx| tx.total_iters);
             let is_tx = our_sp_total_iters > prev_tx_total;
             // Honor a caller preference by advancing the signage point until a block of the
             // requested kind lands; a reorg (no preference) takes whichever kind the position gives.
@@ -732,7 +878,7 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
             let (reward_claims, prev_tx_hash) = if is_tx {
                 (
                     self.reward_claims_for(&prev)?,
-                    self.prev_transaction_block_hash(&prev),
+                    prev_tx.map_or(self.constants.genesis_challenge, |tx| tx.header_hash),
                 )
             } else {
                 (Vec::new(), self.constants.genesis_challenge)
@@ -755,13 +901,13 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
                 &reward_claims,
                 // A spend generator only belongs in a transaction block; a non-transaction block
                 // carries none and leaves the mempool untouched.
-                if is_tx { tx.as_ref() } else { None },
+                if is_tx { tx } else { None },
                 prev.header_hash,
                 prev_tx_hash,
                 pool_target,
                 Some(pool_signature),
                 self.farmer_ph(),
-                self.timestamp,
+                timestamp,
                 b"dg_xch_simulator/successor",
                 signer,
             )
@@ -784,7 +930,9 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
                 is_tx,
                 cross.as_ref(),
             )?;
-            return self.confirm(full).await;
+            let outcome = self.confirm(full).await?;
+            self.timestamp = timestamp;
+            return Ok(outcome);
         }
         Err(SimError::SubSlotExhausted)
     }
@@ -829,33 +977,15 @@ impl<S: BlockStore + CoinStore + Sync, K: PlotSigning, P: ConsensusPrimitives + 
         Ok(None)
     }
 
-    /// The header hash of the most recent transaction block at or below `from`. A transaction block
-    /// links to the previous one; a chain of transaction blocks each links to its predecessor.
-    fn prev_transaction_block_hash(&self, from: &BlockRecord) -> Bytes32 {
-        let mut curr = from;
-        loop {
-            if curr.is_transaction_block() {
-                return curr.header_hash;
-            }
-            match self.records.get(&curr.prev_hash) {
-                Some(r) => curr = r,
-                None => return self.constants.genesis_challenge,
-            }
+    /// The most recent transaction block at or below `record`.
+    fn prev_transaction_block<'a>(
+        &'a self,
+        mut record: &'a BlockRecord,
+    ) -> Option<&'a BlockRecord> {
+        while !record.is_transaction_block() {
+            record = self.records.get(&record.prev_hash)?;
         }
-    }
-
-    /// The total iters of the most recent transaction block at or below `from`.
-    fn prev_transaction_block_total_iters(&self, from: &BlockRecord) -> Option<u128> {
-        if from.is_transaction_block() {
-            return Some(from.total_iters);
-        }
-        let mut curr = self.records.get(&from.prev_hash)?;
-        loop {
-            if curr.is_transaction_block() {
-                return Some(curr.total_iters);
-            }
-            curr = self.records.get(&curr.prev_hash)?;
-        }
+        Some(record)
     }
 
     /// The reward coins a transaction block after `prev` incorporates, matching the engine's

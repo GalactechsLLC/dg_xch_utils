@@ -291,7 +291,7 @@ pub(crate) async fn generator_input_for_block<S: CoinStore + BlockStore + ?Sized
 /// Returns [`RpcError::BadRequest`] if the coin is unknown, not spent at `height`, or its block or
 /// generator is missing; [`RpcError::Store`] on a query failure; [`RpcError::Corrupt`] if a confirmed
 /// generator back-reference is absent.
-pub(crate) async fn puzzle_and_solution_coin_spend<S: CoinStore + BlockStore + ?Sized>(
+pub async fn puzzle_and_solution_coin_spend<S: CoinStore + BlockStore + ?Sized>(
     store: &S,
     constants: &ConsensusConstants,
     coin_id: &Bytes32,

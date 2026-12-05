@@ -1276,7 +1276,7 @@ pub fn conditions_from_spend_bundle(
             .ok_or(ChiaError::BlockCostExceedsMax)?;
         let (puzzle_cost, puzzle_output) = puzzle_reveal
             .run(cost_left, clvm_flags, &solution)
-            .map_err(map_condition_error)?;
+            .map_err(generator_run_error)?;
         conds.cost = conds
             .cost
             .checked_add(puzzle_cost)
@@ -2069,6 +2069,13 @@ fn apply_parsed_condition(
     if let Some(public_key) = condition.agg_sig_infinity_pubkey() {
         return Err(ClvmError::InvalidPublicKey(public_key));
     }
+    let assert_my_failed = |error| {
+        ClvmError::ConditionFailure(if mempool {
+            error
+        } else {
+            ChiaError::InvalidBlockSolution
+        })
+    };
     match condition {
         ConditionWithArgs::CreateCoin(puzzle_hash, amount, memos) => {
             *extra_cost = extra_cost
@@ -2233,24 +2240,16 @@ fn apply_parsed_condition(
             spend.assert_puzzle_announcements.push(announcement);
         }
         ConditionWithArgs::AssertMyCoinId(coin_id) if coin_id != coin.name() => {
-            return Err(ClvmError::InvalidSpendbundle(
-                "ASSERT_MY_COIN_ID".to_string(),
-            ));
+            return Err(assert_my_failed(ChiaError::AssertMyCoinIdFailed));
         }
         ConditionWithArgs::AssertMyParentId(parent_id) if parent_id != coin.parent_coin_info => {
-            return Err(ClvmError::InvalidSpendbundle(
-                "ASSERT_MY_PARENT_ID".to_string(),
-            ));
+            return Err(assert_my_failed(ChiaError::AssertMyParentIdFailed));
         }
         ConditionWithArgs::AssertMyPuzzlehash(puzzle_hash) if puzzle_hash != coin.puzzle_hash => {
-            return Err(ClvmError::InvalidSpendbundle(
-                "ASSERT_MY_PUZZLEHASH".to_string(),
-            ));
+            return Err(assert_my_failed(ChiaError::AssertMyPuzzlehashFailed));
         }
         ConditionWithArgs::AssertMyAmount(amount) if amount != coin.amount => {
-            return Err(ClvmError::InvalidSpendbundle(
-                "ASSERT_MY_AMOUNT".to_string(),
-            ));
+            return Err(assert_my_failed(ChiaError::AssertMyAmountFailed));
         }
         ConditionWithArgs::SoftFork(cost) => {
             *extra_cost = extra_cost

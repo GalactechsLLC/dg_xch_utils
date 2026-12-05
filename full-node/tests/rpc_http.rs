@@ -281,6 +281,59 @@ async fn envelope_push_tx_status_success_and_idempotent() {
     run.shutdown();
 }
 
+#[tokio::test]
+async fn push_tx_preserves_validation_failed_and_pending_names() {
+    use dg_xch_core::blockchain::condition_with_args::ConditionWithArgs;
+
+    let (port, run, mempool, rpc) = spawn_tls_server_mode(dg_full_node::RpcTlsMode::Local).await;
+    mempool.lock().await.set_peak(common::PEAK_HEIGHT, 0);
+    let coin = common::seed_easy_coin(rpc.store.as_ref(), 1_000).await;
+    let invalid = common::conditioned_bundle(&coin, &[ConditionWithArgs::AssertMyAmount(1)]);
+    let (_status, v) = call(port, "/push_tx", json!({"spend_bundle": invalid})).await;
+    assert_eq!(v["success"], false);
+    assert_eq!(
+        v["error"],
+        "Failed to include transaction, error ASSERT_MY_AMOUNT_FAILED"
+    );
+
+    let mut unknown = coin;
+    unknown.amount += 1;
+    let failed = common::easy_bundle(&unknown, 1);
+    let (_status, v) = call(port, "/push_tx", json!({"spend_bundle": failed})).await;
+    assert_eq!(v["success"], false);
+    assert_eq!(
+        v["error"],
+        "Failed to include transaction, error UNKNOWN_UNSPENT"
+    );
+
+    let pending = common::conditioned_bundle(&coin, &[ConditionWithArgs::AssertHeightRelative(3)]);
+    let (_status, v) = call(port, "/push_tx", json!({"spend_bundle": pending})).await;
+    assert_eq!(
+        v,
+        json!({"success": true, "status": "PENDING", "error": "ASSERT_HEIGHT_RELATIVE_FAILED"})
+    );
+    run.shutdown();
+}
+
+#[test]
+fn push_tx_validation_names_follow_chia_codes() {
+    use dg_full_node::tx_admission::TxAdmissionError;
+    use dg_xch_core::errors::ChiaError;
+
+    for (error, name) in [
+        (ChiaError::UNKNOWN, "UNKNOWN"),
+        (ChiaError::InvalidCcEosVdf, "INVALID_CC_EOS_VDF"),
+        (
+            ChiaError::ComplexGeneratorReceived,
+            "INVALID_TRANSACTIONS_GENERATOR_ENCODING",
+        ),
+    ] {
+        let (status, reason) = TxAdmissionError::Validation(error).ack();
+        assert_eq!(status, TXStatus::FAILED);
+        assert_eq!(reason, name);
+    }
+}
+
 // The utility endpoints: healthz, get_routes, get_version, get_network_info,
 // get_aggsig_additional_data (plain hex, `.hex()`), get_connections (empty sans live).
 #[tokio::test]

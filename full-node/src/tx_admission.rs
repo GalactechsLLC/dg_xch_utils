@@ -25,11 +25,9 @@ use dg_xch_stores::{BlockStore, CoinStore, StoreError};
 use std::fmt;
 use tokio::sync::Mutex;
 
-// Why a submitted bundle was not admitted, keeping the source error so each ingress surface can
-// shape its own reply: `push_tx` maps to `RpcError` (HTTP 400/500 + human string), the p2p arm
-// maps to the `TransactionAck` `(status, error name)`.
+/// Why a submitted bundle was refused or parked by mempool admission.
 #[derive(Debug)]
-pub(crate) enum TxAdmissionError {
+pub enum TxAdmissionError {
     // The CLVM conditions run or the aggregate-signature check rejected the bundle.
     Validation(ChiaError),
     // `Mempool::admit` rejected it (double-spend, conflict, timelock, fee, ...).
@@ -51,36 +49,50 @@ impl fmt::Display for TxAdmissionError {
     }
 }
 
+impl std::error::Error for TxAdmissionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Validation(e) => Some(e),
+            Self::Mempool(e) => Some(e),
+            Self::Store(e) => Some(e),
+            Self::Corrupt(_) => None,
+        }
+    }
+}
+
 impl TxAdmissionError {
     /// The `(status, error name)` for this reject — what goes in the `TransactionAck`.
     /// Validation rejects are always FAILED; mempool rejects follow [`MempoolError::ack`]'s
     /// pend-vs-fail split; infrastructure failures ack FAILED UNKNOWN.
-    pub(crate) fn ack(&self) -> (TXStatus, &'static str) {
+    pub fn ack(&self) -> (TXStatus, String) {
         match self {
             TxAdmissionError::Validation(e) => (TXStatus::FAILED, chia_validation_err_name(e)),
-            TxAdmissionError::Mempool(e) => e.ack(),
+            TxAdmissionError::Mempool(e) => {
+                let (status, name) = e.ack();
+                (status, name.to_owned())
+            }
             TxAdmissionError::Store(_) | TxAdmissionError::Corrupt(_) => {
-                (TXStatus::FAILED, "UNKNOWN")
+                (TXStatus::FAILED, "UNKNOWN".to_owned())
             }
         }
     }
 }
 
-// The wire error name for a validation-stage reject. Anything the mempool path cannot produce a
-// precise name for falls back to INVALID_SPEND_BUNDLE, the soft-failure catch-all.
-fn chia_validation_err_name(e: &ChiaError) -> &'static str {
-    match e {
-        ChiaError::BadAggregateSignature => "BAD_AGGREGATE_SIGNATURE",
-        ChiaError::WrongPuzzleHash => "WRONG_PUZZLE_HASH",
-        ChiaError::DoubleSpend => "DOUBLE_SPEND",
-        ChiaError::DuplicateOutput => "DUPLICATE_OUTPUT",
-        ChiaError::BlockCostExceedsMax => "BLOCK_COST_EXCEEDS_MAX",
-        ChiaError::InvalidCondition => "INVALID_CONDITION",
-        ChiaError::CoinAmountExceedsMaximum => "COIN_AMOUNT_EXCEEDS_MAXIMUM",
-        ChiaError::MintingCoin => "MINTING_COIN",
-        ChiaError::ReserveFeeConditionFailed => "RESERVE_FEE_CONDITION_FAILED",
-        _ => "INVALID_SPEND_BUNDLE",
+// Chia uses SCREAMING_SNAKE_CASE. Code 148 has a different Rust variant name.
+fn chia_validation_err_name(e: &ChiaError) -> String {
+    if *e == ChiaError::ComplexGeneratorReceived {
+        return "INVALID_TRANSACTIONS_GENERATOR_ENCODING".to_owned();
     }
+    let mut name = String::new();
+    let mut previous_lower = false;
+    for c in format!("{e:?}").chars() {
+        if previous_lower && c.is_ascii_uppercase() {
+            name.push('_');
+        }
+        name.push(c.to_ascii_uppercase());
+        previous_lower = c.is_ascii_lowercase();
+    }
+    name
 }
 
 /// Validate `bundle` at next-block height and admit it to the mempool, queueing the
@@ -91,7 +103,7 @@ fn chia_validation_err_name(e: &ChiaError) -> &'static str {
 /// # Errors
 /// [`TxAdmissionError`] with the validation, mempool, or store reason — see its `ack()` for the
 /// wire mapping.
-pub(crate) async fn admit_spend_bundle<S>(
+pub async fn admit_spend_bundle<S>(
     store: &S,
     mempool: &Mutex<Mempool>,
     constants: &ConsensusConstants,
