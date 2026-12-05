@@ -1,3 +1,6 @@
+#[path = "websocket_heartbeat/disconnect.rs"]
+mod disconnect;
+
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::blockchain::unsized_bytes::UnsizedBytes;
 use dg_xch_core::protocols::{
