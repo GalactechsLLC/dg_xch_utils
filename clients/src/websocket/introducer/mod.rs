@@ -11,7 +11,6 @@ use dg_xch_core::protocols::{
 };
 use dg_xch_serialize::ChiaSerialize;
 use log::{debug, error};
-use rustls::crypto::ring::default_provider;
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Error, ErrorKind};
 use std::sync::Arc;
@@ -72,7 +71,6 @@ impl IntroducerClient {
         state: Arc<RwLock<IntroducerState>>,
         timeout: u64,
     ) -> Result<Self, Error> {
-        default_provider().install_default().unwrap_or_default();
         struct IgnoreExtraMessagesHandler {}
         #[async_trait]
         impl MessageHandler for IgnoreExtraMessagesHandler {

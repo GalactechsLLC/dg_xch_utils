@@ -234,7 +234,7 @@ pub(super) async fn connect(
     };
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        .unwrap_or_else(|| Arc::new(dg_xch_core::ssl::default_provider()));
     let tls_config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| ConnectError::Tls(Error::new(ErrorKind::InvalidInput, e)))?

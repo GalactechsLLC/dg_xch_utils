@@ -9,9 +9,9 @@ use rustls::DistinguishedName;
 use rustls::SignatureScheme;
 use rustls::client::danger::HandshakeSignatureValid;
 #[cfg(feature = "aws-lc")]
-use rustls::crypto::aws_lc_rs::default_provider;
+pub use rustls::crypto::aws_lc_rs::default_provider;
 #[cfg(all(feature = "ring", not(feature = "aws-lc")))]
-use rustls::crypto::ring::default_provider;
+pub use rustls::crypto::ring::default_provider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};

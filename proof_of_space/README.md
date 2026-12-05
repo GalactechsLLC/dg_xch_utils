@@ -17,6 +17,8 @@ dg_xch_pos = { path = "../proof_of_space" }
 
 Adjust the dependency path for your project. This is a library; install [dgx](../cli/README.md) to run services.
 
+Plot I/O uses the core `network` feature, which requires a TLS provider. The default is `aws-lc`. If you previously built this package with `--no-default-features`, add `--features aws-lc` to retain the same provider, or select `--features ring` to use ring.
+
 ## Related packages
 
 - [Repository overview](../readme.md)
