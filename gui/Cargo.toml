@@ -16,7 +16,7 @@ cuda = ["dg_xch_farmer/cuda"]
 bip39 = { version = "3.0.0", features = ["rand"] }
 blst = "0.3.16"
 dg_xch_clients = { path = "../clients" }
-dg_xch_core = { path = "../core", default-features = false, features = ["bls"] }
+dg_xch_core = { path = "../core", default-features = false, features = ["network", "aws-lc", "bls"] }
 dg_xch_farmer = { path = "../farmer", features = ["vulkan"] }
 dg_xch_puzzles = { path = "../puzzles" }
 dg_xch_keys = { path = "../keys" }

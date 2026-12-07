@@ -6,13 +6,14 @@ use crate::harvesters::discovery::{PlotFormat, PlotInventory};
 use blst::min_pk::{PublicKey, SecretKey};
 use dg_xch_core::blockchain::proof_of_space::{
     ProofOfSpace, calculate_plot_id_v2, calculate_pos_challenge, calculate_prefix_bits_v2,
-    generate_plot_public_key, passes_plot_filter,
+    generate_plot_public_key, generate_plot_public_key_v2, passes_plot_filter,
+    passes_plot_filter_v2, plot_filter_bits_v2,
 };
 use dg_xch_core::blockchain::sized_bytes::{Bytes32, Bytes48};
 use dg_xch_core::clvm::bls_bindings::sign_prepend;
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::consensus::pot_iterations::{
-    calculate_iterations_quality_v2, calculate_sp_interval_iters,
+    calculate_iterations_quality_v2_at_height, calculate_sp_interval_iters,
 };
 use dg_xch_core::protocols::harvester::{
     NewProofOfSpace, NewSignagePointHarvester, RequestSignatures, RespondSignatures,
@@ -93,7 +94,14 @@ impl FarmingPlot {
         constants: &ConsensusConstants,
     ) -> Result<Self, Error> {
         let dg_xch_plotter::PlotMetadata { info, memo } = dg_xch_plotter::read_metadata(&path)?;
-        if info.k != constants.plot_size_v2
+        let grouped = info.group_id.is_some();
+        let allowed = if grouped {
+            constants.uses_chia_hf2()
+        } else {
+            !constants.uses_chia_pos2_at(0)
+        };
+        if !allowed
+            || info.k != constants.plot_size_v2
             || info.strength < constants.min_plot_strength
             || info.strength > constants.max_plot_strength
         {
@@ -200,9 +208,12 @@ impl FarmingPlot {
         let master = SecretKey::from_bytes(&memo[pool_size + 48..])
             .map_err(|_| Error::new(ErrorKind::InvalidData, "invalid plot local secret"))?;
         let local_secret = master_sk_to_local_sk(&master)?;
-        let plot_public_key = Bytes48::from(
-            generate_plot_public_key(&local_secret.sk_to_pk(), &farmer, info.portable)?.to_bytes(),
-        );
+        let public_key = if info.group_id.is_some() {
+            generate_plot_public_key_v2(&local_secret.sk_to_pk(), &farmer)?
+        } else {
+            generate_plot_public_key(&local_secret.sk_to_pk(), &farmer, info.portable)?
+        };
+        let plot_public_key = Bytes48::from(public_key.to_bytes());
         if calculate_plot_id_v2(
             info.strength,
             plot_public_key,
@@ -234,13 +245,13 @@ impl FarmingPlot {
         })
     }
 
-    fn proof(&self, challenge: Bytes32, proof: Vec<u8>) -> ProofOfSpace {
+    fn proof(&self, index: u16, challenge: Bytes32, proof: Vec<u8>) -> ProofOfSpace {
         ProofOfSpace::v2(
             challenge,
             self.pool_public_key,
             self.pool_contract_puzzle_hash,
             self.plot_public_key,
-            self.info.index,
+            index,
             self.info.meta_group,
             self.info.strength,
             proof.into(),
@@ -363,6 +374,21 @@ impl Pos2Harvester {
         running: Arc<AtomicBool>,
         paths: Vec<PathBuf>,
     ) -> Result<Arc<Self>, Error> {
+        if config.cuda_helper.is_none() && config.backend == Pos2Backend::Auto {
+            // Search beside the installed application, never in the current directory.
+            if let Ok(executable) = std::env::current_exe()
+                && let Some(directory) = executable.parent()
+            {
+                let helper = directory.join(if cfg!(windows) {
+                    "dg_xch_plotter_cuda.exe"
+                } else {
+                    "dg_xch_plotter_cuda"
+                });
+                if helper.is_file() {
+                    config.cuda_helper = Some(helper);
+                }
+            }
+        }
         config.validate()?;
         if matches!(
             config.backend,
@@ -398,6 +424,15 @@ impl Pos2Harvester {
             .values()
             .map(|plot| plot.path.path.clone())
             .collect()
+    }
+
+    pub async fn file_bytes(&self) -> u64 {
+        self.plots
+            .read()
+            .await
+            .values()
+            .map(|plot| plot.info.file_bytes)
+            .sum()
     }
 
     pub fn status(&self) -> Pos2Status {
@@ -507,29 +542,57 @@ impl Pos2Harvester {
         let mut emitted = 0usize;
         for plot in plots {
             check_cancelled(&cancelled)?;
-            let plot_id = Bytes32::from(plot.info.plot_id);
-            if !passes_plot_filter(prefix_bits, plot_id, point.challenge_hash, point.sp_hash) {
+            if plot.info.group_id.is_some()
+                != self.constants.uses_chia_pos2_at(point.last_tx_height)
+            {
                 continue;
             }
+            let challenge_id = if let Some(group_id) = plot.info.group_id {
+                let Some((filter, bits)) = point.filter_challenge.zip(plot_filter_bits_v2(
+                    &self.constants,
+                    point.last_tx_height,
+                    plot.info.strength,
+                )) else {
+                    continue;
+                };
+                let group_id = Bytes32::from(group_id);
+                if !passes_plot_filter_v2(
+                    group_id,
+                    plot.info.meta_group,
+                    bits,
+                    filter,
+                    point.signage_point_index,
+                    self.constants.filter_window_size,
+                ) {
+                    continue;
+                }
+                group_id
+            } else {
+                let plot_id = Bytes32::from(plot.info.plot_id);
+                if !passes_plot_filter(prefix_bits, plot_id, point.challenge_hash, point.sp_hash) {
+                    continue;
+                }
+                plot_id
+            };
             self.counters.filter_passes.fetch_add(1, Ordering::Relaxed);
-            let challenge = calculate_pos_challenge(plot_id, point.challenge_hash, point.sp_hash);
+            let challenge =
+                calculate_pos_challenge(challenge_id, point.challenge_hash, point.sp_hash);
             let work_plot = plot.clone();
             let work_cancelled = cancelled.clone();
             let work_permit = permit.clone();
             let testnet = self.constants.is_testnet;
             let selection = tokio::task::spawn_blocking(move || {
                 let _permit = work_permit;
-                let mut disk =
+                let disk =
                     DiskHarvester::open(&work_plot.path.path, testnet, limits, &work_cancelled)?;
                 if disk.info() != &work_plot.info {
                     return Err(Error::other("PoS2 plot changed since discovery"));
                 }
-                let chains = disk.qualities(challenge, search, &work_cancelled)?;
-                Ok::<_, Error>((disk, chains))
+                Ok::<_, Error>(disk)
             })
             .await
             .map_err(Error::other)?;
-            let (mut disk, chains) = match selection {
+            let mut disk = match selection {
                 Ok(selection) => selection,
                 Err(error) => {
                     self.counters
@@ -542,112 +605,159 @@ impl Pos2Harvester {
                     continue;
                 }
             };
-            for chain in chains {
-                check_cancelled(&cancelled)?;
-                let quality = quality_hash(&chain.fragments, plot.info.strength);
-                if !eligible(
-                    &self.constants,
-                    &point,
-                    plot.pool_contract_puzzle_hash,
-                    quality,
-                )? {
-                    continue;
-                }
-                self.counters
-                    .eligible_qualities
-                    .fetch_add(1, Ordering::Relaxed);
-                let recovered = if self.config.backend == Pos2Backend::Cuda {
-                    recover_cuda(
-                        &self.config,
-                        &plot.path.path,
-                        disk.params(),
-                        &chain,
-                        challenge,
-                        &cancelled,
-                    )
-                    .await
-                } else {
-                    let work_cancelled = cancelled.clone();
-                    let work_permit = permit.clone();
-                    let backend = self.config.backend;
-                    let device = self.config.device;
-                    let result = tokio::task::spawn_blocking(move || {
-                        let _permit = work_permit;
-                        let result = recover_local(
-                            &mut disk,
-                            &chain,
-                            challenge,
-                            backend,
-                            device,
-                            &work_cancelled,
-                        );
-                        (disk, result)
-                    })
-                    .await
-                    .map_err(Error::other)?;
-                    disk = result.0;
-                    result.1
-                };
-                let proof = match recovered {
-                    Ok(proof) => proof,
+            for offset in 0..plot.info.group_size {
+                let index = plot
+                    .info
+                    .index
+                    .checked_add(offset)
+                    .ok_or_else(|| Error::other("invalid plot group member index"))?;
+                let work_cancelled = cancelled.clone();
+                let work_permit = permit.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let _permit = work_permit;
+                    let chains = disk
+                        .select_group_member(index)
+                        .and_then(|()| disk.qualities(challenge, search, &work_cancelled));
+                    (disk, chains)
+                })
+                .await
+                .map_err(Error::other)?;
+                disk = result.0;
+                let chains = match result.1 {
+                    Ok(chains) => chains,
                     Err(error) => {
                         self.counters
                             .recovery_errors
                             .fetch_add(1, Ordering::Relaxed);
                         warn!(
-                            "PoS2 proof recovery failed for {}: {error}",
+                            "PoS2 quality search failed for {} member {index}: {error}",
                             plot.path.path.display()
                         );
                         continue;
                     }
                 };
-                let proof = plot.proof(challenge, proof);
-                if dg_xch_pos::verify_and_get_quality_string_with_context(
-                    &proof,
-                    &self.constants,
-                    point.challenge_hash,
-                    point.sp_hash,
-                    height,
-                    point.last_tx_height,
-                ) != Some(quality)
-                {
+                for chain in chains {
+                    check_cancelled(&cancelled)?;
+                    let quality = quality_hash(&chain.fragments, plot.info.strength);
+                    if !eligible(
+                        &self.constants,
+                        &point,
+                        plot.pool_contract_puzzle_hash,
+                        plot.info.strength,
+                        quality,
+                    )? {
+                        continue;
+                    }
                     self.counters
-                        .recovery_errors
+                        .eligible_qualities
                         .fetch_add(1, Ordering::Relaxed);
-                    return Err(Error::new(
-                        ErrorKind::InvalidData,
-                        "recovered PoS2 proof failed consensus verification",
-                    ));
-                }
-                self.counters
-                    .recovered_proofs
-                    .fetch_add(1, Ordering::Relaxed);
-                proofs
-                    .send(NewProofOfSpace {
-                        challenge_hash: point.challenge_hash,
-                        sp_hash: point.sp_hash,
-                        plot_identifier: format!(
-                            "{}{}",
-                            hex::encode(quality),
-                            plot.path.identifier()
-                        ),
-                        proof,
-                        signage_point_index: point.signage_point_index,
-                        include_source_signature_data: false,
-                        farmer_reward_address_override: None,
-                        fee_info: None,
-                    })
-                    .await
-                    .map_err(|_| {
-                        Error::new(ErrorKind::BrokenPipe, "PoS2 proof consumer stopped")
-                    })?;
-                emitted += 1;
-                if self
-                    .config
-                    .max_proofs_per_signage_point
-                    .is_some_and(|limit| emitted >= limit)
-                {
-                    return Ok(());
+                    let recovered = if self.config.backend == Pos2Backend::Cuda {
+                        recover_cuda(
+                            &self.config,
+                            &plot.path.path,
+                            disk.params(),
+                            index,
+                            &chain,
+                            challenge,
+                            &cancelled,
+                        )
+                        .await
+                    } else {
+                        let work_cancelled = cancelled.clone();
+                        let work_permit = permit.clone();
+                        let backend = self.config.backend;
+                        let device = self.config.device;
+                        let result = tokio::task::spawn_blocking(move || {
+                            let _permit = work_permit;
+                            let result = recover_local(
+                                &mut disk,
+                                &chain,
+                                challenge,
+                                backend,
+                                device,
+                                &work_cancelled,
+                            );
+                            (disk, result)
+                        })
+                        .await
+                        .map_err(Error::other)?;
+                        disk = result.0;
+                        result.1
+                    };
+                    let proof = match recovered {
+                        Ok(proof) => proof,
+                        Err(error) => {
+                            self.counters
+                                .recovery_errors
+                                .fetch_add(1, Ordering::Relaxed);
+                            warn!(
+                                "PoS2 proof recovery failed for {}: {error}",
+                                plot.path.path.display()
+                            );
+                            continue;
+                        }
+                    };
+                    let proof = plot.proof(index, challenge, proof);
+                    let verified = if let Some(filter) = point.filter_challenge {
+                        dg_xch_pos::verify_and_get_quality_string_with_filter(
+                            &proof,
+                            &self.constants,
+                            point.challenge_hash,
+                            point.sp_hash,
+                            height,
+                            point.last_tx_height,
+                            filter,
+                            point.signage_point_index,
+                        )
+                    } else {
+                        dg_xch_pos::verify_and_get_quality_string_with_context(
+                            &proof,
+                            &self.constants,
+                            point.challenge_hash,
+                            point.sp_hash,
+                            height,
+                            point.last_tx_height,
+                        )
+                    };
+                    if verified != Some(quality) {
+                        self.counters
+                            .recovery_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            "recovered PoS2 proof failed consensus verification",
+                        ));
+                    }
+                    self.counters
+                        .recovered_proofs
+                        .fetch_add(1, Ordering::Relaxed);
+                    proofs
+                        .send(NewProofOfSpace {
+                            challenge_hash: point.challenge_hash,
+                            sp_hash: point.sp_hash,
+                            plot_identifier: format!(
+                                "{}{}",
+                                hex::encode(quality),
+                                plot.path.identifier()
+                            ),
+                            proof,
+                            signage_point_index: point.signage_point_index,
+                            include_source_signature_data: false,
+                            farmer_reward_address_override: None,
+                            fee_info: None,
+                        })
+                        .await
+                        .map_err(|_| {
+                            Error::new(ErrorKind::BrokenPipe, "PoS2 proof consumer stopped")
+                        })?;
+                    emitted += 1;
+                    if self
+                        .config
+                        .max_proofs_per_signage_point
+                        .is_some_and(|limit| emitted >= limit)
+                    {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -659,27 +769,26 @@ fn eligible(
     constants: &ConsensusConstants,
     point: &NewSignagePointHarvester,
     contract: Option<Bytes32>,
+    strength: u8,
     quality: Bytes32,
 ) -> Result<bool, Error> {
-    if calculate_iterations_quality_v2(
-        constants.difficulty_constant_factor,
-        quality,
-        constants.plot_size_v2,
-        point.difficulty,
-        point.sp_hash,
-    ) < calculate_sp_interval_iters(constants, point.sub_slot_iters)?
-    {
+    let iters = |difficulty| {
+        calculate_iterations_quality_v2_at_height(
+            constants,
+            strength,
+            quality,
+            difficulty,
+            point.sp_hash,
+            point.last_tx_height,
+        )
+    };
+    if iters(point.difficulty) < calculate_sp_interval_iters(constants, point.sub_slot_iters)? {
         return Ok(true);
     }
     for difficulty in &point.pool_difficulties {
         if Some(difficulty.pool_contract_puzzle_hash) == contract
-            && calculate_iterations_quality_v2(
-                constants.difficulty_constant_factor,
-                quality,
-                constants.plot_size_v2,
-                difficulty.difficulty,
-                point.sp_hash,
-            ) < calculate_sp_interval_iters(constants, difficulty.sub_slot_iters)?
+            && iters(difficulty.difficulty)
+                < calculate_sp_interval_iters(constants, difficulty.sub_slot_iters)?
         {
             return Ok(true);
         }
@@ -740,7 +849,7 @@ fn discover(
         }
         match FarmingPlot::open(path.clone(), keys, constants) {
             Ok(plot) => {
-                if !plot_ids.insert(plot.info.plot_id) {
+                if !plot_ids.insert((plot.info.group_id.is_some(), plot.info.plot_id)) {
                     continue;
                 }
                 if plots.len() == MAX_DISCOVERED_PLOTS {
@@ -821,10 +930,19 @@ async fn select_backend(config: &Pos2HarvesterConfig) -> Result<(Pos2Backend, us
                 .arg("--device")
                 .arg(config.device.to_string());
             match tokio::time::timeout(Duration::from_secs(15), helper_output(command)).await {
-                Ok(Ok(output)) => Some(parse_cuda_probe(
-                    std::str::from_utf8(&output).map_err(Error::other)?,
-                    config.device,
-                )?),
+                Ok(Ok(output)) => {
+                    let probe = std::str::from_utf8(&output)
+                        .map_err(Error::other)
+                        .and_then(|text| parse_cuda_probe(text, config.device));
+                    match probe {
+                        Ok(device) => Some(device),
+                        Err(error) if config.backend == Pos2Backend::Cuda => return Err(error),
+                        Err(error) => {
+                            log::warn!("PoS2 CUDA probe failed: {error}");
+                            None
+                        }
+                    }
+                }
                 Ok(Err(error)) if config.backend == Pos2Backend::Cuda => return Err(error),
                 Err(_) if config.backend == Pos2Backend::Cuda => {
                     return Err(Error::new(
@@ -840,10 +958,40 @@ async fn select_backend(config: &Pos2HarvesterConfig) -> Result<(Pos2Backend, us
     } else {
         None
     };
+    if let Some(device) = &cuda {
+        log::info!(
+            "PoS2 automatic selection found CUDA device {}",
+            device.ordinal
+        );
+        return Ok((Pos2Backend::Cuda, device.ordinal));
+    }
     #[cfg(feature = "vulkan")]
     let vulkan: Vec<GpuDevice> = tokio::task::spawn_blocking(|| {
         dg_xch_pos::pos2::vulkan::adapters()
             .into_iter()
+            .filter(|adapter| {
+                let initialized = std::panic::catch_unwind(|| {
+                    let params = ProofParams::new(Bytes32::default(), 28, 2, false)?;
+                    dg_xch_pos::pos2::vulkan::Hasher::for_params(&params, adapter.ordinal)
+                });
+                match initialized {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(error)) => {
+                        log::warn!(
+                            "PoS2 Vulkan device {} unavailable: {error}",
+                            adapter.ordinal
+                        );
+                        false
+                    }
+                    Err(_) => {
+                        log::warn!(
+                            "PoS2 Vulkan device {} initialization panicked",
+                            adapter.ordinal
+                        );
+                        false
+                    }
+                }
+            })
             .map(|adapter| GpuDevice {
                 ordinal: adapter.ordinal,
                 vendor: adapter.vendor,
@@ -852,6 +1000,14 @@ async fn select_backend(config: &Pos2HarvesterConfig) -> Result<(Pos2Backend, us
             .collect()
     })
     .await
+    .or_else(|error| {
+        if config.backend == Pos2Backend::Auto {
+            log::warn!("PoS2 Vulkan discovery failed: {error}");
+            Ok(Vec::new())
+        } else {
+            Err(error)
+        }
+    })
     .map_err(Error::other)?;
     #[cfg(not(feature = "vulkan"))]
     let vulkan: Vec<GpuDevice> = Vec::new();
@@ -861,7 +1017,14 @@ async fn select_backend(config: &Pos2HarvesterConfig) -> Result<(Pos2Backend, us
         Pos2Backend::Vulkan => GpuPreference::Vulkan(config.device),
         Pos2Backend::Cpu => return Ok((Pos2Backend::Cpu, 0)),
     };
-    let selection = select_gpu(preference, cuda.as_ref(), &vulkan)?;
+    let selection = match select_gpu(preference, cuda.as_ref(), &vulkan) {
+        Ok(selection) => selection,
+        Err(error) if config.backend == Pos2Backend::Auto => {
+            log::warn!("PoS2 GPU selection unavailable; using CPU: {error}");
+            return Ok((Pos2Backend::Cpu, 0));
+        }
+        Err(error) => return Err(error),
+    };
     Ok((
         match selection.backend {
             GpuBackend::Cuda => Pos2Backend::Cuda,
@@ -875,6 +1038,7 @@ async fn recover_cuda(
     config: &Pos2HarvesterConfig,
     path: &Path,
     params: &ProofParams,
+    index: u16,
     chain: &Chain,
     challenge: Bytes32,
     cancelled: &AtomicBool,
@@ -902,6 +1066,9 @@ async fn recover_cuda(
         .arg(config.max_entries.to_string())
         .arg("--max-work")
         .arg(config.max_work.to_string());
+    if params.group_id().is_some() {
+        command.arg("--index").arg(index.to_string());
+    }
     if params.is_testnet() {
         command.arg("--testnet");
     }
@@ -1106,7 +1273,7 @@ mod tests {
             let plot = FarmingPlot::open(path.clone(), &farming_keys, &constants).unwrap();
             assert_eq!(plot.info.portable, portable);
             assert_eq!(
-                plot.proof([6; 32].into(), Vec::new())
+                plot.proof(plot.info.index, [6; 32].into(), Vec::new())
                     .pool_contract_puzzle_hash,
                 binding
             );
@@ -1147,7 +1314,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let (path, keys, farmer) = fixture(directory.path(), 5, portable);
             let plot = FarmingPlot::open(path, &keys, &constants()).unwrap();
-            let proof = plot.proof(Bytes32::from([7; 32]), Vec::new());
+            let proof = plot.proof(plot.info.index, Bytes32::from([7; 32]), Vec::new());
             assert_eq!(
                 (
                     proof.version,
@@ -1237,12 +1404,172 @@ mod tests {
         assert!(discover(&paths, &keys, &constants(), &AtomicBool::new(false)).is_err());
     }
 
+    #[tokio::test]
+    #[ignore = "creates and farms a two-member k18 beta plot group in release mode"]
+    async fn farms_public_grouped_signage_point() {
+        let farmer = SecretKey::key_gen(&[3; 32], &[]).unwrap();
+        let pool = SecretKey::key_gen(&[4; 32], &[]).unwrap();
+        let mut constants = dg_xch_core::consensus::constants::MAINNET;
+        constants.hard_fork2_height = 0;
+        constants.plot_size_v2 = 18;
+        constants.number_zero_bits_plot_filter_v2 = 0;
+        let keys = FarmingKeys {
+            #[cfg(feature = "falcon")]
+            falcon: None,
+            farmer_public_keys: vec![farmer.sk_to_pk().to_bytes().into()],
+            pool_public_keys: vec![pool.sk_to_pk().to_bytes().into()],
+            pool_contract_hashes: Vec::new(),
+        };
+        farm_grouped_signage_point(
+            constants,
+            keys,
+            farmer.sk_to_pk().to_bytes(),
+            pool.sk_to_pk().to_bytes(),
+        )
+        .await;
+    }
+
+    #[cfg(feature = "falcon")]
+    #[tokio::test]
+    #[ignore = "creates and farms a two-member k18 Falcon group in release mode"]
+    async fn farms_private_grouped_falcon_signage_point() {
+        use dg_xch_core::signatures::{
+            SignatureSigner, falcon_block::public_key_id, falcon_keys::FalconKeyring,
+        };
+        let mut definition = ChainDefinition::falcon_development("falcon grouped farming".into());
+        definition.chia_hf2_activation_height = Some(99);
+        let constants = definition.constants().unwrap();
+        let keyring = Arc::new(FalconKeyring::generate(1).unwrap());
+        let farmer = public_key_id(&keyring.plots[0].plot.public_key()).const_bytes();
+        let pool = public_key_id(&keyring.plots[0].pool.public_key()).const_bytes();
+        let keys = FarmingKeys {
+            falcon: Some(keyring),
+            farmer_public_keys: Vec::new(),
+            pool_public_keys: Vec::new(),
+            pool_contract_hashes: Vec::new(),
+        };
+        farm_grouped_signage_point(constants, keys, farmer, pool).await;
+    }
+
+    async fn farm_grouped_signage_point(
+        constants: ConsensusConstants,
+        keys: FarmingKeys,
+        farmer: [u8; 48],
+        pool: [u8; 48],
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let request = dg_xch_plotter::PlotRequest {
+            farmer_public_key: farmer,
+            pool: dg_xch_plotter::PoolBinding::PublicKey(pool),
+            k: constants.plot_size_v2,
+            strength: constants.min_plot_strength,
+            index: 0,
+            meta_group: 0,
+            testnet: constants.is_testnet,
+        };
+        dg_xch_plotter::create_group_for_profile_with_engine(
+            &request,
+            constants.signature_profile,
+            &directory.path().join("fixture.gplot"),
+            2,
+            PlotLimits::default(),
+            &AtomicBool::new(false),
+            dg_xch_pos::pos2::compact::CompactPlot::build,
+        )
+        .unwrap();
+        let backend = match std::env::var("POS2_TEST_BACKEND").as_deref() {
+            Ok("vulkan") => Pos2Backend::Vulkan,
+            Ok("cuda") => Pos2Backend::Cuda,
+            Ok("cpu") | Err(_) => Pos2Backend::Cpu,
+            Ok(other) => panic!("unknown PoS2 test backend {other}"),
+        };
+        let config = Pos2HarvesterConfig {
+            backend,
+            cuda_helper: std::env::var_os("DGX_PLOTTER_CUDA").map(PathBuf::from),
+            deadline_ms: 120_000,
+            max_proofs_per_signage_point: Some(1),
+            ..Default::default()
+        };
+        let harvester = Pos2Harvester::new(
+            config,
+            &[directory.path().to_path_buf()],
+            Arc::new(keys),
+            constants,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(harvester.status().loaded_plots, 1);
+        let mut point = NewSignagePointHarvester {
+            challenge_hash: [0; 32].into(),
+            sp_hash: [7; 32].into(),
+            difficulty: 0,
+            sub_slot_iters: constants.sub_slot_iters_starting,
+            signage_point_index: 17,
+            pool_difficulties: Vec::new(),
+            filter_prefix_bits: 0,
+            peak_height: 100,
+            last_tx_height: 99,
+            filter_challenge: None,
+        };
+        let (send, mut recv) = tokio::sync::mpsc::channel(1);
+        harvester
+            .farm(Arc::new(point.clone()), point.peak_height, send)
+            .await
+            .unwrap();
+        assert!(recv.recv().await.is_none());
+        point.filter_challenge = Some([8; 32].into());
+        if let Some(at) = constants.chia_hf2_activation_height {
+            let mut earlier = point.clone();
+            earlier.last_tx_height = at - 1;
+            let (send, mut recv) = tokio::sync::mpsc::channel(1);
+            harvester
+                .farm(Arc::new(earlier), point.peak_height, send)
+                .await
+                .unwrap();
+            assert!(recv.recv().await.is_none());
+            assert_eq!(harvester.status().filter_passes, 0);
+        }
+        for counter in 0u32..128 {
+            point.challenge_hash = dg_xch_core::utils::hash_256(counter.to_le_bytes()).into();
+            let (send, mut recv) = tokio::sync::mpsc::channel(1);
+            harvester
+                .farm(Arc::new(point.clone()), point.peak_height, send)
+                .await
+                .unwrap();
+            if let Some(found) = recv.recv().await
+                && found.proof.plot_index == 1
+            {
+                assert!(
+                    dg_xch_pos::verify_and_get_quality_string_with_filter(
+                        &found.proof,
+                        &constants,
+                        point.challenge_hash,
+                        point.sp_hash,
+                        point.peak_height,
+                        point.last_tx_height,
+                        point.filter_challenge.unwrap(),
+                        point.signage_point_index,
+                    )
+                    .is_some()
+                );
+                return;
+            }
+        }
+        panic!(
+            "no proof farmed for the second member: {:?}",
+            harvester.status()
+        );
+    }
+
     #[test]
     fn k28_eligibility_checks_block_and_matching_pool_difficulty() {
         let mut constants = constants();
         constants.difficulty_constant_factor = 1u128 << 127;
         let contract = Bytes32::from([13; 32]);
         let mut point = NewSignagePointHarvester {
+            peak_height: 0,
+            filter_challenge: None,
             challenge_hash: Bytes32::from([11; 32]),
             sp_hash: Bytes32::from([12; 32]),
             difficulty: u64::MAX,
@@ -1253,16 +1580,16 @@ mod tests {
             last_tx_height: 0,
         };
         let quality = Bytes32::from([14; 32]);
-        assert!(!eligible(&constants, &point, Some(contract), quality).unwrap());
+        assert!(!eligible(&constants, &point, Some(contract), 2, quality).unwrap());
         point.pool_difficulties.push(PoolDifficulty {
             pool_contract_puzzle_hash: contract,
             difficulty: 0,
             sub_slot_iters: constants.sub_slot_iters_starting,
         });
-        assert!(eligible(&constants, &point, Some(contract), quality).unwrap());
-        assert!(!eligible(&constants, &point, None, quality).unwrap());
+        assert!(eligible(&constants, &point, Some(contract), 2, quality).unwrap());
+        assert!(!eligible(&constants, &point, None, 2, quality).unwrap());
         point.difficulty = 0;
-        assert!(eligible(&constants, &point, None, quality).unwrap());
+        assert!(eligible(&constants, &point, None, 2, quality).unwrap());
     }
 
     #[test]

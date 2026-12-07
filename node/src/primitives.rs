@@ -7,6 +7,7 @@ use dg_xch_core::blockchain::vdf_proof::VdfProof;
 use dg_xch_core::consensus::block_generator::{
     BlockGeneratorInput, execute_block_generator_result, validate_block_aggregate_signature,
 };
+use dg_xch_core::consensus::block_header_validation::ProofValidationContext;
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::errors::ChiaError;
 use dg_xch_core::signatures::AuthorizationWitness;
@@ -113,6 +114,16 @@ pub trait ConsensusPrimitives {
         signage_point: Bytes32,
         height: u32,
     ) -> Option<Bytes32>;
+    fn proof_of_space_quality_with_context(
+        &self,
+        pos: &ProofOfSpace,
+        constants: &ConsensusConstants,
+        challenge: Bytes32,
+        signage: Bytes32,
+        context: ProofValidationContext,
+    ) -> Option<Bytes32> {
+        self.proof_of_space_quality(pos, constants, challenge, signage, context.height)
+    }
 }
 
 // Delegates each call point to dg_xch's existing native primitive functions.
@@ -172,6 +183,35 @@ impl ConsensusPrimitives for NativePrimitives {
             signage_point,
             height,
         )
+    }
+    fn proof_of_space_quality_with_context(
+        &self,
+        pos: &ProofOfSpace,
+        constants: &ConsensusConstants,
+        challenge: Bytes32,
+        signage: Bytes32,
+        context: ProofValidationContext,
+    ) -> Option<Bytes32> {
+        match context.filter {
+            Some((filter, index)) => dg_xch_pos::verify_and_get_quality_string_with_filter(
+                pos,
+                constants,
+                challenge,
+                signage,
+                context.height,
+                context.pre_sp_tx_height,
+                filter,
+                index,
+            ),
+            None => dg_xch_pos::verify_and_get_quality_string_with_context(
+                pos,
+                constants,
+                challenge,
+                signage,
+                context.height,
+                context.pre_sp_tx_height,
+            ),
+        }
     }
 }
 

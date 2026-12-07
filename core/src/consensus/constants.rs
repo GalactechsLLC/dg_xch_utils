@@ -143,6 +143,14 @@ pub struct ConsensusConstants {
     pub min_plot_strength: u8,
     pub max_plot_strength: u8,
     pub plot_v1_phase_out_epoch_bits: u8,
+    #[serde(default, skip_serializing_if = "empty_filter_schedule")]
+    pub plot_filter_v2_relative_height: [u32; 9],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chia_hf2_activation_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "zero_bits")]
+    pub filter_window_size: u8,
+    #[serde(default, skip_serializing_if = "zero_bits")]
+    pub max_effective_plot_filter_bits: u8,
     pub plot_filter_v2_first_adjustment_height: u32,
     pub plot_filter_v2_second_adjustment_height: u32,
     pub plot_filter_v2_third_adjustment_height: u32,
@@ -151,6 +159,60 @@ pub struct ConsensusConstants {
     pub bech32_prefix: &'static str,
     pub is_testnet: bool,
     pub simulated: bool,
+}
+fn empty_filter_schedule(schedule: &[u32; 9]) -> bool {
+    *schedule == [0; 9]
+}
+fn zero_bits(value: &u8) -> bool {
+    *value == 0
+}
+impl ConsensusConstants {
+    #[must_use]
+    pub fn uses_chia_hf2(&self) -> bool {
+        self.filter_window_size != 0 && !self.simulated
+    }
+    #[must_use]
+    pub fn uses_chia_pos2_at(&self, height: u32) -> bool {
+        self.uses_chia_hf2()
+            && self
+                .chia_hf2_activation_height
+                .is_none_or(|at| height >= at)
+    }
+    #[must_use]
+    pub fn chia_hf2_active(&self, pre_sp_tx_height: u32) -> bool {
+        self.uses_chia_pos2_at(pre_sp_tx_height) && pre_sp_tx_height >= self.chia_hf2_height()
+    }
+    #[must_use]
+    pub fn chia_hf2_height(&self) -> u32 {
+        self.chia_hf2_activation_height
+            .unwrap_or(self.hard_fork2_height)
+    }
+    /// A block's version selects its encoding after the independent activation check.
+    #[must_use]
+    pub fn proof_rules_for_block_version(&self, version: u8) -> Self {
+        match self.chia_hf2_activation_height {
+            Some(_) if version == 0 => Self {
+                filter_window_size: 0,
+                ..*self
+            },
+            Some(at) => self.proof_rules_at_height(at),
+            None => *self,
+        }
+    }
+    /// Resolve a custom chain's separately scheduled upgrade before calling a heightless proof primitive.
+    #[must_use]
+    pub fn proof_rules_at_height(&self, height: u32) -> Self {
+        let mut rules = *self;
+        if let Some(at) = self.chia_hf2_activation_height {
+            if height < at {
+                rules.filter_window_size = 0;
+            } else {
+                rules.hard_fork2_height = at;
+                rules.max_plot_strength = rules.max_plot_strength.min(17);
+            }
+        }
+        rules
+    }
 }
 impl Default for ConsensusConstants {
     fn default() -> Self {
@@ -186,7 +248,7 @@ impl From<ChiaNetwork> for ConsensusConstants {
         }
     }
 }
-pub const MAINNET: ConsensusConstants = ConsensusConstants {
+pub(super) const LEGACY_MAINNET: ConsensusConstants = ConsensusConstants {
     signature_profile: crate::signatures::SignatureProfile::Bls12381Aug,
     falcon_aggregation: None,
     rewards: crate::consensus::block_rewards::RewardSchedule::CHIA,
@@ -249,12 +311,28 @@ pub const MAINNET: ConsensusConstants = ConsensusConstants {
     min_plot_strength: 2,
     max_plot_strength: 32,
     plot_v1_phase_out_epoch_bits: 8,
+    plot_filter_v2_relative_height: [0; 9],
+    chia_hf2_activation_height: None,
+    filter_window_size: 0,
+    max_effective_plot_filter_bits: 0,
     plot_filter_v2_first_adjustment_height: 0xFFFF_FFFB,
     plot_filter_v2_second_adjustment_height: 0xFFFF_FFFC,
     plot_filter_v2_third_adjustment_height: 0xFFFF_FFFD,
     bech32_prefix: "xch",
     is_testnet: false,
     simulated: false,
+};
+
+pub const MAINNET: ConsensusConstants = ConsensusConstants {
+    number_zero_bits_plot_filter_v2: 9,
+    max_plot_strength: 17,
+    plot_filter_v2_relative_height: [
+        50_494_000, 45_444_000, 40_394_000, 35_343_000, 30_298_000, 25_247_000, 20_197_000,
+        15_146_000, 10_101_000,
+    ],
+    filter_window_size: 16,
+    max_effective_plot_filter_bits: 13,
+    ..LEGACY_MAINNET
 };
 
 pub const SIMULATOR: ConsensusConstants = ConsensusConstants {
@@ -274,7 +352,7 @@ pub const SIMULATOR: ConsensusConstants = ConsensusConstants {
     min_plot_size: 18,
     bech32_prefix: "txch",
     simulated: true,
-    ..MAINNET
+    ..LEGACY_MAINNET
 };
 
 pub const TESTNET_0: ConsensusConstants = ConsensusConstants {
@@ -290,7 +368,7 @@ pub const TESTNET_0: ConsensusConstants = ConsensusConstants {
     min_plot_size: 18,
     bech32_prefix: "txch",
     is_testnet: true,
-    ..MAINNET
+    ..LEGACY_MAINNET
 };
 pub const TESTNET_2: ConsensusConstants = ConsensusConstants {
     difficulty_constant_factor: 10_052_721_566_054,
@@ -306,7 +384,7 @@ pub const TESTNET_2: ConsensusConstants = ConsensusConstants {
     min_plot_size: 18,
     bech32_prefix: "txch",
     is_testnet: true,
-    ..MAINNET
+    ..LEGACY_MAINNET
 };
 pub const TESTNET_3: ConsensusConstants = ConsensusConstants {
     difficulty_constant_factor: 10_052_721_566_054,
@@ -323,7 +401,7 @@ pub const TESTNET_3: ConsensusConstants = ConsensusConstants {
     min_plot_size: 18,
     bech32_prefix: "txch",
     is_testnet: true,
-    ..MAINNET
+    ..LEGACY_MAINNET
 };
 pub const TESTNET_4: ConsensusConstants = ConsensusConstants {
     difficulty_constant_factor: 10_052_721_566_054,
@@ -342,7 +420,7 @@ pub const TESTNET_4: ConsensusConstants = ConsensusConstants {
     min_plot_size: 18,
     bech32_prefix: "txch",
     is_testnet: true,
-    ..MAINNET
+    ..LEGACY_MAINNET
 };
 pub const TESTNET_5: ConsensusConstants = ConsensusConstants {
     difficulty_constant_factor: 10_052_721_566_054,
@@ -361,7 +439,7 @@ pub const TESTNET_5: ConsensusConstants = ConsensusConstants {
     min_plot_size: 18,
     bech32_prefix: "txch",
     is_testnet: true,
-    ..MAINNET
+    ..LEGACY_MAINNET
 };
 pub const TESTNET_7: ConsensusConstants = ConsensusConstants {
     difficulty_constant_factor: 10_052_721_566_054,
@@ -380,7 +458,7 @@ pub const TESTNET_7: ConsensusConstants = ConsensusConstants {
     min_plot_size: 18,
     bech32_prefix: "txch",
     is_testnet: true,
-    ..MAINNET
+    ..LEGACY_MAINNET
 };
 pub const TESTNET_10: ConsensusConstants = ConsensusConstants {
     agg_sig_me_additional_data: Bytes32::const_hex(
@@ -415,9 +493,9 @@ pub const TESTNET_10: ConsensusConstants = ConsensusConstants {
     plot_filter_32_height: 13_056_556,
     bech32_prefix: "txch",
     is_testnet: true,
-    ..MAINNET
+    ..LEGACY_MAINNET
 };
-pub const TESTNET_11: ConsensusConstants = ConsensusConstants {
+pub(super) const LEGACY_TESTNET_11: ConsensusConstants = ConsensusConstants {
     agg_sig_me_additional_data: Bytes32::const_hex(
         "37a90eb5185a9c4439a91ddc98bbadce7b4feba060d50116a067de66bf236615",
     ),
@@ -446,7 +524,20 @@ pub const TESTNET_11: ConsensusConstants = ConsensusConstants {
     plot_filter_32_height: 16_121_088,
     bech32_prefix: "txch",
     is_testnet: true,
-    ..MAINNET
+    ..LEGACY_MAINNET
+};
+
+pub const TESTNET_11: ConsensusConstants = ConsensusConstants {
+    hard_fork2_height: 5_086_000,
+    number_zero_bits_plot_filter_v2: 8,
+    max_plot_strength: 17,
+    plot_v1_phase_out_epoch_bits: 5,
+    plot_filter_v2_relative_height: [
+        5_000_000, 4_000_000, 3_000_000, 2_000_000, 1_000_000, 18_432, 13_824, 9_216, 4_608,
+    ],
+    filter_window_size: 16,
+    max_effective_plot_filter_bits: 13,
+    ..LEGACY_TESTNET_11
 };
 
 #[must_use]

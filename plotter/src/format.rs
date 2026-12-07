@@ -56,6 +56,30 @@ fn write_values(
     memo: &[u8],
     cancelled: &AtomicBool,
 ) -> Result<(), Error> {
+    if params.group_id().is_some() {
+        let mut pos = 0;
+        let span = 1u64 << (params.k() + 6);
+        return crate::group::write(
+            output,
+            params,
+            meta_group,
+            1,
+            memo,
+            cancelled,
+            |chunk, values| {
+                let start = chunk * span;
+                while pos < count && fragment(pos) < start + span {
+                    values.push(
+                        fragment(pos)
+                            .checked_sub(start)
+                            .ok_or_else(|| Error::other("unsorted grouped fragments"))?,
+                    );
+                    pos += 1;
+                }
+                Ok(())
+            },
+        );
+    }
     let last = count
         .checked_sub(1)
         .ok_or_else(|| Error::other("native plot contains no fragments"))?;
@@ -124,6 +148,52 @@ pub fn write_packed_chunks(
     cancelled: &AtomicBool,
     mut next_chunk: impl FnMut(u64) -> Result<PackedChunk, Error>,
 ) -> Result<(), Error> {
+    if params.group_id().is_some() {
+        // Device backends export sorted deltas in 2^(k+16) blocks. Each
+        // contains 1024 of the 2^(k+6) regions used by the group format.
+        let mut block = Vec::new();
+        let mut pos = 0;
+        let span = 1u64 << (params.k() + 6);
+        return crate::group::write(
+            output,
+            params,
+            meta_group,
+            1,
+            memo,
+            cancelled,
+            |chunk, values| {
+                if chunk % 1024 == 0 {
+                    let packed = next_chunk(chunk / 1024)?;
+                    let count = packed.count as usize;
+                    let stub_bits = u32::from(params.k() - 2);
+                    if count != packed.deltas.len()
+                        || packed.stubs.len() != (count * stub_bits as usize).div_ceil(8)
+                    {
+                        return Err(Error::other("invalid packed group fragment block"));
+                    }
+                    let mut bits = crate::group::Bits::new(&packed.stubs);
+                    let mut prev = chunk * span;
+                    block.clear();
+                    for high in packed.deltas {
+                        prev = prev
+                            .checked_add((u64::from(high) << stub_bits) | bits.take(stub_bits)?)
+                            .ok_or_else(|| Error::other("packed group fragment overflow"))?;
+                        if prev >= (chunk + 1024) * span {
+                            return Err(Error::other("packed fragment outside group block"));
+                        }
+                        block.push(prev);
+                    }
+                    pos = 0;
+                }
+                let start = chunk * span;
+                while pos < block.len() && block[pos] < start + span {
+                    values.push(block[pos] - start);
+                    pos += 1;
+                }
+                Ok(())
+            },
+        );
+    }
     if !matches!(memo.len(), 112 | 128) {
         return Err(Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -137,6 +207,10 @@ pub fn write_packed_chunks(
         ));
     }
     dg_xch_pos2::compute::check_cancelled(cancelled)?;
+    // Keep the bounded directory in memory so payload writes stay sequential.
+    // Even k32 needs only 512 KiB.
+    let mut offsets = dg_xch_pos2::compute::allocate(chunks as usize * 8)?;
+    offsets.resize(chunks as usize * 8, 0u8);
     let profile = if memo.starts_with(b"DGXFAL02") { 2 } else { 1 };
     output.write_all(&[b'p', b'o', b's', b'2', profile])?;
     output.write_all(params.plot_id().as_ref())?;
@@ -146,9 +220,10 @@ pub fn write_packed_chunks(
     output.write_all(memo)?;
     output.write_all(&chunks.to_le_bytes())?;
     let directory = output.stream_position()?;
-    for _ in 0..chunks {
-        output.write_all(&0u64.to_le_bytes())?;
-    }
+    output.write_all(&offsets)?;
+    let mut offset = directory
+        .checked_add(offsets.len() as u64)
+        .ok_or_else(|| Error::other("plot offset overflow"))?;
     let stub_bits = u32::from(params.k()) - 2;
     for chunk in 0..chunks {
         if cancelled.load(Ordering::Relaxed) {
@@ -157,10 +232,8 @@ pub fn write_packed_chunks(
                 "native plot writing cancelled",
             ));
         }
-        let offset = output.stream_position()?;
-        output.seek(SeekFrom::Start(directory + chunk * 8))?;
-        output.write_all(&offset.to_le_bytes())?;
-        output.seek(SeekFrom::Start(offset))?;
+        let entry = chunk as usize * 8;
+        offsets[entry..entry + 8].copy_from_slice(&offset.to_le_bytes());
         let PackedChunk {
             count,
             deltas,
@@ -180,6 +253,9 @@ pub fn write_packed_chunks(
         if values == 0 {
             output.write_all(&12u64.to_le_bytes())?;
             output.write_all(&[0; 12])?;
+            offset = offset
+                .checked_add(20)
+                .ok_or_else(|| Error::other("plot offset overflow"))?;
             continue;
         }
         if values <= 2 {
@@ -194,12 +270,112 @@ pub fn write_packed_chunks(
         output.write_all(&(stubs.len() as u32).to_le_bytes())?;
         output.write_all(&compressed)?;
         output.write_all(&stubs)?;
+        offset = offset
+            .checked_add(20 + compressed.len() as u64 + stubs.len() as u64)
+            .ok_or_else(|| Error::other("plot offset overflow"))?;
     }
+    output.seek(SeekFrom::Start(directory))?;
+    output.write_all(&offsets)?;
+    output.seek(SeekFrom::Start(offset))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packed_writer_batches_directory_without_changing_bytes_or_final_position() {
+        use std::io::{Cursor, Seek, SeekFrom, Write};
+
+        struct CountedOutput {
+            inner: Cursor<Vec<u8>>,
+            seeks: usize,
+        }
+        impl Write for CountedOutput {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.inner.write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        impl Seek for CountedOutput {
+            fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+                self.seeks += 1;
+                self.inner.seek(position)
+            }
+        }
+
+        let params = dg_xch_pos2::params::ProofParams::new([42; 32].into(), 28, 2, false).unwrap();
+        let deltas: Vec<u8> = (0..256).map(|position| (position % 2) as u8).collect();
+        let compressed =
+            dg_xch_pos_common::finite_state_entropy::encode::compress(&deltas).unwrap();
+        for memo_size in [112, 128] {
+            let memo = vec![0; memo_size];
+            let prefix = vec![0xa5; 17];
+            let mut output = CountedOutput {
+                inner: Cursor::new(prefix.clone()),
+                seeks: 0,
+            };
+            output.inner.set_position(prefix.len() as u64);
+            super::write_packed_chunks(
+                &mut output,
+                &params,
+                3,
+                9,
+                4,
+                &memo,
+                &std::sync::atomic::AtomicBool::new(false),
+                |chunk| {
+                    Ok(if chunk == 1 {
+                        super::PackedChunk {
+                            count: 256,
+                            deltas: deltas.clone(),
+                            stubs: vec![0; 832],
+                        }
+                    } else {
+                        super::PackedChunk {
+                            count: 0,
+                            deltas: Vec::new(),
+                            stubs: Vec::new(),
+                        }
+                    })
+                },
+            )
+            .unwrap();
+
+            let first = (prefix.len() + 43 + memo_size + 8 + 3 * 8) as u64;
+            let second = first + 20;
+            let third = second + 20 + compressed.len() as u64 + 832;
+            let mut expected = prefix;
+            expected.extend_from_slice(b"pos2\x01");
+            expected.extend_from_slice(&[42; 32]);
+            expected.extend_from_slice(&[28, 2, 9, 0, 4, memo_size as u8]);
+            expected.extend_from_slice(&memo);
+            expected.extend_from_slice(&3u64.to_le_bytes());
+            for offset in [first, second, third] {
+                expected.extend_from_slice(&offset.to_le_bytes());
+            }
+            expected.extend_from_slice(&12u64.to_le_bytes());
+            expected.extend_from_slice(&[0; 12]);
+            expected.extend_from_slice(&(844 + compressed.len() as u64).to_le_bytes());
+            expected.extend_from_slice(&256u32.to_le_bytes());
+            expected.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            expected.extend_from_slice(&832u32.to_le_bytes());
+            expected.extend_from_slice(&compressed);
+            expected.extend_from_slice(&[0; 832]);
+            expected.extend_from_slice(&12u64.to_le_bytes());
+            expected.extend_from_slice(&[0; 12]);
+
+            assert_eq!(output.inner.position(), expected.len() as u64);
+            assert_eq!(output.inner.into_inner(), expected);
+            assert_eq!(
+                output.seeks, 3,
+                "directory patching must use constant seeks"
+            );
+        }
+    }
+
     #[test]
     fn packed_writer_rejects_invalid_layout_and_cancellation() {
         let params = dg_xch_pos2::params::ProofParams::new([42; 32].into(), 28, 2, false).unwrap();
@@ -298,7 +474,7 @@ mod tests {
             meta_group: u8::MAX,
             testnet: false,
         };
-        let (params, memo) = create_identity(&request).unwrap();
+        let (params, memo) = create_identity(&request, false).unwrap();
         let span = 1u64 << 48;
         let occupied_chunks = [0u64, 0x7fff, 0x8000, 0xffff];
         let fragments: Vec<_> = occupied_chunks

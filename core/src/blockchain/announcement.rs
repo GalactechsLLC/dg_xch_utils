@@ -1,9 +1,9 @@
 use crate::blockchain::condition_with_args::Message;
 use crate::blockchain::sized_bytes::Bytes32;
 use crate::blockchain::unsized_bytes::UnsizedBytes;
-use crate::utils::hash_256;
 use dg_xch_macros::ChiaSerial;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(ChiaSerial, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct Announcement {
@@ -14,17 +14,18 @@ pub struct Announcement {
 impl Announcement {
     #[must_use]
     pub fn name(&self) -> Bytes32 {
-        let mut buf = vec![];
-        buf.extend(self.origin_info);
+        let mut hasher = Sha256::new();
+        hasher.update(self.origin_info);
         match &self.morph_bytes {
             Some(m) => {
-                let mut morph_buf = vec![];
-                morph_buf.extend(&m.bytes);
-                morph_buf.extend(self.message.data());
-                buf.extend(hash_256(morph_buf));
+                let mut morph_hasher = Sha256::new();
+                morph_hasher.update(&m.bytes);
+                morph_hasher.update(self.message.data());
+                hasher.update(morph_hasher.finalize());
             }
-            None => buf.extend(self.message.data()),
+            None => hasher.update(self.message.data()),
         };
-        hash_256(buf).into()
+        let hash: [u8; 32] = hasher.finalize().into();
+        hash.into()
     }
 }

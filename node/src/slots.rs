@@ -12,7 +12,7 @@ use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::blockchain::vdf_info::VdfInfo;
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::consensus::difficulty_adjustment::can_finish_sub_and_full_epoch;
-use dg_xch_core::consensus::make_sub_epoch_summary::make_sub_epoch_summary;
+use dg_xch_core::consensus::make_sub_epoch_summary::make_sub_epoch_summary_for_trigger;
 use dg_xch_core::consensus::pot_iterations::calculate_sp_interval_iters;
 use dg_xch_vdf::validate_vdf_info;
 use log::debug;
@@ -85,6 +85,7 @@ pub struct SlotState {
     // advances; eviction shares the first-seen timestamp budget and reorgs clear this history.
     recent_eos: HashMap<Bytes32, EndOfSubSlotBundle>,
     recent_sps: HashMap<Bytes32, SignagePoint>,
+    recent_filter_context: HashMap<Bytes32, (u8, Option<Bytes32>)>,
     peak_hash: Option<Bytes32>,
     constants: ConsensusConstants,
     finished_sub_slots: Vec<FinishedSubSlot>,
@@ -103,6 +104,7 @@ impl SlotState {
             received_times: HashMap::new(),
             recent_eos: HashMap::new(),
             recent_sps: HashMap::new(),
+            recent_filter_context: HashMap::new(),
             peak_hash: None,
             constants,
             finished_sub_slots: Vec::new(),
@@ -184,6 +186,7 @@ impl SlotState {
             self.received_times.remove(&oldest);
             self.recent_eos.remove(&oldest);
             self.recent_sps.remove(&oldest);
+            self.recent_filter_context.remove(&oldest);
         }
         self.received_times.insert(hash, time.as_secs_f64());
     }
@@ -192,9 +195,16 @@ impl SlotState {
         if let Ok(hash) = eos.challenge_chain.hash() {
             self.record_received(hash);
             if self.received_times.contains_key(&hash) {
+                let filter = self.filter_for_slot(eos, 0);
+                self.recent_filter_context.insert(hash, (0, filter));
                 self.recent_eos.insert(hash, eos.clone());
             }
         }
+    }
+
+    #[must_use]
+    pub fn recent_filter_context(&self, hash: &Bytes32) -> Option<(u8, Option<Bytes32>)> {
+        self.recent_filter_context.get(hash).copied()
     }
 
     /// Recent validated EOS, retained independently of the active consensus slot window.
@@ -249,6 +259,47 @@ impl SlotState {
             }
         }
         None
+    }
+
+    /// The prior slot challenge used by a public v2 plot's predictable filter.
+    #[must_use]
+    pub fn filter_challenge(
+        &self,
+        challenge: &Bytes32,
+        signage_point_index: u8,
+    ) -> Option<Bytes32> {
+        if !self.constants.uses_chia_hf2() {
+            return None;
+        }
+        let (current, _, _) = self.get_sub_slot(challenge)?;
+        self.filter_for_slot(current, signage_point_index)
+    }
+
+    fn filter_for_slot(
+        &self,
+        current: &EndOfSubSlotBundle,
+        signage_point_index: u8,
+    ) -> Option<Bytes32> {
+        if !self.constants.uses_chia_hf2() {
+            return None;
+        }
+        let previous = current
+            .challenge_chain
+            .challenge_chain_end_of_slot_vdf
+            .challenge;
+        if signage_point_index >= self.constants.filter_window_size {
+            return Some(previous);
+        }
+        let older = self
+            .get_sub_slot(&previous)
+            .map(|(eos, _, _)| eos)
+            .or_else(|| self.get_recent_eos(&previous))?;
+        Some(
+            older
+                .challenge_chain
+                .challenge_chain_end_of_slot_vdf
+                .challenge,
+        )
     }
 
     // The cached signage point whose cc-vdf output hashes to `cc_signage_point`. Returns an
@@ -530,11 +581,12 @@ impl SlotState {
                 // First slot of a new sub-epoch: the EOS must carry the expected SES hash.
                 let prev = blocks.get(&peak.prev_hash)?;
                 let prev_prev = blocks.get(&prev.prev_hash)?;
-                let expected = make_sub_epoch_summary(
+                let expected = make_sub_epoch_summary_for_trigger(
                     &self.constants,
                     blocks,
                     peak.height,
                     prev_prev,
+                    peak,
                     finish_epoch.then_some(next_difficulty),
                     finish_epoch.then_some(next_sub_slot_iters),
                 )
@@ -920,6 +972,8 @@ impl SlotState {
             };
             self.record_received(hash);
             if self.received_times.contains_key(&hash) {
+                let filter = self.filter_challenge(&sp_cc_vdf.challenge, index);
+                self.recent_filter_context.insert(hash, (index, filter));
                 self.recent_sps.insert(hash, signage_point.clone());
             }
             self.finished_sub_slots[slot_idx].sps[index as usize] = Some(signage_point.clone());
@@ -972,6 +1026,7 @@ impl SlotState {
                 .collect::<Vec<_>>();
             self.recent_eos.clear();
             self.recent_sps.clear();
+            self.recent_filter_context.clear();
             self.received_times.clear();
             self.received_times.extend(canonical_times);
         }
@@ -1079,6 +1134,7 @@ impl SlotState {
         self.received_times.clear();
         self.recent_eos.clear();
         self.recent_sps.clear();
+        self.recent_filter_context.clear();
         self.finished_sub_slots.clear();
         self.future_eos.clear();
         self.future_sp.clear();

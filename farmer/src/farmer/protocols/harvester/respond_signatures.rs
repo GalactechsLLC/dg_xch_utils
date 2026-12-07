@@ -8,7 +8,6 @@ use blst::min_pk::AggregateSignature;
 use dg_xch_clients::api::pool::PoolClient;
 use dg_xch_clients::websocket::farmer::FarmerClient;
 use dg_xch_core::blockchain::pool_target::PoolTarget;
-use dg_xch_core::blockchain::proof_of_space::{generate_plot_public_key, generate_taproot_sk};
 use dg_xch_core::blockchain::sized_bytes::{Bytes32, Bytes96};
 use dg_xch_core::clvm::bls_bindings::{sign, sign_prepend};
 use dg_xch_core::consensus::constants::ConsensusConstants;
@@ -18,7 +17,7 @@ use dg_xch_core::protocols::harvester::RespondSignatures;
 use dg_xch_core::protocols::{ChiaMessage, ProtocolMessageTypes};
 use dg_xch_core::traits::SizedBytes;
 use dg_xch_keys::parse_payout_address;
-use dg_xch_pos::verify_and_get_quality_string_with_context;
+use dg_xch_pos::verify_at_signage_point;
 use dg_xch_serialize::ChiaSerialize;
 use log::{debug, error, info, warn};
 use std::io::{Error, ErrorKind};
@@ -105,19 +104,18 @@ where
     }
 
     async fn handle_signature(&self, response: RespondSignatures) -> Result<(), Error> {
-        if let Some(sps) = self
-            .shared_state
-            .signage_points
-            .read()
-            .await
-            .get(&response.sp_hash)
-        {
+        // Snapshot before validation/signing/network awaits so incoming signage
+        // points and cache eviction do not wait for proof handling to finish.
+        let signage_points = {
+            let points = self.shared_state.signage_points.read().await;
+            points.get(&response.sp_hash).cloned()
+        };
+        if let Some(sps) = signage_points {
             if sps.is_empty() {
                 error!("Missing Signage Points for {}", response.sp_hash);
             } else {
-                let (signage_point, is_sp_signatures) = signature_signage_point(sps, &response)?;
+                let (signage_point, is_sp_signatures) = signature_signage_point(&sps, &response)?;
                 let sp_index = signage_point.signage_point_index;
-                let peak_height = signage_point.peak_height;
                 let mut pospace = None;
                 if let Some(proofs) = self
                     .shared_state
@@ -137,16 +135,8 @@ where
                     return Ok(());
                 }
                 if let Some(pospace) = pospace {
-                    let include_taproot = pospace.pool_contract_puzzle_hash.is_some();
                     if let Some(computed_quality_string) =
-                        verify_and_get_quality_string_with_context(
-                            &pospace,
-                            &self.constants,
-                            response.challenge_hash,
-                            response.sp_hash,
-                            peak_height,
-                            signage_point.last_tx_height,
-                        )
+                        verify_at_signage_point(&pospace, &self.constants, signage_point)
                     {
                         if !self.constants.signature_profile.is_bls() {
                             #[cfg(feature = "falcon")]
@@ -177,8 +167,13 @@ where
                             for sk in self.shared_state.farmer_private_keys.values() {
                                 let pk = sk.sk_to_pk();
                                 if pk.to_bytes() == response.farmer_pk.bytes() {
-                                    let agg_pk =
-                                        generate_plot_public_key(&local_pk, &pk, include_taproot)?;
+                                    let (agg_pk, taproot) = pospace.signing_plot_keys(
+                                        &self
+                                            .constants
+                                            .proof_rules_at_height(signage_point.last_tx_height),
+                                        &local_pk,
+                                        &pk,
+                                    )?;
                                     if agg_pk.to_bytes() != pospace.plot_public_key.bytes() {
                                         warn!(
                                             "Key Mismatch {:?} != {:?}",
@@ -190,8 +185,7 @@ where
                                         ));
                                     }
                                     let (taproot_share_cc_sp, taproot_share_rc_sp) =
-                                        if include_taproot {
-                                            let taproot_sk = generate_taproot_sk(&local_pk, &pk)?;
+                                        if let Some(taproot_sk) = taproot {
                                             (
                                                 Some(sign_prepend(
                                                     &taproot_sk,
@@ -400,8 +394,13 @@ where
                             for sk in self.shared_state.farmer_private_keys.values() {
                                 let pk = sk.sk_to_pk();
                                 if pk.to_bytes() == response.farmer_pk.bytes() {
-                                    let agg_pk =
-                                        generate_plot_public_key(&local_pk, &pk, include_taproot)?;
+                                    let (agg_pk, taproot) = pospace.signing_plot_keys(
+                                        &self
+                                            .constants
+                                            .proof_rules_at_height(signage_point.last_tx_height),
+                                        &local_pk,
+                                        &pk,
+                                    )?;
                                     if agg_pk.to_bytes() != pospace.plot_public_key.bytes() {
                                         return Err(Error::new(
                                             ErrorKind::InvalidData,
@@ -411,8 +410,7 @@ where
                                     let (
                                         foliage_sig_taproot,
                                         foliage_transaction_block_sig_taproot,
-                                    ) = if include_taproot {
-                                        let taproot_sk = generate_taproot_sk(&local_pk, &pk)?;
+                                    ) = if let Some(taproot_sk) = taproot {
                                         (
                                             Some(sign_prepend(
                                                 &taproot_sk,
@@ -483,7 +481,7 @@ where
                                     ) != BLST_ERROR::BLST_SUCCESS
                                     {
                                         warn!(
-                                            "Failed to validate foliage signature {:?}, Taproot Included: {include_taproot}, ",
+                                            "Failed to validate foliage signature {:?}",
                                             Bytes96::from(foliage_agg_sig.to_signature())
                                         );
                                         return Err(Error::new(
@@ -501,7 +499,7 @@ where
                                     ) != BLST_ERROR::BLST_SUCCESS
                                     {
                                         warn!(
-                                            "Failed to validate foliage_block signature {:?}, Taproot Included: {include_taproot}, ",
+                                            "Failed to validate foliage_block signature {:?}",
                                             Bytes96::from(foliage_block_agg_sig.to_signature())
                                         );
                                         return Err(Error::new(
@@ -700,6 +698,7 @@ mod signing_binding_tests {
 
     fn point() -> NewSignagePoint {
         NewSignagePoint {
+            filter_challenge: None,
             challenge_hash: [1; 32].into(),
             challenge_chain_sp: [2; 32].into(),
             reward_chain_sp: [3; 32].into(),

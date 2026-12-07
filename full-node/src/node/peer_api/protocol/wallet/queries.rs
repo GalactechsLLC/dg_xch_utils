@@ -61,7 +61,7 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> StoreApi<S> {
                 TransactionAck {
                     txid,
                     status,
-                    error: Some(err_name.to_string()),
+                    error: Some(err_name),
                 }
             }
         }
@@ -348,7 +348,7 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> StoreApi<S> {
         }
         // No generator = reward-only tx block: empty removals (proofs None for a None request,
         // Some-empty when coin names were asked).
-        if block.transactions_generator.is_none() {
+        if block.generator_program().is_none() {
             let proofs = if req.coin_names.is_none() {
                 None
             } else {

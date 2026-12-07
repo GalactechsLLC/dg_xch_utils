@@ -1,6 +1,7 @@
 //Ported to Rust, based on the original C version here: https://github.com/Cyan4973/FiniteStateEntropy
 
 mod bitstream;
+pub use bitstream::BitCStream;
 pub mod compress;
 pub mod decompress;
 pub mod encode;
@@ -51,9 +52,7 @@ pub const fn fse_tablestep(table_size: u32) -> u32 {
     (table_size >> 1) + (table_size >> 3) + 3
 }
 
-/*-**************************************************************
-*  FSE NCount encoding-decoding
-****************************************************************/
+// FSE NCount encoding and decoding.
 #[allow(clippy::cast_possible_truncation)]
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::cast_sign_loss)]

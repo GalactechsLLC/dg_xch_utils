@@ -13,7 +13,7 @@ repository.workspace = true
 # VDF and proof-of-space verifiers from core would be a dependency cycle (vdf and pos both depend on core).
 [dependencies]
 log = "0.4"
-dg_xch_core = { path = "../core", version = "3.0.0", default-features = false, features = ["bls"] }
+dg_xch_core = { path = "../core", version = "3.0.0", default-features = false, features = ["network", "aws-lc", "bls"] }
 dg_xch_vdf = { path = "../vdf", version = "3.0.0" }
 dg_xch_pos = { path = "../proof_of_space", version = "3.0.0" }
 dg_xch_serialize = { path = "../serialize", version = "3.0.0" }

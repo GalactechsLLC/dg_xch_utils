@@ -178,10 +178,12 @@ pub struct MmapBatch {
     // sweep's in-place reverts.
     pub(crate) pending_coins: Vec<(Bytes32, [u8; 16])>,
     pub(crate) pending_index: std::collections::HashMap<Bytes32, usize>,
+    // A header uniquely identifies its MMR. Fork checkpoints remain valid after rollback.
+    pub(crate) mmr_checkpoints: std::collections::HashMap<Bytes32, Vec<u8>>,
     // The reorg's fork revert, staged by `rollback_to_in`: computed against the pre-branch table
     // (nothing staged is published yet, so scanning at stage time and at publish time see the
     // same state), applied at the batch's durability point BEFORE the staged images.
-    pub(crate) sweep: Option<StagedSweep>,
+    pub(crate) sweep: Option<Box<StagedSweep>>,
 }
 
 #[cfg(feature = "mmap")]

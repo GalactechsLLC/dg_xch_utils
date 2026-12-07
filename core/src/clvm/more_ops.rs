@@ -1,23 +1,20 @@
-use crate::blockchain::coin::Coin;
-use crate::blockchain::sized_bytes::Bytes32;
-use crate::clvm::arena::{Arena, ArgCursor, NodeKind, NodePtr};
+use crate::clvm::arena::{Arena, ArgCursor, NodePtr};
 use crate::clvm::debug_ops::op_print;
 use crate::clvm::dialect::Dialect;
 use crate::clvm::pure_ops::OpOut;
 use crate::clvm::sexp_ext::SExpNumber;
 use crate::clvm::utils::{
-    CANONICAL_INTS, DISABLE_OP, LIMITS, NEW_COST_MODEL, atom, check_arg_count, check_cost,
-    i32_atom, int_atom, number_with_len, split, two_ints,
+    CANONICAL_INTS, DISABLE_OP, DISABLE_PRINTS, LIMITS, NEW_COST_MODEL, atom, check_arg_count,
+    check_cost, i32_atom, int_atom, number_with_len, split, two_ints,
 };
 use crate::errors::ClvmError;
-use crate::formatting::{number_from_slice, u32_from_slice, u64_from_bigint};
-use crate::traits::SizedBytes;
+use crate::formatting::{number_from_slice, u32_from_slice};
 use num_bigint::{BigInt, BigUint, Sign};
 #[cfg(feature = "bls")]
 use num_integer::Integer;
-use num_traits::{Signed, Zero};
 #[cfg(feature = "bls")]
 use once_cell::sync::Lazy;
+use sha2::{Digest, Sha256};
 use std::ops::BitAndAssign;
 use std::ops::BitOrAssign;
 use std::ops::BitXorAssign;
@@ -118,6 +115,14 @@ fn limbs_for_num(v: &SExpNumber) -> u64 {
     }
 }
 
+// The evaluator's budget error is also consumed by block and mempool validation.
+fn check_operand_cost(cost: u64, max_cost: u64) -> Result<(), ClvmError> {
+    if cost > max_cost {
+        return Err(ClvmError::CostExceeded(cost, max_cost));
+    }
+    Ok(())
+}
+
 pub(crate) fn new_atom_and_cost(cost: u64, buf: &[u8]) -> Result<(u64, OpOut), ClvmError> {
     let c = buf.len() as u64 * MALLOC_COST_PER_BYTE;
     Ok((cost + c, OpOut::small(buf)))
@@ -138,7 +143,7 @@ pub fn op_unknown<D: Dialect>(
     o: NodePtr,
     args: NodePtr,
     max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     let (cost_function, cost_multiplier) = {
         let op_atom = arena
@@ -164,18 +169,25 @@ pub fn op_unknown<D: Dialect>(
     let mut cost = match cost_function {
         1 => {
             let mut cost = ARITH_BASE_COST;
-            let mut byte_count: u64 = 0;
+            let mut acc_size = 0u64;
             let mut cursor = ArgCursor::new(args);
             while let Some(arg) = cursor.next(arena) {
-                cost += ARITH_COST_PER_ARG;
-                let blob = int_atom(arena, arg, "unknown op")?;
-                byte_count += blob.len() as u64;
-                check_cost(cost + (byte_count * ARITH_COST_PER_BYTE), max_cost)?;
+                let len = int_atom(arena, arg, "unknown op")?.len() as u64;
+                let width = if dialect.chia_hf2() {
+                    acc_size = acc_size.max(len);
+                    acc_size
+                } else {
+                    len
+                };
+                cost = cost
+                    .saturating_add(dialect.cost(ARITH_COST_PER_ARG, 500))
+                    .saturating_add(width.saturating_mul(dialect.cost(ARITH_COST_PER_BYTE, 4)));
+                check_cost(cost, max_cost)?;
             }
-            cost + (byte_count * ARITH_COST_PER_BYTE)
+            cost
         }
         2 => {
-            let mut cost = MUL_BASE_COST;
+            let mut cost = dialect.cost(MUL_BASE_COST, 2000);
             let mut first_iter: bool = true;
             let mut l0: u64 = 0;
             let mut cursor = ArgCursor::new(args);
@@ -183,13 +195,19 @@ pub fn op_unknown<D: Dialect>(
                 let blob = int_atom(arena, arg, "unknown op")?;
                 if first_iter {
                     l0 = blob.len() as u64;
+                    if dialect.chia_hf2() {
+                        cost = cost.saturating_add(l0 * MUL_LINEAR_COST_PER_BYTE);
+                        check_cost(cost, max_cost)?;
+                    }
                     first_iter = false;
                     continue;
                 }
                 let l1 = blob.len() as u64;
                 cost += MUL_COST_PER_OP;
                 cost += (l0 + l1) * MUL_LINEAR_COST_PER_BYTE;
-                cost += (l0 * l1) / MUL_SQUARE_COST_PER_BYTE_DIVIDER;
+                cost = cost.saturating_add(
+                    l0.saturating_mul(l1) / dialect.cost(MUL_SQUARE_COST_PER_BYTE_DIVIDER, 16),
+                );
                 l0 += l1;
                 check_cost(cost, max_cost)?;
             }
@@ -210,7 +228,12 @@ pub fn op_unknown<D: Dialect>(
         _ => 1,
     };
     check_cost(cost, max_cost)?;
-    cost *= cost_multiplier + 1;
+    cost = if dialect.chia_hf2() {
+        cost.checked_mul(cost_multiplier + 1)
+            .ok_or(ClvmError::CostExceeded(cost, max_cost))?
+    } else {
+        cost.wrapping_mul(cost_multiplier + 1)
+    };
     if cost > u64::from(u32::MAX) {
         Err(ClvmError::Unsupported(format!(
             "Invalid Operator: {}",
@@ -225,25 +248,32 @@ pub fn op_sha256<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
-    let mut cost = SHA256_BASE_COST;
-    let mut byte_count: usize = 0;
+    let mut cost = dialect.cost(SHA256_BASE_COST, 1000);
+    let per_byte = dialect.cost(SHA256_COST_PER_BYTE, 6);
     // ring's SHA-256 (BoringSSL's vectorized block function) sustains ~1.5x the sha2 crate's
     // software throughput on x86 without SHA-NI and edges it on aarch64 NEON — and cost-maxed
     // mainnet blocks exist that hash ~5 GiB through this one operator (2 cost/byte), where that
     // ratio is the whole body-validation wall clock.
+    #[cfg(feature = "network")]
     let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    #[cfg(not(feature = "network"))]
+    let mut hasher = sha2::Sha256::new();
     let mut cursor = ArgCursor::new(args);
     while let Some(arg) = cursor.next(arena) {
-        cost += SHA256_COST_PER_ARG;
-        check_cost(cost + byte_count as u64 * SHA256_COST_PER_BYTE, max_cost)?;
+        cost += dialect.cost(SHA256_COST_PER_ARG, 160);
         let blob = atom(arena, arg, "sha256")?;
-        byte_count += blob.len();
+        check_cost(cost, max_cost)?;
+        cost += blob.len() as u64 * per_byte;
+        check_operand_cost(cost, max_cost)?;
         hasher.update(blob.as_ref());
     }
-    cost += byte_count as u64 * SHA256_COST_PER_BYTE;
+    #[cfg(feature = "network")]
     let digest = hasher.finish();
+    #[cfg(not(feature = "network"))]
+    let digest = hasher.finalize();
+    let digest: &[u8] = digest.as_ref();
     // DGXCH_TRACE_SHA256=1 logs every sha256 call's args + digest. Checked once per
     // process; a per-call env read would serialize across replay workers.
     static TRACE_SHA256: std::sync::LazyLock<bool> =
@@ -263,33 +293,47 @@ pub fn op_sha256<D: Dialect>(
             "sha256_trace:{} ->{}",
             dump,
             digest
-                .as_ref()
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()
         );
     }
-    new_atom_and_cost(cost, digest.as_ref())
+    new_atom_and_cost(cost, digest)
+}
+
+fn arithmetic_operand<D: Dialect>(
+    arena: &Arena,
+    arg: NodePtr,
+    total: &SExpNumber,
+    cost: &mut u64,
+    max_cost: u64,
+    dialect: &D,
+) -> Result<SExpNumber, ClvmError> {
+    let len = arena
+        .atom_len(arg)
+        .ok_or_else(|| ClvmError::ExpectedAtomGotPair(arena.display(arg)))?;
+    let width = if dialect.chia_hf2() {
+        (len as u64).max(limbs_for_num(total))
+    } else {
+        len as u64
+    };
+    *cost += dialect.cost(ARITH_COST_PER_ARG, 500) + width * dialect.cost(ARITH_COST_PER_BYTE, 4);
+    check_operand_cost(*cost, max_cost)?;
+    Ok(arena.number(arg).expect("integer operand is an atom"))
 }
 
 pub fn op_add<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     let mut cost = ARITH_BASE_COST;
-    let mut byte_count: usize = 0;
     let mut total = SExpNumber::I128(0);
     let mut cursor = ArgCursor::new(args);
     while let Some(blob) = cursor.next(arena) {
-        cost += ARITH_COST_PER_ARG;
-        check_cost(cost + (byte_count as u64 * ARITH_COST_PER_BYTE), max_cost)?;
-        let num_with_len = number_with_len(arena, blob)?;
-        total += num_with_len.0;
-        byte_count += num_with_len.1;
+        total += arithmetic_operand(arena, blob, &total, &mut cost, max_cost, dialect)?;
     }
-    cost += byte_count as u64 * ARITH_COST_PER_BYTE;
     malloc_number(cost, &total)
 }
 
@@ -297,26 +341,21 @@ pub fn op_subtract<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     let mut cost = ARITH_BASE_COST;
-    let mut byte_count: usize = 0;
     let mut first = true;
     let mut total = SExpNumber::I128(0);
     let mut cursor = ArgCursor::new(args);
     while let Some(blob) = cursor.next(arena) {
-        cost += ARITH_COST_PER_ARG;
-        check_cost(cost + (byte_count as u64 * ARITH_COST_PER_BYTE), max_cost)?;
-        let num_with_len = number_with_len(arena, blob)?;
-        byte_count += num_with_len.1;
+        let operand = arithmetic_operand(arena, blob, &total, &mut cost, max_cost, dialect)?;
         if first {
             first = false;
-            total = num_with_len.0;
+            total = operand;
         } else {
-            total -= num_with_len.0;
+            total -= operand;
         }
     }
-    cost += byte_count as u64 * ARITH_COST_PER_BYTE;
     malloc_number(cost, &total)
 }
 
@@ -324,27 +363,33 @@ pub fn op_multiply<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     let mut first: bool = true;
-    let mut cost: u64 = MUL_BASE_COST;
+    let mut cost: u64 = dialect.cost(MUL_BASE_COST, 2000);
     let mut total = SExpNumber::I128(1);
     let mut l0 = 0u64;
     let mut cursor = ArgCursor::new(args);
     while let Some(blob) = cursor.next(arena) {
-        check_cost(cost, max_cost)?;
-        let num_with_len = number_with_len(arena, blob)?;
+        let l1 = arena
+            .atom_len(blob)
+            .ok_or_else(|| ClvmError::ExpectedAtomGotPair(arena.display(blob)))?
+            as u64;
         if first {
-            l0 = num_with_len.1 as u64;
-            total = num_with_len.0;
+            if dialect.chia_hf2() {
+                cost += l1 * MUL_LINEAR_COST_PER_BYTE;
+            }
+            check_cost(cost, max_cost)?;
+            l0 = l1;
+            total = arena.number(blob).expect("integer operand is an atom");
             first = false;
             continue;
         }
-        let l1 = num_with_len.1 as u64;
-        total *= num_with_len.0;
         cost += MUL_COST_PER_OP;
         cost += (l0 + l1) * MUL_LINEAR_COST_PER_BYTE;
-        cost += (l0 * l1) / MUL_SQUARE_COST_PER_BYTE_DIVIDER;
+        cost += (l0 * l1) / dialect.cost(MUL_SQUARE_COST_PER_BYTE_DIVIDER, 16);
+        check_operand_cost(cost, max_cost)?;
+        total *= arena.number(blob).expect("integer operand is an atom");
         l0 = limbs_for_num(&total);
     }
     trace_arith(arena, "mul", args, &total);
@@ -379,8 +424,22 @@ fn trace_arith(arena: &Arena, op: &str, args: NodePtr, result: &SExpNumber) {
 }
 
 pub fn op_div_impl(arena: &Arena, args: NodePtr, mempool: bool) -> Result<(u64, OpOut), ClvmError> {
+    div_with_limits(arena, args, mempool, u64::MAX, 0)
+}
+
+fn div_with_limits(
+    arena: &Arena,
+    args: NodePtr,
+    mempool: bool,
+    max_cost: u64,
+    flags: u32,
+) -> Result<(u64, OpOut), ClvmError> {
     let ((a0, l0), (a1, l1)) = two_ints(arena, args, "/")?;
+    if flags & (DISABLE_OP | NEW_COST_MODEL) == DISABLE_OP && l0 > 2048 {
+        return Err(ClvmError::Unsupported("div operand too large".to_string()));
+    }
     let cost = DIV_BASE_COST + ((l0 + l1) as u64) * DIV_COST_PER_BYTE;
+    check_operand_cost(cost, max_cost)?;
     if a1.sign() == Sign::NoSign {
         Err(ClvmError::Unsupported(format!(
             "div with 0 : {}",
@@ -402,10 +461,10 @@ pub fn op_div_impl(arena: &Arena, args: NodePtr, mempool: bool) -> Result<(u64, 
 pub fn op_div<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
-    _max_cost: u64,
-    _dialect: &D,
+    max_cost: u64,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
-    op_div_impl(arena, args, false)
+    div_with_limits(arena, args, false, max_cost, dialect.flags())
 }
 
 // NEW_COST_MODEL div cost: linear + quadratic-by-product terms.
@@ -507,7 +566,12 @@ pub fn op_modpow<D: Dialect>(
     let third = split(arena, rest)?.0;
     let (modulus, msize) = number_with_len(arena, third)?;
 
-    let cost = compute_modpow_cost(bsize, esize, msize, new_cost_model)?;
+    let mut cost = compute_modpow_cost(bsize, esize, msize, new_cost_model)?;
+    if dialect.chia_hf2() {
+        cost = cost
+            .checked_add(((bsize as u64) + (msize as u64)) * 20)
+            .ok_or(ClvmError::CostExceeded(u64::MAX, max_cost))?;
+    }
     check_cost(cost, max_cost)?;
 
     if (flags & LIMITS) != 0 && !new_cost_model && (bsize > 256 || esize > 256 || msize > 256) {
@@ -531,20 +595,26 @@ pub fn op_modpow<D: Dialect>(
 pub fn op_div_deprecated<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
-    _max_cost: u64,
-    _dialect: &D,
+    max_cost: u64,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
-    op_div_impl(arena, args, true)
+    div_with_limits(arena, args, true, max_cost, dialect.flags())
 }
 
 pub fn op_divmod<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
-    _max_cost: u64,
-    _dialect: &D,
+    max_cost: u64,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     let ((a0, l0), (a1, l1)) = two_ints(arena, args, "/")?;
+    if dialect.flags() & (DISABLE_OP | NEW_COST_MODEL) == DISABLE_OP && l0 > 2048 {
+        return Err(ClvmError::Unsupported(
+            "divmod operand too large".to_string(),
+        ));
+    }
     let cost = DIV_MOD_BASE_COST + ((l0 + l1) as u64) * DIV_MOD_COST_PER_BYTE;
+    check_operand_cost(cost, max_cost)?;
     if a1.sign() == Sign::NoSign {
         Err(ClvmError::Unsupported(format!(
             "div with 0 : {}",
@@ -560,14 +630,15 @@ pub fn op_gr<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     _max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     check_arg_count(arena, args, 2, ">")?;
     let (a0, rest) = split(arena, args)?;
     let a1 = split(arena, rest)?.0;
     let v0 = int_atom(arena, a0, ">")?;
     let v1 = int_atom(arena, a1, ">")?;
-    let cost = GR_BASE_COST + (v0.len() + v1.len()) as u64 * GR_COST_PER_BYTE;
+    let cost = dialect.cost(GR_BASE_COST, 1000)
+        + (v0.len() + v1.len()) as u64 * dialect.cost(GR_COST_PER_BYTE, 4);
     Ok((
         cost,
         OpOut::Same(
@@ -623,7 +694,7 @@ pub fn op_substr<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     _max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     let ac = arena.arg_count(args, 3);
     if !(2..=3).contains(&ac) {
@@ -651,7 +722,7 @@ pub fn op_substr<D: Dialect>(
         // Zero-copy view into the source atom: the op charges base cost 1 with no malloc
         // cost, so a copying substr would be unmetered allocation.
         let r = OpOut::Substr(a0, i1 as u32, i2 as u32);
-        let cost: u64 = 1;
+        let cost = dialect.cost(1, 2000);
         Ok((cost, r))
     }
 }
@@ -747,23 +818,23 @@ fn binop_reduction(
     arena: &Arena,
     input: NodePtr,
     max_cost: u64,
+    hf2: bool,
     op_f: fn(&mut BigInt, &BigInt) -> (),
 ) -> Result<(u64, OpOut), ClvmError> {
     let mut total = initial_value;
-    let mut arg_size: usize = 0;
     let mut cost = LOG_BASE_COST;
     let mut cursor = ArgCursor::new(input);
     while let Some(arg) = cursor.next(arena) {
-        let (n0, blob_len) = {
-            let blob = int_atom(arena, arg, op_name)?;
-            (number_from_slice(blob.as_ref()), blob.len())
+        let blob = int_atom(arena, arg, op_name)?;
+        let width = if hf2 {
+            (blob.len() as u64).max(limbs_for_int(&total))
+        } else {
+            blob.len() as u64
         };
-        op_f(&mut total, &n0);
-        arg_size += blob_len;
-        cost += LOG_COST_PER_ARG;
-        check_cost(cost + (arg_size as u64 * LOG_COST_PER_BYTE), max_cost)?;
+        cost += LOG_COST_PER_ARG + width * LOG_COST_PER_BYTE;
+        check_cost(cost, max_cost)?;
+        op_f(&mut total, &number_from_slice(blob.as_ref()));
     }
-    cost += arg_size as u64 * LOG_COST_PER_BYTE;
     malloc_bigint(cost, &total)
 }
 
@@ -775,10 +846,18 @@ pub fn op_logand<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     let v: BigInt = (-1).into();
-    binop_reduction("logand", v, arena, args, max_cost, logand_op)
+    binop_reduction(
+        "logand",
+        v,
+        arena,
+        args,
+        max_cost,
+        dialect.chia_hf2(),
+        logand_op,
+    )
 }
 
 fn logior_op(a: &mut BigInt, b: &BigInt) {
@@ -789,10 +868,18 @@ pub fn op_logior<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     let v: BigInt = 0.into();
-    binop_reduction("logior", v, arena, args, max_cost, logior_op)
+    binop_reduction(
+        "logior",
+        v,
+        arena,
+        args,
+        max_cost,
+        dialect.chia_hf2(),
+        logior_op,
+    )
 }
 
 fn logxor_op(a: &mut BigInt, b: &BigInt) {
@@ -803,10 +890,18 @@ pub fn op_logxor<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     let v: BigInt = (0).into();
-    binop_reduction("logxor", v, arena, args, max_cost, logxor_op)
+    binop_reduction(
+        "logxor",
+        v,
+        arena,
+        args,
+        max_cost,
+        dialect.chia_hf2(),
+        logxor_op,
+    )
 }
 
 pub fn op_lognot<D: Dialect>(
@@ -871,48 +966,26 @@ pub fn op_all<D: Dialect>(
 ) -> Result<(u64, OpOut), ClvmError> {
     let mut cost = BOOL_BASE_COST;
     let mut is_all = true;
-    match arena.node_kind(args) {
-        NodeKind::Pair(first, _) => {
-            // Check for Special Print Case
-            let is_print = arena
-                .atom(first)
-                .is_some_and(|a| a.as_ref() == dialect.print_kw());
-            if is_print {
-                let mut print_args = Vec::new();
-                let mut cursor = ArgCursor::new(args);
-                let mut skipped = false;
-                while let Some(arg) = cursor.next(arena) {
-                    if skipped {
-                        print_args.push(arg);
-                    } else {
-                        skipped = true;
-                    }
-                }
-                let _ = op_print(arena, &print_args, max_cost, dialect);
-                cost += BOOL_COST_PER_ARG * 3;
-                Ok((
-                    cost,
-                    OpOut::Same(if is_all { NodePtr::ONE } else { NodePtr::NIL }),
-                ))
-            } else {
-                // Normal Case
-                let mut cursor = ArgCursor::new(args);
-                while let Some(arg) = cursor.next(arena) {
-                    cost += BOOL_COST_PER_ARG;
-                    check_cost(cost, max_cost)?;
-                    is_all = is_all && arena.non_nil(arg);
-                }
-                Ok((
-                    cost,
-                    OpOut::Same(if is_all { NodePtr::ONE } else { NodePtr::NIL }),
-                ))
-            }
-        }
-        NodeKind::Atom => Ok((
-            cost,
-            OpOut::Same(if is_all { NodePtr::ONE } else { NodePtr::NIL }),
-        )),
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next(arena) {
+        cost += BOOL_COST_PER_ARG;
+        check_cost(cost, max_cost)?;
+        is_all = is_all && arena.non_nil(arg);
     }
+    if dialect.flags() & DISABLE_PRINTS == 0
+        && let Some((first, rest)) = arena.next(args)
+        && arena
+            .atom(first)
+            .is_some_and(|a| a.as_ref() == dialect.print_kw())
+    {
+        let mut cursor = ArgCursor::new(rest);
+        let print_args: Vec<_> = std::iter::from_fn(|| cursor.next(arena)).collect();
+        let _ = op_print(arena, &print_args, max_cost, dialect);
+    }
+    Ok((
+        cost,
+        OpOut::Same(if is_all { NodePtr::ONE } else { NodePtr::NIL }),
+    ))
 }
 
 /// Validate the declared guard cost. Guard execution belongs to ClvmRuntime.
@@ -1175,7 +1248,7 @@ pub fn op_coinid<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     _max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     let mut args_list = arena.as_atom_list(args);
     if args_list.len() != 3 {
@@ -1200,32 +1273,33 @@ pub fn op_coinid<D: Dialect>(
             hex::encode(&puzzle_hash)
         )))?;
     }
-    let as_int = if !amount.is_empty() {
-        let as_int = number_from_slice(&amount);
-        if as_int.is_negative() {
-            Err(ClvmError::InvalidInput(format!(
-                "coin amount cannot be negative, {}",
-                number_from_slice(&amount)
-            )))?;
-        }
-        if amount.len() > 9 || (amount.len() == 9 && amount[0] != 0) {
-            Err(ClvmError::InvalidInput(format!(
-                "coin amount exceeds max, {as_int}"
-            )))?;
-        }
-        as_int
-    } else {
-        BigInt::zero()
-    };
-    let coin = Coin {
-        parent_coin_info: Bytes32::parse(&parent_coin_info)?,
-        puzzle_hash: Bytes32::parse(&puzzle_hash)?,
-        amount: u64_from_bigint(&as_int)?,
-    };
+    if amount.first().is_some_and(|byte| byte & 0x80 != 0) {
+        return Err(ClvmError::InvalidInput(format!(
+            "coin amount cannot be negative, {}",
+            number_from_slice(&amount)
+        )));
+    }
+    if amount == [0] || matches!(amount.as_slice(), [0, next, ..] if next & 0x80 == 0) {
+        return Err(ClvmError::InvalidInput(
+            "coin amount has leading zeroes".to_string(),
+        ));
+    }
+    if amount.len() > 9 || (amount.len() == 9 && amount[0] != 0) {
+        return Err(ClvmError::InvalidInput(format!(
+            "coin amount exceeds max, {}",
+            number_from_slice(&amount)
+        )));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(parent_coin_info);
+    hasher.update(puzzle_hash);
+    hasher.update(amount);
     // The 32-byte coin id is a freshly allocated atom, so — like every other hashing op —
     // it carries `len * MALLOC_COST_PER_BYTE` (32 * 10 = 320) on top of the base COIN_ID_COST.
-    let coin_id = coin.coin_id();
-    new_atom_and_cost(COIN_ID_COST, coin_id.as_ref())
+    new_atom_and_cost(
+        dialect.cost(COIN_ID_COST, 1000 + 160 * 3 + 6 * (32 + 32 + 8) - 153),
+        &hasher.finalize(),
+    )
 }
 #[cfg(test)]
 #[path = "../../tests/unit/clvm/more_ops/tests.rs"]

@@ -8,7 +8,7 @@ use dg_xch_core::blockchain::sized_bytes::{Bytes32, Bytes48, Bytes96};
 use dg_xch_core::blockchain::vdf_info::VdfInfo;
 use dg_xch_core::blockchain::vdf_proof::VdfProof;
 use dg_xch_core::consensus::block_header_validation::{
-    HeaderSigTag, HeaderValidationVerifier, ValidationState, bls_verify,
+    HeaderSigTag, HeaderValidationVerifier, ProofValidationContext, ValidationState, bls_verify,
     validate_finished_header_block,
 };
 use dg_xch_core::consensus::constants::ConsensusConstants;
@@ -45,6 +45,17 @@ impl<P: ConsensusPrimitives> HeaderValidationVerifier for PrimitiveVerifier<'_, 
     ) -> Option<Bytes32> {
         self.0
             .proof_of_space_quality(proof_of_space, constants, challenge, cc_sp_hash, height)
+    }
+    fn pospace_quality_with_context(
+        &self,
+        constants: &ConsensusConstants,
+        proof: &ProofOfSpace,
+        challenge: Bytes32,
+        cc_sp_hash: Bytes32,
+        context: ProofValidationContext,
+    ) -> Option<Bytes32> {
+        self.0
+            .proof_of_space_quality_with_context(proof, constants, challenge, cc_sp_hash, context)
     }
 }
 
@@ -146,6 +157,18 @@ impl<P: ConsensusPrimitives> HeaderValidationVerifier for DeferredVdfVerifier<'_
     ) -> Option<Bytes32> {
         self.inner
             .pospace_quality_string(constants, proof_of_space, challenge, cc_sp_hash, height)
+    }
+
+    fn pospace_quality_with_context(
+        &self,
+        constants: &ConsensusConstants,
+        proof: &ProofOfSpace,
+        challenge: Bytes32,
+        cc_sp_hash: Bytes32,
+        context: ProofValidationContext,
+    ) -> Option<Bytes32> {
+        self.inner
+            .pospace_quality_with_context(constants, proof, challenge, cc_sp_hash, context)
     }
 
     fn verify_bls_sig(&self, pk: &Bytes48, msg: &[u8], sig: &Bytes96, tag: HeaderSigTag) -> bool {

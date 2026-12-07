@@ -1,11 +1,13 @@
 use sha2::{Digest, Sha256};
 use std::hash::{DefaultHasher, Hash, Hasher};
+#[cfg(feature = "network")]
 use std::io::Error;
 use std::mem::swap;
+#[cfg(feature = "network")]
 use tokio::select;
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(feature = "network", not(target_os = "windows")))]
 use tokio::signal::unix::{SignalKind, signal};
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "network", target_os = "windows"))]
 use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
 
 pub fn hash_256(input: impl AsRef<[u8]>) -> [u8; 32] {
@@ -116,7 +118,7 @@ fn hash_key<K: Hash>(key: &K) -> u64 {
     hasher.finish()
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(feature = "network", not(target_os = "windows")))]
 pub async fn await_termination() -> Result<(), Error> {
     let mut term_signal = signal(SignalKind::terminate())?;
     let mut int_signal = signal(SignalKind::interrupt())?;
@@ -133,7 +135,7 @@ pub async fn await_termination() -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "network", target_os = "windows"))]
 pub async fn await_termination() -> Result<(), Error> {
     let mut ctrl_break_signal = ctrl_break()?;
     let mut ctrl_c_signal = ctrl_c()?;

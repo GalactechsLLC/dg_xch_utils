@@ -17,7 +17,7 @@ use dg_xch_core::consensus::block_generator::{
     conditions_from_spend_bundle, execute_block_generator, execute_block_generator_result,
     fee_summary, removals_root, transactions_generator_refs_root, transactions_generator_root,
     transactions_info_hash, validate_block_aggregate_signature, validate_block_conditions,
-    validate_transaction_block,
+    validate_spend_bundle_conditions, validate_transaction_block,
 };
 use dg_xch_core::consensus::constants::MAINNET;
 use dg_xch_core::errors::ChiaError;
@@ -568,6 +568,72 @@ fn simple_generator_mode_rejects_complex_generator_shape() {
 }
 
 #[test]
+fn direct_generator_accepts_historical_programs_until_pre_sp_soft_fork9() {
+    use dg_xch_core::consensus::constants::{SIMULATOR, TESTNET_11};
+
+    // (c () ()) builds the empty spend list wrapper without a top-level quote.
+    // Pinned chia_rs 0.56.1 run_block_generator2 cost on both public networks.
+    for network in [MAINNET, TESTNET_11] {
+        let height = network.soft_fork9_height + 1;
+        let mut req = input(SerializedProgram::from_hex("ff04ff80ff8080").unwrap());
+        req.constants = network;
+        req.height = height;
+        req.flags = BlockGeneratorFlags::for_block(&network, height, network.soft_fork9_height - 1);
+        assert_eq!(execute_block_generator_result(&req).unwrap().cost, 84_139);
+        req.flags = BlockGeneratorFlags::for_block(&network, height, network.soft_fork9_height);
+        assert_eq!(
+            execute_block_generator_result(&req),
+            Err(ChiaError::ComplexGeneratorReceived)
+        );
+    }
+    let mut private = input(SerializedProgram::from_hex("ff04ff80ff8080").unwrap());
+    private.constants = SIMULATOR;
+    private.flags = BlockGeneratorFlags::for_height(&SIMULATOR, 1);
+    assert_eq!(
+        execute_block_generator_result(&private),
+        Err(ChiaError::ComplexGeneratorReceived)
+    );
+}
+
+#[test]
+fn direct_generator_executes_the_reference_deserializer_and_exposes_its_spend() {
+    use dg_xch_core::consensus::block_generator::coin_spends_from_generator;
+    // Apply the supplied deserializer to the first previous generator and execute it.
+    // The reference contains one quoted spend. Its cost and coin ID are from chia_rs 0.56.1.
+    let mut req =
+        input(SerializedProgram::from_hex("ff02ffff02ff02ffff04ff09ff808080ff8080").unwrap());
+    req.height = 6_000_000;
+    req.flags = BlockGeneratorFlags::for_block(&MAINNET, req.height, req.height - 1);
+    req.generator_refs.push(GeneratorReference {
+        height: req.height - 20,
+        index: 0,
+        generator: SerializedProgram::from_hex(concat!(
+            "ff01ffffffa0000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "ffff0180ff0aff80808080"
+        ))
+        .unwrap(),
+    });
+    let conditions = execute_block_generator_result(&req).unwrap();
+    assert_eq!(conditions.cost, 268_614);
+    let [spend] = conditions.spends.as_slice() else {
+        panic!("expected one spend")
+    };
+    assert_eq!(
+        hex::encode(spend.coin_id),
+        "b77283feb830961abdfb6286baaf9f9150cfd70f7d976b1462985c3b676cf172"
+    );
+    let coins = coin_spends_from_generator(&req).unwrap();
+    assert_eq!(coins.len(), 1);
+    assert_eq!(coins[0].coin.name(), spend.coin_id);
+
+    req.flags = BlockGeneratorFlags::for_height(&MAINNET, MAINNET.soft_fork9_height);
+    assert_eq!(
+        execute_block_generator_result(&req),
+        Err(ChiaError::TooManyGeneratorRefs)
+    );
+}
+
+#[test]
 fn height_flags_select_legacy_before_hardfork() {
     let before = BlockGeneratorFlags::for_height(&MAINNET, MAINNET.hard_fork_height - 1);
     let after = BlockGeneratorFlags::for_height(&MAINNET, MAINNET.hard_fork_height);
@@ -612,9 +678,31 @@ fn matching_coin_announcement_assertion_validates() {
         spend_output(announcing_parent, 100, &announcing_puzzle),
         spend_output(asserting_parent, 100, &asserting_puzzle),
     ])]);
-    let conds = execute_block_generator_result(&input(quoted_generator(output))).unwrap();
+    let mut conds = execute_block_generator_result(&input(quoted_generator(output))).unwrap();
 
     assert!(validate_block_conditions(&conds, &Default::default()).is_ok());
+    assert_eq!(validate_spend_bundle_conditions(&conds), Ok(()));
+
+    conds.spends[0].create_coin_announcements.clear();
+    assert_eq!(
+        validate_spend_bundle_conditions(&conds),
+        Err(ChiaError::AssertAnnounceConsumedFailed)
+    );
+}
+
+#[test]
+fn spend_bundle_validation_defers_time_locks_to_the_mempool() {
+    let mut conds = conds_for_solution(Bytes32::new([1; 32]), 1, vec![]);
+    conds.height_absolute = 100;
+    conds.before_height_absolute = Some(100);
+    conds.seconds_absolute = 50;
+    conds.spends[0].height_relative = Some(1);
+
+    assert_eq!(validate_spend_bundle_conditions(&conds), Ok(()));
+    assert_eq!(
+        validate_block_conditions(&conds, &height_ctx(100)),
+        Err(ChiaError::AssertHeightAbsoluteFailed)
+    );
 }
 
 #[test]
@@ -980,6 +1068,41 @@ fn assert_height_relative_boundary_matches_chia() {
         validate_block_conditions(&conds, &fail),
         Err(ChiaError::AssertHeightRelativeFailed)
     );
+}
+
+#[test]
+fn relative_lock_overflow_changes_at_the_previous_transaction_block() {
+    use dg_xch_core::consensus::block_generator::validate_block_conditions_for_chain;
+    let rules = dg_xch_core::consensus::constants::ConsensusConstants {
+        hard_fork2_height: 10,
+        ..MAINNET
+    };
+    let parent = Bytes32::new([1; 32]);
+    let amount = 100;
+    let coin = coin_of(parent, amount, &easy_puzzle());
+    let conditions = conds_for_solution(
+        parent,
+        amount,
+        vec![ConditionWithArgs::AssertHeightRelative(u32::MAX)],
+    );
+    let mut ctx = height_ctx(9);
+    ctx.coin_context.insert(
+        coin.name(),
+        CoinSpendContext {
+            birth_height: Some(2),
+            spent_height: Some(2),
+            birth_seconds: None,
+            spent_seconds: None,
+        },
+    );
+    assert!(validate_block_conditions_for_chain(&conditions, &ctx, &rules).is_ok());
+    ctx.block_height = 10;
+    assert_eq!(
+        validate_block_conditions_for_chain(&conditions, &ctx, &rules),
+        Err(ChiaError::AssertHeightRelativeFailed)
+    );
+    ctx.block_height = u32::MAX;
+    assert!(validate_block_conditions_for_chain(&conditions, &ctx, &rules).is_ok());
 }
 
 #[test]
@@ -1438,6 +1561,54 @@ fn spend_bundle_conditions_parse_and_charge_byte_cost() {
 }
 
 #[test]
+fn spend_bundle_reports_puzzle_execution_and_assert_my_failures() {
+    let wrong = Bytes32::new([7; 32]);
+    for (condition, expected) in [
+        (
+            ConditionWithArgs::AssertMyCoinId(wrong),
+            ChiaError::AssertMyCoinIdFailed,
+        ),
+        (
+            ConditionWithArgs::AssertMyParentId(wrong),
+            ChiaError::AssertMyParentIdFailed,
+        ),
+        (
+            ConditionWithArgs::AssertMyPuzzlehash(wrong),
+            ChiaError::AssertMyPuzzlehashFailed,
+        ),
+        (
+            ConditionWithArgs::AssertMyAmount(2),
+            ChiaError::AssertMyAmountFailed,
+        ),
+    ] {
+        let bundle = SpendBundle {
+            coin_spends: vec![easy_coin_spend(Bytes32::default(), 1, vec![condition])],
+            aggregated_signature: Default::default(),
+            authorization: Default::default(),
+        };
+        assert_eq!(
+            conditions_from_spend_bundle(&bundle, 1, &MAINNET),
+            Err(expected)
+        );
+    }
+
+    // (x), with the empty solution.
+    let raise = SerializedProgram::from_hex("ff0880").unwrap();
+    let mut spend = easy_coin_spend(Bytes32::default(), 1, vec![]);
+    spend.coin.puzzle_hash = Program::from_serial(&raise).unwrap().tree_hash();
+    spend.puzzle_reveal = raise;
+    let bundle = SpendBundle {
+        coin_spends: vec![spend],
+        aggregated_signature: Default::default(),
+        authorization: Default::default(),
+    };
+    assert_eq!(
+        conditions_from_spend_bundle(&bundle, 1, &MAINNET),
+        Err(ChiaError::GeneratorRuntimeError)
+    );
+}
+
+#[test]
 fn spend_bundle_rejects_wrong_puzzle_reveal() {
     let mut spend = easy_coin_spend(Bytes32::new([1; 32]), 1000, vec![]);
     spend.coin.puzzle_hash = Bytes32::new([0xEE; 32]);
@@ -1587,5 +1758,179 @@ mod agg_sig_verifier_equivalence {
         let mut infinity_pk = vec![0u8; 48];
         infinity_pk[0] = 0xc0;
         assert_bad_pk_rejects_in_both_branches(infinity_pk, "infinity pk");
+    }
+}
+
+#[test]
+fn chia_hf2_interned_generator_root_and_cost_vectors() {
+    use dg_xch_core::consensus::block_generator::{
+        interned_solution_generator_from_coin_spends, transactions_generator_root_for_flags,
+    };
+    let mut constants = MAINNET;
+    constants.hard_fork2_height = 1;
+    let flags = BlockGeneratorFlags::for_height(&constants, 1);
+    assert!(flags.interned_spend_list);
+    for (wire, cost, spends) in [
+        ("fdff323032360003000001", 60_000, 0),
+        (
+            "fdff323032360301010203e82003030303030303030303030303030303030303030303030303030303030303030d04020300000101010100010001",
+            1_182_044,
+            1,
+        ),
+    ] {
+        let program = SerializedProgram::from_hex(wire).unwrap();
+        let input = BlockGeneratorInput {
+            transactions_generator: program.clone(),
+            generator_refs: vec![],
+            constants,
+            height: 1,
+            flags: flags.clone(),
+        };
+        let conds = execute_block_generator_result(&input).unwrap();
+        assert_eq!(conds.cost, cost);
+        assert_eq!(conds.spends.len(), spends);
+        let coins =
+            dg_xch_core::consensus::block_generator::coin_spends_from_generator(&input).unwrap();
+        assert_eq!(
+            interned_solution_generator_from_coin_spends(&coins)
+                .unwrap()
+                .as_ref(),
+            program.as_ref()
+        );
+        if spends == 1 {
+            assert_eq!(
+                hex::encode(
+                    transactions_generator_root_for_flags(&program, &flags, &constants).unwrap()
+                ),
+                "0b77b135494f9d149b0f7a8f16e1bce8643c0173be9a301d5c5376a74b319b9e"
+            );
+            assert_eq!(conds.spends[0].condition_cost, 450_000);
+            assert_eq!(conds.spends[0].execution_cost, 44);
+        }
+        let mut historical = input.clone();
+        historical.flags = BlockGeneratorFlags::for_height(&constants, 0);
+        assert!(execute_block_generator_result(&historical).is_err());
+    }
+}
+#[test]
+fn chia_hf2_operator_costs_match_chia_rs_0_56_1() {
+    let mut constants = MAINNET;
+    constants.hard_fork2_height = 1;
+    let flags = BlockGeneratorFlags::for_height(&constants, 1).clvm_flags;
+    for (code, cost) in [
+        ("ff03ffff0103ffff0104ffff010580", 391),
+        ("ff07ffff012a80", 221),
+        ("ff0bffff018361626380", 1519),
+        ("ff0cffff0183616263ffff0180ffff010280", 2061),
+        ("ff10ffff01820080ffff0181fbffff010d80", 1696),
+        ("ff11ffff0102ffff018180ffff010380", 1682),
+        ("ff12ffff01820080ffff010280", 2976),
+        ("ff15ffff01820080ffff010280", 1053),
+        ("ff18ffff01820080ffff010280", 678),
+        ("ff3effff018361626380", 2821),
+        ("ff3fffff01ff616280", 1095),
+        ("ff3cffff0102ffff0102ffff010380", 49120),
+        (
+            "ff32ffff01b097f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bbffff010380",
+            1900545,
+        ),
+        (
+            "ff36ffff01c06093e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8ffff010380",
+            3001024,
+        ),
+        ("ff38ffff01847472656580", 700599),
+        ("ff39ffff01847472656580", 2701079),
+        ("ff3a80", 1000001),
+        (
+            "ff30ffff01a00000000000000000000000000000000000000000000000000000000000000000ffff01a00000000000000000000000000000000000000000000000000000000000000000ffff010580",
+            2140,
+        ),
+        ("ff24ffff018202bcffff0101ffff01ff012affff018080", 601),
+    ] {
+        let serial = SerializedProgram::from_hex(code).unwrap();
+        let program = serial.to_program().unwrap();
+        assert_eq!(
+            program
+                .run(10_000_000, flags, &Program::default())
+                .unwrap()
+                .0,
+            cost,
+            "{code}"
+        );
+    }
+}
+
+/// Aggregate signatures generated with chia_rs 0.56.1 AugSchemeMPL using the
+/// Chia condition_tools amount suffix for AGG_SIG_AMOUNT, PUZZLE_AMOUNT and PARENT_AMOUNT.
+#[tokio::test]
+async fn amount_signatures_match_chia_and_preserve_private_replay() {
+    use dg_xch_core::consensus::constants::ConsensusConstants;
+    let public = ConsensusConstants {
+        hard_fork2_height: 100,
+        ..MAINNET
+    };
+    let private = ConsensusConstants {
+        chia_hf2_activation_height: Some(100),
+        hard_fork2_height: 0,
+        ..public
+    };
+    let mut secret = [0; 32];
+    secret[31] = 1;
+    let key = Bytes48::from(&SecretKey::from_bytes(&secret).unwrap().sk_to_pk());
+    let msg = Message::new(b"amount".to_vec()).unwrap();
+    let puzzle = easy_puzzle();
+    for (amount, golden) in [
+        (
+            0x80,
+            "98d9a336e72576baaf29cdfea70d079a6e7820f5c0d2039de31a99be3178311396f5a2a4a969b728dc865e906d433d630e3d9974b006330a7c680168acf0a3a3e6fde3f90185fed5bc6e18cb63b7f67698f7384d1c6969da711ff04dc730cc92",
+        ),
+        (
+            0xff,
+            "b6eaaecb31b3b4e819c6a61daedc92041bba12e982c3c06dd2ee202147fa02685fe182ffb4898620595d5eeddfb049d70ed6173e1d4ca81a82d5b6ddf1100df1fd6a738b47602180203a9b9245119e9feee9540b34e21a229e7a72990feb161a",
+        ),
+        (
+            0x8000,
+            "b4b137773aefcb358dc4b32fe3695f80a9230dfaf3eb695166bb0ec37e4dc86b7910ed3d64f7e16fa330e5927d24de6f016906a9d169c3455c656cddfb8921f704b293cb61a1e9cb6c07310ba43b013dd7bbd85f52ecbff9704ad5e659a5413b",
+        ),
+    ] {
+        let unsigned = SpendBundle {
+            coin_spends: vec![CoinSpend {
+                coin: coin_of([1; 32].into(), amount, &puzzle),
+                puzzle_reveal: puzzle.serialized().unwrap(),
+                solution: Program::new(conditions_solution(vec![
+                    ConditionWithArgs::AggSigAmount(key, msg),
+                    ConditionWithArgs::AggSigPuzzleAmount(key, msg),
+                    ConditionWithArgs::AggSigParentAmount(key, msg),
+                ]))
+                .serialized()
+                .unwrap(),
+            }],
+            ..SpendBundle::empty()
+        };
+        let golden = dg_xch_core::blockchain::sized_bytes::Bytes96::try_from(golden).unwrap();
+        for (rules, height, canonical) in [
+            (&public, 99, true),
+            (&public, 100, true),
+            (&private, 99, false),
+            (&private, 100, true),
+        ] {
+            let signed = unsigned
+                .clone()
+                .sign_at_height(
+                    |_| async { Ok(SecretKey::from_bytes(&secret).unwrap()) },
+                    Some(rules),
+                    height,
+                )
+                .await
+                .unwrap();
+            assert_eq!(signed.aggregated_signature == golden, canonical);
+            let conds = conditions_from_spend_bundle(&signed, height, rules).unwrap();
+            validate_block_aggregate_signature(&conds, &signed.aggregated_signature, rules)
+                .unwrap();
+            assert_eq!(
+                validate_block_aggregate_signature(&conds, &golden, rules).is_ok(),
+                canonical
+            );
+        }
     }
 }

@@ -186,6 +186,10 @@ impl SimulatorServer {
         let mut builder = ChainBuilder::new(store.clone(), constants, plots, Bytes32::default());
         builder.farm_genesis().await?;
         let genesis_delta = builder.take_last_delta();
+        if genesis_delta.is_none() {
+            let (_, tx_height, timestamp) = builder.mempool_frame().await?;
+            node.mempool.lock().await.set_peak(tx_height, timestamp);
+        }
         let chain: SharedChain = Arc::new(Mutex::new(builder));
         node.synced.store(true, Ordering::Relaxed);
         // Serve stock wallets a v1-shaped proof of space in block headers so they can deserialize

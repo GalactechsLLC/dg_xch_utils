@@ -51,7 +51,7 @@ pub fn get_client_builder(
     ssl_path: &Option<ClientSSLConfig>,
     timeout: u64,
 ) -> Result<ClientBuilder, Error> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    crate::http::install_http_provider();
     let mut builder = ClientBuilder::new()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -81,7 +81,7 @@ pub fn get_client_builder(
 }
 
 pub fn get_http_client(timeout: u64) -> Result<Client, Error> {
-    ClientBuilder::new()
+    crate::http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(timeout))
         .build()
@@ -302,7 +302,7 @@ mod rpc_error_tests {
             StatusCode::BAD_REQUEST,
             r#"{"success":false,"error":"start_height and end_height must span at most 2000 blocks"}"#,
         );
-        let client = reqwest::Client::builder()
+        let client = crate::http::client_builder()
             .no_proxy()
             .timeout(Duration::from_secs(3))
             .build()
@@ -342,7 +342,7 @@ mod rpc_error_tests {
             let mut client =
                 super::full_node::FullnodeClient::new_simulator("127.0.0.1", address.port(), 3)
                     .unwrap();
-            client.client = reqwest::Client::builder()
+            client.client = crate::http::client_builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(3))
                 .build()

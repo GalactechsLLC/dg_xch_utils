@@ -38,6 +38,10 @@ impl DiskHarvester {
         })
     }
 
+    pub fn select_group_member(&mut self, index: u16) -> Result<(), Error> {
+        self.plot.select_group_member(index)
+    }
+
     pub fn params(&self) -> &ProofParams {
         self.plot.params()
     }

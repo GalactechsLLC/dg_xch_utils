@@ -52,13 +52,13 @@ impl TransactionWallet for MemoryWallet {
         )
     }
 
-    async fn authorize(&self, spends: Vec<CoinSpend>, _height: u32) -> Result<SpendBundle, Error> {
+    async fn authorize(&self, spends: Vec<CoinSpend>, height: u32) -> Result<SpendBundle, Error> {
         let constants = &self.wallet_info().constants;
         if !constants.signature_profile.is_bls() {
             return Err(Error::other("BLS wallet requires BLS chain rules"));
         }
         let store = self.wallet_store();
-        crate::common::sign_coin_spends(
+        crate::common::sign_coin_spends_with_encoding(
             spends,
             |key| {
                 let key = *key;
@@ -71,6 +71,7 @@ impl TransactionWallet for MemoryWallet {
                 .max_block_cost_clvm
                 .to_u64()
                 .ok_or_else(|| Error::other("invalid network cost limit"))?,
+            dg_xch_core::blockchain::utils::AggSigAmountEncoding::at_height(constants, height),
         )
         .await
     }

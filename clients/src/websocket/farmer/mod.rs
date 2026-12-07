@@ -42,6 +42,7 @@ impl<T> FarmerClient<T> {
         timeout: u64,
         constants: ConsensusConstants,
     ) -> Result<Self, Error> {
+        let client_config = WsClientConfig::with_farming_protocol(client_config, &constants);
         let handles = Arc::new(RwLock::new(handles(constants, &shared_state)));
         let client = WsClient::with_ca(
             client_config,

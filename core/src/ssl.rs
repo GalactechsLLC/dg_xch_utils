@@ -8,6 +8,10 @@ use rustls::DigitallySignedStruct;
 use rustls::DistinguishedName;
 use rustls::SignatureScheme;
 use rustls::client::danger::HandshakeSignatureValid;
+#[cfg(feature = "aws-lc")]
+pub use rustls::crypto::aws_lc_rs::default_provider;
+#[cfg(all(feature = "ring", not(feature = "aws-lc")))]
+pub use rustls::crypto::ring::default_provider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -73,7 +77,7 @@ impl ClientCertVerifier for AllowAny {
 
 pub fn peer_signature_algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
     rustls::crypto::CryptoProvider::get_default().map_or_else(
-        || rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+        || default_provider().signature_verification_algorithms,
         |provider| provider.signature_verification_algorithms,
     )
 }
@@ -194,7 +198,7 @@ fn read_ssl_file(path: &Path, private: bool) -> Result<Zeroizing<Vec<u8>>, Error
 fn validate_ssl_cert_and_key(cert_data: &[u8], key_data: &[u8]) -> Result<(), Error> {
     let certificates = load_certs_from_bytes(cert_data)?;
     let private_key = load_private_key_from_bytes(key_data)?;
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let provider = default_provider();
     rustls::sign::CertifiedKey::from_der(certificates, private_key, &provider)
         .and_then(|identity| identity.keys_match())
         .map_err(|error| Error::new(ErrorKind::InvalidData, error))
@@ -668,7 +672,13 @@ mod private_file_tests {
         let directory = TestDirectory::new();
         let certificate = directory.0.join("test.crt");
         let private_key = directory.0.join("test.key");
+        #[cfg(feature = "aws-lc")]
         let (_, unrelated_key) = super::make_ca_cert_data().unwrap();
+        #[cfg(not(feature = "aws-lc"))]
+        let unrelated_key = rcgen::KeyPair::generate()
+            .unwrap()
+            .serialize_pem()
+            .into_bytes();
         let error = write_ssl_cert_and_key(
             &certificate,
             CHIA_CA_CRT.as_bytes(),
@@ -744,10 +754,14 @@ mod private_file_tests {
 #[cfg(test)]
 mod certificate_tests {
     use super::*;
+    #[cfg(feature = "aws-lc")]
     use der::Reader;
+    #[cfg(feature = "aws-lc")]
     use rustls::client::danger::ServerCertVerifier;
+    #[cfg(feature = "aws-lc")]
     use rustls::pki_types::ServerName;
 
+    #[cfg(feature = "aws-lc")]
     fn verify_leaf(ca: &[u8], leaf: &[u8], names: &[&str]) {
         let mut roots = rustls::RootCertStore::empty();
         for cert in load_certs_from_bytes(ca).unwrap() {
@@ -755,7 +769,7 @@ mod certificate_tests {
         }
         let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
             Arc::new(roots),
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            Arc::new(default_provider()),
         )
         .build()
         .unwrap();
@@ -784,6 +798,7 @@ mod certificate_tests {
         );
     }
 
+    #[cfg(feature = "aws-lc")]
     #[test]
     fn rsa_private_ca_and_localhost_leaf_remain_compatible() {
         let (ca, key) = make_ca_cert_data().unwrap();
@@ -796,6 +811,7 @@ mod certificate_tests {
         verify_leaf(&ca, &leaf, &["localhost", "127.0.0.1", "::1"]);
     }
 
+    #[cfg(feature = "aws-lc")]
     #[test]
     fn public_chia_ca_and_pkcs8_and_pkcs1_signing_keys_are_supported() {
         let (leaf, key) =

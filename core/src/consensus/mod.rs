@@ -1,4 +1,5 @@
 pub mod block_filter;
+mod challenge_tree;
 // Block validation and production verify BLS signatures on their main paths; they are only
 // available with the `bls` feature (default-on). A `bls`-less build keeps the pure data/wire
 // types but is not consensus-capable.
@@ -17,6 +18,7 @@ pub mod fast_forward;
 pub mod full_block_to_block_record;
 pub mod generator_puzzles;
 pub mod get_block_challenge;
+pub mod header_mmr;
 pub mod make_sub_epoch_summary;
 pub mod merkle_set;
 pub mod overrides;

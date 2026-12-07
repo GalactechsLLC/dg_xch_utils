@@ -516,7 +516,9 @@ pub(crate) fn merge_coin_states_bounded(
             .iter()
             .map(|(name, cs)| (coin_state_height(cs), name.bytes(), *name))
             .collect();
-        keys.sort_unstable_by_key(|k| (k.0, k.1));
+        // Only membership in the smallest cap matters here; ordering the
+        // discarded suffix after every probe would add O(n log n) work.
+        keys.select_nth_unstable_by_key(cap, |k| (k.0, k.1));
         for (_, _, name) in keys.drain(cap..) {
             merged.remove(&name);
         }
@@ -535,9 +537,12 @@ pub(crate) fn page_coin_states(
     max_items: usize,
 ) -> (Vec<CoinState>, Option<u32>) {
     use dg_xch_core::traits::SizedBytes;
-    let mut states: Vec<CoinState> = merged.into_values().collect();
-    states.sort_unstable_by_key(|cs| (coin_state_height(cs), cs.coin.name().bytes()));
-    states.truncate(max_items + 1);
+    // The dedup map already holds each coin's hash. Keep it through sorting
+    // instead of hashing the coin again for every comparator invocation.
+    let mut named: Vec<_> = merged.into_iter().collect();
+    named.sort_unstable_by_key(|(name, cs)| (coin_state_height(cs), name.bytes()));
+    named.truncate(max_items.saturating_add(1));
+    let mut states: Vec<CoinState> = named.into_iter().map(|(_, state)| state).collect();
     if states.len() <= max_items {
         return (states, None);
     }
@@ -568,6 +573,19 @@ pub(crate) fn coin_state_from_record(cr: &CoinRecord) -> CoinState {
 /// confirmation-pointer flip. Point reads are lock-free during an open write batch (WAL snapshot).
 #[async_trait]
 pub trait BlockStore {
+    /// Optional durable MMR peaks. A backend without checkpoints can rebuild from its archive.
+    async fn get_mmr_checkpoint(&self, _hash: &Bytes32) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(None)
+    }
+    async fn put_mmr_checkpoint_in(
+        &self,
+        _batch: &mut BatchHandle,
+        _hash: &Bytes32,
+        _peaks: &[u8],
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     async fn prepare_archive(
         &self,
         records: Vec<(BlockRecord, BlockStatus)>,
@@ -870,3 +888,7 @@ pub trait BlockStore {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "coin-index"))]
+#[path = "../tests/unit/coin_state_paging.rs"]
+mod coin_state_paging_tests;

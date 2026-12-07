@@ -27,7 +27,7 @@ required-features = ["server"]
 clap = { version = "4.5.60", features = ["derive"], optional = true }
 serde_json = "1.0.154"
 zeroize = { version = "1.9.1", optional = true }
-dg_xch_core = { path = "../core", version = "3.0.0", default-features = false, features = ["bls"] }
+dg_xch_core = { path = "../core", version = "3.0.0", default-features = false, features = ["network", "aws-lc", "bls"] }
 dg_xch_keys = { path = "../keys", version = "3.0.0" }
 dg_xch_node = { path = "../node", version = "3.0.0" }
 # The full-node server, reused (behind the `server` feature) to serve the peer/wallet protocol from

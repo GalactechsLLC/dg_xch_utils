@@ -873,3 +873,73 @@ async fn no_peak_builds_nothing() {
         "no reference frame, no block generator"
     );
 }
+
+#[tokio::test]
+async fn private_upgrade_retires_only_signatures_that_change_and_respects_earlier_signage_points() {
+    use blst::min_pk::SecretKey;
+    use dg_xch_core::consensus::constants::ConsensusConstants;
+    let rules = ConsensusConstants {
+        chia_hf2_activation_height: Some(BUILD_HEIGHT),
+        ..MAINNET
+    };
+    let store = store().await;
+    let coins = seed_coins(&store, 0xf1, 0x80, 2).await;
+    let sk = SecretKey::key_gen_v3(&[23; 32], &[]).unwrap();
+    let pk = Bytes48::from(&sk.sk_to_pk());
+    let condition = ConditionWithArgs::AggSigAmount(pk, Message::new(vec![42]).unwrap());
+    let unsigned = bundle_with_conditions(&coins[..1], vec![SExp::from(&condition).to_owned()]);
+    let mut mp = Mempool::new(&rules);
+    mp.set_peak(PEAK_HEIGHT, PEAK_TIMESTAMP);
+    let old = unsigned
+        .clone()
+        .sign_at_height(|_| async { Ok(sk.clone()) }, Some(&rules), PEAK_HEIGHT)
+        .await
+        .unwrap();
+    let original = conditions_from_spend_bundle(&old, PEAK_HEIGHT, &rules).unwrap();
+    validate_block_aggregate_signature(&original, &old.aggregated_signature, &rules).unwrap();
+    let old_name = mp
+        .admit(&store, old.clone(), original.clone())
+        .await
+        .unwrap();
+    let ordinary = fee_bundle(&coins[1], 1);
+    let ordinary_conds = conditions_from_spend_bundle(&ordinary, PEAK_HEIGHT, &rules).unwrap();
+    assert!(ordinary_conds.amount_encoding.is_none());
+    let ordinary_name = mp.admit(&store, ordinary, ordinary_conds).await.unwrap();
+    let update = mp
+        .new_peak(&store, BUILD_HEIGHT, PEAK_TIMESTAMP + 1, &[])
+        .await
+        .unwrap();
+    assert_eq!(update.dropped, 1);
+    assert!(mp.get(&old_name).is_none());
+    assert!(mp.get(&ordinary_name).is_some());
+    assert!(mp.admit(&store, old, original).await.is_err());
+    let new = unsigned
+        .sign_at_height(|_| async { Ok(sk.clone()) }, Some(&rules), BUILD_HEIGHT)
+        .await
+        .unwrap();
+    let new_conds = conditions_from_spend_bundle(&new, BUILD_HEIGHT, &rules).unwrap();
+    validate_block_aggregate_signature(&new_conds, &new.aggregated_signature, &rules).unwrap();
+    mp.admit(&store, new, new_conds).await.unwrap();
+    for (sp_height, count) in [(PEAK_HEIGHT, 1), (BUILD_HEIGHT, 2)] {
+        let candidate_height = BUILD_HEIGHT + 1;
+        let tx = mp
+            .create_block_generator_at_sp(&rules, candidate_height, sp_height, TIMEOUT)
+            .unwrap();
+        let conds = execute_block_generator_result(&BlockGeneratorInput {
+            transactions_generator: tx.program,
+            generator_refs: vec![],
+            constants: rules,
+            height: candidate_height,
+            flags: BlockGeneratorFlags::for_block(&rules, candidate_height, sp_height),
+        })
+        .unwrap();
+        assert_eq!(conds.spends.len(), count);
+        validate_block_aggregate_signature(&conds, &tx.aggregated_signature, &rules).unwrap();
+    }
+    let reverted = mp
+        .new_peak(&store, PEAK_HEIGHT, PEAK_TIMESTAMP, &[])
+        .await
+        .unwrap();
+    assert_eq!(reverted.dropped, 1);
+    assert!(mp.get(&ordinary_name).is_some());
+}

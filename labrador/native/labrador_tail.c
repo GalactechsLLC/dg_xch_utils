@@ -1,3 +1,4 @@
+/* Modified by DGX to release the output statement on a failed tail system check. */
 #include "labrador_tail.h"
 #include "labrador.h"
 #include "labrador_core.h"
@@ -532,5 +533,6 @@ int ldr_tail_reduce(
   polxvec_free(phi_amortize);
   free(chalx_amortize);
 
+  if(ret) statement_free(ost);
   return ret;
 }

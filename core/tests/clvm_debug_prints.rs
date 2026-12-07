@@ -30,10 +30,19 @@ static LOGGER: PrintLogger = PrintLogger(Mutex::new(Vec::new()));
 fn disable_prints_preserves_results_costs_and_cost_limits() {
     log::set_logger(&LOGGER).unwrap();
     log::set_max_level(LevelFilter::Info);
-    for source in [
-        "(all (q . \"$print$\"))",
-        "(all (q . \"$print$\") (q . \"label\"))",
-        "(all (q . \"$print$\") (q . \"label\") (q . 42) (q . ()))",
+    for (source, cost, result) in [
+        ("(all (q . \"$print$\"))", 521, SExp::from(1)),
+        (
+            "(all (q . \"$print$\") (q . \"label\"))",
+            841,
+            SExp::from(1),
+        ),
+        ("(all (q . \"$print$\") (q . ()))", 841, SExp::default()),
+        (
+            "(all (q . \"$print$\") (q . \"label\") (q . 42) (q . ()))",
+            1481,
+            SExp::default(),
+        ),
     ] {
         let program = assemble_text(source).unwrap();
         for flags in [0, MEMPOOL_MODE] {
@@ -41,6 +50,7 @@ fn disable_prints_preserves_results_costs_and_cost_limits() {
             let expected = ClvmRuntime::new(u64::MAX, flags)
                 .run(program.sexp(), &SExp::default())
                 .unwrap();
+            assert_eq!(expected, (cost, result.clone()));
             if source.contains("label") {
                 assert!(!LOGGER.0.lock().unwrap().is_empty());
             }

@@ -23,7 +23,8 @@ impl MessageHandler for HandshakeHandle {
         peer_id: Arc<Bytes32>,
         peers: PeerMap,
     ) -> Result<(), Error> {
-        if let Some(peer) = peers.read().await.get(&peer_id).cloned() {
+        let peer = peers.read().await.get(&peer_id).cloned();
+        if let Some(peer) = peer {
             let mut cursor = Cursor::new(msg.data.as_slice());
             let handshake =
                 Handshake::from_bytes(&mut cursor, *peer.protocol_version.read().await)?;

@@ -1,3 +1,6 @@
+#[cfg(not(any(feature = "aws-lc", feature = "ring")))]
+compile_error!("enable a TLS provider for dg_xch_clients: aws-lc or ring");
+
 pub mod api;
 pub mod http;
 pub mod rpc;

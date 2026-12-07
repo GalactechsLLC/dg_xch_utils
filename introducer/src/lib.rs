@@ -124,6 +124,16 @@ async fn read_message<Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
     }
 }
 
+fn certificate_node_id(certificate: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut id = String::with_capacity(64);
+    for byte in dg_xch_core::utils::hash_256(certificate) {
+        id.push(char::from(HEX[usize::from(byte >> 4)]));
+        id.push(char::from(HEX[usize::from(byte & 0xf)]));
+    }
+    id
+}
+
 async fn probe(
     endpoint: SocketAddr,
     config: &Config,
@@ -143,12 +153,7 @@ async fn probe(
             .1
             .peer_certificates()
             .and_then(|v| v.first())
-            .map(|cert| {
-                dg_xch_core::utils::hash_256(cert.as_ref())
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect()
-            });
+            .map(|cert| certificate_node_id(cert.as_ref()));
         obs.phase = Phase::Websocket;
         let (mut socket, _) = tokio_tungstenite::client_async_with_config(
             format!("wss://{endpoint}/ws"),
@@ -204,7 +209,8 @@ async fn session(
         return Err(Error::new(ErrorKind::InvalidData, "handshake required"));
     }
     let greeting: Handshake = decode_exact(message.data.as_slice())?;
-    let network = config.chain.handshake_network_id().map_err(Error::other)?;
+    // The store retains the chain identity resolved and validated at startup.
+    let network = store.network.as_str();
     if greeting.network_id != network || greeting.node_type != NodeType::FullNode as u8 {
         return Err(Error::new(
             ErrorKind::PermissionDenied,
@@ -215,7 +221,7 @@ async fn session(
     socket
         .send(encode(
             ProtocolMessageTypes::Handshake,
-            &handshake(&network, NodeType::Introducer, config.listen.port()),
+            &handshake(network, NodeType::Introducer, config.listen.port()),
             None,
         )?)
         .await
@@ -426,6 +432,18 @@ async fn verify_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn certificate_node_id_preserves_sha256_hex_encoding() {
+        assert_eq!(
+            certificate_node_id(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            certificate_node_id(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
     fn configuration(directory: &std::path::Path) -> Config {
         serde_json::from_value(serde_json::json!({"listen":"127.0.0.1:8445","metrics_listen":null,"database_url":"postgres://test","chain":"testnet11","tls":{"certificate":directory.join("cert.pem"),"private_key":directory.join("key.pem"),"ca_certificate":directory.join("ca.pem")},"peer_server_name":"chia.net","allow_private_addresses":true,"max_connections":4,"peer_ttl_seconds":60,"probe_concurrency":1,"probe_interval_ms":500})).unwrap()
     }

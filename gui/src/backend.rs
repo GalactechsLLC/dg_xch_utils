@@ -22,6 +22,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(500);
+
 #[derive(Clone)]
 pub struct AccountView {
     pub account: Account,
@@ -164,6 +166,7 @@ pub struct Backend {
     pub state: Arc<Mutex<State>>,
     commands: mpsc::Sender<Command>,
     cancelled: Arc<AtomicBool>,
+    snapshot_cache: Mutex<Option<(Instant, Arc<State>)>>,
 }
 
 impl Backend {
@@ -180,20 +183,7 @@ impl Backend {
         settings: Settings,
         network_enabled: bool,
     ) -> Result<Self, Error> {
-        std::fs::create_dir_all(&paths.data)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let instance_lock = options.open(paths.data.join("desktop.lock"))?;
-        instance_lock.try_lock().map_err(|error| {
-            Error::other(format!(
-                "another desktop instance may be using these wallets: {error}"
-            ))
-        })?;
+        let instance_lock = paths.lock()?;
         let runtime = Runtime::new()?;
         let state = Arc::new(Mutex::new(State {
             chain_profile: settings
@@ -264,6 +254,7 @@ impl Backend {
             state,
             commands,
             cancelled,
+            snapshot_cache: Mutex::new(None),
         })
     }
 
@@ -290,6 +281,12 @@ impl Backend {
                 }
             });
         }
+        // User actions should be reflected on the next frame even if the last
+        // periodic snapshot is still fresh.
+        *self
+            .snapshot_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 
     pub fn snapshot(&self) -> State {
@@ -297,6 +294,25 @@ impl Backend {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    /// Share one UI snapshot per polling interval and schedule its next refresh.
+    pub(crate) fn ui_snapshot(&self) -> (Arc<State>, Duration) {
+        let mut cache = self
+            .snapshot_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((sampled, state)) = cache.as_ref()
+            && let Some(remaining) = SNAPSHOT_INTERVAL.checked_sub(sampled.elapsed())
+            && !remaining.is_zero()
+        {
+            return (Arc::clone(state), remaining);
+        }
+        // Release the previous payload before allocating its replacement.
+        *cache = None;
+        let state = Arc::new(self.snapshot());
+        *cache = Some((Instant::now(), Arc::clone(&state)));
+        (state, SNAPSHOT_INTERVAL)
     }
 }
 
@@ -314,22 +330,38 @@ fn update(state: &Arc<Mutex<State>>, action: impl FnOnce(&mut State)) {
 }
 
 async fn node_worker(mut configuration: watch::Receiver<Settings>, state: Arc<Mutex<State>>) {
+    let mut client = None;
     loop {
+        if configuration.has_changed().unwrap_or(false) {
+            client = None;
+        }
         let settings = configuration.borrow_and_update().clone();
         let result = async {
-            let client = settings.client()?;
+            if client.is_none() {
+                client = Some(settings.client()?);
+            }
+            let client = client
+                .as_ref()
+                .ok_or_else(|| Error::other("node client unavailable"))?;
             let blockchain = client.get_blockchain_state().await?;
-            let metrics = match client.get_block_count_metrics().await {
+            let (metrics, details) =
+                tokio::join!(client.get_block_count_metrics(), client.get_node_details(),);
+            let metrics = match metrics {
                 Ok(metrics) => serde_json::to_string_pretty(&metrics).map_err(Error::other)?,
                 Err(error) => format!("Block counters unavailable: {error:?}"),
             };
-            let details = match client.get_node_details().await {
+            let details = match details {
                 Ok(details) => serde_json::to_string_pretty(&details).map_err(Error::other)?,
                 Err(error) => format!("Node internals unavailable: {error}"),
             };
             Ok::<_, Error>((blockchain, metrics, details))
         }
         .await;
+        // Re-read credentials on connection failure, including certificates
+        // that have been rotated without a settings change.
+        if result.is_err() {
+            client = None;
+        }
         if configuration.has_changed().unwrap_or(false) {
             continue;
         }
@@ -345,7 +377,10 @@ async fn node_worker(mut configuration: watch::Receiver<Settings>, state: Arc<Mu
         });
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(settings.poll_seconds)) => {},
-            result = configuration.changed() => if result.is_err() { break; },
+            result = configuration.changed() => {
+                if result.is_err() { break; }
+                client = None;
+            },
         }
     }
 }
@@ -399,33 +434,34 @@ async fn wallet_worker(
                 None => break,
             }
         };
-        update(&state, |state| {
-            state.offers.insert(
-                id.clone(),
-                session
-                    .transactions()
-                    .iter()
-                    .filter_map(|transaction| {
-                        transaction.offer.as_ref().and_then(|text| {
-                            transaction.bundle.name().ok().map(|name| {
-                                (
-                                    name,
-                                    text.clone(),
-                                    transaction.broadcast
-                                        == dg_xch_wallet::storage::BroadcastStatus::Offered
-                                        && !transaction.inputs_spent,
-                                )
-                            })
-                        })
+        // Hashing offers and cloning wallet coins/assets can be expensive. Do
+        // this before taking the mutex shared with the UI and other workers.
+        let offers = session
+            .transactions()
+            .iter()
+            .filter_map(|transaction| {
+                transaction.offer.as_ref().and_then(|text| {
+                    transaction.bundle.name().ok().map(|name| {
+                        (
+                            name,
+                            text.clone(),
+                            transaction.broadcast
+                                == dg_xch_wallet::storage::BroadcastStatus::Offered
+                                && !transaction.inputs_spent,
+                        )
                     })
-                    .collect(),
-            );
+                })
+            })
+            .collect();
+        let snapshot = session.snapshot();
+        update(&state, |state| {
+            state.offers.insert(id.clone(), offers);
             if let Some(account) = state
                 .accounts
                 .iter_mut()
                 .find(|account| account.account.id == id)
             {
-                account.snapshot = Some(session.snapshot());
+                account.snapshot = Some(snapshot);
                 account.error = result.err().map(|error| error.to_string());
                 account.updated = Some(Instant::now());
             }
@@ -449,6 +485,7 @@ async fn command_worker(
     let mut plot: Option<JoinHandle<()>> = None;
     let mut inventory: Option<JoinHandle<()>> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if plot.as_ref().is_some_and(|job| job.is_finished())
             && let Some(job) = plot.take()
@@ -543,9 +580,10 @@ async fn command_worker(
                     let secret = tokio::task::spawn_blocking(move || account.unlock_for_profile(&password, profile)).await.map_err(Error::other)??;
                     let payout_key = PayoutKey::from_secret(&secret)?;
                     let keys = FarmingKeys::from_secret(&secret)?;
-                    let session = WalletSession::new_with_secret_and_mode(secret, settings.client()?, Arc::new(settings.constants()?), genesis, paths.data.join("wallets").join(&id).join(format!("{}.sqlite", hex::encode(genesis))), settings.wallet_sync_mode).await?;
+                    let session = WalletSession::new_with_secret_and_mode(secret, settings.client()?, Arc::new(settings.constants()?), genesis, paths.database(&id, genesis), settings.wallet_sync_mode).await?;
                     let (sender, receiver) = mpsc::channel(4);
-                    update(&state, |state| if let Some(account) = state.accounts.iter_mut().find(|account| account.account.id == id) { account.unlocked = true; account.snapshot = Some(session.snapshot()); account.error = None; });
+                    let snapshot = session.snapshot();
+                    update(&state, |state| if let Some(account) = state.accounts.iter_mut().find(|account| account.account.id == id) { account.unlocked = true; account.snapshot = Some(snapshot); account.error = None; });
                     let worker = tokio::spawn(wallet_worker(id.clone(), session, receiver, state.clone(), settings.poll_seconds));
                     payout_keys.insert(id.clone(), payout_key);
                     farming_keys.insert(id.clone(), keys);
@@ -677,7 +715,8 @@ async fn command_worker(
                     }
                     let started = time::OffsetDateTime::now_utc();
                     let staging = tempfile::Builder::new().prefix(".dgx-plot-").tempdir_in(&output)?;
-                    let output = staging.path().join("plot.partial");
+                    let grouped = settings.constants()?.uses_chia_hf2();
+                    let output = staging.path().join(if grouped {"plot.gplot"} else {"plot.partial"});
                     cancelled.store(false, Ordering::Release);
                     let cancelled = cancelled.clone();
                     let state = state.clone();
@@ -769,7 +808,7 @@ async fn command_worker(
                             match std::fs::read_dir(&directory) {
                                 Ok(entries) => for entry in entries.flatten().take(100_000) {
                                     let path = entry.path();
-                                    if path.extension().and_then(|value| value.to_str()) != Some("plot") { continue; }
+                                    if !matches!(path.extension().and_then(|value| value.to_str()), Some("plot" | "gplot")) { continue; }
                                     let description = match dg_xch_plotter::inspect(&path) {
                                         Ok(info) => format!("PoS2 · k{} · strength {} · {} bytes", info.k, info.strength, info.file_bytes),
                                         Err(_) => "Legacy plot or invalid PoS2 header; farmer validates legacy plots on load".into(),
@@ -1070,18 +1109,27 @@ fn publish_plot(
         .path()
         .parent()
         .ok_or_else(|| Error::other("plot staging directory has no parent"))?;
-    let filename = format!(
-        "plot-k{}-{:04}-{:02}-{:02}-{:02}-{:02}-{}.plot",
-        info.k,
-        started.year(),
-        u8::from(started.month()),
-        started.day(),
-        started.hour(),
-        started.minute(),
-        hex::encode(info.plot_id)
-    );
+    let filename = if let Some(group) = info.group_id {
+        format!("plot-k{}-{}.gplot", info.k, hex::encode(group))
+    } else {
+        format!(
+            "plot-k{}-{:04}-{:02}-{:02}-{:02}-{:02}-{}.plot",
+            info.k,
+            started.year(),
+            u8::from(started.month()),
+            started.day(),
+            started.hour(),
+            started.minute(),
+            hex::encode(info.plot_id)
+        )
+    };
     let destination = directory.join(filename);
-    let mut temporary = tempfile::TempPath::try_from_path(staging.path().join("plot.partial"))?;
+    let staged_name = if info.group_id.is_some() {
+        "plot.gplot"
+    } else {
+        "plot.partial"
+    };
+    let mut temporary = tempfile::TempPath::try_from_path(staging.path().join(staged_name))?;
     temporary.disable_cleanup(true);
     if let Err(error) = temporary.persist_noclobber(&destination) {
         let recovery = staging.keep();
@@ -1089,7 +1137,7 @@ fn publish_plot(
             error.error.kind(),
             format!(
                 "could not publish plot: {error}; completed plot retained at {}",
-                recovery.join("plot.partial").display()
+                recovery.join(staged_name).display()
             ),
         ));
     }
@@ -1098,6 +1146,38 @@ fn publish_plot(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ui_snapshots_share_large_payloads_and_refresh_after_commands_or_expiry() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = AppPaths {
+            config: directory.path().join("config"),
+            data: directory.path().join("data"),
+        };
+        let backend = Backend::for_smoke_test(paths, Settings::default()).unwrap();
+        super::update(&backend.state, |state| {
+            state.inventory = vec![("/plots/test.plot".into(), "plot".into()); 10_000];
+        });
+        let (first, first_refresh) = backend.ui_snapshot();
+        assert_eq!(first_refresh, super::SNAPSHOT_INTERVAL);
+        for _ in 0..100 {
+            let (same, remaining) = backend.ui_snapshot();
+            assert!(Arc::ptr_eq(&first, &same));
+            assert!(remaining <= first_refresh);
+        }
+        super::update(&backend.state, |state| state.inventory.clear());
+        assert_eq!(first.inventory.len(), 10_000);
+        assert!(backend.snapshot().inventory.is_empty());
+
+        backend.snapshot_cache.lock().unwrap().as_mut().unwrap().0 =
+            Instant::now() - super::SNAPSHOT_INTERVAL;
+        let (refreshed, _) = backend.ui_snapshot();
+        assert!(!Arc::ptr_eq(&first, &refreshed));
+        assert!(refreshed.inventory.is_empty());
+
+        backend.command(Command::CancelPlot);
+        assert!(!Arc::ptr_eq(&refreshed, &backend.ui_snapshot().0));
+    }
+
     #[test]
     fn payout_public_derivation_matches_wallet_addresses() {
         let phrase = bip39::Mnemonic::from_entropy(&[23; 32])
@@ -1217,6 +1297,8 @@ mod tests {
         let info = dg_xch_plotter::PlotInfo {
             signature_profile: Default::default(),
             plot_id: [0xab; 32],
+            group_id: None,
+            group_size: 1,
             k: 28,
             strength: 2,
             index: 0,

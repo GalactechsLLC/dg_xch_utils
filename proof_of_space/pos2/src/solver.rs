@@ -171,17 +171,28 @@ pub fn solve_with_engine(
     let pair_bytes = limits.memory_bytes - required;
     let mut pairs = Vec::<Pair>::new();
     let mut pending = allocate::<(u32, u32)>(BATCH_SIZE)?;
-    let flush = |pending: &mut Vec<(u32, u32)>,
-                 pairs: &mut Vec<Pair>,
-                 work: &mut Work<'_>,
-                 engine: &mut _|
+    // Pairing batches recur throughout the scan; retain their bounded input scratch.
+    let mut pairing_inputs = Vec::new();
+    let mut flush = |pending: &mut Vec<(u32, u32)>,
+                     pairs: &mut Vec<Pair>,
+                     work: &mut Work<'_>,
+                     engine: &mut _|
      -> Result<(), Error> {
         if pending.is_empty() {
             return Ok(());
         }
-        let mut values = allocate(pending.len())?;
-        values.extend(pending.iter().map(|(left, right)| [*left, 0, *right, 0]));
-        for ((left, right), lanes) in pending.drain(..).zip(work.hash(engine, &values, rounds)?) {
+        pairing_inputs.clear();
+        if pairing_inputs.capacity() < pending.len() {
+            pairing_inputs
+                .try_reserve_exact(pending.len())
+                .map_err(|_| Error::other("PoS2 allocation failed"))?;
+        }
+        pairing_inputs.extend(pending.iter().map(|(left, right)| [*left, 0, *right, 0]));
+        for ((left, right), lanes) in
+            pending
+                .drain(..)
+                .zip(work.hash(engine, &pairing_inputs, rounds)?)
+        {
             if lanes[3] & 3 != 0 {
                 continue;
             }
@@ -314,6 +325,7 @@ pub fn solve_with_engine(
         }
     }
     flush(&mut pending, &mut pairs, &mut work, engine)?;
+    drop(pairing_inputs);
     drop(targets);
     drop(bitmap);
     drop(target_index);

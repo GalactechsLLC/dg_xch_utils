@@ -25,3 +25,5 @@ CREATE TABLE IF NOT EXISTS current_peak (
     header_hash BYTEA  NOT NULL,
     height      BIGINT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS header_mmr_checkpoint (header_hash BYTEA PRIMARY KEY, peaks BYTEA NOT NULL);

@@ -19,14 +19,17 @@ pub fn op_if<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     _max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     check_arg_count(arena, args, 3, "i")?;
     let (cond, mut chosen_node) = split(arena, args)?;
     if arena.nullp(cond) {
         chosen_node = split(arena, chosen_node)?.1;
     }
-    Ok((IF_COST, OpOut::Same(split(arena, chosen_node)?.0)))
+    Ok((
+        dialect.cost(IF_COST, 330),
+        OpOut::Same(split(arena, chosen_node)?.0),
+    ))
 }
 
 pub fn op_cons<D: Dialect>(
@@ -67,13 +70,13 @@ pub fn op_listp<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     _max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     check_arg_count(arena, args, 1, "l")?;
     let inner = split(arena, args)?.0;
     match arena.node_kind(inner) {
-        NodeKind::Pair(_, _) => Ok((LISTP_COST, OpOut::Same(NodePtr::ONE))),
-        NodeKind::Atom => Ok((LISTP_COST, OpOut::Same(NodePtr::NIL))),
+        NodeKind::Pair(_, _) => Ok((dialect.cost(LISTP_COST, 200), OpOut::Same(NodePtr::ONE))),
+        NodeKind::Atom => Ok((dialect.cost(LISTP_COST, 200), OpOut::Same(NodePtr::NIL))),
     }
 }
 
@@ -124,3 +127,40 @@ pub fn op_eq<D: Dialect>(
 #[cfg(test)]
 #[path = "../../tests/unit/clvm/core_ops/tests.rs"]
 mod tests;
+
+pub fn op_sha256_tree<D: Dialect>(
+    arena: &Arena,
+    args: NodePtr,
+    max_cost: u64,
+    dialect: &D,
+) -> Result<(u64, OpOut), ClvmError> {
+    use crate::clvm::utils::check_cost;
+    use crate::curry_and_treehash::{shatree_atom, shatree_pair};
+    check_arg_count(arena, args, 1, "sha256tree")?;
+    let root = split(arena, args)?.0;
+    let mut jobs = vec![(root, false)];
+    let mut hashes = Vec::new();
+    let mut cost = 270;
+    let per_byte = dialect.cost(2, 6);
+    while let Some((node, joined)) = jobs.pop() {
+        if joined {
+            let r = hashes.pop().ok_or(ClvmError::ValueStackEmpty)?;
+            let l = hashes.pop().ok_or(ClvmError::ValueStackEmpty)?;
+            hashes.push(shatree_pair(&l, &r));
+        } else if let Some((l, r)) = arena.next(node) {
+            cost += 460;
+            check_cost(cost, max_cost)?;
+            jobs.push((node, true));
+            jobs.push((r, false));
+            jobs.push((l, false));
+        } else {
+            let atom = arena.atom(node).ok_or(ClvmError::ValueStackEmpty)?;
+            cost += (1 + atom.len() as u64) * per_byte;
+            check_cost(cost, max_cost)?;
+            hashes.push(shatree_atom(atom.as_ref()));
+        }
+    }
+    let hash = hashes.pop().ok_or(ClvmError::ValueStackEmpty)?;
+    check_cost(cost + 320, max_cost)?;
+    crate::clvm::more_ops::new_atom_and_cost(cost, hash.as_ref())
+}

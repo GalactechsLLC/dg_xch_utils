@@ -16,6 +16,51 @@ fn v1_caps() -> Capabilities {
     ]
 }
 
+// The wallet request layer receives these replies and notifications from the full node.
+// Pin both the published single-message ceiling and the v1/v2 aggregate charged on receipt.
+#[test]
+fn wallet_replies_use_the_reference_node_limits() {
+    use ProtocolMessageTypes as P;
+    for (kind, max_size, v1_aggregate, v2_aggregate) in [
+        (P::NewPeakWallet, 300, true, true),
+        (P::RespondPuzzleSolution, MIB, true, false),
+        (P::RejectPuzzleSolution, 100, true, false),
+        (P::RespondBlockHeader, 500 * KIB, true, false),
+        (P::RejectHeaderRequest, 100, true, false),
+        (P::RespondBlockHeaders, 2 * MIB, false, false),
+        (P::RejectBlockHeaders, 100, false, false),
+        (P::RejectHeaderBlocks, 100, true, false),
+        (P::RespondCoinState, 100 * MIB, true, true),
+        (P::RejectCoinState, 100, true, true),
+        (P::RespondPuzzleState, 100 * MIB, true, true),
+        (P::RejectPuzzleState, 100, true, true),
+        (P::RespondChildren, MIB, true, false),
+        (P::TransactionAck, 2048, false, false),
+        (P::RespondRemoveCoinSubscriptions, 100 * MIB, true, true),
+        (P::RespondRemovePuzzleSubscriptions, 100 * MIB, true, true),
+        (P::Error, 100, false, false),
+    ] {
+        for (caps, aggregate) in [(v1_caps(), v1_aggregate), (v2_caps(), v2_aggregate)] {
+            let limiter = RateLimiter::new(true);
+            let size = usize::try_from(max_size).unwrap();
+            assert_eq!(
+                limiter.process_and_check(kind, size, &caps),
+                None,
+                "{kind:?}"
+            );
+            {
+                let counters = limiter.inner.lock().unwrap();
+                assert_eq!(counters.sizes[&(kind as u8)], max_size);
+                assert_eq!(counters.non_tx_count, u32::from(aggregate), "{kind:?}");
+            }
+            assert!(
+                limiter.process_and_check(kind, size + 1, &caps).is_some(),
+                "{kind:?}"
+            );
+        }
+    }
+}
+
 // GREEN #1: request_puzzle_solution is 1000/min in v1 and 5000/min in v2.
 // A v2 peer exceeding the v1 cap is admitted; a v1-only peer is cut at 1000.
 #[test]

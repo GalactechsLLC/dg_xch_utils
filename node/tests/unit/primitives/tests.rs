@@ -12,6 +12,7 @@ fn empty_conditions() -> SpendBundleConditions {
         before_seconds_absolute: None,
         agg_sig_unsafe: Vec::new(),
         falcon_signatures: Vec::new(),
+        amount_encoding: None,
         cost: 0,
         removal_amount: 0,
         addition_amount: 0,

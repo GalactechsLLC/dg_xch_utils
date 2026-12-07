@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
 pub struct SpendBundleConditions {
     pub spends: Vec<Spend>,
+    /// The signing convention for a private migration. Standalone bundle execution
+    /// records it only when converting the amount would change a signed message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_encoding: Option<crate::blockchain::utils::AggSigAmountEncoding>,
     #[cfg(feature = "bls")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub falcon_signatures: Vec<crate::signatures::falcon_condition::FalconCondition>,

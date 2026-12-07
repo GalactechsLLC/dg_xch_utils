@@ -66,6 +66,32 @@ pub fn expand_bits(proof: &[u8], k: u8) -> Option<Vec<u32>> {
     if value == 0 { Some(values) } else { None }
 }
 
+/// Decode a known-size proof without allocating or copying an intermediate vector.
+pub(crate) fn expand_bits_into(proof: &[u8], k: u8, values: &mut [u32]) -> Option<()> {
+    if k == 0 || k > 32 || proof.len().checked_mul(8)? / usize::from(k) != values.len() {
+        return None;
+    }
+    let mask = (1_u64 << k) - 1;
+    let mut bytes = proof.iter().copied();
+    let mut buffer = 0_u64;
+    let mut buffered = 0_u8;
+    for value in values {
+        while buffered < k {
+            buffer = (buffer << 8) | u64::from(bytes.next()?);
+            buffered += 8;
+        }
+        buffered -= k;
+        *value = ((buffer >> buffered) & mask) as u32;
+    }
+    // A partial final value is permitted only when every padding bit is zero,
+    // matching expand_bits, including buffers shorter than one whole value.
+    for byte in bytes {
+        buffer = (buffer << 8) | u64::from(byte);
+        buffered += 8;
+    }
+    (buffer & ((1_u64 << buffered) - 1) == 0).then_some(())
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/bits/tests.rs"]
 mod tests;

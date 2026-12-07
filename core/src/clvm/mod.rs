@@ -17,6 +17,7 @@ pub mod program;
 pub mod pure_ops;
 pub mod runtime;
 pub mod secp_ops;
+pub mod serde_2026;
 pub mod serialize_backrefs;
 pub mod sexp;
 pub mod sexp_ext;

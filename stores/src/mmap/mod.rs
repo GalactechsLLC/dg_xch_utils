@@ -13,6 +13,7 @@
 //!   `[coin_off+1:8][spent_index:4][confirmed_index:4]`; spends update in place; reorg
 //!   "deletes" zero the payload (the chain link stays — libbitcoin keeps structure immutable).
 //! - `heights.dat` — dense main-chain index (32 bytes per height) through a read-write map.
+//! - `mmr.dat` / `mmr.tbl` — immutable header MMR checkpoints indexed by branch header hash.
 //! - `meta.dat` — the confirmed peak, written LAST after log + table flushes.
 //! - `reorg.journal` — crash-recovery intent for an in-flight reorg publish (T0-4). The batched
 //!   reorg (fork sweep + branch re-applies + peak flip) has no transaction to abort, so its
@@ -62,7 +63,6 @@ const SEGMENT_BUCKETS: u64 = 1 << 14;
 /// An append-only `[u32 len][bytes]` log: appends through a buffered `File`, reads through an
 /// `Mmap` view refreshed whenever the file has grown past the mapping.
 pub(crate) struct DataLog {
-    path: PathBuf,
     file: Mutex<File>,
     map: RwLock<Option<Mmap>>,
     len: AtomicU64,
@@ -74,11 +74,10 @@ impl DataLog {
             .create(true)
             .append(true)
             .read(true)
-            .open(&path)
+            .open(path)
             .map_err(io_err)?;
         let len = file.metadata().map_err(io_err)?.len();
         Ok(Self {
-            path,
             file: Mutex::new(file),
             map: RwLock::new(None),
             len: AtomicU64::new(len),
@@ -113,13 +112,10 @@ impl DataLog {
             }
         };
         if need_remap {
-            // Flush the appender so the kernel view covers everything appended so far.
-            {
-                let f = self.file.lock().await;
-                f.sync_data().map_err(io_err)?;
-            }
-            let file = File::open(&self.path).map_err(io_err)?;
-            let map = unsafe { Mmap::map(&file) }.map_err(io_err)?;
+            // Exclude appends through the remap so its tail always ends at a complete frame.
+            let file = self.file.lock().await;
+            file.sync_data().map_err(io_err)?;
+            let map = unsafe { Mmap::map(&*file) }.map_err(io_err)?;
             *self.map.write().await = Some(map);
         }
         let m = self.map.read().await;
@@ -194,9 +190,11 @@ pub struct MmapStore {
     #[cfg(feature = "hint")]
     pub(crate) hints: DataLog,
     pub(crate) segments: DataLog,
+    mmr: DataLog,
     pub(crate) blocks_tbl: ChainedTable<BLOCK_PAYLOAD>,
     pub(crate) coins_tbl: ChainedTable<COIN_PAYLOAD>,
     pub(crate) segments_tbl: ChainedTable<SEGMENT_PAYLOAD>,
+    mmr_tbl: ChainedTable<8>,
     pub(crate) heights: HeightIndex,
     meta_path: PathBuf,
     // `reorg.journal` — the crash-recovery intent bracket around a reorg publish (module note).
@@ -232,9 +230,11 @@ impl MmapStore {
             #[cfg(feature = "hint")]
             hints: DataLog::open(dir.join("hints.dat"))?,
             segments: DataLog::open(dir.join("segments.dat"))?,
+            mmr: DataLog::open(dir.join("mmr.dat"))?,
             blocks_tbl: ChainedTable::open(dir.join("blocks.tbl"), BLOCK_BUCKETS)?,
             coins_tbl: ChainedTable::open(dir.join("coins.tbl"), COIN_BUCKETS)?,
             segments_tbl: ChainedTable::open(dir.join("segments.tbl"), SEGMENT_BUCKETS)?,
+            mmr_tbl: ChainedTable::open(dir.join("mmr.tbl"), 1 << 14)?,
             heights: HeightIndex::open(dir.join("heights.dat"))?,
             meta_path: dir.join("meta.dat"),
             journal_path: dir.join(REORG_JOURNAL),

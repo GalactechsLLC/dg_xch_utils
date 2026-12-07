@@ -705,7 +705,8 @@ impl NetCounters {
 }
 
 async fn peer_version(peers: &PeerMap, peer_id: &Bytes32) -> ChiaProtocolVersion {
-    if let Some(peer) = peers.read().await.get(peer_id).cloned() {
+    let peer = peers.read().await.get(peer_id).cloned();
+    if let Some(peer) = peer {
         *peer.protocol_version.read().await
     } else {
         ChiaProtocolVersion::default()
@@ -721,7 +722,8 @@ async fn peer_host(peers: &PeerMap, peer_id: &Bytes32) -> Option<IpAddr> {
 // The peer's handshake-recorded node type. `Unknown`
 // when the peer is gone from the map or never completed a handshake.
 async fn peer_node_type(peers: &PeerMap, peer_id: &Bytes32) -> NodeType {
-    if let Some(peer) = peers.read().await.get(peer_id) {
+    let peer = peers.read().await.get(peer_id).cloned();
+    if let Some(peer) = peer {
         *peer.node_type.read().await
     } else {
         NodeType::Unknown
@@ -758,7 +760,10 @@ async fn send<T: ChiaSerialize>(
     id: Option<u16>,
     version: ChiaProtocolVersion,
 ) -> Result<(), Error> {
-    if let Some(peer) = peers.read().await.get(peer_id).cloned() {
+    // Drop the shared peer-map guard before serialization and a potentially
+    // blocked socket write; one slow peer must not stall registry updates.
+    let peer = peers.read().await.get(peer_id).cloned();
+    if let Some(peer) = peer {
         let bytes = ChiaMessage::new(msg_type, version, body, id)?.to_bytes(version)?;
         counters.count_out(msg_type, bytes.len());
         peer.websocket
@@ -834,7 +839,8 @@ impl FullNodeHandler {
                 }
                 let negotiated = ChiaProtocolVersion::from_str(&hs.protocol_version)
                     .unwrap_or_else(|never| match never {});
-                if let Some(peer) = peers.read().await.get(peer_id).cloned() {
+                let peer = peers.read().await.get(peer_id).cloned();
+                if let Some(peer) = peer {
                     *peer.node_type.write().await = peer_type;
                     *peer.protocol_version.write().await = negotiated;
                     // Record the peer's advertised capabilities so the read loop's inbound rate
@@ -1001,6 +1007,7 @@ impl FullNodeHandler {
                         // transactions_generator_ref_list are served untouched.
                         if !req.include_transaction_block {
                             block.transactions_generator = None;
+                            block.transactions_generator_buffer = None;
                         }
                         let resp = RespondBlock { block: *block };
                         send(
@@ -1061,6 +1068,7 @@ impl FullNodeHandler {
                         // exactly like the single-block arm.
                         if !req.include_transaction_block {
                             b.transactions_generator = None;
+                            b.transactions_generator_buffer = None;
                         }
                         blocks.push(*b);
                     } else {
