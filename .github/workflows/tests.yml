@@ -23,6 +23,11 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
+    env:
+      # The workspace and feature-specific test binaries share one runner disk.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
