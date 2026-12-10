@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 #[derive(Parser)]
-#[command(about = "Native PoS2 and CUDA Gigahorse C30 plotting")]
+#[command(about = "Native PoS2 and CUDA Gigahorse 3 plotting (C29–C33)")]
 struct Cli {
     #[command(subcommand)]
     command: Command,

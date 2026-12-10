@@ -1,7 +1,5 @@
-// Native k32 C30 forward tables. Build with nvcc -O3 -std=c++17 -arch=sm_86
-// -I/opt/cuda/targets/x86_64-linux/include/cccl c30_plot.cu -o dgx-c30-cuda.
-// The Rust front end owns keys, entropy coding, final publication and
-// verification.
+// CUDA forward tables for k32 Gigahorse 3 levels C29–C33.
+// The Rust front end handles keys, entropy coding, verification and publication.
 #include "c30_memory.hpp"
 #include <algorithm>
 #include <array>

@@ -5,7 +5,7 @@ use crate::farmer::config::{GigahorseBackend, GigahorseHarvesterConfig};
 use blst::min_pk::{PublicKey, SecretKey};
 use dg_xch_core::blockchain::proof_of_space::{
     ProofBytes, ProofOfSpace, calculate_plot_id_public_key, calculate_plot_id_puzzle_hash,
-    calculate_pos_challenge, generate_plot_public_key, passes_plot_filter,
+    calculate_pos_challenge, generate_plot_public_key, is_proof_eligible, passes_plot_filter,
 };
 use dg_xch_core::blockchain::sized_bytes::{Bytes32, Bytes48};
 use dg_xch_core::clvm::bls_bindings::sign_prepend;
@@ -23,12 +23,12 @@ use dg_xch_pos::gigahorse_cpu::{
     finish_c30_proofs_checked, reconstruct_gh3_table5_checked, retain_bucket_entries,
 };
 use log::warn;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, Semaphore, mpsc};
 use zeroize::Zeroizing;
@@ -272,6 +272,88 @@ async fn send_proof_checked<Proof>(
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GigahorseStatus {
+    pub backend: GigahorseBackend,
+    pub device: usize,
+    pub loaded_plots: u64,
+    pub file_bytes: u64,
+    pub developer_fee: u8,
+    pub plots_by_compression: BTreeMap<u8, u64>,
+    pub results: GigahorseResults,
+}
+
+/// Cumulative results since harvester startup and the duration of the last signage attempt.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GigahorseResults {
+    pub signage_points: u64,
+    pub plots_checked: u64,
+    pub plots_passing_filter: u64,
+    pub proofs_phased_out: u64,
+    pub proofs_found: u64,
+    pub proofs_forwarded: u64,
+    pub plot_errors: u64,
+    pub signage_timeouts: u64,
+    pub last_signage_ms: u64,
+    pub block_proofs_declared: u64,
+    pub pool_partials_submitted: u64,
+    pub pool_partials_accepted: u64,
+    pub pool_partials_failed: u64,
+}
+
+#[derive(Default)]
+pub struct GigahorseCounters {
+    signage_points: AtomicU64,
+    plots_checked: AtomicU64,
+    plots_passing_filter: AtomicU64,
+    proofs_phased_out: AtomicU64,
+    proofs_found: AtomicU64,
+    proofs_forwarded: AtomicU64,
+    plot_errors: AtomicU64,
+    signage_timeouts: AtomicU64,
+    last_signage_ms: AtomicU64,
+    block_proofs_declared: AtomicU64,
+    pool_partials_submitted: AtomicU64,
+    pool_partials_accepted: AtomicU64,
+    pool_partials_failed: AtomicU64,
+}
+
+impl GigahorseCounters {
+    fn snapshot(&self) -> GigahorseResults {
+        GigahorseResults {
+            signage_points: self.signage_points.load(Ordering::Relaxed),
+            plots_checked: self.plots_checked.load(Ordering::Relaxed),
+            plots_passing_filter: self.plots_passing_filter.load(Ordering::Relaxed),
+            proofs_phased_out: self.proofs_phased_out.load(Ordering::Relaxed),
+            proofs_found: self.proofs_found.load(Ordering::Relaxed),
+            proofs_forwarded: self.proofs_forwarded.load(Ordering::Relaxed),
+            plot_errors: self.plot_errors.load(Ordering::Relaxed),
+            signage_timeouts: self.signage_timeouts.load(Ordering::Relaxed),
+            last_signage_ms: self.last_signage_ms.load(Ordering::Relaxed),
+            block_proofs_declared: self.block_proofs_declared.load(Ordering::Relaxed),
+            pool_partials_submitted: self.pool_partials_submitted.load(Ordering::Relaxed),
+            pool_partials_accepted: self.pool_partials_accepted.load(Ordering::Relaxed),
+            pool_partials_failed: self.pool_partials_failed.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn record_block_proof_declared(&self) {
+        self.block_proofs_declared.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_pool_partial_submitted(&self) {
+        self.pool_partials_submitted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_pool_partial_accepted(&self) {
+        self.pool_partials_accepted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_pool_partial_failed(&self) {
+        self.pool_partials_failed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 pub struct GigahorseHarvester {
     plots: RwLock<HashMap<String, Arc<FarmingPlot>>>,
     directories: Vec<PathBuf>,
@@ -282,6 +364,7 @@ pub struct GigahorseHarvester {
     slot: Arc<Semaphore>,
     running: Arc<AtomicBool>,
     reconstruction: Arc<ReconstructionBackend>,
+    counters: Arc<GigahorseCounters>,
 }
 
 impl GigahorseHarvester {
@@ -349,19 +432,44 @@ impl GigahorseHarvester {
             slot: Arc::new(Semaphore::new(1)),
             running,
             reconstruction: Arc::new(reconstruction),
+            counters: Arc::new(GigahorseCounters::default()),
         });
         harvester.refresh_paths(paths).await?;
         Ok(harvester)
     }
 
     pub async fn inventory(&self) -> serde_json::Value {
+        serde_json::json!(self.status().await)
+    }
+
+    pub async fn status(&self) -> GigahorseStatus {
         let plots = self.plots.read().await;
         let backend = match self.reconstruction.as_ref() {
             ReconstructionBackend::Cpu { .. } => GigahorseBackend::Cpu,
             #[cfg(any(feature = "cuda", feature = "vulkan"))]
             ReconstructionBackend::Gpu { backend, .. } => *backend,
         };
-        serde_json::json!({"backend": backend, "device": self.config.device, "loaded_plots": plots.len(), "file_bytes": plots.values().map(|p| p.header.file_size).sum::<u64>(), "developer_fee": 0})
+        let mut plots_by_compression = BTreeMap::new();
+        let mut file_bytes = 0;
+        for plot in plots.values() {
+            *plots_by_compression
+                .entry(plot.header.compression_level)
+                .or_default() += 1;
+            file_bytes += plot.header.file_size;
+        }
+        GigahorseStatus {
+            backend,
+            device: self.config.device,
+            loaded_plots: plots.len() as u64,
+            file_bytes,
+            developer_fee: 0,
+            plots_by_compression,
+            results: self.counters.snapshot(),
+        }
+    }
+
+    pub(crate) fn counters(&self) -> &GigahorseCounters {
+        &self.counters
     }
 
     pub async fn refresh(&self) -> Result<(), Error> {
@@ -456,17 +564,15 @@ impl GigahorseHarvester {
         height: u32,
         proofs: mpsc::Sender<NewProofOfSpace>,
     ) -> Result<(), Error> {
-        if !dg_xch_core::blockchain::proof_of_space::is_proof_version_active(
-            0,
-            point.last_tx_height,
-            &self.constants,
-        ) {
+        if self.plots.try_read().is_ok_and(|plots| plots.is_empty()) {
             return Ok(());
         }
+        self.counters.signage_points.fetch_add(1, Ordering::Relaxed);
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(cancelled.clone());
         let duration = Duration::from_millis(self.config.deadline_ms);
-        let deadline = Instant::now() + duration;
+        let start = Instant::now();
+        let deadline = start + duration;
         let operation = async {
             let permit = self
                 .slot
@@ -479,6 +585,7 @@ impl GigahorseHarvester {
             let workers = self.workers.clone();
             let constants = self.constants;
             let reconstruction = self.reconstruction.clone();
+            let counters = self.counters.clone();
             let runtime = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -499,19 +606,20 @@ impl GigahorseHarvester {
                 };
                 let send_proof =
                     |proof| runtime.block_on(send_proof_checked(&proofs, proof, &check));
+                let signage = SignageRun {
+                    point: &point,
+                    height,
+                    constants: &constants,
+                    counters: &counters,
+                };
                 workers.install(|| {
                     for plot in plots {
                         check()?;
-                        if let Err(error) = farm_plot(
-                            &plot,
-                            &point,
-                            height,
-                            &constants,
-                            &send_proof,
-                            &reconstruction,
-                            &check,
-                        ) {
+                        if let Err(error) =
+                            farm_plot(&plot, &signage, &send_proof, &reconstruction, &check)
+                        {
                             check()?;
+                            counters.plot_errors.fetch_add(1, Ordering::Relaxed);
                             warn!(
                                 "GigaHorse recovery failed for {}: {error}",
                                 plot.path.path.display()
@@ -524,9 +632,26 @@ impl GigahorseHarvester {
             .await
             .map_err(Error::other)?
         };
-        tokio::time::timeout(duration, operation)
+        let result = tokio::time::timeout_at(deadline.into(), operation)
             .await
-            .map_err(|_| Error::new(ErrorKind::TimedOut, "GigaHorse signage deadline exceeded"))?
+            .unwrap_or_else(|_| {
+                Err(Error::new(
+                    ErrorKind::TimedOut,
+                    "GigaHorse signage deadline exceeded",
+                ))
+            });
+        self.counters
+            .last_signage_ms
+            .store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::TimedOut)
+        {
+            self.counters
+                .signage_timeouts
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 }
 
@@ -562,15 +687,53 @@ fn quality_eligible(
     Ok(false)
 }
 
-fn farm_plot(
-    plot: &FarmingPlot,
+fn verify_candidate(
+    proof: &ProofOfSpace,
     point: &NewSignagePointHarvester,
     height: u32,
     constants: &ConsensusConstants,
+) -> Result<Option<Bytes32>, Error> {
+    if !is_proof_eligible(proof, point.last_tx_height, constants) {
+        return Ok(None);
+    }
+    dg_xch_pos::verify_and_get_quality_string_with_context(
+        proof,
+        constants,
+        point.challenge_hash,
+        point.sp_hash,
+        height,
+        point.last_tx_height,
+    )
+    .map(Some)
+    .ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidData,
+            "GigaHorse proof failed consensus verification",
+        )
+    })
+}
+
+struct SignageRun<'a> {
+    point: &'a NewSignagePointHarvester,
+    height: u32,
+    constants: &'a ConsensusConstants,
+    counters: &'a GigahorseCounters,
+}
+
+fn farm_plot(
+    plot: &FarmingPlot,
+    signage: &SignageRun<'_>,
     send_proof: &(impl Fn(NewProofOfSpace) -> Result<(), Error> + Sync),
     reconstruction: &ReconstructionBackend,
     check: &(impl Fn() -> Result<(), Error> + Sync),
 ) -> Result<(), Error> {
+    let SignageRun {
+        point,
+        height,
+        constants,
+        counters,
+    } = *signage;
+    counters.plots_checked.fetch_add(1, Ordering::Relaxed);
     let plot_id = plot.header.plot_id.into();
     if !passes_plot_filter(
         point.filter_prefix_bits,
@@ -580,6 +743,9 @@ fn farm_plot(
     ) {
         return Ok(());
     }
+    counters
+        .plots_passing_filter
+        .fetch_add(1, Ordering::Relaxed);
     let challenge = calculate_pos_challenge(plot_id, point.challenge_hash, point.sp_hash);
     let challenge_bytes = *AsRef::<[u8; 32]>::as_ref(&challenge);
     let layout = plot.header.compression()?;
@@ -647,23 +813,14 @@ fn farm_plot(
                 continue;
             }
             let proof = plot.proof(challenge, proof_bytes);
-            let quality = dg_xch_pos::verify_and_get_quality_string_with_context(
-                &proof,
-                constants,
-                point.challenge_hash,
-                point.sp_hash,
-                height,
-                point.last_tx_height,
-            )
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::InvalidData,
-                    "GigaHorse proof failed consensus verification",
-                )
-            })?;
+            let Some(quality) = verify_candidate(&proof, point, height, constants)? else {
+                counters.proofs_phased_out.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
             if !quality_eligible(constants, point, plot.pool_contract_puzzle_hash, quality)? {
                 continue;
             }
+            counters.proofs_found.fetch_add(1, Ordering::Relaxed);
             send_proof(NewProofOfSpace {
                 challenge_hash: point.challenge_hash,
                 sp_hash: point.sp_hash,
@@ -674,6 +831,7 @@ fn farm_plot(
                 farmer_reward_address_override: None,
                 fee_info: None,
             })?;
+            counters.proofs_forwarded.fetch_add(1, Ordering::Relaxed);
         }
     }
     Ok(())
@@ -690,8 +848,7 @@ mod tests {
     use dg_xch_pos::gigahorse::Gh3Compression;
     use dg_xch_pos::gigahorse::{encode_og_memo, encode_portable_memo};
 
-    // Header-only fixtures exercise ownership and signing without claiming to be
-    // farmable plots. No reconstruction or proof data is generated here.
+    // Header-only fixtures exercise discovery and signing without reconstructing proofs.
     fn header_fixture(
         directory: &Path,
         level: u8,
@@ -792,7 +949,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn c29_through_c33_discovery_and_signing_preserve_plot_identity() {
+    async fn c29_through_c33_discovery_and_signing_preserve_plot_identity_and_payout() {
         for (level, portable) in (29..=33).flat_map(|level| [(level, false), (level, true)]) {
             let directory = tempfile::tempdir().unwrap();
             let (path, keys, farmer) = header_fixture(directory.path(), level, portable, false);
@@ -800,6 +957,7 @@ mod tests {
             let harvester = GigahorseHarvester::new(
                 GigahorseHarvesterConfig {
                     threads: 1,
+                    backend: GigahorseBackend::Cpu,
                     ..Default::default()
                 },
                 &[directory.path().to_path_buf()],
@@ -810,6 +968,10 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(harvester.paths().await.len(), 1);
+            let inventory = harvester.inventory().await;
+            assert_eq!(inventory["developer_fee"], 0);
+            assert_eq!(inventory["plots_by_compression"][level.to_string()], 1);
+            assert_eq!(inventory["results"]["signage_points"], 0);
             let plot = harvester
                 .plots
                 .read()
@@ -838,6 +1000,7 @@ mod tests {
                     continue;
                 }
                 let response = harvester.sign(&request).await.unwrap().unwrap();
+                assert!(response.farmer_reward_address_override.is_none());
                 assert_eq!(
                     response.local_pk,
                     plot.local_secret.sk_to_pk().to_bytes().into()
@@ -869,6 +1032,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn retired_candidate_can_be_skipped_before_a_valid_candidate() {
+        let block: dg_xch_core::blockchain::full_block::FullBlock = serde_json::from_str(
+            include_str!("../../../node/tests/fixtures/full_block_4999999.json"),
+        )
+        .unwrap();
+        let reward = block.reward_chain_block;
+        let last_tx_height = reward.height - 1;
+        let constants = ConsensusConstants {
+            hard_fork2_height: last_tx_height - 12_800,
+            epoch_blocks: 100,
+            ..Default::default()
+        };
+        let sp_hash = reward
+            .challenge_chain_sp_vdf
+            .unwrap()
+            .output
+            .hash()
+            .unwrap();
+        let point = NewSignagePointHarvester {
+            peak_height: reward.height,
+            filter_challenge: None,
+            challenge_hash: reward.pos_ss_cc_challenge_hash,
+            sp_hash,
+            difficulty: 1,
+            sub_slot_iters: constants.sub_slot_iters_starting,
+            signage_point_index: reward.signage_point_index,
+            pool_difficulties: Vec::new(),
+            filter_prefix_bits: calculate_prefix_bits(&constants, reward.height),
+            last_tx_height,
+        };
+        let valid = reward.proof_of_space;
+        let retired = ProofOfSpace {
+            proof: vec![1; 256].into(),
+            ..valid.clone()
+        };
+        let qualities = [retired, valid.clone()]
+            .iter()
+            .map(|proof| verify_candidate(proof, &point, point.peak_height, &constants))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(qualities[0], None);
+        assert!(qualities[1].is_some());
+
+        let invalid = ProofOfSpace {
+            challenge: Bytes32::default(),
+            ..valid
+        };
+        assert_eq!(
+            verify_candidate(&invalid, &point, point.peak_height, &constants)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
     }
 
     #[test]
@@ -1060,20 +1279,17 @@ mod tests {
 
     #[tokio::test]
     async fn queued_work_expires_without_releasing_an_active_workers_slot() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, keys, _) = header_fixture(directory.path(), 30, false, false);
         let backend = GigahorseHarvester::new(
             GigahorseHarvesterConfig {
                 threads: 1,
+                backend: GigahorseBackend::Cpu,
                 deadline_ms: 5,
                 ..Default::default()
             },
-            &[],
-            Arc::new(FarmingKeys {
-                #[cfg(feature = "falcon")]
-                falcon: None,
-                farmer_public_keys: Vec::new(),
-                pool_public_keys: Vec::new(),
-                pool_contract_hashes: Vec::new(),
-            }),
+            &[directory.path().to_path_buf()],
+            Arc::new(keys),
             ConsensusConstants::default(),
             Arc::new(AtomicBool::new(true)),
         )
@@ -1094,12 +1310,31 @@ mod tests {
         });
         let (sender, _receiver) = mpsc::channel(1);
         assert_eq!(
-            backend.farm(point, 0, sender).await.unwrap_err().kind(),
+            backend
+                .farm(point.clone(), 0, sender)
+                .await
+                .unwrap_err()
+                .kind(),
             ErrorKind::TimedOut
         );
+        let status = backend.status().await;
+        assert_eq!(status.results.signage_points, 1);
+        assert_eq!(status.results.signage_timeouts, 1);
+        assert_eq!(status.results.plots_checked, 0);
+        assert_eq!(status.results.plot_errors, 0);
         assert_eq!(backend.slot.available_permits(), 0);
         drop(permit);
         assert_eq!(backend.slot.available_permits(), 1);
+
+        let inventory_guard = backend.plots.write().await;
+        let (sender, _receiver) = mpsc::channel(1);
+        let result = tokio::time::timeout(Duration::from_secs(1), backend.farm(point, 0, sender))
+            .await
+            .expect("the signage deadline also bounds a wait for the plot inventory");
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+        drop(inventory_guard);
+        assert_eq!(backend.status().await.results.signage_timeouts, 2);
+
         let cancelled = Arc::new(AtomicBool::new(false));
         drop(CancelOnDrop(cancelled.clone()));
         assert!(cancelled.load(Ordering::Relaxed));
@@ -1227,6 +1462,12 @@ mod tests {
             .recv()
             .await
             .expect("a verified proof from the real plot");
+        assert!(proof.fee_info.is_none());
+        assert!(proof.farmer_reward_address_override.is_none());
+        let status = backend.status().await;
+        assert!(status.results.plots_passing_filter >= 1);
+        assert!(status.results.proofs_found >= 1);
+        assert!(status.results.proofs_forwarded >= 1);
         assert!(
             dg_xch_pos::verify_and_get_quality_string_with_context(
                 &proof.proof,

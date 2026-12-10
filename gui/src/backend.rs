@@ -3,7 +3,7 @@ use dg_xch_clients::rpc::full_node::FullnodeAPI;
 use dg_xch_core::blockchain::blockchain_state::BlockchainState;
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_farmer::FarmerService;
-use dg_xch_farmer::farmer::config::Config;
+use dg_xch_farmer::farmer::config::{Config, GigahorseBackend};
 use dg_xch_plotter::PlotRequest;
 use dg_xch_plotter::backend::{
     GpuBackend as SelectedGpuBackend, GpuDevice, GpuPreference, GpuSelection, parse_cuda_probe,
@@ -12,6 +12,7 @@ use dg_xch_plotter::backend::{
 use dg_xch_pos2::plotting::PlotLimits;
 use dg_xch_wallet::accounts::{Account, AccountSecret, WalletSession, WalletSnapshot};
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::io::Error;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -526,10 +527,58 @@ async fn command_worker(
                         update(&state, |state| { state.farmer_running = false; state.notice = error; state.notice_error = true; });
                     }
                     if let Some(service) = &farmer {
-                        let recent = service.state.most_recent_sp.read().await;
+                        let (index, challenge, age) = {
+                            let recent = service.state.most_recent_sp.read().await;
+                            (recent.index, recent.hash, recent.timestamp.elapsed().as_secs())
+                        };
                         let counts = dg_xch_core::protocols::farmer::SerialPlotCounts::from(service.state.plot_counts.as_ref());
                         let counts = serde_json::to_string_pretty(&counts).unwrap_or_default();
-                        update(&state, |state| state.farmer_stats = format!("Signage point: {}\nChallenge: {}\nLast point: {} seconds ago\nPlots: {counts}", recent.index, recent.hash, recent.timestamp.elapsed().as_secs()));
+                        let mut summary = format!(
+                            "Signage point: {index}\nChallenge: {challenge}\nLast point: {age} seconds ago\nPlots: {counts}"
+                        );
+                        if let Some(gh) = service.gigahorse_status().await
+                            && (gh.loaded_plots > 0 || gh.results.signage_points > 0)
+                        {
+                            let results = &gh.results;
+                            let backend = match gh.backend {
+                                GigahorseBackend::Auto => "Auto",
+                                GigahorseBackend::Cpu => "CPU",
+                                GigahorseBackend::Cuda => "CUDA",
+                                GigahorseBackend::Vulkan => "Vulkan",
+                            };
+                            let _ = write!(summary, "\nGigahorse ({backend}) · {} plots loaded", gh.loaded_plots);
+                            if !gh.plots_by_compression.is_empty() {
+                                let levels = gh.plots_by_compression.iter()
+                                    .map(|(level, count)| format!("C{level}: {count}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let _ = write!(summary, " ({levels})");
+                            }
+                            if results.signage_points > 0 {
+                                let _ = write!(
+                                    summary,
+                                    "\n{} of {} plots passed the filter across {} signage points (last {} ms)\
+                                     \nProofs: {} found, {} forwarded, {} phased out\
+                                     \nBlock proofs declared: {}\
+                                     \nPool partials: {} submitted, {} accepted, {} failed\
+                                     \n{} plot errors, {} signage timeouts",
+                                    results.plots_passing_filter,
+                                    results.plots_checked,
+                                    results.signage_points,
+                                    results.last_signage_ms,
+                                    results.proofs_found,
+                                    results.proofs_forwarded,
+                                    results.proofs_phased_out,
+                                    results.block_proofs_declared,
+                                    results.pool_partials_submitted,
+                                    results.pool_partials_accepted,
+                                    results.pool_partials_failed,
+                                    results.plot_errors,
+                                    results.signage_timeouts,
+                                );
+                            }
+                        }
+                        update(&state, |state| state.farmer_stats = summary);
                     }
                     continue;
                 }

@@ -1,6 +1,7 @@
 use crate::PROTOCOL_VERSION;
 use crate::farmer::FarmerSharedState;
 use crate::farmer::config::Config;
+use crate::harvesters::gigahorse::GigahorseCounters;
 use crate::harvesters::{Harvester, SignatureHandler};
 use async_trait::async_trait;
 use blst::BLST_ERROR;
@@ -104,6 +105,30 @@ where
     }
 
     async fn handle_signature(&self, response: RespondSignatures) -> Result<(), Error> {
+        self.process_signature(response, None).await
+    }
+
+    async fn handle_gigahorse_signature(
+        &self,
+        response: RespondSignatures,
+        counters: &GigahorseCounters,
+    ) -> Result<(), Error> {
+        self.process_signature(response, Some(counters)).await
+    }
+}
+
+impl<P, T, H, C> RespondSignaturesHandler<P, T, H, C>
+where
+    P: PoolClient + Sized + Sync + Send + 'static,
+    T: Sync + Send + 'static,
+    H: Harvester<T, H, C> + Sync + Send + 'static,
+    C: Sync + Send + Clone + 'static,
+{
+    async fn process_signature(
+        &self,
+        response: RespondSignatures,
+        counters: Option<&GigahorseCounters>,
+    ) -> Result<(), Error> {
         // Snapshot before validation/signing/network awaits so incoming signage
         // points and cache eviction do not wait for proof handling to finish.
         let signage_points = {
@@ -355,6 +380,9 @@ where
                                                 .into(),
                                             ))
                                             .await?;
+                                        if let Some(counters) = counters {
+                                            counters.record_block_proof_declared();
+                                        }
                                         debug!("Declaring Proof of Space: {request:?}");
                                         let top = format!("{:🌱<1$}", "", 43);
                                         let mid = format!(

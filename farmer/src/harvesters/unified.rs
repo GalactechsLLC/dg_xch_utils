@@ -502,7 +502,9 @@ impl<T: Send + Sync + 'static, C: Send + Sync + Clone + 'static>
         if let Some(backend) = &self.gigahorse
             && let Some(response) = backend.sign(&request_signatures).await?
         {
-            return response_handle.handle_signature(response).await;
+            return response_handle
+                .handle_gigahorse_signature(response, backend.counters())
+                .await;
         }
         let file_name = request_signatures
             .plot_identifier

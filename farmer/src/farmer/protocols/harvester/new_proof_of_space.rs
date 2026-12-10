@@ -1,5 +1,6 @@
 use crate::farmer::config::Config;
 use crate::farmer::{FarmerSharedState, load_client_id};
+use crate::harvesters::gigahorse::GigahorseCounters;
 use crate::harvesters::{Harvester, ProofHandler, SignatureHandler};
 use crate::{HEADERS, PROTOCOL_VERSION};
 use async_trait::async_trait;
@@ -650,7 +651,30 @@ impl<
         ))
     }
 
-    async fn handle_signature(&self, respond_sigs: RespondSignatures) -> Result<(), Error> {
+    async fn handle_signature(&self, response: RespondSignatures) -> Result<(), Error> {
+        self.process_signature(response, None).await
+    }
+
+    async fn handle_gigahorse_signature(
+        &self,
+        response: RespondSignatures,
+        counters: &GigahorseCounters,
+    ) -> Result<(), Error> {
+        self.process_signature(response, Some(counters)).await
+    }
+}
+
+impl<T, C, P> PartialHandler<T, C, P>
+where
+    T: Sync + Send + 'static,
+    C: Sync + Send + Clone + 'static,
+    P: PoolClient + Default + Sized + Sync + Send + 'static,
+{
+    async fn process_signature(
+        &self,
+        respond_sigs: RespondSignatures,
+        counters: Option<&GigahorseCounters>,
+    ) -> Result<(), Error> {
         let response_msg_sig = if let Some(f) = respond_sigs.message_signatures.first() {
             Signature::from_bytes(&f.1.bytes())
                 .map_err(|e| Error::new(ErrorKind::InvalidInput, format!("{e:?}")))?
@@ -795,12 +819,18 @@ impl<
                     headers.insert(String::from("chia-harvester-version"), crate::version());
                 }
                 headers.extend(HEADERS.clone());
+                if let Some(counters) = counters {
+                    counters.record_pool_partial_submitted();
+                }
                 match self
                     .pool_client
                     .post_partial(&pool_url, post_request, &Some(headers))
                     .await
                 {
                     Ok(resp) => {
+                        if let Some(counters) = counters {
+                            counters.record_pool_partial_accepted();
+                        }
                         if let Some(v) = self
                             .shared_state
                             .pool_states
@@ -817,6 +847,9 @@ impl<
                         }
                     }
                     Err(e) => {
+                        if let Some(counters) = counters {
+                            counters.record_pool_partial_failed();
+                        }
                         error!("Error in pooling: {e:?}");
                         if e.error_code == PoolErrorCode::ProofNotGoodEnough as u8 {
                             error!(

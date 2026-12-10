@@ -16,6 +16,7 @@ use dg_xch_core::protocols::farmer::FarmerSharedState;
 use dg_xch_core::protocols::harvester::{
     NewProofOfSpace, NewSignagePointHarvester, RequestSignatures, RespondSignatures,
 };
+use gigahorse::GigahorseCounters;
 pub use pos2::{Pos2Harvester, Pos2Status};
 use std::io::Error;
 use std::sync::Arc;
@@ -30,6 +31,14 @@ pub trait SignatureHandler<T: 'static, H: 'static, C: Clone + 'static> {
         client: Arc<RwLock<Option<FarmerClient<T>>>>,
     ) -> Result<Arc<Self>, Error>;
     async fn handle_signature(&self, respond_signatures: RespondSignatures) -> Result<(), Error>;
+
+    async fn handle_gigahorse_signature(
+        &self,
+        response: RespondSignatures,
+        _counters: &GigahorseCounters,
+    ) -> Result<(), Error> {
+        self.handle_signature(response).await
+    }
 }
 #[async_trait]
 impl<
@@ -51,6 +60,16 @@ impl<
     }
     async fn handle_signature(&self, respond_signatures: RespondSignatures) -> Result<(), Error> {
         self.as_ref().handle_signature(respond_signatures).await
+    }
+
+    async fn handle_gigahorse_signature(
+        &self,
+        response: RespondSignatures,
+        counters: &GigahorseCounters,
+    ) -> Result<(), Error> {
+        self.as_ref()
+            .handle_gigahorse_signature(response, counters)
+            .await
     }
 }
 
