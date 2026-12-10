@@ -6,7 +6,9 @@ use crate::blockchain::{
     condition_with_args::{ConditionWithArgs, Message},
     sized_bytes::{Bytes32, Bytes48, Bytes96, SizedBytesImpl},
     unsized_bytes::UnsizedBytes,
-    utils::{pkm_pairs_for_conditions, verify_agg_sig_unsafe_message},
+    utils::{
+        AggSigAmountEncoding, pkm_pairs_for_conditions_with_encoding, verify_agg_sig_unsafe_message,
+    },
 };
 use crate::clvm::arena::{Arena, NodePtr};
 use crate::consensus::constants::ConsensusConstants;
@@ -40,6 +42,24 @@ pub fn from_arena(
     coin: Coin,
     index: usize,
     constants: &ConsensusConstants,
+) -> Result<Option<FalconCondition>, ClvmError> {
+    from_arena_with_encoding(
+        arena,
+        condition,
+        coin,
+        index,
+        constants,
+        AggSigAmountEncoding::at_height(constants, 0),
+    )
+}
+
+pub(crate) fn from_arena_with_encoding(
+    arena: &Arena,
+    condition: NodePtr,
+    coin: Coin,
+    index: usize,
+    constants: &ConsensusConstants,
+    amount_encoding: AggSigAmountEncoding,
 ) -> Result<Option<FalconCondition>, ClvmError> {
     let Some((op, mut rest)) = arena.next(condition) else {
         return Ok(None);
@@ -96,10 +116,11 @@ pub fn from_arena(
         }
         _ => unreachable!(),
     };
-    let derived = pkm_pairs_for_conditions(
+    let derived = pkm_pairs_for_conditions_with_encoding(
         &[parsed],
         coin,
         constants.agg_sig_me_additional_data.as_ref(),
+        amount_encoding,
     )?;
     Ok(Some(FalconCondition {
         coin_id: coin.name(),

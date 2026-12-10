@@ -21,6 +21,7 @@ pub struct PlotReader<R = File> {
     pub info: PlotInfo,
     input: R,
     offsets: Vec<u64>,
+    group: Option<crate::group::Directory>,
     params: ProofParams,
     memory_bytes: u64,
 }
@@ -37,6 +38,19 @@ impl<R: Read + Seek> PlotReader<R> {
             return Err(invalid("plot reader needs at least 1 MiB"));
         }
         let info = inspect_reader(&mut input)?;
+        if let Some(id) = info.group_id {
+            let params =
+                ProofParams::for_group(id.into(), 0, info.meta_group, info.k, info.strength)?;
+            let group = crate::group::Directory::load(&mut input, &info, memory_bytes)?;
+            return Ok(Self {
+                info,
+                input,
+                group: Some(group),
+                offsets: Vec::new(),
+                params,
+                memory_bytes,
+            });
+        }
         let params = ProofParams::new(info.plot_id.into(), info.k, info.strength, testnet)?;
         input.seek(SeekFrom::Start(
             43 + if info.portable { 112 } else { 128 } + 8,
@@ -49,17 +63,49 @@ impl<R: Read + Seek> PlotReader<R> {
             info,
             input,
             offsets,
+            group: None,
             params,
             memory_bytes,
         })
+    }
+
+    pub fn select_group_member(&mut self, index: u16) -> Result<(), Error> {
+        if let Some(id) = self.info.group_id {
+            if index >= self.info.group_size {
+                return Err(invalid("plot group index out of range"));
+            }
+            self.params = ProofParams::for_group(
+                id.into(),
+                index,
+                self.info.meta_group,
+                self.info.k,
+                self.info.strength,
+            )?;
+            self.info.plot_id = self.params.plot_id().const_bytes();
+            self.info.index = index;
+        } else if index != self.info.index {
+            return Err(invalid("plot index mismatch"));
+        }
+        Ok(())
+    }
+
+    fn span_bits(&self) -> u32 {
+        u32::from(self.info.k) + if self.group.is_some() { 6 } else { 16 }
     }
 
     pub fn params(&self) -> &ProofParams {
         &self.params
     }
 
-    fn chunk(&mut self, index: usize, cancelled: &AtomicBool) -> Result<Vec<u64>, Error> {
+    pub(crate) fn chunk(
+        &mut self,
+        index: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<u64>, Error> {
         check_cancelled(cancelled)?;
+        if let Some(group) = &self.group {
+            return group.read(&mut self.input, &self.info, index, self.memory_bytes);
+        }
         let Some(offset) = self.offsets.get(index).copied() else {
             return Ok(Vec::new());
         };
@@ -139,7 +185,7 @@ impl<R: Read + Seek> PlotReader<R> {
         stubs.resize(stub_size, 0u8);
         self.input.read_exact(&mut stubs)?;
         let mut fragments = allocate(count)?;
-        let span_bits = u32::from(self.info.k) + 16;
+        let span_bits = self.span_bits();
         let mut previous = (index as u64) << span_bits;
         let mut buffer = 0u64;
         let mut pending = 0usize;
@@ -179,7 +225,7 @@ impl<R: Read + Seek> PlotReader<R> {
         if range.start > range.end {
             return Err(invalid("invalid fragment range"));
         }
-        let span_bits = u32::from(self.info.k) + 16;
+        let span_bits = self.span_bits();
         let first = range.start >> span_bits;
         let last = (range.end >> span_bits).min(self.info.chunks.saturating_sub(1));
         let mut selected = Vec::new();
@@ -244,7 +290,7 @@ impl<R: Read + Seek> PlotReader<R> {
         let mut fragments = chain.fragments;
         fragments.sort_unstable();
         let mut remaining = fragments.as_slice();
-        let span_bits = u32::from(self.info.k) + 16;
+        let span_bits = self.span_bits();
         while let Some(fragment) = remaining.first().copied() {
             check_cancelled(cancelled)?;
             let index = fragment >> span_bits;

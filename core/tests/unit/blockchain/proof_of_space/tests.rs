@@ -238,8 +238,9 @@ fn v1_phase_out_retires_more_plots_as_the_cutoff_approaches() {
             ..Default::default()
         },
     );
-    // 7 epochs wide (mask 7). At the fork height none are retired yet; past the cut-off all are.
+    // Eight public-network epochs with mask 7.
     let cut_off = v1_cut_off_height(&c) as u32;
+    assert_eq!(cut_off, 1_800);
     let retired = |h: u32| {
         (0u16..=255)
             .filter(|i| {
@@ -250,6 +251,9 @@ fn v1_phase_out_retires_more_plots_as_the_cutoff_approaches() {
             .count()
     };
     let at_fork = retired(1_000);
+    assert_eq!(at_fork, 0);
+    assert_eq!(retired(1_099), 0);
+    assert!(retired(1_100) > 0);
     let midway = retired((1_000 + cut_off) / 2);
     assert!(
         at_fork < midway,
@@ -264,10 +268,10 @@ fn v1_phase_out_retires_more_plots_as_the_cutoff_approaches() {
 
 #[test]
 fn the_v2_plot_filter_follows_its_own_schedule() {
-    use crate::consensus::constants::MAINNET;
+    use crate::consensus::constants::{MAINNET, SIMULATOR};
     use crate::consensus::overrides::{ConsensusOverrides, apply_overrides};
     let c = apply_overrides(
-        MAINNET,
+        SIMULATOR,
         &ConsensusOverrides {
             plot_filter_v2_first_adjustment_height: Some(1_000),
             plot_filter_v2_second_adjustment_height: Some(2_000),
@@ -280,8 +284,7 @@ fn the_v2_plot_filter_follows_its_own_schedule() {
     assert_eq!(calculate_prefix_bits_v2(&c, 1_000), 4);
     assert_eq!(calculate_prefix_bits_v2(&c, 2_000), 3);
     assert_eq!(calculate_prefix_bits_v2(&c, 3_000), 2);
-    // On stock mainnet constants the schedule has not activated at any real height.
-    assert_eq!(calculate_prefix_bits_v2(&MAINNET, 10_000_000), 5);
+    assert_eq!(calculate_prefix_bits_v2(&SIMULATOR, 10_000_000), 5);
     // The v1 filter is untouched by the v2 fields.
     assert_eq!(calculate_prefix_bits(&MAINNET, 0), 9);
 }
@@ -365,7 +368,7 @@ fn shared_proof_eligibility_enforces_activation_and_retirement_for_both_profiles
         assert!(is_proof_eligible(&proof, 1000, &constants));
         proof.version = 0;
         assert!(is_proof_eligible(&proof, 999, &constants));
-        assert!(!is_proof_eligible(&proof, 1700, &constants));
+        assert!(!is_proof_eligible(&proof, 1800, &constants));
         for height in [1000, 1200, 1500, 1699] {
             assert_eq!(
                 is_proof_eligible(&proof, height, &constants),
@@ -375,4 +378,46 @@ fn shared_proof_eligibility_enforces_activation_and_retirement_for_both_profiles
         proof.version = 2;
         assert!(!is_proof_eligible(&proof, 0, &constants));
     }
+}
+
+#[test]
+fn beta_filter_uses_group_window_strength_and_pre_sp_height() {
+    use crate::consensus::constants::MAINNET;
+    let c = ConsensusConstants {
+        hard_fork2_height: 100,
+        ..MAINNET
+    };
+    assert_eq!(plot_filter_bits_v2(&c, 100, 2), Some(9));
+    assert_eq!(plot_filter_bits_v2(&c, 100, 8), Some(13));
+    assert_eq!(plot_filter_bits_v2(&c, 100, 9), None);
+    let adjustment = 100 + c.plot_filter_v2_relative_height[8];
+    assert_eq!(plot_filter_bits_v2(&c, adjustment - 1, 9), None);
+    assert_eq!(plot_filter_bits_v2(&c, adjustment, 9), Some(13));
+    assert_eq!(plot_filter_bits_v2(&c, adjustment, 2), Some(8));
+    let group = Bytes32::from(std::array::from_fn(|i| i as u8));
+    let challenge = [0x23; 32].into();
+    // sha256(group || challenge) starts c7cccb50. A 7-bit mask selects target 0x50.
+    assert!(passes_plot_filter_v2(group, 0x57, 7, challenge, 23, 16));
+    assert!(!passes_plot_filter_v2(group, 0x57, 7, challenge, 22, 16));
+    assert!(!passes_plot_filter_v2(group, 0x57, 9, challenge, 23, 16));
+}
+
+#[cfg(feature = "bls")]
+#[test]
+fn beta_taproot_matches_chia_rs_keys_for_og_and_portable_plots() {
+    // Chia 3.0.0-b1 generate_plot_public_key with chia_rs 0.56.1 AugSchemeMPL.key_gen.
+    let local = SecretKey::key_gen_v3(&[0; 32], &[]).unwrap().sk_to_pk();
+    let farmer = SecretKey::key_gen_v3(&[1; 32], &[]).unwrap().sk_to_pk();
+    assert_eq!(
+        hex::encode(generate_taproot_sk_v2(&local, &farmer).unwrap().to_bytes()),
+        "15a22e8f65d081840527835213f95de53790c797664a5918a8d4a89e1fe7db00"
+    );
+    assert_eq!(
+        hex::encode(
+            generate_plot_public_key_v2(&local, &farmer)
+                .unwrap()
+                .to_bytes()
+        ),
+        "b95adc565caee2190b861d186b69a8fd5af86a965459e05c52ff32218f2bc05b1e78070171b21ffeec872b154bac8a0d"
+    );
 }

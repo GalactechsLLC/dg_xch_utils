@@ -1,6 +1,7 @@
 //Ported to Rust, based on the original C version here: https://github.com/Cyan4973/FiniteStateEntropy
 
 mod bitstream;
+pub use bitstream::BitCStream;
 pub mod compress;
 pub mod decompress;
 pub mod encode;

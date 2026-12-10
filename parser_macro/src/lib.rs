@@ -168,7 +168,7 @@ fn eval_expr(expr: &Expr) -> Result<InputKind, Error> {
 
 fn is_probable_hex(s: &str) -> bool {
     let t = s.trim();
-    !t.is_empty() && t.len().is_multiple_of(2) && t.chars().all(|c| c.is_ascii_hexdigit())
+    !t.is_empty() && t.len().is_multiple_of(2) && t.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn looks_like_path(s: &str) -> bool {
@@ -381,7 +381,7 @@ fn codegen(base: &Ident, hex: &str, bytes: &[u8], dag: &MDag, order: &[usize]) -
     let hash = h.finish();
     let mod_ident = format_ident!("__clvm_prog_{hash:016x}");
     let n = bytes.len();
-    let byte_literals = bytes.iter().map(|b| quote! { #b });
+    let byte_literals = bytes.iter();
     // map node index -> static ident
     let mut idents = vec![format_ident!("N0"); dag.nodes.len()];
     for (slot, idx) in order.iter().enumerate() {
@@ -408,7 +408,7 @@ fn codegen(base: &Ident, hex: &str, bytes: &[u8], dag: &MDag, order: &[usize]) -
                 } else {
                     let start = i;
                     let end = i + l;
-                    let elems = bytes[start..end].iter().map(|b| quote! { #b });
+                    let elems = bytes[start..end].iter();
                     node_statics.push(quote! {
                     pub const #ident: #core::clvm::sexp::SExp =
                         #core::clvm::sexp::SExp::Atom(
@@ -435,8 +435,8 @@ fn codegen(base: &Ident, hex: &str, bytes: &[u8], dag: &MDag, order: &[usize]) -
     let ident_program = format_ident!("{}_PROGRAM", base);
     let ident_hex = format_ident!("{}_HEX", base);
     let ident_tree_hash = format_ident!("{}_TREE_HASH", base);
-    let tree_hash = compute_tree_hash(bytes, dag);
-    let tree_hash_bytes = tree_hash.iter().map(|b| quote! { #b });
+    let tree_hash = compute_tree_hash(bytes, dag, order);
+    let tree_hash_bytes = tree_hash.iter();
     quote! {
         mod #mod_ident {
             pub static __ARR: [u8; #n] = [ #( #byte_literals ),* ];
@@ -453,20 +453,11 @@ fn codegen(base: &Ident, hex: &str, bytes: &[u8], dag: &MDag, order: &[usize]) -
 }
 
 fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
-    let mut nibbles = Vec::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if let Some(v) = from_hex(b) {
-            nibbles.push(v);
-        }
-    }
-
-    if nibbles.len() % 2 != 0 {
-        return Err("Odd number of hex digits".into());
-    }
-
-    let mut out = Vec::with_capacity(nibbles.len() / 2);
-    for i in (0..nibbles.len()).step_by(2) {
-        out.push((nibbles[i] << 4) | nibbles[i + 1]);
+    let mut nibbles = s.bytes().filter_map(from_hex);
+    let mut out = Vec::with_capacity(s.len() / 2);
+    while let Some(high) = nibbles.next() {
+        let low = nibbles.next().ok_or("Odd number of hex digits")?;
+        out.push((high << 4) | low);
     }
     Ok(out)
 }
@@ -495,24 +486,88 @@ fn th_pair(l: [u8; 32], r: [u8; 32]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn compute_tree_hash(bytes: &[u8], dag: &MDag) -> [u8; 32] {
-    // Post-order over the same topo order you already build
-    fn go(idx: usize, dag: &MDag, bytes: &[u8], memo: &mut Vec<Option<[u8; 32]>>) -> [u8; 32] {
-        if let Some(h) = memo[idx] {
-            return h;
-        }
-        let h = match dag.nodes[idx] {
+fn compute_tree_hash(bytes: &[u8], dag: &MDag, order: &[usize]) -> [u8; 32] {
+    // Children precede their parents in the order already used for code generation.
+    let mut hashes = vec![[0; 32]; dag.nodes.len()];
+    for &idx in order {
+        hashes[idx] = match dag.nodes[idx] {
             MNode::Null => th_atom(&[]),
             MNode::Atom { i, l } => th_atom(&bytes[i..i + l]),
-            MNode::Pair { l, r } => {
-                let lh = go(l, dag, bytes, memo);
-                let rh = go(r, dag, bytes, memo);
-                th_pair(lh, rh)
-            }
+            MNode::Pair { l, r } => th_pair(hashes[l], hashes[r]),
         };
-        memo[idx] = Some(h);
-        h
     }
-    let mut memo = vec![None; dag.nodes.len()];
-    go(dag.root, dag, bytes, &mut memo)
+    hashes[dag.root]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_decoding_preserves_filtering_and_errors() {
+        assert_eq!(decode_hex("00 1a\nBF!?é09").unwrap(), [0, 0x1a, 0xbf, 9]);
+        assert_eq!(decode_hex("!?é").unwrap(), []);
+        assert_eq!(decode_hex("01 f !"), Err("Odd number of hex digits".into()));
+
+        let bytes: Vec<u8> = (0..=u8::MAX).collect();
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(decode_hex(&hex).unwrap(), bytes);
+        assert_eq!(decode_hex(&hex.to_uppercase()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn hex_detection_requires_ascii_pairs() {
+        for hex in ["00", "aB", " 1234\n", "\u{2003}ab\u{2003}"] {
+            assert!(is_probable_hex(hex), "{hex:?}");
+        }
+        for hex in ["", " ", "a", "abc", "gg", "é", "１２", "01 02"] {
+            assert!(!is_probable_hex(hex), "{hex:?}");
+        }
+    }
+
+    #[test]
+    fn tree_hashes_match_known_vectors() {
+        for (hex, expected) in [
+            (
+                "80",
+                "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+            ),
+            (
+                "01",
+                "9dcf97a184f32623d11a73124ceb99a5709b083721e878a16d78f596718ba7b2",
+            ),
+            (
+                "81ff",
+                "4b3a43f592f577fcfcb5b0e1f42bec5182c9edc414e1f667528f56e7cf0be11d",
+            ),
+            (
+                "ff0180",
+                "ba4484b961b7a2369d948d06c55b64bdbfaffb326bc13b490ab1215dd33d8d46",
+            ),
+            (
+                "ff8080",
+                "52db9ef97986e7382ef78b8eae2dacdbb2ce823ed1396a0fb2f7f120a2b40a63",
+            ),
+            (
+                "c000",
+                "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+            ),
+            (
+                "ff820001ff0280",
+                "34bcb6a8a61d0394802993bcdba0cb68edb0096d1fcd13cce4bbe0a4650a54a5",
+            ),
+            (
+                "ff02ffff01ff04ffff04ff02ffff04ff05ffff04ff5fff80808080ff8080ffff04ffff0132ff018080",
+                "1720d13250a7c16988eaf530331cefa9dd57a76b2c82236bec8bbbff91499b89",
+            ),
+        ] {
+            let bytes = decode_hex(hex).unwrap();
+            let dag = parse_clvm(&mut Cursor::new(&bytes)).unwrap();
+            assert_eq!(
+                compute_tree_hash(&bytes, &dag, &topo_order(&dag)).as_slice(),
+                decode_hex(expected).unwrap(),
+                "{hex}"
+            );
+        }
+    }
 }

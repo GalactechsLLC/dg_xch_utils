@@ -12,6 +12,9 @@ struct Args {
     command: Option<Command>,
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Atomically publish public farm status for a local service manager.
+    #[arg(long)]
+    status_file: Option<PathBuf>,
     #[arg(long, env = "DGX_FARMER_NODE_HOST")]
     node_host: Option<String>,
     #[arg(long, env = "DGX_FARMER_NODE_PORT", value_parser = clap::value_parser!(u16).range(1..))]
@@ -92,6 +95,11 @@ pub async fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             biased;
             result = &mut shutdown => break result,
             _ = health.tick() => {
+                if let Some(path) = &args.status_file
+                    && let Err(error) = write_status(&service, path).await
+                {
+                    log::warn!("Cannot publish farmer status: {error}");
+                }
                 if let Some(failure) = service.failure() {
                     log::error!("{failure}");
                     break Err(Error::other(failure));
@@ -104,4 +112,59 @@ pub async fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
     };
     service.stop().await;
     result
+}
+
+async fn write_status(service: &FarmerService, path: &std::path::Path) -> Result<(), Error> {
+    use dg_xch_core::protocols::farmer::FarmerStats;
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncWriteExt;
+    let state = &service.state;
+    let blockchain = state.fullnode_state.read().await.clone();
+    let running = state.signal.load(Ordering::Relaxed);
+    let mut stats = Vec::new();
+    let recent = state.recent_plot_stats.read().await;
+    for (key, value) in recent.keys().iter().zip(recent.values()) {
+        if let (Some(key), Some(value)) = (key, value) {
+            stats.push(FarmerStats {
+                challenge_hash: key.1,
+                sp_hash: key.0,
+                running,
+                og_passed_filter: value.og_passed,
+                og_plot_count: value.og_total,
+                nft_passed_filter: value.pool_passed,
+                nft_plot_count: value.pool_total,
+                compressed_passed_filter: value.compressed_passed,
+                compressed_plot_count: value.compressed_total,
+                invalid_plot_count: state.plot_counts.invalid_plot_count.load(Ordering::Relaxed),
+                proofs_found: value.proofs_found,
+                total_plot_space: state.plot_counts.total_plot_space.load(Ordering::Relaxed),
+                full_node_height: blockchain
+                    .as_ref()
+                    .and_then(|b| b.peak.as_ref())
+                    .map_or(0, |p| i64::from(p.height)),
+                full_node_difficulty: blockchain.as_ref().map_or(0, |b| b.difficulty as i64),
+                full_node_synced: blockchain.as_ref().is_some_and(|b| b.sync.synced),
+                gathered: value.timestamp,
+            });
+        }
+    }
+    drop(recent);
+    let metrics = match state.metrics.read().await.as_ref() {
+        Some(metrics) => dg_xch_servers::observability::encode(&*metrics.registry.read().await)?,
+        None => String::new(),
+    };
+    let snapshot = serde_json::json!({
+        "state": {"running": running, "blockchain_state": blockchain, "inventory": service.inventory().await, "signage_statistics_scope": "classic_pos1"},
+        "stats": stats, "metrics": metrics, "pos2": service.pos2_status(),
+    });
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::other("status file needs a parent directory"))?;
+    let temporary = tempfile::NamedTempFile::new_in(parent)?;
+    let mut output = tokio::fs::File::from_std(temporary.reopen()?);
+    output.write_all(&serde_json::to_vec(&snapshot)?).await?;
+    output.flush().await?;
+    drop(output);
+    temporary.persist(path).map_err(Error::other)?;
+    Ok(())
 }

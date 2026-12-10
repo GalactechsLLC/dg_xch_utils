@@ -313,12 +313,12 @@ impl CoinStore for MmapStore {
         // captured before any mutation.
         let fork_hash = self.heights.get(fork_height)?;
         let b = batch.mmap_batch()?;
-        b.sweep = Some(crate::types::StagedSweep {
+        b.sweep = Some(Box::new(crate::types::StagedSweep {
             fork_height,
             fork_hash,
             deletions,
             unspends,
-        });
+        }));
         Ok(count)
     }
 

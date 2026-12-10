@@ -16,6 +16,18 @@ pub struct ChallengeBlockInfo {
 }
 
 impl ChallengeBlockInfo {
+    pub fn hash_for_constants(
+        &self,
+        constants: &crate::consensus::constants::ConsensusConstants,
+    ) -> Result<Bytes32, Error> {
+        if !constants.uses_chia_hf2() {
+            return self.hash();
+        }
+        let mut bytes = Vec::new();
+        self.append_digest_bytes(&mut bytes, ChiaProtocolVersion::default())?;
+        Ok(hash_256(bytes).into())
+    }
+
     pub fn hash(&self) -> Result<Bytes32, Error> {
         Ok(Bytes32::from(hash_256(
             self.to_bytes(ChiaProtocolVersion::default())?,

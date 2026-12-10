@@ -81,7 +81,8 @@
     },
     "labradoodle.c": {
       "source": "labradoodle.c",
-      "sha256": "318fb64809776becf06e3a0b0182c1b97746296f1096699e9cc45e1e0469bea6"
+      "sha256": "318fb64809776becf06e3a0b0182c1b97746296f1096699e9cc45e1e0469bea6",
+      "local_patch": "Bound the projection products during constraint reduction so their CRT residues reconstruct the correct ring coefficients."
     },
     "labradoodle.h": {
       "source": "labradoodle.h",
@@ -105,7 +106,8 @@
     },
     "labrador_tail.c": {
       "source": "labrador_tail.c",
-      "sha256": "d438aa5050f9092f03d6086d7f139f383a9b9d12cd397bd128084baf140d9169"
+      "sha256": "d438aa5050f9092f03d6086d7f139f383a9b9d12cd397bd128084baf140d9169",
+      "local_patch": "Release the output statement when the tail system check fails."
     },
     "labrador_tail.h": {
       "source": "labrador_tail.h",

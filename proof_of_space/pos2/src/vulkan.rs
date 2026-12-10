@@ -557,12 +557,7 @@ pub fn build(
 ) -> Result<NativePlot, Error> {
     cancelled_check(cancelled)?;
     let capacity = capacity(&params, limits)?;
-    let config = Config {
-        plot_id: *AsRef::<[u8; 32]>::as_ref(&params.plot_id()),
-        k: u32::from(params.k()),
-        strength: u32::from(params.strength()),
-        testnet: u32::from(params.is_testnet()),
-    };
+    let config = crate::compute::config(&params);
     let mut builder = Builder {
         config,
         hasher: Hasher::new(config, ordinal)?,
@@ -639,6 +634,7 @@ mod tests {
             k: 18,
             strength: 2,
             testnet: 0,
+            fragment_keys: [[0; 4]; 4],
         };
         let ordinal = std::env::var("DGX_VULKAN_TEST_DEVICE")
             .map(|value| value.parse::<usize>().expect("device ordinal"))

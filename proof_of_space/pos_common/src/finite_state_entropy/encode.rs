@@ -2,10 +2,16 @@ use crate::finite_state_entropy::compress::{build_ctable, compress_using_ctable}
 use std::io::Error;
 
 pub(crate) fn header(counts: &[i16], log: u32) -> Vec<u8> {
-    let mut bits = Vec::new();
+    let mut output = Vec::with_capacity((4 + counts.len() * (log as usize + 1)).div_ceil(8));
+    let mut pending = 0u32;
+    let mut pending_bits = 0u32;
     let mut append = |value: u32, width: u32| {
-        for bit in 0..width {
-            bits.push(((value >> bit) & 1) as u8);
+        pending |= (value & ((1 << width) - 1)) << pending_bits;
+        pending_bits += width;
+        while pending_bits >= 8 {
+            output.push(pending as u8);
+            pending >>= 8;
+            pending_bits -= 8;
         }
     };
     append(log - 5, 4);
@@ -46,9 +52,8 @@ pub(crate) fn header(counts: &[i16], log: u32) -> Vec<u8> {
         }
         symbol += 1;
     }
-    let mut output = vec![0; bits.len().div_ceil(8)];
-    for (index, bit) in bits.into_iter().enumerate() {
-        output[index / 8] |= bit << (index % 8);
+    if pending_bits > 0 {
+        output.push(pending as u8);
     }
     output
 }
@@ -171,7 +176,7 @@ pub fn compress(values: &[u8]) -> Result<Vec<u8>, Error> {
     for value in values {
         counts[usize::from(*value)] += 1;
     }
-    let maximum = values.iter().copied().max().unwrap();
+    let maximum = counts.iter().rposition(|count| *count != 0).unwrap() as u8;
     let largest = *counts.iter().max().unwrap() as usize;
     if largest == values.len() || largest == 1 || largest < values.len() >> 7 {
         return Err(Error::other(
@@ -204,6 +209,95 @@ mod tests {
         read_ncount,
     };
     use std::sync::Arc;
+
+    // Keep the original bit-by-bit emitter as a byte-for-byte oracle for packing.
+    fn reference_header(counts: &[i16], log: u32) -> Vec<u8> {
+        let mut bits = Vec::new();
+        let mut append = |value: u32, width: u32| {
+            for bit in 0..width {
+                bits.push(((value >> bit) & 1) as u8);
+            }
+        };
+        append(log - 5, 4);
+        let mut remaining = (1i32 << log) + 1;
+        let mut threshold = 1i32 << log;
+        let mut width = log + 1;
+        let mut symbol = 0;
+        let mut previous_zero = false;
+        while remaining > 1 && symbol < counts.len() {
+            if previous_zero {
+                let start = symbol;
+                while symbol < counts.len() && counts[symbol] == 0 {
+                    symbol += 1;
+                }
+                let mut zeros = symbol - start;
+                while zeros >= 24 {
+                    append(65535, 16);
+                    zeros -= 24;
+                }
+                while zeros >= 3 {
+                    append(3, 2);
+                    zeros -= 3;
+                }
+                append(zeros as u32, 2);
+            }
+            let count = i32::from(counts[symbol]);
+            let cutoff = 2 * threshold - 1 - remaining;
+            remaining -= count.abs();
+            let mut encoded = count + 1;
+            if encoded >= threshold {
+                encoded += cutoff;
+            }
+            append(encoded as u32, width - u32::from(encoded < cutoff));
+            previous_zero = count == 0;
+            while remaining < threshold {
+                width -= 1;
+                threshold >>= 1;
+            }
+            symbol += 1;
+        }
+        let mut output = vec![0; bits.len().div_ceil(8)];
+        for (index, bit) in bits.into_iter().enumerate() {
+            output[index / 8] |= bit << (index % 8);
+        }
+        output
+    }
+
+    #[test]
+    fn packed_headers_match_bitwise_reference() {
+        for log in 5..=14 {
+            let table_size = 1i16 << log;
+            let mut cases = vec![vec![table_size - 1, 1], vec![table_size - 1, -1]];
+            for gap in [0, 1, 2, 3, 23, 24, 25, 47, 48, 49, 253, 254] {
+                let mut counts = vec![0; gap + 2];
+                counts[0] = table_size / 2;
+                counts[gap + 1] = table_size / 2;
+                cases.push(counts);
+                let mut counts = vec![0; gap + 2];
+                counts[0] = table_size - 1;
+                counts[gap + 1] = -1;
+                cases.push(counts);
+            }
+            for symbols in [2, 3, 7, 16, 31, 32, 63, 128, 255, 256] {
+                if symbols > table_size as usize {
+                    continue;
+                }
+                let mut counts = vec![table_size / symbols as i16; symbols];
+                counts[0] += table_size % symbols as i16;
+                cases.push(counts);
+                let mut counts = vec![-1; symbols];
+                counts[0] = table_size - symbols as i16 + 1;
+                cases.push(counts);
+            }
+            for counts in cases {
+                assert_eq!(
+                    header(&counts, log),
+                    reference_header(&counts, log),
+                    "table log {log}, counts {counts:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn uniform_header_round_trips() {

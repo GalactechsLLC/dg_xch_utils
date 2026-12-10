@@ -22,6 +22,28 @@ fn sw_from_limbs(limbs: &[u64]) -> Sw<8> {
 }
 
 #[test]
+fn bigint_conversion_preserves_signed_word_boundaries() {
+    for bits in [0usize, 1, 31, 32, 63, 64, 65, 127, 128, 511, 512] {
+        let magnitude = (BigInt::from(1u8) << bits) - 1u8;
+        for value in [magnitude.clone(), -magnitude] {
+            let converted = Sw::<8>::from_bigint(&value);
+            assert_eq!(converted.to_bigint(), value);
+            assert_eq!(converted.len, bits.div_ceil(64));
+        }
+    }
+    assert_eq!(
+        Sw::<0>::from_bigint(&BigInt::from(0u8)).to_bigint(),
+        BigInt::from(0u8)
+    );
+}
+
+#[test]
+#[should_panic(expected = "value exceeds fixed limb width")]
+fn bigint_conversion_rejects_overflow() {
+    let _ = Sw::<8>::from_bigint(&(BigInt::from(1u8) << 512usize));
+}
+
+#[test]
 fn divrem_mag_matches_bigint_division() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut cases: Vec<(Vec<u64>, Vec<u64>)> = vec![

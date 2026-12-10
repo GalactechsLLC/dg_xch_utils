@@ -17,6 +17,9 @@ pub struct ChainDefinition {
     pub falcon_aggregation: Option<crate::signatures::labrador::LabradorProfile>,
     pub network_id: String,
     pub genesis_seed: String,
+    /// A coordinated consensus upgrade on an existing DGX network, independent of its genesis identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chia_hf2_activation_height: Option<u32>,
     pub rewards: RewardSchedule,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_network: Option<ChiaNetwork>,
@@ -29,6 +32,7 @@ pub struct ChainDefinition {
 impl Default for ChainDefinition {
     fn default() -> Self {
         Self {
+            chia_hf2_activation_height: None,
             signature_profile: crate::signatures::SignatureProfile::Bls12381Aug,
             falcon_aggregation: None,
             network_id: "dgx".into(),
@@ -46,6 +50,7 @@ impl ChainDefinition {
     #[must_use]
     pub fn dg_pos2_test() -> Self {
         Self {
+            chia_hf2_activation_height: None,
             signature_profile: crate::signatures::SignatureProfile::Bls12381Aug,
             falcon_aggregation: None,
             network_id: "dg_pos2_test".into(),
@@ -140,7 +145,12 @@ impl ChainDefinition {
         let mut constants = if let Some(network) = self.base_network {
             ConsensusConstants {
                 rewards: self.rewards,
-                ..ConsensusConstants::from(network)
+                ..match network {
+                    // These constants are part of the persisted v3 chain identity.
+                    ChiaNetwork::Mainnet => super::constants::LEGACY_MAINNET,
+                    ChiaNetwork::Testnet11 => super::constants::LEGACY_TESTNET_11,
+                    _ => ConsensusConstants::from(network),
+                }
             }
         } else {
             ConsensusConstants {
@@ -158,26 +168,51 @@ impl ChainDefinition {
         }
         constants.signature_profile = self.signature_profile;
         constants.falcon_aggregation = self.falcon_aggregation;
+        let mut genesis_definition = self.clone();
+        genesis_definition.chia_hf2_activation_height = None;
         let identity = if self.base_network.is_some() {
             let mut identity = b"dg_xch/chain-definition/v3\0".to_vec();
-            identity
-                .extend(serde_json::to_vec(&(self, constants)).map_err(|error| error.to_string())?);
+            identity.extend(
+                serde_json::to_vec(&(&genesis_definition, constants))
+                    .map_err(|error| error.to_string())?,
+            );
             identity
         } else if let Some(parameters) = &self.consensus {
             parameters.apply(&mut constants)?;
             let mut identity = b"dg_xch/chain-definition/v2\0".to_vec();
-            identity.extend(serde_json::to_vec(self).map_err(|error| error.to_string())?);
+            identity.extend(
+                serde_json::to_vec(&genesis_definition).map_err(|error| error.to_string())?,
+            );
             identity
         } else {
             let mut identity = b"dg_xch/chain-definition/v1\0".to_vec();
-            identity
-                .extend(serde_json::to_vec(&(self, constants)).map_err(|error| error.to_string())?);
+            identity.extend(
+                serde_json::to_vec(&(&genesis_definition, constants))
+                    .map_err(|error| error.to_string())?,
+            );
             identity
         };
         constants.genesis_challenge = Bytes32::const_new(hash_256(identity));
         let mut signature_domain = b"dg_xch/agg-sig/v1\0".to_vec();
         signature_domain.extend_from_slice(constants.genesis_challenge.as_ref());
         constants.agg_sig_me_additional_data = Bytes32::const_new(hash_256(signature_domain));
+        if let Some(height) = self.chia_hf2_activation_height {
+            if height < constants.hard_fork2_height
+                || !matches!(constants.plot_size_v2, 18 | 20 | 22 | 24 | 26 | 28)
+                || constants.number_zero_bits_plot_filter_v2 > 13
+            {
+                return Err(
+                    "Chia HF2 requires an eligible PoS2 activation, plot size and filter width"
+                        .into(),
+                );
+            }
+            constants.chia_hf2_activation_height = Some(height);
+            constants.filter_window_size = super::constants::TESTNET_11.filter_window_size;
+            constants.max_effective_plot_filter_bits =
+                super::constants::TESTNET_11.max_effective_plot_filter_bits;
+            constants.plot_filter_v2_relative_height =
+                super::constants::TESTNET_11.plot_filter_v2_relative_height;
+        }
         Ok(constants)
     }
 

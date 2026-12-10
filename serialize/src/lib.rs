@@ -30,6 +30,7 @@ pub enum ChiaProtocolVersion {
     Chia0_0_36 = 36, //2.2.0
     #[default]
     Chia0_0_37 = 37, //2.5.5
+    Chia0_0_39 = 39, // Chia 3.0 farmer/harvester protocol
 }
 impl Display for ChiaProtocolVersion {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -38,6 +39,7 @@ impl Display for ChiaProtocolVersion {
             ChiaProtocolVersion::Chia0_0_35 => f.write_str("0.0.35"),
             ChiaProtocolVersion::Chia0_0_36 => f.write_str("0.0.36"),
             ChiaProtocolVersion::Chia0_0_37 => f.write_str("0.0.37"),
+            ChiaProtocolVersion::Chia0_0_39 => f.write_str("0.0.39"),
         }
     }
 }
@@ -49,6 +51,7 @@ impl FromStr for ChiaProtocolVersion {
             "0.0.35" => ChiaProtocolVersion::Chia0_0_35,
             "0.0.36" => ChiaProtocolVersion::Chia0_0_36,
             "0.0.37" => ChiaProtocolVersion::Chia0_0_37,
+            "0.0.39" => ChiaProtocolVersion::Chia0_0_39,
             _ => {
                 warn!(
                     "Failed to detect Protocol Version: {s}, defaulting to {}",
@@ -71,6 +74,17 @@ pub trait ChiaSerialize {
         bytes.extend(self.to_bytes(version)?);
         Ok(())
     }
+    /// Append the public Chia hash preimage. Streamables may commit to a witness through its quality.
+    fn append_digest_bytes(
+        &self,
+        bytes: &mut Vec<u8>,
+        version: ChiaProtocolVersion,
+    ) -> Result<(), Error>
+    where
+        Self: Sized,
+    {
+        self.append_bytes(bytes, version)
+    }
     fn from_bytes(bytes: &mut Cursor<&[u8]>, version: ChiaProtocolVersion) -> Result<Self, Error>
     where
         Self: Sized;
@@ -91,6 +105,59 @@ pub trait ChiaSerialize {
         Ok(value)
     }
 }
+/// Two consecutive options sharing a presence byte, in low-bit-first order.
+pub fn append_option_pair<T: ChiaSerialize, U: ChiaSerialize>(
+    first: Option<&T>,
+    second: Option<&U>,
+    bytes: &mut Vec<u8>,
+    version: ChiaProtocolVersion,
+) -> Result<(), Error> {
+    bytes.push(u8::from(first.is_some()) | (u8::from(second.is_some()) << 1));
+    if let Some(value) = first {
+        value.append_bytes(bytes, version)?;
+    }
+    if let Some(value) = second {
+        value.append_bytes(bytes, version)?;
+    }
+    Ok(())
+}
+
+pub fn append_digest_option_pair<T: ChiaSerialize, U: ChiaSerialize>(
+    first: Option<&T>,
+    second: Option<&U>,
+    bytes: &mut Vec<u8>,
+    version: ChiaProtocolVersion,
+) -> Result<(), Error> {
+    bytes.push(u8::from(first.is_some()) | (u8::from(second.is_some()) << 1));
+    if let Some(value) = first {
+        value.append_digest_bytes(bytes, version)?;
+    }
+    if let Some(value) = second {
+        value.append_digest_bytes(bytes, version)?;
+    }
+    Ok(())
+}
+
+pub fn read_option_pair<T: ChiaSerialize, U: ChiaSerialize>(
+    bytes: &mut Cursor<&[u8]>,
+    version: ChiaProtocolVersion,
+) -> Result<(Option<T>, Option<U>), Error> {
+    let flags = u8::from_bytes(bytes, version)?;
+    if flags > 3 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "invalid packed optional flags",
+        ));
+    }
+    let first = (flags & 1 != 0)
+        .then(|| T::from_bytes(bytes, version))
+        .transpose()?;
+    let second = (flags & 2 != 0)
+        .then(|| U::from_bytes(bytes, version))
+        .transpose()?;
+    Ok((first, second))
+}
+
 impl ChiaSerialize for OffsetDateTime {
     fn append_bytes(&self, bytes: &mut Vec<u8>, version: ChiaProtocolVersion) -> Result<(), Error> {
         (self.unix_timestamp() as u64).append_bytes(bytes, version)
@@ -121,14 +188,12 @@ impl ChiaSerialize for String {
         bytes.extend_from_slice(self.as_bytes());
         Ok(())
     }
-    fn to_bytes(&self, _version: ChiaProtocolVersion) -> Result<Vec<u8>, Error>
+    fn to_bytes(&self, version: ChiaProtocolVersion) -> Result<Vec<u8>, Error>
     where
         Self: Sized,
     {
-        let mut bytes: Vec<u8> = Vec::new();
-        #[allow(clippy::cast_possible_truncation)]
-        bytes.extend((self.len() as u32).to_be_bytes());
-        bytes.extend(self.as_bytes());
+        let mut bytes = Vec::with_capacity(4 + self.len());
+        self.append_bytes(&mut bytes, version)?;
         Ok(bytes)
     }
     fn from_bytes(bytes: &mut Cursor<&[u8]>, _version: ChiaProtocolVersion) -> Result<Self, Error>
@@ -153,8 +218,9 @@ impl ChiaSerialize for String {
                 format!("String length {vec_len} exceeds {remaining} remaining bytes"),
             ));
         }
-        let mut buf = vec![0u8; vec_len];
-        bytes.read_exact(&mut buf[0..vec_len])?;
+        let start = bytes.position() as usize;
+        let buf = bytes.get_ref()[start..start + vec_len].to_vec();
+        bytes.set_position(bytes.position() + vec_len as u64);
         String::from_utf8(buf).map_err(|e| {
             Error::new(
                 ErrorKind::InvalidInput,
@@ -210,20 +276,26 @@ where
         }
         Ok(())
     }
+    fn append_digest_bytes(
+        &self,
+        bytes: &mut Vec<u8>,
+        version: ChiaProtocolVersion,
+    ) -> Result<(), Error> {
+        match self {
+            Some(value) => {
+                bytes.push(1);
+                value.append_digest_bytes(bytes, version)?;
+            }
+            None => bytes.push(0),
+        }
+        Ok(())
+    }
     fn to_bytes(&self, version: ChiaProtocolVersion) -> Result<Vec<u8>, Error>
     where
         Self: Sized,
     {
         let mut bytes: Vec<u8> = Vec::new();
-        match &self {
-            Some(t) => {
-                bytes.push(1u8);
-                bytes.extend(t.to_bytes(version)?);
-            }
-            None => {
-                bytes.push(0u8);
-            }
-        }
+        self.append_bytes(&mut bytes, version)?;
         Ok(bytes)
     }
     fn from_bytes(bytes: &mut Cursor<&[u8]>, version: ChiaProtocolVersion) -> Result<Self, Error>
@@ -252,13 +324,20 @@ where
         self.0.append_bytes(bytes, version)?;
         self.1.append_bytes(bytes, version)
     }
+    fn append_digest_bytes(
+        &self,
+        bytes: &mut Vec<u8>,
+        version: ChiaProtocolVersion,
+    ) -> Result<(), Error> {
+        self.0.append_digest_bytes(bytes, version)?;
+        self.1.append_digest_bytes(bytes, version)
+    }
     fn to_bytes(&self, version: ChiaProtocolVersion) -> Result<Vec<u8>, Error>
     where
         Self: Sized,
     {
         let mut bytes: Vec<u8> = Vec::new();
-        bytes.extend(self.0.to_bytes(version)?);
-        bytes.extend(self.1.to_bytes(version)?);
+        self.append_bytes(&mut bytes, version)?;
         Ok(bytes)
     }
     fn from_bytes(bytes: &mut Cursor<&[u8]>, version: ChiaProtocolVersion) -> Result<Self, Error>
@@ -282,14 +361,21 @@ where
         self.1.append_bytes(bytes, version)?;
         self.2.append_bytes(bytes, version)
     }
+    fn append_digest_bytes(
+        &self,
+        bytes: &mut Vec<u8>,
+        version: ChiaProtocolVersion,
+    ) -> Result<(), Error> {
+        self.0.append_digest_bytes(bytes, version)?;
+        self.1.append_digest_bytes(bytes, version)?;
+        self.2.append_digest_bytes(bytes, version)
+    }
     fn to_bytes(&self, version: ChiaProtocolVersion) -> Result<Vec<u8>, Error>
     where
         Self: Sized,
     {
         let mut bytes: Vec<u8> = Vec::new();
-        bytes.extend(self.0.to_bytes(version)?);
-        bytes.extend(self.1.to_bytes(version)?);
-        bytes.extend(self.2.to_bytes(version)?);
+        self.append_bytes(&mut bytes, version)?;
         Ok(bytes)
     }
     fn from_bytes(bytes: &mut Cursor<&[u8]>, version: ChiaProtocolVersion) -> Result<Self, Error>
@@ -314,16 +400,23 @@ where
         }
         Ok(())
     }
+    fn append_digest_bytes(
+        &self,
+        bytes: &mut Vec<u8>,
+        version: ChiaProtocolVersion,
+    ) -> Result<(), Error> {
+        bytes.extend_from_slice(&(self.len() as u32).to_be_bytes());
+        for value in self {
+            value.append_digest_bytes(bytes, version)?;
+        }
+        Ok(())
+    }
     fn to_bytes(&self, version: ChiaProtocolVersion) -> Result<Vec<u8>, Error>
     where
         Self: Sized,
     {
         let mut bytes: Vec<u8> = Vec::new();
-        #[allow(clippy::cast_possible_truncation)]
-        bytes.extend((self.len() as u32).to_be_bytes());
-        for e in self {
-            bytes.extend(e.to_bytes(version)?);
-        }
+        self.append_bytes(&mut bytes, version)?;
         Ok(bytes)
     }
     fn from_bytes(bytes: &mut Cursor<&[u8]>, version: ChiaProtocolVersion) -> Result<Self, Error>
@@ -569,7 +662,10 @@ pub fn decode_size(stream: &mut dyn Read, initial_b: u8) -> Result<u64, Error> {
         b &= 0xff ^ bit_mask;
         bit_mask >>= 1;
     }
-    let mut size_blob: Vec<u8> = vec![0; bit_count];
+    // The prefix has at most eight leading bits, including invalid encodings.
+    // Read their payload before rejecting them to retain the stream position.
+    let mut size_buffer = [0u8; 8];
+    let size_blob = &mut size_buffer[..bit_count];
     size_blob[0] = b;
     if bit_count > 1 {
         stream.read_exact(&mut size_blob[1..])?;
@@ -578,7 +674,7 @@ pub fn decode_size(stream: &mut dyn Read, initial_b: u8) -> Result<u64, Error> {
     if size_blob.len() > 6 {
         return Err(Error::new(ErrorKind::InvalidInput, "bad encoding"));
     }
-    for b in &size_blob {
+    for b in size_blob {
         v <<= 8;
         v += u64::from(*b);
     }
@@ -602,12 +698,7 @@ impl<K: ChiaSerialize + Eq + Hash, V: ChiaSerialize> ChiaSerialize for HashMap<K
         Self: Sized,
     {
         let mut bytes: Vec<u8> = Vec::new();
-        #[allow(clippy::cast_possible_truncation)]
-        bytes.extend((self.len() as u32).to_be_bytes());
-        for (k, v) in self {
-            bytes.extend(k.to_bytes(version)?);
-            bytes.extend(v.to_bytes(version)?);
-        }
+        self.append_bytes(&mut bytes, version)?;
         Ok(bytes)
     }
 

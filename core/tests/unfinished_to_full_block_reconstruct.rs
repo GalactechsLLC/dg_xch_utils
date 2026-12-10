@@ -43,6 +43,8 @@ fn to_unfinished(block: &FullBlock) -> UnfinishedBlock {
         transactions_info: block.transactions_info.clone(),
         transactions_generator: block.transactions_generator.clone(),
         transactions_generator_ref_list: block.transactions_generator_ref_list.clone(),
+        transactions_generator_buffer: block.transactions_generator_buffer.clone(),
+        version: block.version,
     }
 }
 

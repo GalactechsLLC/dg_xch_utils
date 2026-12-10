@@ -431,6 +431,7 @@ async fn explicit_genesis_work_is_sent_only_to_timelords_without_a_peak() {
 #[tokio::test]
 async fn farmer_receives_latest_signage_immediately_after_handshake() {
     let sp = NewSignagePoint {
+        filter_challenge: None,
         challenge_hash: [1; 32].into(),
         challenge_chain_sp: [2; 32].into(),
         reward_chain_sp: [3; 32].into(),

@@ -111,6 +111,7 @@ pub type Pos1HarvesterConfig = DruidGardenHarvesterConfig;
 #[serde(rename_all = "snake_case")]
 pub enum GigahorseBackend {
     #[default]
+    Auto,
     Cpu,
     Cuda,
     Vulkan,
@@ -131,7 +132,7 @@ impl Default for GigahorseHarvesterConfig {
     fn default() -> Self {
         Self {
             plot_directories: Vec::new(),
-            backend: GigahorseBackend::Cpu,
+            backend: GigahorseBackend::Auto,
             device: 0,
             memory_mib: 12_288,
             threads: std::thread::available_parallelism().map_or(4, |count| count.get().min(16)),
@@ -159,8 +160,8 @@ impl GigahorseHarvesterConfig {
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Pos2Backend {
-    #[default]
     Cpu,
+    #[default]
     Auto,
     Cuda,
     Vulkan,
@@ -188,7 +189,7 @@ impl Default for Pos2HarvesterConfig {
     fn default() -> Self {
         Self {
             plot_directories: Vec::new(),
-            backend: Pos2Backend::Cpu,
+            backend: Pos2Backend::Auto,
             device: 0,
             cuda_helper: None,
             memory_mib: 1024,
@@ -597,7 +598,7 @@ mod harvester_config_tests {
         assert_eq!(config.directories(), [std::path::PathBuf::from("/plots")]);
         assert_eq!(
             config.gigahorse.unwrap_or_default().backend,
-            GigahorseBackend::Cpu
+            GigahorseBackend::Auto
         );
         let legacy: HarvesterConfig =
             serde_yaml::from_str("pos1:\n  plot_directories: [/old]\n").unwrap();

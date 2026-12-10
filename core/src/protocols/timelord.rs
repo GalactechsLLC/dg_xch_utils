@@ -33,6 +33,40 @@ pub struct NewPeakTimelord {
     pub passes_ses_height_but_not_yet_included: bool, //Min Version 0.0.34
 }
 
+/// Chia 3 includes an option tag even when no pre-signage-point header exists.
+/// Earlier DGX protocols omit the field entirely, before any Falcon authorization.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(untagged)]
+pub enum TimelordMmrRoot {
+    Chia(Option<Bytes32>),
+    #[default]
+    Legacy,
+}
+
+impl TimelordMmrRoot {
+    fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+}
+
+impl dg_xch_serialize::ChiaSerialize for TimelordMmrRoot {
+    fn to_bytes(&self, version: dg_xch_serialize::ChiaProtocolVersion) -> std::io::Result<Vec<u8>> {
+        match self {
+            Self::Legacy => Ok(Vec::new()),
+            Self::Chia(root) => root.to_bytes(version),
+        }
+    }
+    fn from_bytes(
+        bytes: &mut std::io::Cursor<&[u8]>,
+        version: dg_xch_serialize::ChiaProtocolVersion,
+    ) -> std::io::Result<Self> {
+        match bytes.get_ref().get(bytes.position() as usize) {
+            None | Some(b'D') => Ok(Self::Legacy),
+            _ => Option::from_bytes(bytes, version).map(Self::Chia),
+        }
+    }
+}
+
 #[derive(ChiaSerial, Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct NewUnfinishedBlockTimelord {
     pub reward_chain_block: RewardChainBlockUnfinished, //Min Version 0.0.34
@@ -41,6 +75,9 @@ pub struct NewUnfinishedBlockTimelord {
     pub foliage: Foliage,                               //Min Version 0.0.34
     pub sub_epoch_summary: Option<SubEpochSummary>,     //Min Version 0.0.34
     pub rc_prev: Bytes32,                               //Min Version 0.0.34
+    #[serde(default, skip_serializing_if = "TimelordMmrRoot::is_legacy")]
+    #[chia_skip_sexp]
+    pub header_mmr_root: TimelordMmrRoot,
     #[serde(
         default,
         skip_serializing_if = "crate::signatures::extension::AuthorizationExtension::is_none"

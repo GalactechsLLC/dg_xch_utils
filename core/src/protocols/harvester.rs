@@ -33,6 +33,10 @@ pub struct NewSignagePointHarvester {
     pub pool_difficulties: Vec<PoolDifficulty>, //Min Version 0.0.34
     pub filter_prefix_bits: i8,                 //Min Version 0.0.35
     pub last_tx_height: u32,                    //Min Version 0.0.37
+    #[serde(default)]
+    pub peak_height: u32,  //Min Version 0.0.39
+    #[serde(default)]
+    pub filter_challenge: Option<Bytes32>, //Min Version 0.0.39
 }
 impl dg_xch_serialize::ChiaSerialize for NewSignagePointHarvester {
     fn to_bytes(&self, version: ChiaProtocolVersion) -> Result<Vec<u8>, Error> {
@@ -61,7 +65,9 @@ impl dg_xch_serialize::ChiaSerialize for NewSignagePointHarvester {
             &self.pool_difficulties,
             version,
         )?);
-        if version >= ChiaProtocolVersion::Chia0_0_35 {
+        if version >= ChiaProtocolVersion::Chia0_0_39 {
+            self.peak_height.append_bytes(&mut bytes, version)?;
+        } else if version >= ChiaProtocolVersion::Chia0_0_35 {
             bytes.extend(dg_xch_serialize::ChiaSerialize::to_bytes(
                 &self.filter_prefix_bits,
                 version,
@@ -72,6 +78,9 @@ impl dg_xch_serialize::ChiaSerialize for NewSignagePointHarvester {
                 &self.last_tx_height,
                 version,
             )?);
+        }
+        if version >= ChiaProtocolVersion::Chia0_0_39 {
+            self.filter_challenge.append_bytes(&mut bytes, version)?;
         }
         Ok(bytes)
     }
@@ -88,15 +97,28 @@ impl dg_xch_serialize::ChiaSerialize for NewSignagePointHarvester {
         let signage_point_index = dg_xch_serialize::ChiaSerialize::from_bytes(bytes, version)?;
         let sp_hash = dg_xch_serialize::ChiaSerialize::from_bytes(bytes, version)?;
         let pool_difficulties = dg_xch_serialize::ChiaSerialize::from_bytes(bytes, version)?;
-        let filter_prefix_bits = if version >= ChiaProtocolVersion::Chia0_0_35 {
-            dg_xch_serialize::ChiaSerialize::from_bytes(bytes, version)?
+        let (peak_height, filter_prefix_bits) = if version >= ChiaProtocolVersion::Chia0_0_39 {
+            (
+                dg_xch_serialize::ChiaSerialize::from_bytes(bytes, version)?,
+                0,
+            )
+        } else if version >= ChiaProtocolVersion::Chia0_0_35 {
+            (
+                0,
+                dg_xch_serialize::ChiaSerialize::from_bytes(bytes, version)?,
+            )
         } else {
-            0i8
+            (0, 0)
         };
         let last_tx_height = if version >= ChiaProtocolVersion::Chia0_0_37 {
             dg_xch_serialize::ChiaSerialize::from_bytes(bytes, version)?
         } else {
             0u32
+        };
+        let filter_challenge = if version >= ChiaProtocolVersion::Chia0_0_39 {
+            dg_xch_serialize::ChiaSerialize::from_bytes(bytes, version)?
+        } else {
+            None
         };
         Ok(Self {
             challenge_hash,
@@ -107,6 +129,8 @@ impl dg_xch_serialize::ChiaSerialize for NewSignagePointHarvester {
             pool_difficulties,
             filter_prefix_bits,
             last_tx_height,
+            peak_height,
+            filter_challenge,
         })
     }
 }
@@ -146,6 +170,59 @@ impl From<u8> for SigningDataKind {
 pub struct SignatureRequestSourceData {
     pub kind: SigningDataKind, //Min Version 0.0.36
     pub data: Vec<u8>,         //Min Version 0.0.36
+}
+
+/// A Chia v2 harvester sends sixteen big-endian fragment values without a count prefix.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct PartialProof {
+    pub fragments: [u64; 16],
+}
+
+impl From<&PartialProof> for crate::clvm::sexp::SExp<'static> {
+    fn from(proof: &PartialProof) -> Self {
+        Self::from(&proof.fragments).cons(crate::constants::NULL_SEXP)
+    }
+}
+
+impl dg_xch_serialize::ChiaSerialize for PartialProof {
+    fn to_bytes(&self, version: ChiaProtocolVersion) -> Result<Vec<u8>, Error> {
+        let mut bytes = Vec::with_capacity(128);
+        self.append_bytes(&mut bytes, version)?;
+        Ok(bytes)
+    }
+    fn append_bytes(&self, bytes: &mut Vec<u8>, _: ChiaProtocolVersion) -> Result<(), Error> {
+        for value in self.fragments {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        Ok(())
+    }
+    fn from_bytes(
+        cursor: &mut std::io::Cursor<&[u8]>,
+        version: ChiaProtocolVersion,
+    ) -> Result<Self, Error> {
+        let mut fragments = [0; 16];
+        for value in &mut fragments {
+            *value = u64::from_bytes(cursor, version)?;
+        }
+        Ok(Self { fragments })
+    }
+}
+
+#[derive(ChiaSerial, Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct PartialProofsData {
+    pub challenge_hash: Bytes32,
+    pub sp_hash: Bytes32,
+    pub plot_identifier: String,
+    pub partial_proofs: Vec<PartialProof>,
+    pub signage_point_index: u8,
+    pub plot_size: u8,
+    pub plot_index: u16,
+    pub meta_group: u8,
+    pub strength: u8,
+    pub plot_group_id: Bytes32,
+    pub pool_public_key: Option<Bytes48>,
+    pub pool_contract_puzzle_hash: Option<Bytes32>,
+    pub plot_public_key: Bytes48,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]

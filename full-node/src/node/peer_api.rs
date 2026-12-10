@@ -181,14 +181,15 @@ mod protocol;
 pub(super) async fn on_connect_new_peak<S: BlockStore + Send + Sync>(store: &S) -> Option<NewPeak> {
     let (hash, height) = store.get_peak().await.ok().flatten()?;
     let block = store.get_block(&hash).await.ok().flatten()?;
-    let unfinished = block.reward_chain_block.get_unfinished();
-    let bytes = unfinished.to_bytes(ChiaProtocolVersion::default()).ok()?;
     Some(NewPeak {
         header_hash: hash,
         height,
         weight: block.reward_chain_block.weight,
         fork_point_with_previous_peak: height,
-        unfinished_reward_block_hash: dg_xch_core::utils::hash_256(&bytes).into(),
+        unfinished_reward_block_hash: block
+            .foliage
+            .foliage_block_data
+            .unfinished_reward_block_hash,
     })
 }
 

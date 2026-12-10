@@ -208,6 +208,17 @@ impl<T: BlockStore + Send + Sync> BlockStore for Arc<T> {
         (**self).persist_prepared_archive_in(batch, prepared).await
     }
 
+    async fn get_mmr_checkpoint(&self, hash: &Bytes32) -> Result<Option<Vec<u8>>, StoreError> {
+        (**self).get_mmr_checkpoint(hash).await
+    }
+    async fn put_mmr_checkpoint_in(
+        &self,
+        batch: &mut BatchHandle,
+        hash: &Bytes32,
+        peaks: &[u8],
+    ) -> Result<(), StoreError> {
+        (**self).put_mmr_checkpoint_in(batch, hash, peaks).await
+    }
     async fn get_block_record(&self, hh: &Bytes32) -> Result<Option<BlockRecord>, StoreError> {
         (**self).get_block_record(hh).await
     }

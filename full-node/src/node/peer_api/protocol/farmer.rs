@@ -54,13 +54,14 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> StoreApi<S> {
         // which we always defer).
         let verdict = {
             let slot = self.slot_state.lock().await;
-            dg_xch_node::farmer::validate_declared_proof_with_context(
+            dg_xch_node::farmer::validate_declared_proof_with_filter(
                 &self.constants,
                 &declare,
                 height,
                 previous_transaction_height,
                 |cc_sp| slot.get_signage_point(cc_sp),
                 |cc| slot.get_sub_slot(cc).is_some(),
+                |cc, index| slot.filter_challenge(cc, index),
             )
         };
         match verdict {
@@ -228,7 +229,14 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> StoreApi<S> {
         // of the now-signed foliage) is the FullBlock header hash, recorded so the follow driver counts
         // this block when it confirms (S8). The foliage is fixed from here — infusion never touches it.
         self.producer.ub_assembled();
-        let partial = candidate.reward_chain_block.hash().ok();
+        let partial = candidate
+            .reward_chain_block
+            .hash_for_constants(
+                &self
+                    .constants
+                    .proof_rules_for_block_version(candidate.version),
+            )
+            .ok();
         if let Ok(bytes) = candidate
             .foliage
             .to_bytes(dg_xch_serialize::ChiaProtocolVersion::default())

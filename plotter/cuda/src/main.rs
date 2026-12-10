@@ -307,6 +307,7 @@ fn build(
         k: u32::from(params.k()),
         strength: u32::from(params.strength()),
         testnet: u32::from(params.is_testnet()),
+        fragment_keys: dg_xch_pos2::compute::config(&params).fragment_keys,
     };
     let check_memory = |entries: usize| -> Result<(), Error> {
         let bytes = (entries as u64)
@@ -588,6 +589,9 @@ fn main() -> Result<(), Error> {
         let cancelled = AtomicBool::new(false);
         let mut plot =
             dg_xch_plotter::reader::PlotReader::open(path, args.testnet, limits.memory_bytes)?;
+        if plot.info.group_id.is_some() {
+            plot.select_group_member(args.index)?;
+        }
         let mut engine = CudaHasher::new(plot.params(), args.device)?;
         let challenge = decode::<32>(
             args.challenge

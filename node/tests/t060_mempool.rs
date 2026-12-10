@@ -91,6 +91,7 @@ fn conds(spends: Vec<Spend>, fee: u64, cost: u64) -> SpendBundleConditions {
         before_seconds_absolute: None,
         agg_sig_unsafe: vec![],
         falcon_signatures: vec![],
+        amount_encoding: None,
         cost,
         removal_amount: removal,
         addition_amount: removal - u128::from(fee),
@@ -1472,4 +1473,56 @@ async fn items_by_feerate_orders_by_raw_fee_per_cost() {
         vec![simple, many],
         "assembly order is virtual-cost priority: simple first — the two orders diverge"
     );
+}
+
+#[tokio::test]
+async fn new_peak_batches_seen_removal_and_preserves_fifo_after_readmission() {
+    let store = store().await;
+    let mut mp = Mempool::new(&MAINNET);
+    mp.set_peak(100, 1_000);
+    let first = seed_item(&mut mp, &store, 0xe1, 100, 1_000).await;
+    let survivor = seed_item(&mut mp, &store, 0xe2, 100, 1_000).await;
+    let last = seed_item(&mut mp, &store, 0xe3, 100, 1_000).await;
+    for name in [first, survivor, last] {
+        mp.add_seen(name);
+    }
+    // Fill the cache to its 10k bound so removing two block-included entries
+    // and re-adding one exercises both membership and later FIFO eviction.
+    let synthetic = |value: u64| {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&value.to_be_bytes());
+        Bytes32::from(bytes)
+    };
+    for value in 0..9_997 {
+        mp.add_seen(synthetic(value));
+    }
+    let result = mp
+        .new_peak(
+            &store,
+            101,
+            1_040,
+            &[
+                coin(0xe1, u64::MAX / 2).name(),
+                coin(0xe3, u64::MAX / 2).name(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.dropped, 2);
+    assert!(!mp.seen(&first));
+    assert!(!mp.seen(&last));
+    assert!(mp.seen(&survivor));
+    mp.add_seen(first);
+    mp.add_seen(synthetic(9_997));
+    assert!(mp.seen(&survivor));
+    mp.add_seen(synthetic(9_998));
+    assert!(
+        !mp.seen(&survivor),
+        "oldest surviving entry must evict first"
+    );
+    assert!(
+        mp.seen(&first),
+        "readmitted entry must retain its new FIFO position"
+    );
+    assert!(!mp.seen(&last));
 }

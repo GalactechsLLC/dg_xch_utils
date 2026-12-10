@@ -63,3 +63,12 @@ CLAUDE.md
 
 # Private research provenance is retained locally.
 /labrador/native/sources.private.json
+
+# Local plotting experiment ledgers and research audits.
+node-cache-validation-*.json
+optimization-audit-*.json
+
+# Local CNI research exports and working copies.
+/artifacts/cni-market-maker-full-2026-10-29/
+/artifacts/cni-prefarm-2026-10-28/
+/artifacts/.cni-mm-working/

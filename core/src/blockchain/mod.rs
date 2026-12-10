@@ -1,4 +1,5 @@
 pub mod announcement;
+pub(crate) mod block_generator_fields;
 pub mod block_record;
 pub mod blockchain_state;
 pub mod challenge_block_info;

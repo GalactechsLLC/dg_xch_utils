@@ -10,14 +10,14 @@ pub fn op_keccak256<D: Dialect>(
     arena: &Arena,
     mut args: NodePtr,
     max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
-    let mut cost = 50;
+    let mut cost = dialect.cost(50, 2350);
     let mut hash = Keccak256::new();
     while let Some((arg, rest)) = arena.next(args) {
         args = rest;
         let bytes = atom(arena, arg, "keccak256")?;
-        cost += 160 + bytes.as_ref().len() as u64 * 2;
+        cost += dialect.cost(160, 100) + bytes.as_ref().len() as u64 * dialect.cost(2, 10);
         check_cost(cost, max_cost)?;
         hash.update(bytes.as_ref());
     }

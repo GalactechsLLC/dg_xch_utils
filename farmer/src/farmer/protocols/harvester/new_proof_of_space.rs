@@ -7,12 +7,11 @@ use blst::BLST_ERROR;
 use blst::min_pk::{AggregateSignature, PublicKey, Signature};
 use dg_xch_clients::api::pool::PoolClient;
 use dg_xch_clients::websocket::farmer::FarmerClient;
-use dg_xch_core::blockchain::proof_of_space::{generate_plot_public_key, generate_taproot_sk};
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::clvm::bls_bindings::{sign, sign_prepend};
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::consensus::pot_iterations::{
-    calculate_iterations_quality_for_proof, calculate_sp_interval_iters,
+    calculate_iterations_quality_for_proof_at_height, calculate_sp_interval_iters,
 };
 use dg_xch_core::constants::AUG_SCHEME_DST;
 use dg_xch_core::protocols::farmer::{FarmerIdentifier, NewSignagePoint};
@@ -25,7 +24,7 @@ use dg_xch_core::protocols::pool::{
 };
 use dg_xch_core::traits::SizedBytes;
 use dg_xch_core::utils::hash_256;
-use dg_xch_pos::verify_and_get_quality_string_with_context;
+use dg_xch_pos::verify_at_signage_point;
 use dg_xch_serialize::ChiaSerialize;
 use log::{debug, error, info, warn};
 use std::collections::hash_map::Entry;
@@ -102,13 +101,13 @@ where
 
     async fn handle_proof(&self, new_pos: NewProofOfSpace) -> Result<(), Error> {
         debug!("Got NewProofOfSpace, Searching for SP: {}", new_pos.sp_hash);
-        if let Some(sps) = self
-            .shared_state
-            .signage_points
-            .read()
-            .await
-            .get(&new_pos.sp_hash)
-        {
+        // Snapshot before validation/signing/network awaits so incoming signage
+        // points and cache eviction do not wait for proof handling to finish.
+        let signage_points = {
+            let points = self.shared_state.signage_points.read().await;
+            points.get(&new_pos.sp_hash).cloned()
+        };
+        if let Some(sps) = signage_points {
             debug!("Found SignagePoint List ");
             if sps.is_empty() {
                 warn!("Empty Signage Point List");
@@ -122,20 +121,14 @@ where
                     new_pos.signage_point_index,
                 )
             }) {
-                if let Some(qs) = verify_and_get_quality_string_with_context(
-                    &new_pos.proof,
-                    &self.constants,
-                    new_pos.challenge_hash,
-                    new_pos.sp_hash,
-                    sp.peak_height,
-                    sp.last_tx_height,
-                ) {
-                    let required_iters = calculate_iterations_quality_for_proof(
+                if let Some(qs) = verify_at_signage_point(&new_pos.proof, &self.constants, sp) {
+                    let required_iters = calculate_iterations_quality_for_proof_at_height(
                         &self.constants,
                         &new_pos.proof,
                         qs,
                         sp.difficulty,
                         new_pos.sp_hash,
+                        sp.last_tx_height,
                     );
                     if required_iters
                         < calculate_sp_interval_iters(&self.constants, sp.sub_slot_iters)?
@@ -177,8 +170,13 @@ where
                     if let Some(p2_singleton_puzzle_hash) = &new_pos.proof.pool_contract_puzzle_hash
                         && !partial_submitted
                     {
-                        self.handle_partial(p2_singleton_puzzle_hash, &qs, new_pos.clone())
-                            .await?;
+                        self.handle_partial(
+                            p2_singleton_puzzle_hash,
+                            &qs,
+                            new_pos.clone(),
+                            sp.last_tx_height,
+                        )
+                        .await?;
                         partial_submitted = true;
                     } else if new_pos.proof.pool_contract_puzzle_hash.is_none() {
                         warn!("Not a pooling proof of space");
@@ -349,6 +347,7 @@ where
         contract: &Bytes32,
         quality: &Bytes32,
         new_pos: NewProofOfSpace,
+        last_tx_height: u32,
     ) -> Result<(), Error> {
         use dg_xch_core::protocols::pool_falcon as wire;
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -373,12 +372,13 @@ where
         else {
             return Ok(());
         };
-        let required = calculate_iterations_quality_for_proof(
+        let required = calculate_iterations_quality_for_proof_at_height(
             &self.constants,
             &new_pos.proof,
             *quality,
             state.current_difficulty,
             new_pos.sp_hash,
+            last_tx_height,
         );
         if required
             >= calculate_sp_interval_iters(&self.constants, self.constants.pool_sub_slot_iters)?
@@ -470,11 +470,12 @@ where
         p2_singleton_puzzle_hash: &Bytes32,
         qs: &Bytes32,
         new_pos: NewProofOfSpace,
+        last_tx_height: u32,
     ) -> Result<(), Error> {
         if !self.constants.signature_profile.is_bls() {
             #[cfg(feature = "falcon")]
             return self
-                .handle_falcon_partial(p2_singleton_puzzle_hash, qs, new_pos)
+                .handle_falcon_partial(p2_singleton_puzzle_hash, qs, new_pos, last_tx_height)
                 .await;
             #[cfg(not(feature = "falcon"))]
             return Err(Error::other("Falcon partials require the falcon feature"));
@@ -520,12 +521,13 @@ where
             .map(|v| v.current_difficulty)
         {
             (
-                calculate_iterations_quality_for_proof(
+                calculate_iterations_quality_for_proof_at_height(
                     &self.constants,
                     &new_pos.proof,
                     *qs,
                     pool_dif,
                     new_pos.sp_hash,
+                    last_tx_height,
                 ),
                 pool_dif,
             )
@@ -592,6 +594,7 @@ where
             rc_block_unfinished: None,
         };
         let handler = PartialHandler {
+            last_tx_height,
             config: self.config.clone(),
             pool_client: self.pool_client.clone(),
             shared_state: self.shared_state.clone(),
@@ -622,6 +625,7 @@ pub struct PartialHandler<
     pub config: Arc<RwLock<Config<C>>>,
     pub auth_token_timeout: u8,
     pub p2_singleton_puzzle_hash: Bytes32,
+    pub last_tx_height: u32,
     pub new_pos: NewProofOfSpace,
     pub payload: PostPartialPayload,
     pub payload_bytes: Vec<u8>,
@@ -661,12 +665,22 @@ impl<
             .map_err(|e| Error::new(ErrorKind::InvalidInput, format!("{e:?}")))?;
         for (pk, sk) in self.shared_state.farmer_private_keys.iter() {
             if *pk == respond_sigs.farmer_pk {
-                let agg_pk = generate_plot_public_key(&local_pk, &pk.into(), true)?;
+                let (agg_pk, taproot) = self.new_pos.proof.signing_plot_keys(
+                    &self
+                        .config
+                        .read()
+                        .await
+                        .constants()?
+                        .proof_rules_at_height(self.last_tx_height),
+                    &local_pk,
+                    &pk.into(),
+                )?;
                 if agg_pk.to_bytes() != self.new_pos.proof.plot_public_key.bytes() {
                     return Err(Error::new(ErrorKind::InvalidInput, "Key Mismatch"));
                 }
                 let sig_farmer = sign_prepend(sk, &self.payload_bytes, &agg_pk);
-                let taproot_sk = generate_taproot_sk(&local_pk, &pk.into())?;
+                let taproot_sk =
+                    taproot.ok_or_else(|| Error::other("pool partial requires a taproot key"))?;
                 let taproot_sig = sign_prepend(&taproot_sk, &self.payload_bytes, &agg_pk);
                 let p_sig = AggregateSignature::aggregate(
                     &[&sig_farmer, &response_msg_sig, &taproot_sig],
@@ -843,6 +857,7 @@ mod proof_binding_tests {
     #[test]
     fn proofs_match_challenge_hash_signage_hash_and_index() {
         let point = NewSignagePoint {
+            filter_challenge: None,
             challenge_hash: [1; 32].into(),
             challenge_chain_sp: [2; 32].into(),
             reward_chain_sp: [3; 32].into(),

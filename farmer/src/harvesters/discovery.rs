@@ -18,7 +18,7 @@ pub fn detect_plot_format(mut input: impl Read) -> Result<PlotFormat, Error> {
     let mut prefix = [0; 54];
     input.read_exact(&mut prefix[..4])?;
     match &prefix[..4] {
-        b"pos2" => return Ok(PlotFormat::Pos2),
+        b"pos2" | b"PoS2" => return Ok(PlotFormat::Pos2),
         b"PLOT" => return Ok(PlotFormat::Bladebit),
         _ => {}
     }
@@ -90,8 +90,10 @@ impl PlotInventory {
                         }
                     };
                     let path = entry.path();
-                    if path.extension().is_none_or(|extension| extension != "plot")
-                        || !path.is_file()
+                    if !matches!(
+                        path.extension().and_then(|extension| extension.to_str()),
+                        Some("plot" | "gplot")
+                    ) || !path.is_file()
                     {
                         continue;
                     }

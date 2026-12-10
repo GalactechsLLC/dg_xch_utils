@@ -4,6 +4,31 @@ use dg_xch_core::consensus::constants::MAINNET;
 use dg_xch_stores::SqliteStore;
 use std::sync::atomic::Ordering;
 
+#[test]
+fn previous_record_view_borrows_cache_and_preserves_overrides() {
+    let previous: BlockRecord =
+        serde_json::from_str(include_str!("../fixtures/block_record_4999999.json")).unwrap();
+    let records = HashMap::from([(previous.header_hash, previous.clone())]);
+    let view = records_with_previous(&records, &previous);
+    assert!(matches!(view, Cow::Borrowed(_)));
+    assert!(std::ptr::eq(view.as_ref(), &records));
+
+    // Same hash does not permit using stale derived fields from the cache.
+    let mut replacement = previous.clone();
+    replacement.required_iters += 1;
+    let view = records_with_previous(&records, &replacement);
+    assert!(matches!(view, Cow::Owned(_)));
+    assert_eq!(view.get(&previous.header_hash), Some(&replacement));
+    assert_eq!(records.get(&previous.header_hash), Some(&previous));
+
+    let empty = HashMap::new();
+    let view = records_with_previous(&empty, &previous);
+    assert!(matches!(view, Cow::Owned(_)));
+    assert_eq!(view.len(), 1);
+    assert_eq!(view.get(&previous.header_hash), Some(&previous));
+    assert!(empty.is_empty());
+}
+
 fn block() -> FullBlock {
     serde_json::from_str(include_str!("../fixtures/full_block_5000000.json")).unwrap()
 }
@@ -82,10 +107,28 @@ async fn stale_precompute_cannot_verify_a_different_aggregate_signature() {
         .as_mut()
         .unwrap()
         .aggregated_signature = dg_xch_core::blockchain::sized_bytes::Bytes96::default();
-    assert!(engine.validate_body(&block, &[], (0, None), None).is_err());
     assert!(
         engine
-            .validate_body(&block, &[], (0, None), Some(pre))
+            .validate_body(
+                &NativePrimitives,
+                &block,
+                &[],
+                (0, None),
+                block.height(),
+                None
+            )
+            .is_err()
+    );
+    assert!(
+        engine
+            .validate_body(
+                &NativePrimitives,
+                &block,
+                &[],
+                (0, None),
+                block.height(),
+                Some(pre)
+            )
             .is_err()
     );
 }
@@ -141,10 +184,28 @@ async fn precompute_with_different_resolved_refs_recomputes_inline() {
         generator: dg_xch_core::clvm::program::SerializedProgram::from(vec![0x80]),
     }];
     let pre = PrecomputedBody::new(&block, &MAINNET, conditions, false, &references).unwrap();
-    assert!(engine.validate_body(&block, &[], (0, None), None).is_ok());
     assert!(
         engine
-            .validate_body(&block, &[], (0, None), Some(pre))
+            .validate_body(
+                &NativePrimitives,
+                &block,
+                &[],
+                (0, None),
+                block.height(),
+                None
+            )
+            .is_ok()
+    );
+    assert!(
+        engine
+            .validate_body(
+                &NativePrimitives,
+                &block,
+                &[],
+                (0, None),
+                block.height(),
+                Some(pre)
+            )
             .is_ok()
     );
 }

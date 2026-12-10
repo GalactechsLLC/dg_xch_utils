@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 mod handshake;
 mod new_proof_or_space;
+mod partial_proofs;
 mod respond_signatures;
 use handshake::HandshakeHandle;
 
@@ -85,6 +86,20 @@ impl<T: PoolClient + Sized + Sync + Send + 'static, S: Sync + Send + 'static> Fa
         full_node_client: Arc<RwLock<Option<FarmerClient<S>>>>,
         additional_headers: Arc<HashMap<String, String>>,
     ) -> HashMap<Uuid, Arc<ChiaMessageHandler>> {
+        let proofs = Arc::new(NewProofOfSpaceHandle {
+            pool_client,
+            signage_points: shared_state.signage_points.clone(),
+            quality_to_identifiers: shared_state.quality_to_identifiers.clone(),
+            proofs_of_space: shared_state.proofs_of_space.clone(),
+            cache_time: shared_state.cache_time.clone(),
+            farmer_private_keys: shared_state.farmer_private_keys.clone(),
+            auth_secret_keys: shared_state.owner_public_keys_to_auth_secret_keys.clone(),
+            pool_state: shared_state.pool_states.clone(),
+            config: config.clone(),
+            headers: additional_headers,
+            #[cfg(feature = "metrics")]
+            metrics: shared_state.metrics.clone(),
+        });
         HashMap::from([
             (
                 Uuid::new_v4(),
@@ -109,22 +124,18 @@ impl<T: PoolClient + Sized + Sync + Send + 'static, S: Sync + Send + 'static> Fa
                         id: None,
                         custom_fn: None,
                     }),
-                    Arc::new(NewProofOfSpaceHandle {
-                        pool_client,
-                        signage_points: shared_state.signage_points.clone(),
-                        quality_to_identifiers: shared_state.quality_to_identifiers.clone(),
-                        proofs_of_space: shared_state.proofs_of_space.clone(),
-                        cache_time: shared_state.cache_time.clone(),
-                        farmer_private_keys: shared_state.farmer_private_keys.clone(),
-                        auth_secret_keys: shared_state
-                            .owner_public_keys_to_auth_secret_keys
-                            .clone(),
-                        pool_state: shared_state.pool_states.clone(),
-                        config: config.clone(),
-                        headers: additional_headers,
-                        #[cfg(feature = "metrics")]
-                        metrics: shared_state.metrics.clone(),
+                    proofs.clone(),
+                )),
+            ),
+            (
+                Uuid::new_v4(),
+                Arc::new(ChiaMessageHandler::new(
+                    Arc::new(ChiaMessageFilter {
+                        msg_type: Some(ProtocolMessageTypes::PartialProofs),
+                        id: None,
+                        custom_fn: None,
                     }),
+                    Arc::new(partial_proofs::PartialProofsHandle::new(proofs)),
                 )),
             ),
             (

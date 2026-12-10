@@ -9,6 +9,7 @@ const PAIR_CONFIG: Config = Config {
     k: 28,
     strength: 2,
     testnet: 0,
+    fragment_keys: [[0; 4]; 4],
 };
 
 #[inline]

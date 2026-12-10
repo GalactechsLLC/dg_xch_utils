@@ -417,8 +417,10 @@ fn knapsack_coin_algorithm(
     let mut best_set_of_coins: Option<HashSet<Coin>> = None;
     let seed = Bytes32::new(seed.unwrap_or(*b"---------knapsack seed----------"));
     let mut rand = StdRng::from_seed(seed.bytes());
+    let mut selected_coins = HashSet::default();
     for _ in 0..1000 {
-        let mut selected_coins = HashSet::default();
+        // Trials only change membership; retain the allocation between trials.
+        selected_coins.clear();
         let mut selected_coins_sum = 0;
         let mut n_pass = 0;
         let mut target_reached = false;

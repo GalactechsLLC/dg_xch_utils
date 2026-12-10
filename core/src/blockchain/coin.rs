@@ -25,7 +25,7 @@ impl<'a> TryFrom<&'a SExp<'a>> for Coin {
             amount: amount
                 .as_int()?
                 .to_u64()
-                .ok_or(ClvmError::AtomNotValidU64(amount.to_string()))?,
+                .ok_or_else(|| ClvmError::AtomNotValidU64(amount.to_string()))?,
         })
     }
 }

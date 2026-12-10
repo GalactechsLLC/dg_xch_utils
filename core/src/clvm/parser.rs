@@ -223,12 +223,24 @@ fn traverse_backref_path(
 }
 
 pub fn sexp_to_bytes(sexp: &SExp) -> std::io::Result<SerializedProgram> {
+    sexp_to_bytes_limited(sexp, usize::MAX)
+}
+
+pub fn sexp_to_bytes_limited(sexp: &SExp, limit: usize) -> std::io::Result<SerializedProgram> {
     let mut buffer = Cursor::new(Vec::new());
     let mut stack: Vec<&SExp> = vec![sexp];
     while let Some(v) = stack.pop() {
+        if buffer.get_ref().len() >= limit {
+            return Err(std::io::Error::other(
+                "CLVM serialization exceeds response limit",
+            ));
+        }
         match v {
             SExp::Atom(atom) => {
                 let data = atom.as_ref();
+                if data.len() > limit - buffer.get_ref().len() {
+                    return Err(std::io::Error::other("CLVM atom exceeds response limit"));
+                }
                 if data.is_empty() {
                     buffer.write_all(&[0x80_u8])?;
                 } else if data.len() == 1 && (data[0] <= MAX_SINGLE_BYTE) {
@@ -244,6 +256,11 @@ pub fn sexp_to_bytes(sexp: &SExp) -> std::io::Result<SerializedProgram> {
                 stack.push(pair.first());
             }
         }
+    }
+    if buffer.get_ref().len() > limit {
+        return Err(std::io::Error::other(
+            "CLVM serialization exceeds response limit",
+        ));
     }
     Ok(buffer.into_inner().into())
 }

@@ -8,6 +8,12 @@ pub trait Dialect {
     // The active CLVM flag set — operators with flag-dependent behavior (size limits, cost-model
     // selection) read it.
     fn flags(&self) -> u32;
+    fn chia_hf2(&self) -> bool {
+        self.flags() & crate::clvm::utils::CHIA_HF2_OPS != 0
+    }
+    fn cost(&self, legacy: u64, hf2: u64) -> u64 {
+        if self.chia_hf2() { hf2 } else { legacy }
+    }
     /// Run an operator and return its DESCRIBED result. Materialization is the caller's, so the
     /// runtime can decide to reclaim the operand evaluation first.
     fn op(
@@ -162,6 +168,10 @@ impl Dialect for ChiaDialect {
                 op_modpow
             }
             61 => op_mod,
+            63 if self.chia_hf2() => crate::clvm::core_ops::op_sha256_tree,
+            64 | 65 if self.chia_hf2() => {
+                return op_secp_verify(arena, argument_list, max_cost, v == 65);
+            }
             62 if (self.flags & ENABLE_KECCAK_OPS_OUTSIDE_FORK) != 0 => op_keccak256,
             _ => {
                 return if (self.flags & NO_UNKNOWN_OPS) != 0 {

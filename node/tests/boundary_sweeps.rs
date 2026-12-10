@@ -115,7 +115,28 @@ fn unfinished_on(prev: &BlockRecord) -> UnfinishedBlock {
         transactions_info: None,
         transactions_generator: None,
         transactions_generator_ref_list: Vec::new(),
+        transactions_generator_buffer: None,
+        version: 0,
     }
+}
+
+#[test]
+fn unfinished_summary_at_height_138238_can_retarget_with_the_loaded_history() {
+    let height = 138_238;
+    let boundary = height + 2;
+    let depth = difficulty_record_depth(&MAINNET, height);
+    let blocks = chain(height + 1 - depth, height, boundary);
+    let unfinished = unfinished_on(&blocks[&h32(height)]);
+    let summary = next_sub_epoch_summary(&MAINNET, &blocks, 1, &unfinished, true)
+        .unwrap()
+        .expect("prediction should include the upcoming epoch summary");
+    assert!(summary.new_difficulty.is_some() && summary.new_sub_slot_iters.is_some());
+
+    // Previously the loader kept only the last sub-epoch and its safety margin.
+    let old_floor = height - height % MAINNET.sub_epoch_blocks - 4 * MAINNET.max_sub_slot_blocks;
+    let shallow = chain(old_floor, height, boundary);
+    let error = next_sub_epoch_summary(&MAINNET, &shallow, 1, &unfinished, true).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
 }
 
 // Sweep 2a — next_sub_epoch_summary at every sub-epoch offset class (mid-epoch, summary pending):

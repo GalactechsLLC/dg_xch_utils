@@ -121,6 +121,24 @@ fn body(view: &View<'_>, id: &Bytes32) -> Result<Option<FullBlock>, StoreError> 
 
 #[async_trait]
 impl BlockStore for RocksDbStore {
+    async fn get_mmr_checkpoint(&self, hash: &Bytes32) -> Result<Option<Vec<u8>>, StoreError> {
+        let k = key(b'M', hash);
+        self.read("mmr_checkpoint", move |view| view.get(&k)).await
+    }
+    async fn put_mmr_checkpoint_in(
+        &self,
+        batch: &mut BatchHandle,
+        hash: &Bytes32,
+        peaks: &[u8],
+    ) -> Result<(), StoreError> {
+        let k = key(b'M', hash);
+        let bytes = peaks.to_vec();
+        self.mutate(batch, "mmr_checkpoint", move |view| {
+            view.put(k, bytes);
+            Ok(())
+        })
+        .await
+    }
     async fn get_block_record(&self, hh: &Bytes32) -> Result<Option<BlockRecord>, StoreError> {
         let hh = *hh;
         self.read("block_record", move |view| record(view, &hh))
@@ -177,7 +195,11 @@ impl BlockStore for RocksDbStore {
             let Some(id) = view.get(&key(MAIN, h.to_be_bytes()))? else {
                 return Ok(None);
             };
-            Ok(body(view, &hash(&id)?)?.and_then(|block| block.transactions_generator))
+            Ok(body(view, &hash(&id)?)?.and_then(|block| {
+                block
+                    .transactions_generator
+                    .or(block.transactions_generator_buffer)
+            }))
         })
         .await
     }

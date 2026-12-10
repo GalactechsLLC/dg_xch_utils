@@ -208,7 +208,7 @@ async fn check(
                         .map(|p| 897 + 2 + p.message.len() + 666)
                         .sum::<usize>()
                     + auth.transactions.len() * 666;
-                if let Some(program) = &block.transactions_generator {
+                if let Some(program) = block.generator_program() {
                     use dg_xch_core::consensus::block_generator::{
                         BlockGeneratorFlags, BlockGeneratorInput, execute_block_generator_result,
                         validate_block_authorization,

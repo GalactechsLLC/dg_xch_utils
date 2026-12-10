@@ -1,6 +1,6 @@
 use crate::protocol::{self, ChiaCertificateVerifier};
 use dg_xch_core::{
-    blockchain::{peer_info::TimestampedPeerInfo, unsized_bytes::UnsizedBytes},
+    blockchain::peer_info::TimestampedPeerInfo,
     constants::CHIA_CA_KEY,
     protocols::{
         ChiaMessage, NodeType, ProtocolMessageTypes,
@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, client_async_with_config,
-    tungstenite::{Message, protocol::WebSocketConfig},
+    tungstenite::{Bytes, Message, protocol::WebSocketConfig},
 };
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -61,12 +61,17 @@ fn decode<T: ChiaSerialize>(bytes: &[u8], version: ChiaProtocolVersion) -> Resul
     }
     T::from_bytes_exact(bytes, version)
 }
-fn envelope(bytes: &[u8], version: ChiaProtocolVersion) -> Result<ChiaMessage, Error> {
+struct Envelope {
+    msg_type: ProtocolMessageTypes,
+    id: Option<u16>,
+    data: Bytes,
+}
+fn envelope(bytes: Bytes, version: ChiaProtocolVersion) -> Result<Envelope, Error> {
     if bytes.len() > LIMIT {
         return Err(Error::other("oversized protocol frame"));
     }
     // Unknown extension types do not affect the crawler's stable wire subset.
-    let mut cursor = Cursor::new(bytes);
+    let mut cursor = Cursor::new(bytes.as_ref());
     let kind = u8::from_bytes(&mut cursor, version)?;
     let id = Option::<u16>::from_bytes(&mut cursor, version)?;
     let size = u32::from_bytes(&mut cursor, version)? as usize;
@@ -74,10 +79,12 @@ fn envelope(bytes: &[u8], version: ChiaProtocolVersion) -> Result<ChiaMessage, E
     if size != bytes.len().saturating_sub(offset) {
         return Err(Error::other("invalid protocol envelope length"));
     }
-    Ok(ChiaMessage {
+    Ok(Envelope {
         msg_type: ProtocolMessageTypes::from(kind),
         id,
-        data: UnsizedBytes::new(bytes[offset..].to_vec()),
+        // Keep the WebSocket allocation alive without copying every payload,
+        // including unsolicited extension messages that are ignored below.
+        data: bytes.slice(offset..),
     })
 }
 fn peer_list(
@@ -113,19 +120,19 @@ async fn receive(
     obs: &mut Observation,
     version: ChiaProtocolVersion,
     limiter: &RateLimiter,
-) -> Result<ChiaMessage, Error> {
+) -> Result<Envelope, Error> {
     // Chia rate limits, frame size, and the enclosing deadline bound unsolicited traffic.
     for _ in 0..4096 {
         match socket.next().await {
             Some(Ok(Message::Binary(bytes))) => {
-                let message = envelope(&bytes, version)?;
+                let message = envelope(bytes, version)?;
                 let no_capabilities = Vec::new();
                 let caps = obs
                     .handshake
                     .as_ref()
                     .map_or(&no_capabilities, |h| &h.capabilities);
                 if let Some(reason) =
-                    limiter.process_and_check(message.msg_type, message.data.as_slice().len(), caps)
+                    limiter.process_and_check(message.msg_type, message.data.len(), caps)
                 {
                     return Err(Error::other(format!("peer rate limit exceeded: {reason}")));
                 }
@@ -143,7 +150,7 @@ async fn receive(
                 }
                 if id.is_some() && message.id == id {
                     if message.msg_type == ProtocolMessageTypes::Error {
-                        let error: ErrorMessage = decode(message.data.as_slice(), version)?;
+                        let error: ErrorMessage = decode(&message.data, version)?;
                         return Err(Error::other(format!(
                             "peer protocol error {}: {}",
                             error.code,
@@ -151,7 +158,7 @@ async fn receive(
                         )));
                     }
                     if message.msg_type == ProtocolMessageTypes::NoneResponse {
-                        if !message.data.as_slice().is_empty() {
+                        if !message.data.is_empty() {
                             return Err(Error::other("invalid none_response body"));
                         }
                         return Err(Error::other("peer returned no response"));
@@ -161,10 +168,10 @@ async fn receive(
                     return Ok(message);
                 }
                 if message.msg_type == ProtocolMessageTypes::NewPeak {
-                    let height = decode::<NewPeak>(message.data.as_slice(), version)?.height;
+                    let height = decode::<NewPeak>(&message.data, version)?.height;
                     obs.peak_height = Some(height);
                 } else if message.msg_type == ProtocolMessageTypes::RequestPeers {
-                    decode::<RequestPeers>(message.data.as_slice(), version)?;
+                    decode::<RequestPeers>(&message.data, version)?;
                     send(
                         socket,
                         ProtocolMessageTypes::RespondPeers,
@@ -317,7 +324,7 @@ async fn exchange(
         &limiter,
     )
     .await?;
-    let handshake: Handshake = decode(reply.data.as_slice(), protocol::VERSION)?;
+    let handshake: Handshake = decode(&reply.data, protocol::VERSION)?;
     if handshake.network_id != network
         || ![NodeType::FullNode as u8, NodeType::Introducer as u8].contains(&handshake.node_type)
     {
@@ -381,7 +388,7 @@ async fn finish_connection(
     // Include sending in the request deadline so a stalled writer cannot retain a worker.
     let response = tokio::time::timeout(Duration::from_secs(3), request).await;
     let request_error = match response {
-        Ok(Ok(reply)) => match peer_list(reply.data.as_slice(), version) {
+        Ok(Ok(reply)) => match peer_list(&reply.data, version) {
             Ok(peers) => {
                 obs.peers = peers;
                 obs.peer_request_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
@@ -411,7 +418,7 @@ async fn finish_connection(
                         &limiter,
                     )
                     .await?;
-                    let height = decode::<NewPeak>(reply.data.as_slice(), version)?.height;
+                    let height = decode::<NewPeak>(&reply.data, version)?.height;
                     obs.peak_height = Some(height);
                     if height >= policy.minimum_height {
                         return Ok::<_, Error>(());
@@ -537,13 +544,49 @@ mod tests {
         assert_eq!(hex::encode(intro), "3f01000100000000");
     }
     #[test]
+    fn envelopes_share_websocket_payloads_and_preserve_correlation() {
+        for id in [None, Some(65535)] {
+            let mut frame = vec![ProtocolMessageTypes::RespondPeers as u8];
+            frame.extend(id.to_bytes(protocol::VERSION).unwrap());
+            let payload = [0, 0, 0, 0];
+            frame.extend((payload.len() as u32).to_be_bytes());
+            let offset = frame.len();
+            frame.extend(payload);
+            let bytes = Bytes::from(frame);
+            let expected_payload = bytes[offset..].as_ptr();
+            let message = envelope(bytes, protocol::VERSION).unwrap();
+            assert_eq!(message.msg_type, ProtocolMessageTypes::RespondPeers);
+            assert_eq!(message.id, id);
+            assert_eq!(message.data.as_ptr(), expected_payload);
+            assert!(
+                peer_list(&message.data, protocol::VERSION)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+    #[test]
+    fn envelope_size_limit_is_unchanged_for_extension_frames() {
+        let mut frame = vec![254, 0];
+        frame.extend(((LIMIT - 6) as u32).to_be_bytes());
+        frame.resize(LIMIT, 0);
+        let message = envelope(Bytes::from(frame), protocol::VERSION).unwrap();
+        assert_eq!(message.msg_type, ProtocolMessageTypes::from(254));
+        assert_eq!(message.data.len(), LIMIT - 6);
+
+        let mut frame = vec![254, 0];
+        frame.extend(((LIMIT - 5) as u32).to_be_bytes());
+        frame.resize(LIMIT + 1, 0);
+        assert!(envelope(Bytes::from(frame), protocol::VERSION).is_err());
+    }
+    #[test]
     fn malformed_frames_and_oversized_lists_are_rejected_before_decoding() {
         for bytes in [
             &[44, 2, 0, 0, 0, 0][..],
             &[44, 0, 0, 0, 0, 4, 0],
             &[44, 0, 0, 0, 0, 0, 1],
         ] {
-            assert!(envelope(bytes, protocol::VERSION).is_err());
+            assert!(envelope(Bytes::copy_from_slice(bytes), protocol::VERSION).is_err());
         }
         assert!(
             peer_list(&1001u32.to_be_bytes(), protocol::VERSION)

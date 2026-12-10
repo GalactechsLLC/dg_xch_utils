@@ -40,6 +40,7 @@ pub mod commands;
 pub mod crawler;
 #[cfg(feature = "full-node")]
 pub mod full_node;
+pub mod offers;
 pub mod services;
 pub mod setup;
 pub mod simulator;
@@ -64,6 +65,7 @@ fn inherit_network(network: &mut Option<String>, root_network: Option<&str>) -> 
 
 fn apply_network(cli: &mut Cli) -> Result<(), Error> {
     match &mut cli.action {
+        RootCommands::Offers(_) => Ok(()), // The account profile can select a custom chain.
         RootCommands::Chain(args) => args.inherit_network(cli.network.as_deref()),
         RootCommands::Crawler(args) => args.inherit_network(cli.network.as_deref()),
         #[cfg(feature = "full-node")]
@@ -134,6 +136,7 @@ pub async fn run_cli_with(mut cli: Cli) -> Result<(), Error> {
         ));
     }
     match &cli.action {
+        RootCommands::Offers(args) => return offers::run(args, &config_root, &cli).await,
         RootCommands::Init(args) => {
             if cli
                 .network
@@ -218,7 +221,8 @@ pub async fn run_cli_with(mut cli: Cli) -> Result<(), Error> {
             ssl_ca_crt_path: format!("{}/{}", v, "ca/private_ca.crt"),
         });
     match cli.action {
-        RootCommands::Init(_)
+        RootCommands::Offers(_)
+        | RootCommands::Init(_)
         | RootCommands::Gui(_)
         | RootCommands::Farmer(_)
         | RootCommands::Plotter(_)

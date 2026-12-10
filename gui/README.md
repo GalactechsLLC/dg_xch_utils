@@ -24,7 +24,7 @@ See the [root guide](../readme.md) for build prerequisites and the visual walkth
 - **Node:** height, cumulative weight, sync status, mempool capacity, and local diagnostics.
 - **Farm:** start an account-backed farmer or load existing YAML. Pool settings are read from the pool before you edit them.
 - **Plots:** choose an output directory and CPU/GPU backend. Filenames are generated automatically; plotting can run during node sync.
-- **Tools:** address conversion, CAT2/NFT1 creation, and XCH/CAT2 offers.
+- **Tools:** address conversion, CAT2/NFT1 creation, and XCH/CAT2/NFT1 offers with royalty review.
 
 The GUI owns its embedded farmer, not the separately launched node. Closing it stops farming and wallet polling. Lock accounts and stop farming before changing endpoints.
 

@@ -342,8 +342,14 @@ impl ClvmRuntime {
             }
             Err(error) => return Err(error),
         };
+        // The cost declared by historical BLS/Keccak guards used the old
+        // schedule. HF2 executes these extensions under the enclosing budget.
         let expected_cost = current_cost
-            .checked_add(cost)
+            .checked_add(if self.dialect.chia_hf2() {
+                max_cost
+            } else {
+                cost
+            })
             .ok_or_else(|| ClvmError::Overflow("softfork cost".into()))?;
         self.softfork_stack.push(SoftforkGuard {
             expected_cost,
@@ -352,7 +358,7 @@ impl ClvmRuntime {
         });
         self.op_stack.push(Operation::ExitGuard);
         self.eval_pair(program, environment)
-            .map(|cost| cost + GUARD_COST)
+            .map(|cost| cost + self.dialect.cost(GUARD_COST, 500))
     }
 
     fn exit_guard(&mut self, current_cost: u64) -> Result<u64, ClvmError> {
@@ -360,7 +366,7 @@ impl ClvmRuntime {
             .softfork_stack
             .pop()
             .ok_or(ClvmError::ValueStackEmpty)?;
-        if current_cost != guard.expected_cost {
+        if !self.dialect.chia_hf2() && current_cost != guard.expected_cost {
             return Err(ClvmError::InvalidInput("softfork cost mismatch".into()));
         }
         self.value_stack.pop().ok_or(ClvmError::ValueStackEmpty)?;

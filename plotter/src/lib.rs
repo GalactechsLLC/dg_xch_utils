@@ -13,15 +13,21 @@ pub use dg_xch_core::signatures::SignatureProfile;
 pub mod backend;
 #[cfg(test)]
 mod benchmark;
+pub mod c30;
 pub mod falcon;
 pub mod format;
+pub mod gh3;
+mod group;
 pub mod proving;
 pub mod reader;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 
 use blst::min_pk::{PublicKey, SecretKey};
-use dg_xch_core::blockchain::proof_of_space::{calculate_plot_id_v2, generate_plot_public_key};
+use dg_xch_core::blockchain::proof_of_space::{
+    calculate_plot_group_id_v2, generate_plot_public_key, generate_plot_public_key_v2,
+    plot_id_from_group,
+};
 use dg_xch_core::blockchain::sized_bytes::{Bytes32, Bytes48};
 use dg_xch_keys::master_sk_to_local_sk;
 use dg_xch_pos2::{
@@ -57,6 +63,8 @@ pub struct PlotRequest {
 pub struct PlotInfo {
     pub signature_profile: dg_xch_core::signatures::SignatureProfile,
     pub plot_id: [u8; 32],
+    pub group_id: Option<[u8; 32]>,
+    pub group_size: u16,
     pub k: u8,
     pub strength: u8,
     pub index: u16,
@@ -74,19 +82,29 @@ pub struct PlotMetadata {
 pub fn read_metadata(path: &Path) -> Result<PlotMetadata, Error> {
     let mut input = File::open(path)?;
     let info = inspect_reader(&mut input)?;
-    input.seek(std::io::SeekFrom::Start(43))?;
+    input.seek(std::io::SeekFrom::Start(if info.group_id.is_some() {
+        51
+    } else {
+        43
+    }))?;
     let mut memo = zeroize::Zeroizing::new(vec![0u8; if info.portable { 112 } else { 128 }]);
     input.read_exact(&mut memo)?;
-    if identity_for_profile(
-        &memo,
-        info.strength,
-        info.index,
-        info.meta_group,
-        info.signature_profile,
-    )?
-    .as_ref()
-        != info.plot_id
-    {
+    let id = if info.group_id.is_some() {
+        plot_id_from_group(
+            group_id_for_profile(&memo, info.strength, info.signature_profile)?,
+            info.index,
+            info.meta_group,
+        )
+    } else {
+        identity_for_profile(
+            &memo,
+            info.strength,
+            info.index,
+            info.meta_group,
+            info.signature_profile,
+        )?
+    };
+    if id.as_ref() != info.plot_id {
         return Err(invalid("plot identity changed while reading metadata"));
     }
     Ok(PlotMetadata { info, memo })
@@ -102,6 +120,26 @@ fn identity_for_profile(
     if profile.is_bls() {
         return identity(memo, strength, index, meta_group);
     }
+    Ok(plot_id_from_group(
+        falcon_group_id(memo, strength)?,
+        index,
+        meta_group,
+    ))
+}
+
+fn group_id_for_profile(
+    memo: &[u8],
+    strength: u8,
+    profile: SignatureProfile,
+) -> Result<Bytes32, Error> {
+    if profile.is_bls() {
+        bls_group_id(memo, strength, true)
+    } else {
+        falcon_group_id(memo, strength)
+    }
+}
+
+fn falcon_group_id(memo: &[u8], strength: u8) -> Result<Bytes32, Error> {
     if !matches!(memo.len(), 112 | 128)
         || &memo[..8] != b"DGXFAL02"
         || memo[8..32].iter().any(|b| *b != 0)
@@ -134,12 +172,18 @@ fn identity_for_profile(
             .try_into()
             .map_err(|_| invalid("plot key commitment"))?,
     );
-    Ok(calculate_plot_id_v2(
-        strength, plot, pool, contract, index, meta_group,
-    ))
+    Ok(calculate_plot_group_id_v2(strength, plot, pool, contract))
 }
 
 fn identity(memo: &[u8], strength: u8, index: u16, meta_group: u8) -> Result<Bytes32, Error> {
+    Ok(plot_id_from_group(
+        bls_group_id(memo, strength, false)?,
+        index,
+        meta_group,
+    ))
+}
+
+fn bls_group_id(memo: &[u8], strength: u8, grouped: bool) -> Result<Bytes32, Error> {
     let pool_size = match memo.len() {
         112 => 32,
         128 => 48,
@@ -150,7 +194,11 @@ fn identity(memo: &[u8], strength: u8, index: u16, meta_group: u8) -> Result<Byt
     let master = SecretKey::from_bytes(&memo[pool_size + 48..])
         .map_err(|_| invalid("invalid plot-local master key"))?;
     let local = master_sk_to_local_sk(&master)?;
-    let plot_key = generate_plot_public_key(&local.sk_to_pk(), &farmer, pool_size == 32)?;
+    let plot_key = if grouped {
+        generate_plot_public_key_v2(&local.sk_to_pk(), &farmer)?
+    } else {
+        generate_plot_public_key(&local.sk_to_pk(), &farmer, pool_size == 32)?
+    };
     let (pool_key, contract) = if pool_size == 48 {
         PublicKey::key_validate(&memo[..48]).map_err(|_| invalid("invalid pool public key"))?;
         (
@@ -169,13 +217,11 @@ fn identity(memo: &[u8], strength: u8, index: u16, meta_group: u8) -> Result<Byt
             )),
         )
     };
-    Ok(calculate_plot_id_v2(
+    Ok(calculate_plot_group_id_v2(
         strength,
         Bytes48::from(plot_key.to_bytes()),
         pool_key,
         contract,
-        index,
-        meta_group,
     ))
 }
 
@@ -195,6 +241,9 @@ pub fn inspect_reader(file: &mut (impl Read + Seek)) -> Result<PlotInfo, Error> 
     file.rewind()?;
     let mut header = [0; 43];
     file.read_exact(&mut header)?;
+    if &header[..4] == b"PoS2" {
+        return group::inspect(file, file_bytes);
+    }
     if &header[..4] != b"pos2" || !matches!(header[4], 1 | 2) {
         return Err(invalid(
             "expected PoS2 fat-plot format 1 (BLS) or 2 (Falcon)",
@@ -264,6 +313,8 @@ pub fn inspect_reader(file: &mut (impl Read + Seek)) -> Result<PlotInfo, Error> 
     }
     Ok(PlotInfo {
         signature_profile,
+        group_id: None,
+        group_size: 1,
         plot_id,
         k,
         strength,
@@ -288,6 +339,118 @@ pub fn create(
         cancelled,
         dg_xch_pos2::compact::CompactPlot::build,
     )
+}
+
+/// Create a Chia beta plot group with contiguous member indexes starting at zero.
+pub fn create_group(
+    request: &PlotRequest,
+    destination: &Path,
+    group_size: u16,
+    limits: PlotLimits,
+    cancelled: &AtomicBool,
+) -> Result<PlotInfo, Error> {
+    create_group_with_engine(
+        request,
+        destination,
+        group_size,
+        limits,
+        cancelled,
+        dg_xch_pos2::compact::CompactPlot::build,
+    )
+}
+
+pub fn create_group_with_engine(
+    request: &PlotRequest,
+    destination: &Path,
+    group_size: u16,
+    limits: PlotLimits,
+    cancelled: &AtomicBool,
+    engine: impl FnMut(
+        ProofParams,
+        PlotLimits,
+        &AtomicBool,
+    ) -> Result<dg_xch_pos2::compact::CompactPlot, Error>,
+) -> Result<PlotInfo, Error> {
+    create_group_for_profile_with_engine(
+        request,
+        SignatureProfile::Bls12381Aug,
+        destination,
+        group_size,
+        limits,
+        cancelled,
+        engine,
+    )
+}
+
+pub fn create_group_for_profile_with_engine(
+    request: &PlotRequest,
+    profile: SignatureProfile,
+    destination: &Path,
+    group_size: u16,
+    limits: PlotLimits,
+    cancelled: &AtomicBool,
+    mut engine: impl FnMut(
+        ProofParams,
+        PlotLimits,
+        &AtomicBool,
+    ) -> Result<dg_xch_pos2::compact::CompactPlot, Error>,
+) -> Result<PlotInfo, Error> {
+    if group_size == 0 {
+        return Err(invalid("plot group cannot be empty"));
+    }
+    let (first, memo) = identity_for_request(request, profile, true)?;
+    publish_with_writer(first, &memo, destination, cancelled, |first, file, memo| {
+        let group = first
+            .group_id()
+            .ok_or_else(|| invalid("missing group ID"))?;
+        let mut plots = Vec::with_capacity(usize::from(group_size));
+        let mut remaining = limits;
+        for index in 0..group_size {
+            let params = ProofParams::for_group(
+                group,
+                index,
+                request.meta_group,
+                request.k,
+                request.strength,
+            )?;
+            let plot = engine(params.clone(), remaining, cancelled)?;
+            if plot.params() != &params {
+                return Err(invalid("plot engine returned different group parameters"));
+            }
+            remaining.memory_bytes = remaining
+                .memory_bytes
+                .checked_sub(plot.fragments().len() as u64 * 8)
+                .ok_or_else(|| invalid("group plots exceed memory budget"))?;
+            plots.push(plot);
+        }
+        let span = 1u64 << (request.k + 6);
+        let mut positions = vec![0; plots.len()];
+        group::write(
+            file,
+            &first,
+            request.meta_group,
+            group_size,
+            memo,
+            cancelled,
+            |chunk, values| {
+                let start = chunk * span;
+                for (member, (position, plot)) in positions.iter_mut().zip(&plots).enumerate() {
+                    let fragments = &plot.fragments()[*position..];
+                    let count = fragments.partition_point(|f| *f < start + span);
+                    if count == 0 {
+                        return Err(invalid("plot group region missing member fragments"));
+                    }
+                    values.extend(
+                        fragments[..count]
+                            .iter()
+                            .map(|&f| f - start + member as u64 * span),
+                    );
+                    *position += count;
+                }
+                Ok(())
+            },
+        )
+    })
 }
 
 pub fn create_with_engine(
@@ -364,7 +527,7 @@ pub fn create_in_memory_with_engine(
     ) -> Result<dg_xch_pos2::compact::CompactPlot, Error>,
 ) -> Result<(PlotInfo, Vec<u8>), Error> {
     dg_xch_pos2::compute::check_cancelled(cancelled)?;
-    let (params, memo) = create_identity(request)?;
+    let (params, memo) = create_identity(request, false)?;
     let plot = engine(params.clone(), limits, cancelled)?;
     if plot.params() != &params {
         return Err(invalid("plot engine returned different parameters"));
@@ -435,6 +598,7 @@ impl Seek for MemoryOutput {
 
 fn create_identity(
     request: &PlotRequest,
+    grouped: bool,
 ) -> Result<(ProofParams, zeroize::Zeroizing<Vec<u8>>), Error> {
     ProofParams::new([0; 32].into(), request.k, request.strength, request.testnet)?;
     let entropy = zeroize::Zeroizing::new(rand::random::<[u8; 32]>());
@@ -447,11 +611,22 @@ fn create_identity(
     }
     memo.extend_from_slice(&request.farmer_public_key);
     memo.extend_from_slice(&master.to_bytes());
-    let plot_id = identity(&memo, request.strength, request.index, request.meta_group)?;
-    Ok((
-        ProofParams::new(plot_id, request.k, request.strength, request.testnet)?,
-        memo,
-    ))
+    let params = if grouped {
+        if request.index != 0 {
+            return Err(invalid("public plot groups start at member index zero"));
+        }
+        ProofParams::for_group(
+            bls_group_id(&memo, request.strength, true)?,
+            0,
+            request.meta_group,
+            request.k,
+            request.strength,
+        )?
+    } else {
+        let plot_id = identity(&memo, request.strength, request.index, request.meta_group)?;
+        ProofParams::new(plot_id, request.k, request.strength, request.testnet)?
+    };
+    Ok((params, memo))
 }
 
 pub fn create_with_writer(
@@ -461,7 +636,10 @@ pub fn create_with_writer(
     writer: impl FnOnce(ProofParams, &mut File, &[u8]) -> Result<(), Error>,
 ) -> Result<PlotInfo, Error> {
     ProofParams::new([0; 32].into(), request.k, request.strength, request.testnet)?;
-    let (params, memo) = create_identity(request)?;
+    let (params, memo) = create_identity(
+        request,
+        destination.extension().is_some_and(|ext| ext == "gplot"),
+    )?;
     publish_with_writer(params, &memo, destination, cancelled, writer)
 }
 
@@ -474,8 +652,21 @@ pub fn create_with_writer_for_profile(
     cancelled: &AtomicBool,
     writer: impl FnOnce(ProofParams, &mut File, &[u8]) -> Result<(), Error>,
 ) -> Result<PlotInfo, Error> {
+    let (params, memo) = identity_for_request(
+        request,
+        profile,
+        destination.extension().is_some_and(|ext| ext == "gplot"),
+    )?;
+    publish_with_writer(params, &memo, destination, cancelled, writer)
+}
+
+fn identity_for_request(
+    request: &PlotRequest,
+    profile: SignatureProfile,
+    grouped: bool,
+) -> Result<(ProofParams, zeroize::Zeroizing<Vec<u8>>), Error> {
     if profile.is_bls() {
-        return create_with_writer(request, destination, cancelled, writer);
+        return create_identity(request, grouped);
     }
     let (params, memo) = falcon::FalconPlotRequest {
         plot_public_key_id: request.farmer_public_key,
@@ -486,8 +677,8 @@ pub fn create_with_writer_for_profile(
         meta_group: request.meta_group,
         testnet: request.testnet,
     }
-    .identity()?;
-    publish_with_writer(params, &memo, destination, cancelled, writer)
+    .identity_for_format(grouped)?;
+    Ok((params, zeroize::Zeroizing::new(memo)))
 }
 
 pub fn create_for_profile(

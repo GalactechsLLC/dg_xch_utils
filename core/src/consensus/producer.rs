@@ -17,8 +17,9 @@ use crate::blockchain::vdf_proof::VdfProof;
 use crate::clvm::program::SerializedProgram;
 use crate::consensus::block_filter::chia_block_filter;
 use crate::consensus::block_generator::{
-    canonical_additions_root, canonical_removals_root, transactions_generator_refs_root,
-    transactions_generator_root, transactions_info_hash,
+    BlockGeneratorFlags, canonical_additions_root, canonical_removals_root,
+    transactions_generator_refs_root, transactions_generator_root_for_flags,
+    transactions_info_hash,
 };
 use crate::consensus::coinbase::{create_farmer_coin, create_pool_coin};
 use crate::consensus::constants::ConsensusConstants;
@@ -108,6 +109,7 @@ pub struct RewardBlockClaim {
 /// defaults documented in [`create_foliage`].
 #[derive(Clone, Debug)]
 pub struct BlockTransactions {
+    pub interned_spend_list: bool,
     pub authorization: crate::signatures::extension::AuthorizationExtension,
     pub program: SerializedProgram,
     pub block_refs: Vec<u32>,
@@ -404,7 +406,14 @@ fn create_foliage_inner(
                     tx_removal_names.push(cname);
                     byte_array_tx.push(cname.bytes().to_vec());
                 }
-                let generator_root = transactions_generator_root(&tx.program);
+                let generator_root = transactions_generator_root_for_flags(
+                    &tx.program,
+                    &BlockGeneratorFlags {
+                        interned_spend_list: tx.interned_spend_list,
+                        ..Default::default()
+                    },
+                    constants,
+                )?;
                 // transactions_generator_refs_root returns [1; 32] for an empty list.
                 let generator_refs_root = transactions_generator_refs_root(&tx.block_refs)?;
                 // spend_bundle_fees = compute_block_fee(additions, removals)
@@ -575,7 +584,7 @@ pub fn create_unfinished_block(
     // create_foliage takes the reward block's hash directly, so compute it once here and forward it
     // (borrow before the reward block is moved into the UnfinishedBlock below).
     let reward_block_unfinished_hash = reward_chain_block
-        .hash()
+        .hash_for_constants(constants)
         .map_err(|_| ChiaError::InvalidRewardBlockHash)?;
 
     let foliage_result = create_foliage(
@@ -614,6 +623,8 @@ pub fn create_unfinished_block(
         transactions_info: foliage_result.transactions_info,
         transactions_generator,
         transactions_generator_ref_list,
+        transactions_generator_buffer: None,
+        version: 0,
     })
 }
 
@@ -676,7 +687,7 @@ pub fn create_unfinished_block_with_sigs(
     };
 
     let reward_block_unfinished_hash = reward_chain_block
-        .hash()
+        .hash_for_constants(constants)
         .map_err(|_| ChiaError::InvalidRewardBlockHash)?;
 
     let foliage_result = create_foliage_with_sigs(
@@ -713,6 +724,8 @@ pub fn create_unfinished_block_with_sigs(
         transactions_info: foliage_result.transactions_info,
         transactions_generator,
         transactions_generator_ref_list,
+        transactions_generator_buffer: None,
+        version: 0,
     })
 }
 
@@ -785,6 +798,48 @@ pub fn unfinished_block_to_full_block(
     is_transaction_block: bool,
     difficulty: u64,
 ) -> Result<FullBlock, ChiaError> {
+    // A post-fork successor commits to the branch before signage. Only the live
+    // context-taking entry point can look up that root.
+    let rules = match (unfinished_block.version, prev_block) {
+        (0, _) => &crate::consensus::constants::LEGACY_MAINNET,
+        (1, None) => &crate::consensus::constants::MAINNET,
+        (1, Some(_)) => return Err(ChiaError::InvalidHeaderMmrRoot),
+        _ => return Err(ChiaError::InvalidBlockVersion),
+    };
+    unfinished_block_to_full_block_with_context(
+        unfinished_block,
+        cc_ip_vdf,
+        cc_ip_proof,
+        rc_ip_vdf,
+        rc_ip_proof,
+        icc_ip_vdf,
+        icc_ip_proof,
+        finished_sub_slots,
+        prev_block,
+        is_transaction_block,
+        difficulty,
+        rules,
+        None,
+    )
+}
+
+/// Finish a live block using the reward-chain digest and MMR commitment applicable at its signage point.
+#[allow(clippy::too_many_arguments)]
+pub fn unfinished_block_to_full_block_with_context(
+    unfinished_block: &UnfinishedBlock,
+    cc_ip_vdf: VdfInfo,
+    cc_ip_proof: VdfProof,
+    rc_ip_vdf: VdfInfo,
+    rc_ip_proof: VdfProof,
+    icc_ip_vdf: Option<VdfInfo>,
+    icc_ip_proof: Option<VdfProof>,
+    finished_sub_slots: Vec<SubSlotBundle>,
+    prev_block: Option<&BlockRecord>,
+    is_transaction_block: bool,
+    difficulty: u64,
+    proof_rules: &ConsensusConstants,
+    header_mmr_root: Option<Bytes32>,
+) -> Result<FullBlock, ChiaError> {
     let rcb_u = &unfinished_block.reward_chain_block;
     // prev None ⇒ genesis transaction block at height 0, weight = difficulty; else extend the
     // prev block with the caller-supplied is_transaction_block.
@@ -825,12 +880,13 @@ pub fn unfinished_block_to_full_block(
         reward_chain_sp_signature: rcb_u.reward_chain_sp_signature,
         reward_chain_ip_vdf: rc_ip_vdf,
         infused_challenge_chain_ip_vdf: icc_ip_vdf,
+        header_mmr_root,
         is_transaction_block,
     };
     // foliage.replace(reward_block_hash=..., [prev_block_hash,
     // foliage_transaction_block_hash/signature nulled for a non-tx block]).
     let reward_block_hash = reward_chain_block
-        .hash()
+        .hash_for_constants(proof_rules)
         .map_err(|_| ChiaError::InvalidRewardBlockHash)?;
     let mut new_foliage = unfinished_block.foliage;
     new_foliage.reward_block_hash = reward_block_hash;
@@ -870,6 +926,12 @@ pub fn unfinished_block_to_full_block(
         transactions_info: new_tx_info,
         transactions_generator: new_generator,
         transactions_generator_ref_list: new_generator_ref_list,
+        transactions_generator_buffer: if keep_tx {
+            unfinished_block.transactions_generator_buffer.clone()
+        } else {
+            None
+        },
+        version: unfinished_block.version,
     })
 }
 

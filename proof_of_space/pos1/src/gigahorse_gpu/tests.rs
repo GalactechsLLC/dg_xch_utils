@@ -1,6 +1,249 @@
 use super::*;
 use crate::chacha8::{ChachaContext, chacha8_get_keystream, chacha8_keysetup};
 
+#[derive(Default)]
+struct AllocationOnlyDevice {
+    allocations: Cell<usize>,
+    fail: Cell<bool>,
+}
+
+struct AllocationOnlyBuffer;
+
+impl Buffer for AllocationOnlyBuffer {
+    fn address(&self) -> u64 {
+        0
+    }
+}
+
+impl Device for AllocationOnlyDevice {
+    type Memory = AllocationOnlyBuffer;
+    fn generation_threads(&self) -> usize {
+        128
+    }
+    fn partition_second_kernel_threads(&self) -> usize {
+        128
+    }
+    fn allocate(&self, _words: usize) -> Result<Self::Memory, Error> {
+        self.allocations.set(self.allocations.get() + 1);
+        if self.fail.get() {
+            Err(Error::other("test allocation failure"))
+        } else {
+            Ok(AllocationOnlyBuffer)
+        }
+    }
+    fn upload(&self, _: &Self::Memory, _: &[u32]) -> Result<(), Error> {
+        panic!("unexpected GPU upload")
+    }
+    fn download(&self, _: &Self::Memory, _: usize) -> Result<Vec<u32>, Error> {
+        panic!("unexpected GPU download")
+    }
+    fn launch(&self, _: &Parameters, _: usize) -> Result<(), Error> {
+        panic!("unexpected GPU launch")
+    }
+}
+
+#[test]
+fn gh3_gpu_budget_tracks_live_buffers_and_allocation_failure() {
+    let underlying = AllocationOnlyDevice::default();
+    let device = BudgetDevice::new(&underlying, 32);
+    let first = device.allocate(4).unwrap();
+    let second = device.allocate(4).unwrap();
+    assert_eq!(device.budget.used.get(), 32);
+    assert!(device.allocate(1).is_err());
+    assert_eq!(underlying.allocations.get(), 2);
+    drop(first);
+    assert_eq!(device.budget.used.get(), 16);
+    underlying.fail.set(true);
+    assert!(device.allocate(4).is_err());
+    assert_eq!(device.budget.used.get(), 16);
+    underlying.fail.set(false);
+    let third = device.allocate(4).unwrap();
+    drop((second, third));
+    assert_eq!(device.budget.used.get(), 0);
+    assert!(device.allocate(u32::MAX as usize + 1).is_err());
+    assert_eq!(device.budget.used.get(), 0);
+}
+
+#[test]
+fn gh3_dense_bitmap_uses_budget_instead_of_c30_selection_limit() {
+    let device = AllocationOnlyDevice::default();
+    let mut bitmap = vec![0; 8192];
+    bitmap[..1024].fill(u64::MAX); // 65536 selected, twice the old C30 limit.
+    let error = reconstruct(&device, &[0; 32], &bitmap, 0, &|| Ok(()))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("configured limit"), "{error}");
+    assert_eq!(device.allocations.get(), 0);
+    assert!(
+        reconstruct(&device, &[0; 32], &[0; 8192], 0, &|| Ok(()))
+            .unwrap()
+            .is_empty()
+    );
+    bitmap.fill(u64::MAX);
+    let error = reconstruct(&device, &[0; 32], &bitmap, u64::MAX, &|| Ok(()))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("addressability"), "{error}");
+    assert_eq!(device.allocations.get(), 0);
+}
+
+#[test]
+fn gh3_dense_hashed_tables_grow_without_word_offset_overflow() {
+    assert_eq!(hashed_output_capacity(0), 65536);
+    assert_eq!(hashed_output_capacity(1 << 20), 65536);
+    assert!(hashed_output_capacity(1 << 29) > (1 << 29) / 16);
+    assert!(hashed_output_capacity(1 << 28) > (1 << 28) / 64);
+    for stride in [4, 8] {
+        let maximum = u32::MAX as usize / stride;
+        assert_eq!(grow_output_capacity(1, stride).unwrap(), 2);
+        assert_eq!(grow_output_capacity(maximum - 1, stride).unwrap(), maximum);
+        assert!(grow_output_capacity(maximum, stride).is_err());
+        assert!(allocation_bytes(maximum * stride).is_ok());
+    }
+}
+
+#[test]
+fn gh3_finish_budget_is_checked_before_copying_candidates() {
+    let device = AllocationOnlyDevice::default();
+    let entry = C30Table5Entry {
+        f_value: 0,
+        metadata: [0; 16],
+        xs: [0; 16],
+    };
+    assert!(
+        finish_budgeted(&device, Vec::new(), &[0; 32], 0, &|| Ok(()))
+            .unwrap()
+            .is_empty()
+    );
+    let error = finish_budgeted(&device, vec![entry], &[0; 32], 0, &|| Ok(())).unwrap_err();
+    assert!(error.to_string().contains("configured limit"));
+    assert_eq!(device.allocations.get(), 0);
+}
+
+#[derive(Default)]
+struct LifecycleDevice {
+    live_bytes: Rc<Cell<u64>>,
+    peak_bytes: Cell<u64>,
+    first_is_live: Rc<Cell<bool>>,
+    matching_observations: Cell<usize>,
+    consumed: bool,
+}
+
+struct LifecycleBuffer {
+    bytes: u64,
+    live: Rc<Cell<u64>>,
+    first: Option<Rc<Cell<bool>>>,
+}
+
+impl Buffer for LifecycleBuffer {
+    fn address(&self) -> u64 {
+        8
+    }
+}
+
+impl Drop for LifecycleBuffer {
+    fn drop(&mut self) {
+        self.live.set(self.live.get() - self.bytes);
+        if let Some(first) = &self.first {
+            first.set(false);
+        }
+    }
+}
+
+impl Device for LifecycleDevice {
+    type Memory = LifecycleBuffer;
+    fn generation_threads(&self) -> usize {
+        128
+    }
+    fn partition_second_kernel_threads(&self) -> usize {
+        128
+    }
+    fn allocate(&self, words: usize) -> Result<Self::Memory, Error> {
+        let bytes = words as u64 * 4;
+        self.live_bytes.set(self.live_bytes.get() + bytes);
+        self.peak_bytes
+            .set(self.peak_bytes.get().max(self.live_bytes.get()));
+        Ok(LifecycleBuffer {
+            bytes,
+            live: self.live_bytes.clone(),
+            first: None,
+        })
+    }
+    fn upload(&self, _: &Self::Memory, _: &[u32]) -> Result<(), Error> {
+        Ok(())
+    }
+    fn download(&self, _: &Self::Memory, words: usize) -> Result<Vec<u32>, Error> {
+        assert_eq!(words, 4);
+        Ok(vec![0, 1, 0, 0]) // One active bucket, no resulting matches.
+    }
+    fn launch(&self, parameters: &Parameters, _: usize) -> Result<(), Error> {
+        if parameters.words[0] == 3 {
+            assert_eq!(self.first_is_live.get(), !self.consumed);
+            assert_eq!(parameters.pointers[0] == 0, self.consumed);
+            self.matching_observations
+                .set(self.matching_observations.get() + 1);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn consuming_f1_releases_its_storage_before_allocating_f2() {
+    let count = 1 << 20;
+    let capacity = count * 5 / 4;
+    let run = |consumed| {
+        let device = LifecycleDevice {
+            consumed,
+            ..Default::default()
+        };
+        let workspace = Workspace::new(&device).unwrap();
+        let mut data = device.allocate(capacity * 2).unwrap();
+        device.first_is_live.set(true);
+        data.first = Some(device.first_is_live.clone());
+        let first = Table {
+            data,
+            histogram: None,
+            partitions: Some(Partitions {
+                ranges: device.allocate(96).unwrap(),
+                regions: 32,
+                jobs: count / 128,
+                f2_region_capacity: 0,
+            }),
+            count,
+            number: 1,
+        };
+        if consumed {
+            drop(
+                workspace
+                    .consume_first(first, capacity, &|| Ok(()))
+                    .unwrap(),
+            );
+        } else {
+            drop(workspace.next(&first, capacity, &|| Ok(())).unwrap());
+            drop(first);
+        }
+        assert_eq!(device.matching_observations.get(), 1);
+        drop(workspace);
+        assert_eq!(device.live_bytes.get(), 0);
+        device.peak_bytes.get()
+    };
+    let borrowed_peak = run(false);
+    let consumed_peak = run(true);
+    assert_eq!(borrowed_peak - consumed_peak, capacity as u64 * 8 - 4);
+}
+
+#[test]
+fn partitioned_f2_capacity_tracks_matches_instead_of_f1_input() {
+    // A sparse reconstruction can have millions of F1 rows but few F2 matches.
+    let matches = 1 << 16;
+    let first_capacity = 1 << 24;
+    let capacity = partitioned_second_capacity(matches).min(first_capacity);
+    assert!(capacity >= matches);
+    assert_eq!(capacity, 90_112);
+    assert!(capacity * 3 < first_capacity * 3 / 100);
+    assert_eq!(partitioned_second_capacity(usize::MAX), usize::MAX);
+}
+
 #[test]
 fn chacha_precomputed_columns_match_reference() {
     let key =
@@ -233,7 +476,7 @@ fn hash_parity(device: &impl Device) {
         histogram: None,
         partitions: None,
     };
-    assert!(workspace.next(&table, 1, &|| Ok(())).is_err());
+    assert_eq!(workspace.next(&table, 1, &|| Ok(())).unwrap().count, 4);
     for (left_count, right_count) in [(2usize, 33usize), (1, 34), (32, 32), (305, 1), (1, 305)] {
         let mut words = Vec::new();
         for index in 0..left_count {
@@ -1562,8 +1805,8 @@ fn partitioned_index_parity(device: &impl Device) {
             } else {
                 None
             };
-            for _ in 0..2 {
-                let output = workspace.next(&table, expected.len(), &|| Ok(())).unwrap();
+            for capacity in [expected.len(), 1] {
+                let output = workspace.next(&table, capacity, &|| Ok(())).unwrap();
                 assert_eq!(output.count, expected.len());
                 let words = live_table_words(device, &output, if number == 1 { 4 } else { 8 });
                 let mut actual: Vec<_> = words
@@ -1591,6 +1834,21 @@ fn partitioned_index_parity(device: &impl Device) {
             device.download(&table.data, storage.len()).unwrap(),
             storage
         );
+        if number == 1 {
+            let output = workspace.consume_first(table, 1, &|| Ok(())).unwrap();
+            let words = live_table_words(device, &output, 4);
+            let mut actual: Vec<_> = words
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| chunk.to_vec())
+                .collect();
+            actual.sort_unstable();
+            assert_eq!(
+                actual, expected,
+                "consumed F1 preserves packed matching and retries"
+            );
+        }
     }
 }
 
@@ -1748,6 +2006,34 @@ fn gpu_logger(level: log::LevelFilter) {
     log::set_max_level(level);
 }
 
+fn gh3_test_plot() -> std::ffi::OsString {
+    std::env::var_os("GH3_PLOT")
+        .or_else(|| std::env::var_os("GH_C30_PLOT"))
+        .expect("set GH3_PLOT (GH_C30_PLOT is also accepted)")
+}
+
+fn gh3_test_memory() -> u64 {
+    std::env::var("GH3_MEMORY_MIB")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .expect("GH3_MEMORY_MIB must be an integer")
+        })
+        .unwrap_or(12288)
+        .checked_mul(1024 * 1024)
+        .expect("GH3_MEMORY_MIB overflow")
+}
+
+fn gh3_test_deadline(default: u64) -> u64 {
+    std::env::var("GH3_DEADLINE_SECONDS")
+        .map(|value| {
+            value
+                .parse()
+                .expect("GH3_DEADLINE_SECONDS must be an integer")
+        })
+        .unwrap_or(default)
+}
+
 fn real_plot(engine: Engine) {
     let counter = std::env::var("GH_TEST_COUNTER")
         .map(|counter| counter.parse::<u64>().unwrap())
@@ -1766,29 +2052,51 @@ fn real_plot_case(
 ) {
     gpu_logger(log::LevelFilter::Debug);
     use crate::gigahorse::{Gh3Reader, challenge_for};
-    let path = std::env::var_os("GH_C30_PLOT").expect("set GH_C30_PLOT");
+    let path = gh3_test_plot();
     let mut reader = Gh3Reader::new(std::fs::File::open(path).unwrap()).unwrap();
-    let challenge = challenge_for(counter);
-    let index = reader.matching_f7_indices(&challenge).unwrap()[proof_index];
+    let (challenge, index) = (counter..counter.checked_add(10000).unwrap())
+        .find_map(|counter| {
+            let challenge = challenge_for(counter);
+            let index = *reader
+                .matching_f7_indices(&challenge)
+                .unwrap()
+                .get(proof_index)?;
+            if require_cross_bucket {
+                let mut other = challenge;
+                other[31] ^= 16;
+                if reader
+                    .quality_bucket_indices(index, &challenge)
+                    .unwrap()
+                    .len()
+                    != 2
+                    && reader.quality_bucket_indices(index, &other).unwrap().len() != 2
+                {
+                    return None;
+                }
+            }
+            Some((challenge, index))
+        })
+        .expect("find a matching GH 3.0 proof index");
     let started = std::time::Instant::now();
     let check = || {
-        if started.elapsed().as_secs() > 60 {
+        if started.elapsed().as_secs() > gh3_test_deadline(60) {
             Err(Error::new(ErrorKind::TimedOut, "GPU test deadline"))
         } else {
             Ok(())
         }
     };
     let mut entries = Vec::new();
-    let quality_buckets = reader
-        .c30_quality_bucket_indices(index, &challenge)
-        .unwrap();
+    let quality_buckets = reader.quality_bucket_indices(index, &challenge).unwrap();
     let mut quality_candidates = Vec::new();
     let mut bucket_entries = Vec::new();
-    for bucket in reader.c30_bucket_indices(index).unwrap() {
-        let bitmap = reader.c30_bitmap(bucket).unwrap();
-        let reconstructed = engine
-            .reconstruct(&reader.header().plot_id, &bitmap, 12 << 30, &check)
+    for bucket in reader.bucket_indices(index).unwrap() {
+        let bitmap = reader.bitmap(bucket).unwrap();
+        let mut reconstructed = engine
+            .reconstruct_gh3(&reader.header().plot_id, &bitmap, gh3_test_memory(), &check)
             .unwrap();
+        reconstructed.retain(|entry| {
+            entry.f_value >> (u32::from(reader.header().compression_parameters[2]) + 6) == bucket
+        });
         if quality_buckets.contains(&bucket) {
             quality_candidates.extend(
                 reconstructed
@@ -1804,8 +2112,10 @@ fn real_plot_case(
             entries.len()
         );
     }
-    entries.extend_from_within(..32);
-    let proofs = engine.finish(entries, &challenge, &check).unwrap();
+    entries.extend_from_within(..entries.len().min(32));
+    let proofs = engine
+        .finish_gh3(entries, &challenge, gh3_test_memory(), &check)
+        .unwrap();
     let proof_elapsed = started.elapsed();
     assert_eq!(proofs.len(), 1);
     let mut cross_bucket_branches = 0;
@@ -1818,7 +2128,7 @@ fn real_plot_case(
             let mut branch_challenge = challenge;
             branch_challenge[31] = (branch_challenge[31] & !31) | branch;
             let selected = reader
-                .c30_quality_bucket_indices(index, &branch_challenge)
+                .quality_bucket_indices(index, &branch_challenge)
                 .unwrap();
             cross_bucket_branches += usize::from(selected.len() == 2);
             let expected = crate::verifier::get_quality_string(
@@ -1860,42 +2170,42 @@ fn real_plot_case(
 }
 
 #[test]
-#[ignore = "requires CUDA, GH_C30_PLOT and up to 12 GiB VRAM; release mode only"]
+#[ignore = "requires CUDA, GH3_PLOT (or GH_C30_PLOT), GH3_MEMORY_MIB; release mode only"]
 #[cfg(feature = "cuda")]
 fn cuda_real_c30_proof() {
     real_plot(Engine::cuda(0).unwrap());
 }
 
 #[test]
-#[ignore = "requires Vulkan, GH_C30_PLOT and up to 12 GiB VRAM; release mode only"]
+#[ignore = "requires Vulkan, GH3_PLOT (or GH_C30_PLOT), GH3_MEMORY_MIB; release mode only"]
 #[cfg(feature = "vulkan")]
 fn vulkan_real_c30_proof() {
     real_plot(Engine::vulkan(0).unwrap());
 }
 
 #[test]
-#[ignore = "requires CUDA, GH_C30_PLOT and up to 12 GiB VRAM; release mode only"]
+#[ignore = "requires CUDA, GH3_PLOT (or GH_C30_PLOT), GH3_MEMORY_MIB; release mode only"]
 #[cfg(feature = "cuda")]
 fn cuda_real_c30_cross_bucket_quality() {
     real_plot_case(Engine::cuda(0).unwrap(), 76, 0, true);
 }
 
 #[test]
-#[ignore = "requires Vulkan, GH_C30_PLOT and up to 12 GiB VRAM; release mode only"]
+#[ignore = "requires Vulkan, GH3_PLOT (or GH_C30_PLOT), GH3_MEMORY_MIB; release mode only"]
 #[cfg(feature = "vulkan")]
 fn vulkan_real_c30_cross_bucket_quality() {
     real_plot_case(Engine::vulkan(0).unwrap(), 76, 0, true);
 }
 
 #[test]
-#[ignore = "requires AMD/Vulkan, GH_C30_PLOT, release mode and external thermal monitoring"]
+#[ignore = "requires AMD/Vulkan, GH3_PLOT (or GH_C30_PLOT), release mode and external thermal monitoring"]
 #[cfg(feature = "vulkan")]
 fn vulkan_real_c30_farm_workload() {
     farm_workload(Engine::vulkan(0).unwrap());
 }
 
 #[test]
-#[ignore = "requires CUDA, GH_C30_PLOT, release mode and external thermal monitoring"]
+#[ignore = "requires CUDA, GH3_PLOT (or GH_C30_PLOT), release mode and external thermal monitoring"]
 #[cfg(feature = "cuda")]
 fn cuda_real_c30_farm_workload() {
     farm_workload(Engine::cuda(0).unwrap());
@@ -1924,10 +2234,7 @@ fn farm_workload_on_worker(mut engine: Engine) {
         .map(|value| value.parse::<u64>().unwrap())
         .unwrap_or(0);
     assert!((1..=4096).contains(&count));
-    let mut reader = Gh3Reader::new(
-        std::fs::File::open(std::env::var_os("GH_C30_PLOT").expect("set GH_C30_PLOT")).unwrap(),
-    )
-    .unwrap();
+    let mut reader = Gh3Reader::new(std::fs::File::open(gh3_test_plot()).unwrap()).unwrap();
     let plot_id = reader.header().plot_id;
     let constants = ConsensusConstants::default();
     let interval = constants.pool_sub_slot_iters / u64::from(constants.num_sps_sub_slot);
@@ -1940,7 +2247,7 @@ fn farm_workload_on_worker(mut engine: Engine) {
     for counter in first..first.checked_add(count).unwrap() {
         let lookup_started = std::time::Instant::now();
         let check = || {
-            if lookup_started.elapsed().as_secs() >= 20 {
+            if lookup_started.elapsed().as_secs() >= gh3_test_deadline(20) {
                 Err(Error::new(
                     ErrorKind::TimedOut,
                     "GigaHorse benchmark lookup deadline",
@@ -1964,17 +2271,18 @@ fn farm_workload_on_worker(mut engine: Engine) {
         total_matches += indices.len();
         let mut cache = HashMap::new();
         for index in indices {
-            let quality_buckets = reader
-                .c30_quality_bucket_indices(index, &challenge)
-                .unwrap();
+            let quality_buckets = reader.quality_bucket_indices(index, &challenge).unwrap();
             for bucket in &quality_buckets {
                 if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(*bucket) {
-                    let bitmap = reader.c30_bitmap(*bucket).unwrap();
-                    entry.insert(
-                        engine
-                            .reconstruct(&plot_id, &bitmap, 12 << 30, &check)
-                            .unwrap(),
-                    );
+                    let bitmap = reader.bitmap(*bucket).unwrap();
+                    let mut recovered = engine
+                        .reconstruct_gh3(&plot_id, &bitmap, gh3_test_memory(), &check)
+                        .unwrap();
+                    recovered.retain(|node| {
+                        node.f_value >> (u32::from(reader.header().compression_parameters[2]) + 6)
+                            == *bucket
+                    });
+                    entry.insert(recovered);
                     total_buckets += 1;
                 }
             }
@@ -1992,20 +2300,26 @@ fn farm_workload_on_worker(mut engine: Engine) {
                 continue;
             }
             let mut entries = Vec::new();
-            for bucket in reader.c30_bucket_indices(index).unwrap() {
+            for bucket in reader.bucket_indices(index).unwrap() {
                 if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(bucket) {
-                    let bitmap = reader.c30_bitmap(bucket).unwrap();
-                    entry.insert(
-                        engine
-                            .reconstruct(&plot_id, &bitmap, 12 << 30, &check)
-                            .unwrap(),
-                    );
+                    let bitmap = reader.bitmap(bucket).unwrap();
+                    let mut recovered = engine
+                        .reconstruct_gh3(&plot_id, &bitmap, gh3_test_memory(), &check)
+                        .unwrap();
+                    recovered.retain(|node| {
+                        node.f_value >> (u32::from(reader.header().compression_parameters[2]) + 6)
+                            == bucket
+                    });
+                    entry.insert(recovered);
                     total_buckets += 1;
                 }
                 entries.extend_from_slice(&cache[&bucket]);
             }
             full_recoveries += 1;
-            for proof in engine.finish(entries, &challenge, &check).unwrap() {
+            for proof in engine
+                .finish_gh3(entries, &challenge, gh3_test_memory(), &check)
+                .unwrap()
+            {
                 let quality =
                     crate::verifier::validate_proof(&plot_id, 32, &proof, &challenge).unwrap();
                 if eligible(quality) {
@@ -2020,7 +2334,8 @@ fn farm_workload_on_worker(mut engine: Engine) {
     let elapsed = started.elapsed().as_secs_f64();
     timings.sort_by(f64::total_cmp);
     let rate = count as f64 / elapsed;
-    let estimated_pib = rate * 9.375 * 256.0 * 43.3 / 1_048_576.0;
+    let plot_gib = reader.header().file_size as f64 / (1_u64 << 30) as f64;
+    let estimated_pib = rate * 9.375 * 256.0 * plot_gib / 1_048_576.0;
     eprintln!(
         "GigaHorse single-plot workload: lookups={count}, f7_matches={total_matches}, buckets={total_buckets}, full_recoveries={full_recoveries}, valid_partials={valid_partials}, seconds={elapsed:.3}, lookups_per_second={rate:.3}, p95={:.4}s, max={:.4}s, filter256_estimated_pib={estimated_pib:.3}, with_20_percent_headroom={:.3}",
         timings[(timings.len() - 1) * 95 / 100],

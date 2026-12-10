@@ -42,6 +42,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum RootCommands {
+    #[command(about = "Create, inspect, accept or cancel XCH/CAT2/NFT1 offers")]
+    Offers(crate::offers::OfferArgs),
     #[command(about = "Set up local configuration, storage and TLS before starting services")]
     Init(crate::setup::InitArgs),
     #[command(about = "Open the native desktop")]

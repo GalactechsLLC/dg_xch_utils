@@ -124,6 +124,8 @@ pub(in crate::node) async fn build_new_peak_timelord<S: BlockStore + Send + Sync
         transactions_info: peak_block.transactions_info.clone(),
         transactions_generator: peak_block.transactions_generator.clone(),
         transactions_generator_ref_list: peak_block.transactions_generator_ref_list.clone(),
+        transactions_generator_buffer: peak_block.transactions_generator_buffer.clone(),
+        version: peak_block.version,
     };
     let sub_epoch_summary = match next_sub_epoch_summary(
         constants,

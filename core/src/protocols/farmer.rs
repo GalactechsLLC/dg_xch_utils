@@ -78,7 +78,30 @@ pub struct NewSignagePoint {
     pub peak_height: u32,                               //Min Version 0.0.35
     pub last_tx_height: u32,                            //Min Version 0.0.37
     pub sp_source_data: Option<SignagePointSourceData>, //Min Version 0.0.36
+    #[serde(default)]
+    pub filter_challenge: Option<Bytes32>, //Min Version 0.0.39
 }
+impl NewSignagePoint {
+    /// Full nodes advertise their own node-role version. Older releases can send a
+    /// complete 0.0.37 announcement to a farmer advertising 0.0.39.
+    pub fn from_peer_bytes(bytes: &[u8], version: ChiaProtocolVersion) -> Result<Self, Error> {
+        use dg_xch_serialize::ChiaSerialize;
+        let mut cursor = std::io::Cursor::new(bytes);
+        let prefix_version = version.min(ChiaProtocolVersion::Chia0_0_37);
+        let mut point = Self::from_bytes(&mut cursor, prefix_version)?;
+        if version >= ChiaProtocolVersion::Chia0_0_39 && cursor.position() < bytes.len() as u64 {
+            point.filter_challenge = Option::from_bytes(&mut cursor, version)?;
+        }
+        if cursor.position() != bytes.len() as u64 {
+            return Err(Error::new(
+                std::io::ErrorKind::InvalidData,
+                "trailing signage point bytes",
+            ));
+        }
+        Ok(point)
+    }
+}
+
 impl dg_xch_serialize::ChiaSerialize for NewSignagePoint {
     fn to_bytes(&self, version: ChiaProtocolVersion) -> Result<Vec<u8>, Error> {
         let mut bytes = vec![];
@@ -124,6 +147,9 @@ impl dg_xch_serialize::ChiaSerialize for NewSignagePoint {
                 version,
             )?);
         }
+        if version >= ChiaProtocolVersion::Chia0_0_39 {
+            self.filter_challenge.append_bytes(&mut bytes, version)?;
+        }
         Ok(bytes)
     }
     fn from_bytes(
@@ -154,6 +180,11 @@ impl dg_xch_serialize::ChiaSerialize for NewSignagePoint {
         } else {
             None
         };
+        let filter_challenge = if version >= ChiaProtocolVersion::Chia0_0_39 {
+            dg_xch_serialize::ChiaSerialize::from_bytes(bytes, version)?
+        } else {
+            None
+        };
         Ok(Self {
             challenge_hash,
             challenge_chain_sp,
@@ -164,6 +195,7 @@ impl dg_xch_serialize::ChiaSerialize for NewSignagePoint {
             peak_height,
             last_tx_height,
             sp_source_data,
+            filter_challenge,
         })
     }
 }

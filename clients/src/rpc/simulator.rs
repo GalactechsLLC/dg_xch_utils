@@ -2,7 +2,7 @@ use crate::api::responses::simulator_responses::AutoFarmResp;
 use crate::api::responses::{EmptyResponse, UrlFunction};
 use crate::api::simulator::SimulatorAPI;
 use crate::rpc::full_node::{FullnodeAPI, FullnodeClient, FullnodeHelpers};
-use crate::rpc::{ChiaRpcError, get_http_client, get_insecure_url, post};
+use crate::rpc::{ChiaRpcError, get_insecure_url, post};
 use async_trait::async_trait;
 use dg_xch_core::blockchain::block_record::BlockRecord;
 use dg_xch_core::blockchain::blockchain_state::BlockchainState;
@@ -41,9 +41,10 @@ impl SimulatorClient {
         timeout: u64,
         additional_headers: &Option<HashMap<String, String>>,
     ) -> Result<Self, Error> {
+        let full_node_client = Arc::new(FullnodeClient::new_simulator(host, port, timeout)?);
         Ok(SimulatorClient {
-            client: get_http_client(timeout)?,
-            full_node_client: Arc::new(FullnodeClient::new_simulator(host, port, timeout)?),
+            client: full_node_client.client.clone(),
+            full_node_client,
             host: host.to_string(),
             port,
             additional_headers: additional_headers.clone(),

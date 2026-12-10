@@ -4,9 +4,10 @@ use crate::farmer::PathInfo;
 use crate::farmer::config::{GigahorseBackend, GigahorseHarvesterConfig};
 use blst::min_pk::{PublicKey, SecretKey};
 use dg_xch_core::blockchain::proof_of_space::{
-    ProofBytes, ProofOfSpace, calculate_pos_challenge, generate_plot_public_key, passes_plot_filter,
+    ProofBytes, ProofOfSpace, calculate_plot_id_public_key, calculate_plot_id_puzzle_hash,
+    calculate_pos_challenge, generate_plot_public_key, passes_plot_filter,
 };
-use dg_xch_core::blockchain::sized_bytes::Bytes48;
+use dg_xch_core::blockchain::sized_bytes::{Bytes32, Bytes48};
 use dg_xch_core::clvm::bls_bindings::sign_prepend;
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::consensus::pot_iterations::{
@@ -15,12 +16,11 @@ use dg_xch_core::consensus::pot_iterations::{
 use dg_xch_core::protocols::harvester::{
     NewProofOfSpace, NewSignagePointHarvester, RequestSignatures, RespondSignatures,
 };
-use dg_xch_core::utils::hash_256;
 use dg_xch_keys::master_sk_to_local_sk;
-use dg_xch_pos::gigahorse::{Gh3Header, Gh3Reader};
+use dg_xch_pos::gigahorse::{Gh3Header, Gh3Memo, Gh3Reader};
 use dg_xch_pos::gigahorse_cpu::{
-    C30Table5Entry, c30_quality_candidate, c30_quality_entries_in_buckets, finish_c30_proofs,
-    reconstruct_c30_table5_checked,
+    C30Table5Entry, c30_quality_candidate, c30_quality_entries_in_buckets,
+    finish_c30_proofs_checked, reconstruct_gh3_table5_checked, retain_bucket_entries,
 };
 use log::warn;
 use std::collections::{HashMap, HashSet};
@@ -38,25 +38,34 @@ struct FarmingPlot {
     header: Gh3Header,
     local_secret: SecretKey,
     farmer_public_key: Bytes48,
-    pool_public_key: Bytes48,
+    pool_public_key: Option<Bytes48>,
+    pool_contract_puzzle_hash: Option<Bytes32>,
     plot_public_key: PublicKey,
 }
 
 impl FarmingPlot {
     fn open(path: &Path, keys: &FarmingKeys) -> Result<Self, Error> {
         let header = Gh3Header::read(&mut File::open(path)?)?;
-        if header.compression_parameters != [0, 8, 11] {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "Only GigaHorse 3.0 C30 plots are supported",
-            ));
-        }
-        let memo = header.decrypt_og_memo()?;
-        let master_bytes = Zeroizing::new(memo.local_master_secret_key);
-        let farmer_public_key = Bytes48::from(memo.farmer_public_key);
-        let pool_public_key = Bytes48::from(memo.pool_public_key);
+        header.compression()?;
+        let (master_bytes, farmer_public_key, pool_public_key, pool_contract_puzzle_hash) =
+            match header.decrypt_memo()? {
+                Gh3Memo::Og(memo) => (
+                    Zeroizing::new(memo.local_master_secret_key),
+                    Bytes48::from(memo.farmer_public_key),
+                    Some(Bytes48::from(memo.pool_public_key)),
+                    None,
+                ),
+                Gh3Memo::Portable(memo) => (
+                    Zeroizing::new(memo.local_master_secret_key),
+                    Bytes48::from(memo.farmer_public_key),
+                    None,
+                    Some(Bytes32::from(memo.pool_contract_puzzle_hash)),
+                ),
+            };
         if !keys.farmer_public_keys.contains(&farmer_public_key)
-            || !keys.pool_public_keys.contains(&pool_public_key)
+            || pool_public_key.is_some_and(|pool| !keys.pool_public_keys.contains(&pool))
+            || pool_contract_puzzle_hash
+                .is_some_and(|contract| !keys.pool_contract_hashes.contains(&contract))
         {
             return Err(Error::new(
                 ErrorKind::PermissionDenied,
@@ -68,12 +77,25 @@ impl FarmingPlot {
         let local_secret = master_sk_to_local_sk(&master)?;
         let farmer = PublicKey::key_validate(farmer_public_key.as_ref())
             .map_err(|_| Error::new(ErrorKind::InvalidData, "invalid farmer public key"))?;
-        PublicKey::key_validate(pool_public_key.as_ref())
-            .map_err(|_| Error::new(ErrorKind::InvalidData, "invalid pool public key"))?;
-        let plot_public_key = generate_plot_public_key(&local_secret.sk_to_pk(), &farmer, false)?;
-        let mut identity = memo.pool_public_key.to_vec();
-        identity.extend_from_slice(&plot_public_key.to_bytes());
-        if hash_256(identity).as_ref() != header.plot_id {
+        if let Some(pool) = pool_public_key {
+            PublicKey::key_validate(pool.as_ref())
+                .map_err(|_| Error::new(ErrorKind::InvalidData, "invalid pool public key"))?;
+        }
+        let plot_public_key = generate_plot_public_key(
+            &local_secret.sk_to_pk(),
+            &farmer,
+            pool_contract_puzzle_hash.is_some(),
+        )?;
+        let identity = match (pool_public_key, pool_contract_puzzle_hash) {
+            (Some(pool), None) => {
+                calculate_plot_id_public_key(pool, plot_public_key.to_bytes().into())
+            }
+            (None, Some(contract)) => {
+                calculate_plot_id_puzzle_hash(contract, plot_public_key.to_bytes().into())
+            }
+            _ => unreachable!("memo has exactly one pool identity"),
+        };
+        if identity.as_ref() != header.plot_id {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "GigaHorse memo does not match plot ID",
@@ -85,26 +107,71 @@ impl FarmingPlot {
             local_secret,
             farmer_public_key,
             pool_public_key,
+            pool_contract_puzzle_hash,
             plot_public_key,
         })
+    }
+
+    fn proof(&self, challenge: Bytes32, proof: Vec<u8>) -> ProofOfSpace {
+        ProofOfSpace {
+            challenge,
+            pool_public_key: self.pool_public_key,
+            pool_contract_puzzle_hash: self.pool_contract_puzzle_hash,
+            plot_public_key: self.plot_public_key.to_bytes().into(),
+            size: 32,
+            proof: ProofBytes::from(proof),
+            version: 0,
+            plot_index: 0,
+            meta_group: 0,
+            strength: 0,
+        }
     }
 }
 
 struct CancelOnDrop(Arc<AtomicBool>);
 
 enum ReconstructionBackend {
-    Cpu,
+    Cpu {
+        memory_bytes: u64,
+    },
     #[cfg(any(feature = "cuda", feature = "vulkan"))]
     Gpu {
         engine: std::sync::Mutex<dg_xch_pos::gigahorse_gpu::Engine>,
+        backend: GigahorseBackend,
         memory_bytes: u64,
     },
 }
 
 impl ReconstructionBackend {
     fn new(config: &GigahorseHarvesterConfig) -> Result<Self, Error> {
+        if config.backend == GigahorseBackend::Auto {
+            for backend in [
+                GigahorseBackend::Cuda,
+                GigahorseBackend::Vulkan,
+                GigahorseBackend::Cpu,
+            ] {
+                let mut candidate = config.clone();
+                candidate.backend = backend;
+                // Optional GPU loaders may panic when a driver library is absent.
+                // Automatic discovery must still reach the next backend.
+                let initialized = std::panic::catch_unwind(|| Self::new(&candidate))
+                    .unwrap_or_else(|_| Err(Error::other("GPU backend initialization panicked")));
+                match initialized {
+                    Ok(engine) => {
+                        log::info!("GigaHorse automatic backend selected {backend:?}");
+                        return Ok(engine);
+                    }
+                    Err(error) => log::warn!("GigaHorse {backend:?} unavailable: {error}"),
+                }
+            }
+            return Err(Error::other(
+                "No GigaHorse reconstruction backend available",
+            ));
+        }
         match config.backend {
-            GigahorseBackend::Cpu => Ok(Self::Cpu),
+            GigahorseBackend::Cpu => Ok(Self::Cpu {
+                memory_bytes: config.memory_mib * 1024 * 1024,
+            }),
             #[cfg(any(feature = "cuda", feature = "vulkan"))]
             backend => {
                 let engine = match backend {
@@ -114,10 +181,11 @@ impl ReconstructionBackend {
                     GigahorseBackend::Vulkan => {
                         dg_xch_pos::gigahorse_gpu::Engine::vulkan(config.device)?
                     }
-                    GigahorseBackend::Cpu => unreachable!(),
+                    GigahorseBackend::Auto | GigahorseBackend::Cpu => unreachable!(),
                 };
                 Ok(Self::Gpu {
                     engine: std::sync::Mutex::new(engine),
+                    backend,
                     memory_bytes: config.memory_mib * 1024 * 1024,
                 })
             }
@@ -136,15 +204,18 @@ impl ReconstructionBackend {
         check: &(impl Fn() -> Result<(), Error> + Sync),
     ) -> Result<Vec<C30Table5Entry>, Error> {
         match self {
-            Self::Cpu => reconstruct_c30_table5_checked(plot_id, bitmap, check),
+            Self::Cpu { memory_bytes } => {
+                reconstruct_gh3_table5_checked(plot_id, bitmap, *memory_bytes, check)
+            }
             #[cfg(any(feature = "cuda", feature = "vulkan"))]
             Self::Gpu {
                 engine,
                 memory_bytes,
+                ..
             } => engine
                 .lock()
                 .map_err(|_| Error::other("GigaHorse GPU lock poisoned"))?
-                .reconstruct(plot_id, bitmap, *memory_bytes, check),
+                .reconstruct_gh3(plot_id, bitmap, *memory_bytes, check),
         }
     }
 
@@ -156,12 +227,16 @@ impl ReconstructionBackend {
     ) -> Result<Vec<Vec<u8>>, Error> {
         check()?;
         match self {
-            Self::Cpu => Ok(finish_c30_proofs(entries, challenge)),
+            Self::Cpu { .. } => finish_c30_proofs_checked(entries, challenge, check),
             #[cfg(any(feature = "cuda", feature = "vulkan"))]
-            Self::Gpu { engine, .. } => engine
+            Self::Gpu {
+                engine,
+                memory_bytes,
+                ..
+            } => engine
                 .lock()
                 .map_err(|_| Error::other("GigaHorse GPU lock poisoned"))?
-                .finish(entries, challenge, check),
+                .finish_gh3(entries, challenge, *memory_bytes, check),
         }
     }
 }
@@ -169,6 +244,31 @@ impl ReconstructionBackend {
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+async fn send_proof_checked<Proof>(
+    sender: &mpsc::Sender<Proof>,
+    proof: Proof,
+    check: &(impl Fn() -> Result<(), Error> + Sync),
+) -> Result<(), Error> {
+    // Keep our place in the channel's reservation queue while polling shutdown
+    // and the signage deadline. A full queue must not discard a winning proof.
+    let reservation = sender.reserve();
+    tokio::pin!(reservation);
+    loop {
+        check()?;
+        tokio::select! {
+            permit = &mut reservation => {
+                let permit = permit.map_err(|_| {
+                    Error::new(ErrorKind::BrokenPipe, "GigaHorse proof receiver closed")
+                })?;
+                check()?;
+                permit.send(proof);
+                return Ok(());
+            }
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
     }
 }
 
@@ -229,11 +329,13 @@ impl GigahorseHarvester {
             config.plot_directories.iter().map(PathBuf::from).collect()
         };
         let workers = rayon::ThreadPoolBuilder::new()
-            .num_threads(if config.backend == GigahorseBackend::Cpu {
-                config.threads
-            } else {
-                1
-            })
+            .num_threads(
+                if matches!(reconstruction, ReconstructionBackend::Cpu { .. }) {
+                    config.threads
+                } else {
+                    1
+                },
+            )
             .thread_name(|index| format!("gigahorse-{index}"))
             .build()
             .map_err(Error::other)?;
@@ -250,6 +352,16 @@ impl GigahorseHarvester {
         });
         harvester.refresh_paths(paths).await?;
         Ok(harvester)
+    }
+
+    pub async fn inventory(&self) -> serde_json::Value {
+        let plots = self.plots.read().await;
+        let backend = match self.reconstruction.as_ref() {
+            ReconstructionBackend::Cpu { .. } => GigahorseBackend::Cpu,
+            #[cfg(any(feature = "cuda", feature = "vulkan"))]
+            ReconstructionBackend::Gpu { backend, .. } => *backend,
+        };
+        serde_json::json!({"backend": backend, "device": self.config.device, "loaded_plots": plots.len(), "file_bytes": plots.values().map(|p| p.header.file_size).sum::<u64>(), "developer_fee": 0})
     }
 
     pub async fn refresh(&self) -> Result<(), Error> {
@@ -306,10 +418,12 @@ impl GigahorseHarvester {
         let Some(plot) = plots.get(identifier) else {
             return Ok(None);
         };
-        if request.messages.len() != 2 {
+        if request.messages.len() != 2
+            && !(request.messages.len() == 1 && plot.pool_contract_puzzle_hash.is_some())
+        {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "OG signing requires two messages",
+                "expected two block messages or one portable-pool partial message",
             ));
         }
         Ok(Some(RespondSignatures {
@@ -365,6 +479,7 @@ impl GigahorseHarvester {
             let workers = self.workers.clone();
             let constants = self.constants;
             let reconstruction = self.reconstruction.clone();
+            let runtime = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let check = || {
@@ -382,6 +497,8 @@ impl GigahorseHarvester {
                         Ok(())
                     }
                 };
+                let send_proof =
+                    |proof| runtime.block_on(send_proof_checked(&proofs, proof, &check));
                 workers.install(|| {
                     for plot in plots {
                         check()?;
@@ -390,7 +507,7 @@ impl GigahorseHarvester {
                             &point,
                             height,
                             &constants,
-                            &proofs,
+                            &send_proof,
                             &reconstruction,
                             &check,
                         ) {
@@ -413,12 +530,44 @@ impl GigahorseHarvester {
     }
 }
 
+fn quality_eligible(
+    constants: &ConsensusConstants,
+    point: &NewSignagePointHarvester,
+    contract: Option<Bytes32>,
+    quality: Bytes32,
+) -> Result<bool, Error> {
+    if calculate_iterations_quality(
+        constants.difficulty_constant_factor,
+        quality,
+        32,
+        point.difficulty,
+        point.sp_hash,
+    ) < calculate_sp_interval_iters(constants, point.sub_slot_iters)?
+    {
+        return Ok(true);
+    }
+    for difficulty in &point.pool_difficulties {
+        if Some(difficulty.pool_contract_puzzle_hash) == contract
+            && calculate_iterations_quality(
+                constants.difficulty_constant_factor,
+                quality,
+                32,
+                difficulty.difficulty,
+                point.sp_hash,
+            ) < calculate_sp_interval_iters(constants, difficulty.sub_slot_iters)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn farm_plot(
     plot: &FarmingPlot,
     point: &NewSignagePointHarvester,
     height: u32,
     constants: &ConsensusConstants,
-    proofs: &mpsc::Sender<NewProofOfSpace>,
+    send_proof: &(impl Fn(NewProofOfSpace) -> Result<(), Error> + Sync),
     reconstruction: &ReconstructionBackend,
     check: &(impl Fn() -> Result<(), Error> + Sync),
 ) -> Result<(), Error> {
@@ -433,7 +582,7 @@ fn farm_plot(
     }
     let challenge = calculate_pos_challenge(plot_id, point.challenge_hash, point.sp_hash);
     let challenge_bytes = *AsRef::<[u8; 32]>::as_ref(&challenge);
-    let interval = calculate_sp_interval_iters(constants, point.sub_slot_iters)?;
+    let layout = plot.header.compression()?;
     let mut reader = Gh3Reader::new(File::open(&plot.path.path)?)?;
     if reader.header() != &plot.header {
         return Err(Error::new(
@@ -448,40 +597,47 @@ fn farm_plot(
         if cache.len() > 64 {
             cache.clear();
         }
-        let quality_buckets = reader.c30_quality_bucket_indices(index, &challenge_bytes)?;
+        let quality_buckets = reader.quality_bucket_indices(index, &challenge_bytes)?;
         for bucket in &quality_buckets {
             check()?;
             if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(*bucket) {
-                let bitmap = reader.c30_bitmap(*bucket)?;
-                entry.insert(reconstruction.reconstruct(&plot.header.plot_id, &bitmap, check)?);
+                let bitmap = reader.bitmap(*bucket)?;
+                let mut recovered =
+                    reconstruction.reconstruct(&plot.header.plot_id, &bitmap, check)?;
+                retain_bucket_entries(&mut recovered, layout, *bucket)?;
+                entry.insert(recovered);
             }
         }
-        let eligible = c30_quality_entries_in_buckets(
+        let mut eligible = false;
+        for entry in c30_quality_entries_in_buckets(
             quality_buckets
                 .iter()
                 .map(|bucket| cache[bucket].as_slice()),
             &challenge_bytes,
             check,
-        )?
-        .into_iter()
-        .any(|entry| {
-            calculate_iterations_quality(
-                constants.difficulty_constant_factor,
+        )? {
+            if quality_eligible(
+                constants,
+                point,
+                plot.pool_contract_puzzle_hash,
                 c30_quality_candidate(entry, &challenge_bytes).into(),
-                32,
-                point.difficulty,
-                point.sp_hash,
-            ) < interval
-        });
+            )? {
+                eligible = true;
+                break;
+            }
+        }
         if !eligible {
             continue;
         }
         let mut entries = Vec::new();
-        for bucket in reader.c30_bucket_indices(index)? {
+        for bucket in reader.bucket_indices(index)? {
             check()?;
             if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(bucket) {
-                let bitmap = reader.c30_bitmap(bucket)?;
-                entry.insert(reconstruction.reconstruct(&plot.header.plot_id, &bitmap, check)?);
+                let bitmap = reader.bitmap(bucket)?;
+                let mut recovered =
+                    reconstruction.reconstruct(&plot.header.plot_id, &bitmap, check)?;
+                retain_bucket_entries(&mut recovered, layout, bucket)?;
+                entry.insert(recovered);
             }
             entries.extend_from_slice(&cache[&bucket]);
         }
@@ -490,18 +646,7 @@ fn farm_plot(
             if !emitted.insert(proof_bytes.clone()) {
                 continue;
             }
-            let proof = ProofOfSpace {
-                challenge,
-                pool_public_key: Some(plot.pool_public_key),
-                pool_contract_puzzle_hash: None,
-                plot_public_key: plot.plot_public_key.to_bytes().into(),
-                size: 32,
-                proof: ProofBytes::from(proof_bytes),
-                version: 0,
-                plot_index: 0,
-                meta_group: 0,
-                strength: 0,
-            };
+            let proof = plot.proof(challenge, proof_bytes);
             let quality = dg_xch_pos::verify_and_get_quality_string_with_context(
                 &proof,
                 constants,
@@ -516,28 +661,19 @@ fn farm_plot(
                     "GigaHorse proof failed consensus verification",
                 )
             })?;
-            if calculate_iterations_quality(
-                constants.difficulty_constant_factor,
-                quality,
-                32,
-                point.difficulty,
-                point.sp_hash,
-            ) >= interval
-            {
+            if !quality_eligible(constants, point, plot.pool_contract_puzzle_hash, quality)? {
                 continue;
             }
-            proofs
-                .try_send(NewProofOfSpace {
-                    challenge_hash: point.challenge_hash,
-                    sp_hash: point.sp_hash,
-                    plot_identifier: format!("{}{}", hex::encode(quality), plot.path.identifier()),
-                    proof,
-                    signage_point_index: point.signage_point_index,
-                    include_source_signature_data: false,
-                    farmer_reward_address_override: None,
-                    fee_info: None,
-                })
-                .map_err(Error::other)?;
+            send_proof(NewProofOfSpace {
+                challenge_hash: point.challenge_hash,
+                sp_hash: point.sp_hash,
+                plot_identifier: format!("{}{}", hex::encode(quality), plot.path.identifier()),
+                proof,
+                signage_point_index: point.signage_point_index,
+                include_source_signature_data: false,
+                farmer_reward_address_override: None,
+                fee_info: None,
+            })?;
         }
     }
     Ok(())
@@ -546,8 +682,315 @@ fn farm_plot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dg_xch_core::blockchain::proof_of_space::calculate_prefix_bits;
-    use dg_xch_core::blockchain::sized_bytes::Bytes32;
+    use blst::min_pk::{AggregateSignature, Signature};
+    use dg_xch_core::blockchain::proof_of_space::{calculate_prefix_bits, generate_taproot_sk};
+    use dg_xch_core::clvm::bls_bindings::verify_signature;
+    use dg_xch_core::protocols::harvester::PoolDifficulty;
+    use dg_xch_core::utils::hash_256;
+    use dg_xch_pos::gigahorse::Gh3Compression;
+    use dg_xch_pos::gigahorse::{encode_og_memo, encode_portable_memo};
+
+    // Header-only fixtures exercise ownership and signing without claiming to be
+    // farmable plots. No reconstruction or proof data is generated here.
+    fn header_fixture(
+        directory: &Path,
+        level: u8,
+        portable: bool,
+        wrong_identity: bool,
+    ) -> (PathBuf, FarmingKeys, SecretKey) {
+        let farmer = SecretKey::key_gen(&[1; 32], &[]).unwrap();
+        let pool = SecretKey::key_gen(&[2; 32], &[]).unwrap();
+        let master = SecretKey::key_gen(&[level; 32], &[]).unwrap();
+        let local = master_sk_to_local_sk(&master).unwrap();
+        let plot_key =
+            generate_plot_public_key(&local.sk_to_pk(), &farmer.sk_to_pk(), portable).unwrap();
+        let contract = [5; 32];
+        let mut identity = if portable {
+            contract.to_vec()
+        } else {
+            pool.sk_to_pk().to_bytes().to_vec()
+        };
+        identity.extend_from_slice(&plot_key.to_bytes());
+        let mut plot_id = hash_256(identity);
+        if wrong_identity {
+            plot_id[0] ^= 1;
+        }
+        let encrypted_memo = if portable {
+            let mut memo = [0; 112];
+            memo[..32].copy_from_slice(&contract);
+            memo[32..80].copy_from_slice(&farmer.sk_to_pk().to_bytes());
+            memo[80..].copy_from_slice(&master.to_bytes());
+            encode_portable_memo(&plot_id, &memo).to_vec()
+        } else {
+            let mut memo = [0; 128];
+            memo[..48].copy_from_slice(&pool.sk_to_pk().to_bytes());
+            memo[48..96].copy_from_slice(&farmer.sk_to_pk().to_bytes());
+            memo[96..].copy_from_slice(&master.to_bytes());
+            encode_og_memo(&plot_id, &memo).to_vec()
+        };
+        let mut bytes = b"Proof of Space Plot".to_vec();
+        bytes.extend_from_slice(&plot_id);
+        bytes.push(32);
+        bytes.extend_from_slice(&8_u16.to_be_bytes());
+        bytes.extend_from_slice(b"mmx-v3.0");
+        bytes.extend_from_slice(&(encrypted_memo.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&encrypted_memo);
+        bytes.extend_from_slice(&Gh3Compression::from_level(level).unwrap().parameters());
+        bytes.extend_from_slice(&[0; 14]);
+        for offset in [256_u64, 512, 768, 1024, 1280] {
+            bytes.extend_from_slice(&offset.to_be_bytes());
+        }
+        bytes.resize(1536, 0);
+        let path = directory.join(format!("c{level}.plot"));
+        std::fs::write(&path, bytes).unwrap();
+        let keys = FarmingKeys {
+            #[cfg(feature = "falcon")]
+            falcon: None,
+            farmer_public_keys: vec![farmer.sk_to_pk().to_bytes().into()],
+            pool_public_keys: if portable {
+                Vec::new()
+            } else {
+                vec![pool.sk_to_pk().to_bytes().into()]
+            },
+            pool_contract_hashes: if portable {
+                vec![contract.into()]
+            } else {
+                Vec::new()
+            },
+        };
+        (path, keys, farmer)
+    }
+
+    #[test]
+    fn c29_through_c33_memos_require_owned_keys_and_matching_plot_identity() {
+        for (level, portable) in (29..=33).flat_map(|level| [(level, false), (level, true)]) {
+            let directory = tempfile::tempdir().unwrap();
+            let (path, mut keys, _) = header_fixture(directory.path(), level, portable, false);
+            let plot = FarmingPlot::open(&path, &keys).unwrap();
+            assert_eq!(plot.header.compression_level, level);
+            let proof = plot.proof([9; 32].into(), Vec::new());
+            assert_eq!(proof.get_plot_id(), Some(plot.header.plot_id.into()));
+            assert_eq!(proof.pool_contract_puzzle_hash.is_some(), portable);
+            assert_eq!(proof.pool_public_key.is_some(), !portable);
+            let farmer_key = keys.farmer_public_keys.pop().unwrap();
+            assert_eq!(
+                FarmingPlot::open(&path, &keys).err().unwrap().kind(),
+                ErrorKind::PermissionDenied
+            );
+            keys.farmer_public_keys.push(farmer_key);
+            keys.pool_public_keys.clear();
+            keys.pool_contract_hashes.clear();
+            assert_eq!(
+                FarmingPlot::open(&path, &keys).err().unwrap().kind(),
+                ErrorKind::PermissionDenied
+            );
+            let (path, keys, _) = header_fixture(directory.path(), level, portable, true);
+            let error = FarmingPlot::open(&path, &keys).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "GigaHorse memo does not match plot ID");
+        }
+    }
+
+    #[tokio::test]
+    async fn c29_through_c33_discovery_and_signing_preserve_plot_identity() {
+        for (level, portable) in (29..=33).flat_map(|level| [(level, false), (level, true)]) {
+            let directory = tempfile::tempdir().unwrap();
+            let (path, keys, farmer) = header_fixture(directory.path(), level, portable, false);
+            std::fs::copy(&path, directory.path().join("duplicate.plot")).unwrap();
+            let harvester = GigahorseHarvester::new(
+                GigahorseHarvesterConfig {
+                    threads: 1,
+                    ..Default::default()
+                },
+                &[directory.path().to_path_buf()],
+                Arc::new(keys),
+                ConsensusConstants::default(),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(harvester.paths().await.len(), 1);
+            let plot = harvester
+                .plots
+                .read()
+                .await
+                .values()
+                .next()
+                .unwrap()
+                .clone();
+            let mut request = RequestSignatures {
+                plot_identifier: format!("{}{}", "00".repeat(32), plot.path.identifier()),
+                challenge_hash: [10; 32].into(),
+                sp_hash: [11; 32].into(),
+                messages: vec![[12; 32].into(), [13; 32].into()],
+                message_data: None,
+                rc_block_unfinished: None,
+            };
+            for count in 0..=3 {
+                request.messages = (0..count)
+                    .map(|index| [12 + index as u8; 32].into())
+                    .collect();
+                if count != 2 && !(count == 1 && portable) {
+                    assert_eq!(
+                        harvester.sign(&request).await.unwrap_err().kind(),
+                        ErrorKind::InvalidInput
+                    );
+                    continue;
+                }
+                let response = harvester.sign(&request).await.unwrap().unwrap();
+                assert_eq!(
+                    response.local_pk,
+                    plot.local_secret.sk_to_pk().to_bytes().into()
+                );
+                assert_eq!(response.farmer_pk, farmer.sk_to_pk().to_bytes().into());
+                assert_eq!(response.plot_identifier, request.plot_identifier);
+                for (message, signature) in response.message_signatures {
+                    let local_signature = Signature::from_bytes(signature.as_ref()).unwrap();
+                    let farmer_signature =
+                        sign_prepend(&farmer, message.as_ref(), &plot.plot_public_key);
+                    let taproot_signature = portable.then(|| {
+                        let taproot =
+                            generate_taproot_sk(&plot.local_secret.sk_to_pk(), &farmer.sk_to_pk())
+                                .unwrap();
+                        sign_prepend(&taproot, message.as_ref(), &plot.plot_public_key)
+                    });
+                    let mut signatures = vec![&local_signature, &farmer_signature];
+                    if let Some(taproot) = &taproot_signature {
+                        signatures.push(taproot);
+                    }
+                    let aggregate = AggregateSignature::aggregate(&signatures, true)
+                        .unwrap()
+                        .to_signature();
+                    assert!(verify_signature(
+                        &plot.plot_public_key,
+                        message.as_ref(),
+                        &aggregate
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quality_qualification_accepts_blocks_or_matching_pool_partials() {
+        let constants = ConsensusConstants {
+            difficulty_constant_factor: 1_u128 << 127,
+            ..Default::default()
+        };
+        let contract = Bytes32::from([13; 32]);
+        let quality = Bytes32::from([14; 32]);
+        let mut point = NewSignagePointHarvester {
+            peak_height: 0,
+            filter_challenge: None,
+            challenge_hash: [11; 32].into(),
+            sp_hash: [12; 32].into(),
+            difficulty: u64::MAX,
+            sub_slot_iters: constants.sub_slot_iters_starting,
+            signage_point_index: 0,
+            pool_difficulties: Vec::new(),
+            filter_prefix_bits: 0,
+            last_tx_height: 0,
+        };
+        assert!(!quality_eligible(&constants, &point, Some(contract), quality).unwrap());
+        point.pool_difficulties.push(PoolDifficulty {
+            pool_contract_puzzle_hash: contract,
+            difficulty: 0,
+            sub_slot_iters: constants.sub_slot_iters_starting,
+        });
+        assert!(quality_eligible(&constants, &point, Some(contract), quality).unwrap());
+        assert!(!quality_eligible(&constants, &point, None, quality).unwrap());
+        assert!(!quality_eligible(&constants, &point, Some([15; 32].into()), quality).unwrap());
+        // The pool's interval is independent of the block interval; equality
+        // with the one-iteration minimum does not qualify.
+        point.pool_difficulties[0].sub_slot_iters = u64::from(constants.num_sps_sub_slot);
+        assert!(!quality_eligible(&constants, &point, Some(contract), quality).unwrap());
+        point.difficulty = 0;
+        assert!(quality_eligible(&constants, &point, None, quality).unwrap());
+        assert!(quality_eligible(&constants, &point, Some(contract), quality).unwrap());
+    }
+
+    #[test]
+    fn reconstructed_t5_entries_belong_only_to_the_requested_bucket() {
+        for level in 29..=33 {
+            let layout = Gh3Compression::from_level(level).unwrap();
+            let shift = u32::from(layout.parameters()[2]) + 6;
+            for bucket in [0, 1, layout.bucket_count() - 1] {
+                let lower = bucket << shift;
+                let upper = (bucket + 1) << shift;
+                let mut values = vec![lower, upper - 1, upper];
+                if lower != 0 {
+                    values.push(lower - 1);
+                }
+                let mut entries: Vec<_> = values
+                    .into_iter()
+                    .map(|f_value| C30Table5Entry {
+                        f_value,
+                        metadata: [0; 16],
+                        xs: [0; 16],
+                    })
+                    .collect();
+                retain_bucket_entries(&mut entries, layout, bucket).unwrap();
+                assert_eq!(
+                    entries
+                        .iter()
+                        .map(|entry| entry.f_value)
+                        .collect::<Vec<_>>(),
+                    [lower, upper - 1]
+                );
+            }
+            assert_eq!(
+                retain_bucket_entries(&mut Vec::new(), layout, layout.bucket_count())
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_submission_waits_for_capacity_without_losing_the_proof() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        sender.send(1_u8).await.unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let submit = tokio::task::spawn_blocking(move || {
+            let workers = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            workers.install(|| runtime.block_on(send_proof_checked(&sender, 2, &|| Ok(()))))
+        });
+        let consume = async {
+            assert_eq!(receiver.recv().await, Some(1));
+            assert_eq!(receiver.recv().await, Some(2));
+        };
+        let (result, ()) = tokio::join!(submit, consume);
+        result.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocked_proof_submission_observes_deadlines_and_receiver_shutdown() {
+        use std::sync::atomic::AtomicUsize;
+        let (sender, mut receiver) = mpsc::channel(1);
+        sender.send(1_u8).await.unwrap();
+        let checks = AtomicUsize::new(0);
+        let error = send_proof_checked(&sender, 2, &|| {
+            if checks.fetch_add(1, Ordering::Relaxed) == 0 {
+                Ok(())
+            } else {
+                Err(Error::new(ErrorKind::TimedOut, "signage deadline exceeded"))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert_eq!(receiver.recv().await, Some(1));
+        assert_eq!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        drop(receiver);
+        let error = send_proof_checked(&sender, 3, &|| Ok(()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    }
 
     #[test]
     fn gigahorse_configuration_round_trips() {
@@ -590,6 +1033,9 @@ mod tests {
         assert!(config.validate().is_err());
         config.memory_mib = 12288;
         config.device = 1;
+        assert_eq!(config.backend, GigahorseBackend::Auto);
+        assert!(config.validate().is_ok());
+        config.backend = GigahorseBackend::Cpu;
         assert!(config.validate().is_err());
         config.backend = GigahorseBackend::Cuda;
         assert!(config.validate().is_ok());
@@ -635,6 +1081,8 @@ mod tests {
         .unwrap();
         let permit = backend.slot.clone().acquire_owned().await.unwrap();
         let point = Arc::new(NewSignagePointHarvester {
+            peak_height: 0,
+            filter_challenge: None,
             challenge_hash: [1; 32].into(),
             sp_hash: [2; 32].into(),
             difficulty: 1,
@@ -658,19 +1106,35 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires GH_C30_PLOT, release mode, several GiB of RAM and up to two minutes"]
-    async fn farms_real_c30_signage_point_without_archives() {
-        let path = PathBuf::from(std::env::var_os("GH_C30_PLOT").expect("set GH_C30_PLOT"));
+    #[ignore = "requires GH3_PLOT, release mode, several GiB of RAM and up to two minutes"]
+    async fn farms_real_gh3_signage_point_without_archives() {
+        let path = PathBuf::from(
+            std::env::var_os("GH3_PLOT")
+                .or_else(|| std::env::var_os("GH_C30_PLOT"))
+                .expect("set GH3_PLOT to a C29-C33 plot"),
+        );
         let memo = Gh3Header::read(&mut File::open(&path).unwrap())
             .unwrap()
-            .decrypt_og_memo()
+            .decrypt_memo()
             .unwrap();
+        let (farmer_public_key, pool_public_keys, pool_contract_hashes) = match memo {
+            Gh3Memo::Og(memo) => (
+                memo.farmer_public_key,
+                vec![memo.pool_public_key.into()],
+                Vec::new(),
+            ),
+            Gh3Memo::Portable(memo) => (
+                memo.farmer_public_key,
+                Vec::new(),
+                vec![memo.pool_contract_puzzle_hash.into()],
+            ),
+        };
         let keys = Arc::new(FarmingKeys {
             #[cfg(feature = "falcon")]
             falcon: None,
-            farmer_public_keys: vec![memo.farmer_public_key.into()],
-            pool_public_keys: vec![memo.pool_public_key.into()],
-            pool_contract_hashes: Vec::new(),
+            farmer_public_keys: vec![farmer_public_key.into()],
+            pool_public_keys,
+            pool_contract_hashes,
         });
         let constants = ConsensusConstants::default();
         let selected_backend = match std::env::var("GH_TEST_BACKEND").as_deref() {
@@ -679,11 +1143,28 @@ mod tests {
             Ok("cpu") | Err(_) => GigahorseBackend::Cpu,
             Ok(other) => panic!("unknown GigaHorse test backend: {other}"),
         };
+        let memory_mib = std::env::var("GH3_MEMORY_MIB")
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .expect("GH3_MEMORY_MIB must be an integer")
+            })
+            .unwrap_or(GigahorseHarvesterConfig::default().memory_mib);
+        let deadline_ms = std::env::var("GH3_DEADLINE_SECONDS")
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .expect("GH3_DEADLINE_SECONDS must be an integer")
+            })
+            .unwrap_or(120)
+            .checked_mul(1000)
+            .expect("GH3_DEADLINE_SECONDS overflows milliseconds");
         let backend = GigahorseHarvester::new(
             GigahorseHarvesterConfig {
                 threads: 16,
                 backend: selected_backend,
-                deadline_ms: 120_000,
+                memory_mib,
+                deadline_ms,
                 ..Default::default()
             },
             &[path.parent().unwrap().to_path_buf()],
@@ -726,6 +1207,8 @@ mod tests {
                     return None;
                 }
                 Some(NewSignagePointHarvester {
+                    peak_height: 0,
+                    filter_challenge: None,
                     challenge_hash,
                     sp_hash,
                     difficulty: 0,

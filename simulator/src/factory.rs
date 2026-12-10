@@ -6,17 +6,24 @@ use dg_xch_core::blockchain::class_group_element::ClassgroupElement;
 use dg_xch_core::blockchain::full_block::FullBlock;
 use dg_xch_core::blockchain::pool_target::PoolTarget;
 use dg_xch_core::blockchain::proof_of_space::{
-    ProofBytes, ProofOfSpace, calculate_pos_challenge, calculate_prefix_bits_v2, passes_plot_filter,
+    ProofBytes, ProofOfSpace, calculate_pos_challenge, calculate_prefix_bits_v2,
+    passes_plot_filter, passes_plot_filter_v2, plot_filter_bits_v2,
 };
 use dg_xch_core::blockchain::unfinished_block::UnfinishedBlock;
+use dg_xch_core::blockchain::{
+    challenge_chain_subslot::ChallengeChainSubSlot,
+    infused_challenge_chain_subslot::InfusedChallengeChainSubSlot,
+    reward_chain_subslot::RewardChainSubSlot, sized_bytes::Bytes32, subslot_bundle::SubSlotBundle,
+    subslot_proofs::SubSlotProofs,
+};
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::consensus::pot_iterations::{
-    calculate_ip_iters, calculate_iterations_quality_for_proof, calculate_sp_interval_iters,
-    calculate_sp_iters, is_overflow_block,
+    calculate_ip_iters, calculate_iterations_quality_for_proof_at_height,
+    calculate_sp_interval_iters, calculate_sp_iters, is_overflow_block,
 };
 use dg_xch_core::consensus::producer::{
     FarmerSignatures, calculate_infusion_point_total_iters, create_unfinished_block_with_sigs,
-    g2_infinity, unfinished_block_to_full_block,
+    g2_infinity, unfinished_block_to_full_block_with_context,
 };
 
 /// The iters a farmed proof resolves to, and the total-iters anchors a block is finished against.
@@ -35,6 +42,7 @@ pub struct FarmedProof {
     pub plot_index: usize,
     pub proof_of_space: ProofOfSpace,
     pub iters: FarmedIters,
+    pub finished_sub_slots: Vec<SubSlotBundle>,
 }
 
 /// Farm the genesis challenge from a plot set, returning the first plot whose proof passes the plot
@@ -49,85 +57,222 @@ pub fn farm_genesis<K: PlotSigning>(
     difficulty: u64,
     sub_slot_iters: u64,
 ) -> Result<FarmedProof, SimError> {
-    let challenge_hash = constants.genesis_challenge;
-    // At the first signage point the signage point is the sub-slot challenge itself, which at
-    // genesis is the genesis challenge.
-    let signage_point = constants.genesis_challenge;
-    let signage_point_index: u8 = 0;
+    let grouped = constants.uses_chia_pos2_at(0);
+    if grouped && !constants.chia_hf2_active(0) {
+        return Err(SimError::Invariant(
+            "v2 plots are ineligible at genesis on this chain".into(),
+        ));
+    }
+    let mut challenge_hash = constants.genesis_challenge;
+    let mut rc_challenge = challenge_hash;
+    let mut finished = Vec::new();
+    let signage_point_index = 0;
     let prefix_bits = calculate_prefix_bits_v2(constants, 0);
     let sp_interval_iters =
         calculate_sp_interval_iters(constants, sub_slot_iters).map_err(SimError::Io)?;
 
-    for (plot_index, plot) in plots.plots.iter().enumerate() {
-        if !passes_plot_filter(prefix_bits, plot.plot_id, challenge_hash, signage_point) {
-            continue;
-        }
-        let pos_challenge = calculate_pos_challenge(plot.plot_id, challenge_hash, signage_point);
-        for (found_index, chain) in plots
-            .qualities_for_challenge(pos_challenge)?
-            .into_iter()
-            .filter(|(i, _)| *i == plot_index)
-        {
-            let proof_bytes = plots.solve(found_index, &chain, pos_challenge)?;
-            if proof_bytes.is_empty() {
-                continue;
-            }
-            let pos = ProofOfSpace::v2(
-                pos_challenge,
-                Some(plot.keys.pool_public_key()),
-                None,
-                plot.keys.plot_public_key(),
-                u16::try_from(plot_index).unwrap_or(u16::MAX),
-                0,
-                plots.strength,
-                ProofBytes::from(proof_bytes),
-            );
-            let Some(quality) = dg_xch_pos::verify_and_get_quality_string(
-                &pos,
+    for _ in 0..if grouped { 32 } else { 1 } {
+        let filter = if grouped {
+            let (bundle, cc, rc, _) = build_empty_sub_slot(
                 constants,
+                constants.min_blocks_per_challenge_block,
                 challenge_hash,
-                signage_point,
-                0,
-            ) else {
+                rc_challenge,
+                constants.genesis_challenge,
+                sub_slot_iters,
+            )?;
+            finished.push(bundle);
+            challenge_hash = cc;
+            rc_challenge = rc;
+            let Some(filter) =
+                dg_xch_core::consensus::get_block_challenge::get_filter_challenge_from_chain(
+                    constants,
+                    &Default::default(),
+                    &finished,
+                    constants.genesis_challenge,
+                    cc,
+                    0,
+                )?
+            else {
                 continue;
             };
-            let required_iters = calculate_iterations_quality_for_proof(
-                constants,
-                &pos,
-                quality,
-                difficulty,
-                signage_point,
-            );
-            if required_iters == 0 || required_iters >= sp_interval_iters {
-                continue;
-            }
-            let sp_iters = calculate_sp_iters(constants, sub_slot_iters, signage_point_index)
-                .map_err(SimError::Io)?;
-            let ip_iters = calculate_ip_iters(
-                constants,
-                sub_slot_iters,
-                signage_point_index,
-                required_iters,
-            )
-            .map_err(SimError::Io)?;
-            let infusion_point_total_iters =
-                calculate_infusion_point_total_iters(0, sp_iters, ip_iters, sub_slot_iters);
-            return Ok(FarmedProof {
-                plot_index,
-                proof_of_space: pos,
-                iters: FarmedIters {
+            Some(filter)
+        } else {
+            None
+        };
+        let signage_point = challenge_hash;
+        for (plot_index, plot) in plots.plots.iter().enumerate() {
+            let (challenge_id, member) = if let Some(filter) = filter {
+                let Some(group) = plot.keys.group_id(plots.strength) else {
+                    continue;
+                };
+                let Some(bits) = plot_filter_bits_v2(constants, 0, plots.strength) else {
+                    continue;
+                };
+                if !passes_plot_filter_v2(group, 0, bits, filter, 0, constants.filter_window_size) {
+                    continue;
+                }
+                (group, 0)
+            } else {
+                if plot.keys.group_id(plots.strength).is_some()
+                    || !passes_plot_filter(prefix_bits, plot.plot_id, challenge_hash, signage_point)
+                {
+                    continue;
+                }
+                (
+                    plot.plot_id,
+                    u16::try_from(plot_index)
+                        .map_err(|_| SimError::Invariant("plot index exceeds u16".into()))?,
+                )
+            };
+            let pos_challenge =
+                calculate_pos_challenge(challenge_id, challenge_hash, signage_point);
+            for chain in plots.qualities_for_plot(plot_index, pos_challenge)? {
+                let proof_bytes = plots.solve(plot_index, &chain, pos_challenge)?;
+                if proof_bytes.is_empty() {
+                    continue;
+                }
+                let pos = ProofOfSpace::v2(
+                    pos_challenge,
+                    Some(plot.keys.pool_public_key()),
+                    None,
+                    plot.keys.plot_public_key(),
+                    member,
+                    0,
+                    plots.strength,
+                    ProofBytes::from(proof_bytes),
+                );
+                let quality = if let Some(filter) = filter {
+                    dg_xch_pos::verify_and_get_quality_string_with_filter(
+                        &pos,
+                        constants,
+                        challenge_hash,
+                        signage_point,
+                        0,
+                        0,
+                        filter,
+                        0,
+                    )
+                } else {
+                    dg_xch_pos::verify_and_get_quality_string_with_context(
+                        &pos,
+                        constants,
+                        challenge_hash,
+                        signage_point,
+                        0,
+                        0,
+                    )
+                };
+                let Some(quality) = quality else { continue };
+                let required_iters = calculate_iterations_quality_for_proof_at_height(
+                    constants,
+                    &pos,
+                    quality,
+                    difficulty,
+                    signage_point,
+                    0,
+                );
+                if required_iters == 0 || required_iters >= sp_interval_iters {
+                    continue;
+                }
+                let sp_iters = calculate_sp_iters(constants, sub_slot_iters, signage_point_index)
+                    .map_err(SimError::Io)?;
+                let ip_iters = calculate_ip_iters(
+                    constants,
+                    sub_slot_iters,
+                    signage_point_index,
                     required_iters,
+                )
+                .map_err(SimError::Io)?;
+                let infusion_point_total_iters = calculate_infusion_point_total_iters(
+                    finished.len() as u128 * u128::from(sub_slot_iters),
                     sp_iters,
                     ip_iters,
-                    infusion_point_total_iters,
-                },
-            });
+                    sub_slot_iters,
+                );
+                return Ok(FarmedProof {
+                    plot_index,
+                    proof_of_space: pos,
+                    finished_sub_slots: finished,
+                    iters: FarmedIters {
+                        required_iters,
+                        sp_iters,
+                        ip_iters,
+                        infusion_point_total_iters,
+                    },
+                });
+            }
         }
     }
     Err(SimError::Invariant(
         "no plot produced a genesis proof in range; grow the plot set or loosen the constants"
             .to_string(),
     ))
+}
+
+/// Close an empty sub-slot on top of `prev_bundle`: every chain runs from the identity over
+/// the whole slot, challenged by the previous bundle's hashes, and the deficit carries
+/// unchanged — no block, no reset, no summary, no epoch values.
+pub(crate) fn build_empty_sub_slot(
+    c: &ConsensusConstants,
+    deficit: u8,
+    cc_challenge: Bytes32,
+    rc_challenge: Bytes32,
+    icc_challenge: Bytes32,
+    ssi: u64,
+) -> Result<(SubSlotBundle, Bytes32, Bytes32, Bytes32), SimError> {
+    let disc = c.discriminant_size_bits;
+    let identity = ClassgroupElement::get_default_element();
+    let (cc_eos_vdf, cc_proof) = prove_vdf(cc_challenge, &identity, ssi, disc)?;
+    // The infused chain keeps running through an empty slot only while a challenge period is
+    // under way (deficit below the reset value).
+    let (icc, icc_hash, icc_proof) = if deficit < c.min_blocks_per_challenge_block {
+        let (icc_eos_vdf, icc_proof) = prove_vdf(icc_challenge, &identity, ssi, disc)?;
+        let icc = InfusedChallengeChainSubSlot {
+            infused_challenge_chain_end_of_slot_vdf: icc_eos_vdf,
+        };
+        let hash = icc.hash().map_err(SimError::Io)?;
+        (Some(icc), Some(hash), Some(icc_proof))
+    } else {
+        (None, None, None)
+    };
+    let cc = ChallengeChainSubSlot {
+        challenge_chain_end_of_slot_vdf: cc_eos_vdf,
+        infused_challenge_chain_sub_slot_hash: None,
+        subepoch_summary_hash: None,
+        new_sub_slot_iters: None,
+        new_difficulty: None,
+    };
+    let cc_hash = cc.hash().map_err(SimError::Io)?;
+    let (rc_eos_vdf, rc_proof) = prove_vdf(rc_challenge, &identity, ssi, disc)?;
+    let rc = RewardChainSubSlot {
+        end_of_slot_vdf: rc_eos_vdf,
+        challenge_chain_sub_slot_hash: cc_hash,
+        infused_challenge_chain_sub_slot_hash: icc_hash,
+        deficit,
+    };
+    let rc_hash = rc.hash().map_err(SimError::Io)?;
+    let bundle = SubSlotBundle {
+        challenge_chain: cc,
+        infused_challenge_chain: icc,
+        reward_chain: rc,
+        proofs: SubSlotProofs {
+            challenge_chain_slot_proof: cc_proof,
+            infused_challenge_chain_slot_proof: icc_proof,
+            reward_chain_slot_proof: rc_proof,
+        },
+    };
+    Ok((bundle, cc_hash, rc_hash, icc_hash.unwrap_or(icc_challenge)))
+}
+
+fn genesis_slot_challenges(
+    constants: &ConsensusConstants,
+    farmed: &FarmedProof,
+) -> Result<(Bytes32, Bytes32), SimError> {
+    match farmed.finished_sub_slots.last() {
+        Some(slot) => Ok((slot.challenge_chain.hash()?, slot.reward_chain.hash()?)),
+        None => Ok((constants.genesis_challenge, constants.genesis_challenge)),
+    }
 }
 
 pub fn build_genesis_unfinished(
@@ -141,9 +286,10 @@ pub fn build_genesis_unfinished(
             "genesis signing key does not match the proof".to_string(),
         ));
     }
+    let (cc, rc) = genesis_slot_challenges(constants, farmed)?;
     let placeholder = FarmerSignatures {
-        challenge_chain_sp_signature: keys.sign(constants.genesis_challenge)?,
-        reward_chain_sp_signature: keys.sign(constants.genesis_challenge)?,
+        challenge_chain_sp_signature: keys.sign(cc)?,
+        reward_chain_sp_signature: keys.sign(rc)?,
         foliage_block_data_signature: g2_infinity(),
         foliage_transaction_block_signature: g2_infinity(),
     };
@@ -152,16 +298,16 @@ pub fn build_genesis_unfinished(
         max_height: 0,
     };
     let mut unfinished = create_unfinished_block_with_sigs(
-        constants,
+        &constants.proof_rules_at_height(0),
         farmed.iters.infusion_point_total_iters,
         0,
         farmed.proof_of_space.clone(),
-        constants.genesis_challenge,
+        cc,
         None,
         None,
         None,
         None,
-        Vec::new(),
+        farmed.finished_sub_slots.clone(),
         0,
         true,
         &[],
@@ -176,6 +322,9 @@ pub fn build_genesis_unfinished(
         placeholder,
     )
     .map_err(SimError::Producer)?;
+    if constants.chia_hf2_active(0) {
+        unfinished.version = 1;
+    }
     unfinished.foliage.foliage_block_data_signature =
         keys.sign(unfinished.foliage.foliage_block_data.hash()?)?;
     unfinished.foliage.foliage_transaction_block_signature = unfinished
@@ -200,11 +349,10 @@ pub fn build_genesis_full(
     let identity = ClassgroupElement::get_default_element();
     let ip_iters = farmed.iters.ip_iters;
     let disc = constants.discriminant_size_bits;
-    let (cc_ip_vdf, cc_ip_proof) =
-        prove_vdf(constants.genesis_challenge, &identity, ip_iters, disc)?;
-    let (rc_ip_vdf, rc_ip_proof) =
-        prove_vdf(constants.genesis_challenge, &identity, ip_iters, disc)?;
-    unfinished_block_to_full_block(
+    let (cc, rc) = genesis_slot_challenges(constants, farmed)?;
+    let (cc_ip_vdf, cc_ip_proof) = prove_vdf(cc, &identity, ip_iters, disc)?;
+    let (rc_ip_vdf, rc_ip_proof) = prove_vdf(rc, &identity, ip_iters, disc)?;
+    unfinished_block_to_full_block_with_context(
         unfinished,
         cc_ip_vdf,
         cc_ip_proof,
@@ -212,10 +360,12 @@ pub fn build_genesis_full(
         rc_ip_proof,
         None,
         None,
-        Vec::new(),
+        farmed.finished_sub_slots.clone(),
         None,
         true,
         constants.difficulty_starting,
+        &constants.proof_rules_at_height(0),
+        None,
     )
     .map_err(SimError::Producer)
 }

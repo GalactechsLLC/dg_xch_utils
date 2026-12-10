@@ -48,6 +48,16 @@ impl BlockRecord {
         self.timestamp.is_some()
     }
 
+    /// The most recent transaction block at or below this record.
+    #[must_use]
+    pub fn latest_transaction_height(&self) -> u32 {
+        if self.is_transaction_block() {
+            self.height
+        } else {
+            self.prev_transaction_block_height
+        }
+    }
+
     #[must_use]
     pub fn is_challenge_block(&self, min_blocks_per_challenge_block: u8) -> bool {
         self.deficit == min_blocks_per_challenge_block - 1

@@ -43,7 +43,7 @@ For PoS2, add this alongside `druid_garden` under `harvester_configs`:
 ```yaml
   pos2:
     plot_directories: [/home/user/.dgx/data/plots]
-    backend: cpu
+    backend: auto
     device: 0
     memory_mib: 1024
     max_entries: 4194304
@@ -54,7 +54,7 @@ For PoS2, add this alongside `druid_garden` under `harvester_configs`:
     parallelism: 1
 ```
 
-Choose `vulkan` for supported AMD/NVIDIA compute, or `cuda` with an absolute `cuda_helper` path to the [installed CUDA helper](../plotter/cuda/README.md). `auto` prefers a working CUDA helper, then hardware Vulkan. GPU failures do not silently switch to CPU.
+Choose `vulkan` for supported AMD/NVIDIA compute, or `cuda` with an absolute `cuda_helper` path to the [installed CUDA helper](../plotter/cuda/README.md). `auto` is the default: it prefers a working CUDA helper, then hardware Vulkan, then CPU if neither GPU backend is available. A helper installed beside `dgx` is discovered automatically. Explicit GPU selections fail rather than silently switching to CPU. Automatic fallback happens during backend selection; proof failures do not retry on CPU.
 
 Limits apply per recovery; parallel jobs multiply memory use. Device ordinals differ between backends. Proofs are independently verified before submission, but proof counters alone do not establish accepted blocks.
 
@@ -67,3 +67,9 @@ Pool farming needs portable plots, an on-chain PlotNFT, and registered owner/aut
 Private pools can set `pool_ca_certificates`. Experimental v2 accounts use `pooling_version: v2` and a URL ending in `/v2`; their synthetic PlotNFT key must match both owner and authentication configuration. V1 keys cannot be reused as a v2 identity. See the [pool package](../pool/README.md) for protocol details.
 
 [Desktop](../gui/README.md) · [Plotter](../plotter/README.md)
+
+## Native Gigahorse farming
+
+Supported GH3 plots in the common plot directories are discovered automatically. The native harvester has no developer fee and does not override the configured farmer payout address. Pool fees still depend on your pool.
+
+The default `gigahorse.backend: auto` initializes CUDA first, then Vulkan, and only then CPU. Explicit `cuda`, `vulkan`, or `cpu` settings remain available. The default CLI build includes native farmer CUDA and Vulkan support; builds without those features can only select their compiled backends. Hardware capacity and proof deadlines still determine whether a farm is viable.

@@ -69,7 +69,7 @@ impl CoinSpend {
                 puzzle_hash,
                 amount: amount
                     .to_u64()
-                    .ok_or(ClvmError::AtomNotValidU64(amount.to_string()))?,
+                    .ok_or_else(|| ClvmError::AtomNotValidU64(amount.to_string()))?,
             });
         }
         Ok((ret, cost))

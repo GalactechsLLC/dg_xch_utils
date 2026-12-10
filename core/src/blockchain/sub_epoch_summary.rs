@@ -5,7 +5,6 @@ use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
 use serde::{Deserialize, Serialize};
 use std::io::Error;
 
-// Mainnet hashes the five fields below; future wire-format changes require an activation-height gate.
 #[derive(ChiaSerial, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct SubEpochSummary {
     pub prev_subepoch_summary_hash: Bytes32,
@@ -13,6 +12,9 @@ pub struct SubEpochSummary {
     pub num_blocks_overflow: u8,
     pub new_difficulty: Option<u64>,
     pub new_sub_slot_iters: Option<u64>,
+    #[serde(default)]
+    #[chia_optional_with_previous]
+    pub challenge_merkle_root: Option<Bytes32>,
 }
 
 impl SubEpochSummary {

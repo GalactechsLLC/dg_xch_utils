@@ -268,12 +268,7 @@ fn native_plot_contains_every_reference_fragment_and_recovers_the_chain() {
 fn cuda_shared_pairing_and_scan_logic_recovers_reference_fragments() {
     use dg_xch_pos2::device;
     let validator = validator();
-    let config = device::Config {
-        plot_id: *AsRef::<[u8; 32]>::as_ref(&validator.core().params().plot_id()),
-        k: 18,
-        strength: 2,
-        testnet: 0,
-    };
+    let config = dg_xch_pos2::compute::config(validator.core().params());
     let values = proof_xs();
     for (group, expected) in values.as_chunks::<8>().0.iter().zip(EXPECTED_FRAGMENTS) {
         let mut entries: Vec<_> = group
@@ -336,4 +331,99 @@ fn cpu_solver_recovers_reference_chain_with_small_memory_and_large_entry_ceiling
         v.validate_full_proof(&xs, challenge()),
         Some(EXPECTED_FRAGMENTS)
     );
+}
+
+// The files are the unmodified quality-string-tests from Chia-Network/chia_rs 0.56.1.
+#[test]
+fn chia_beta_grouped_proof_vectors() {
+    use dg_xch_core::blockchain::proof_of_space::{ProofOfSpace, calculate_plot_group_id_v2};
+    use dg_xch_core::blockchain::sized_bytes::Bytes48;
+
+    let plot_pk = Bytes48::try_from("a9c96f979d895b9ded08907ecd775abf889d51219bb7776dd73fdbac6b0dcc063c72c9e10d96776f486bbd1416b54533").unwrap();
+    for fixture in [
+        include_str!("fixtures/chia-rs-0.56.1/contract-2-0-0.txt"),
+        include_str!("fixtures/chia-rs-0.56.1/contract-3-0-0.txt"),
+        include_str!("fixtures/chia-rs-0.56.1/pool-2-0-0.txt"),
+        include_str!("fixtures/chia-rs-0.56.1/pool-2-0-1.txt"),
+        include_str!("fixtures/chia-rs-0.56.1/pool-2-1-0.txt"),
+        include_str!("fixtures/chia-rs-0.56.1/pool-2-1000-7.txt"),
+        include_str!("fixtures/chia-rs-0.56.1/pool-3-0-0.txt"),
+    ] {
+        let fields: Vec<_> = fixture
+            .lines()
+            .map(|line| line.split('#').next().unwrap().trim())
+            .filter(|line| !line.is_empty())
+            .collect();
+        let challenge = hex32(fields[0]);
+        let strength = fields[1].parse().unwrap();
+        let index = fields[2].parse().unwrap();
+        let meta_group = fields[3].parse().unwrap();
+        let (pool, contract) = if fields[4].len() == 96 {
+            (Some(Bytes48::try_from(fields[4]).unwrap()), None)
+        } else {
+            (None, Some(hex32(fields[4])))
+        };
+        let packed: Vec<_> = (0..fields[5].len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&fields[5][i..i + 2], 16).unwrap())
+            .collect();
+        let expected = hex32(fields[6]);
+        let group = calculate_plot_group_id_v2(strength, plot_pk, pool, contract);
+        let params = ProofParams::for_group(group, index, meta_group, 22, strength).unwrap();
+        let validator = ProofValidator::new(params).unwrap();
+        let chain = validator
+            .validate_packed_proof(&packed, challenge)
+            .expect("upstream proof validates");
+        assert_eq!(dg_xch_pos2::quality_hash(&chain, strength), expected);
+        assert!(
+            validator
+                .validate_packed_proof(&packed, Bytes32::default())
+                .is_none()
+        );
+        let wrong = ProofParams::for_group(group, index ^ 1, meta_group, 22, strength).unwrap();
+        assert!(
+            ProofValidator::new(wrong)
+                .unwrap()
+                .validate_packed_proof(&packed, challenge)
+                .is_none()
+        );
+        let pos = ProofOfSpace::v2(
+            challenge,
+            pool,
+            contract,
+            plot_pk,
+            index,
+            meta_group,
+            strength,
+            packed.into(),
+        );
+        assert_eq!(pos.quality_string_v2(), Some(expected));
+        let config = dg_xch_pos2::compute::config(validator.core().params());
+        assert_eq!(
+            dg_xch_pos2::device::fragment(config, 0x12345678),
+            validator.core().fragment_codec.encode_bits(0x12345678)
+        );
+        if index == 1000 {
+            use dg_xch_core::blockchain::reward_chain_block_unfinished::RewardChainBlockUnfinished;
+            use dg_xch_core::blockchain::sized_bytes::Bytes96;
+            use dg_xch_core::consensus::constants::MAINNET;
+            let mut infinity = [0; 96];
+            infinity[0] = 0xc0;
+            let block = RewardChainBlockUnfinished {
+                total_iters: 123,
+                signage_point_index: 4,
+                pos_ss_cc_challenge_hash: [7; 32].into(),
+                proof_of_space: pos,
+                challenge_chain_sp_vdf: None,
+                reward_chain_sp_vdf: None,
+                challenge_chain_sp_signature: Bytes96::from(infinity),
+                reward_chain_sp_signature: Bytes96::from(infinity),
+            };
+            // Direct RewardChainBlockUnfinished.get_hash() from the pinned chia_rs 0.56.1 Python wheel.
+            assert_eq!(
+                block.hash_for_constants(&MAINNET).unwrap(),
+                hex32("1b2fdacfb8fb564a196d1c1be3187a53b25d734d431e03a362ab8d7d0afa4c85")
+            );
+        }
+    }
 }

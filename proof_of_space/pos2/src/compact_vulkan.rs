@@ -175,7 +175,7 @@ impl Resident {
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
-            .zip(device::fragment_round_keys(configuration_values))
+            .zip(configuration_values.fragment_keys)
         {
             *destination = keys;
         }

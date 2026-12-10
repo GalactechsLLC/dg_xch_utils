@@ -129,7 +129,7 @@ fn execute(mut request: &[u8]) -> Result<Vec<u8>, Error> {
         }
         messages.push(take(&mut request, length)?);
     }
-    let mut witnesses = Vec::new();
+    let mut witnesses = Vec::with_capacity(if operation == 1 { count } else { 0 });
     let mut salts = Vec::with_capacity(40 * count);
     let proof = if operation == 1 {
         for _ in 0..count {
@@ -148,9 +148,9 @@ fn execute(mut request: &[u8]) -> Result<Vec<u8>, Error> {
     if !request.is_empty() {
         return Err(Error::other("trailing input"));
     }
-    let mut targets = vec![0i64; 512 * count];
+    let mut targets = Vec::with_capacity(512 * count);
     for i in 0..count {
-        targets[i * 512..(i + 1) * 512].copy_from_slice(&target(
+        targets.extend_from_slice(&target(
             encoded_keys[i],
             &salts[i * 40..(i + 1) * 40],
             messages[i],
@@ -169,6 +169,9 @@ fn execute(mut request: &[u8]) -> Result<Vec<u8>, Error> {
     if job.0.is_null() {
         return Err(Error::other("native statement failed"));
     }
+    // The native statement owns copies of these coefficients.
+    drop(keys);
+    drop(targets);
     if operation == 0 {
         // SAFETY: Opaque live handle and bounded proof slice; no pointers retained.
         if unsafe { dg_labrador_verify(job.0, proof.as_ptr(), proof.len()) } != 1 {
@@ -182,6 +185,8 @@ fn execute(mut request: &[u8]) -> Result<Vec<u8>, Error> {
             return Err(Error::other("invalid Falcon relation"));
         }
     }
+    // dg_labrador_set copies each witness into the native job.
+    drop(witnesses);
     let mut out = vec![0; MAX_PROOF];
     let prefix = 42 + salts.len();
     out[..8].copy_from_slice(MAGIC);
@@ -416,6 +421,14 @@ mod tests {
         let t = target(&pk, &sig[1..41], message);
         let s2 = signature(&sig).unwrap();
         let context = [42; 32];
+        let mut proof_request = Vec::new();
+        proof_request.extend_from_slice(REQUEST);
+        proof_request.extend_from_slice(&[1, 0, 1]);
+        proof_request.extend_from_slice(&context);
+        proof_request.extend_from_slice(&pk);
+        proof_request.extend_from_slice(&(message.len() as u16).to_be_bytes());
+        proof_request.extend_from_slice(message);
+        proof_request.extend_from_slice(&sig);
         // SAFETY: All arrays have the fixed lengths required by the native API.
         for zk in [0, 1] {
             unsafe {
@@ -429,15 +442,18 @@ mod tests {
                 assert!(!job.0.is_null());
                 assert_eq!(dg_labrador_set(job.0, 0, s2.as_ptr()), 1);
                 assert_eq!(dg_labrador_check(job.0), 1);
-                let mut proof = vec![0; MAX_PROOF];
-                let mut length = 0;
-                assert_eq!(
-                    dg_labrador_prove(job.0, proof.as_mut_ptr(), proof.len(), &mut length),
-                    1
-                );
-                proof.truncate(length);
-                assert_eq!(dg_labrador_verify(job.0, proof.as_ptr(), proof.len()), 1);
                 drop(job);
+                // Exercise request decoding and the lifetime of coefficient
+                // buffers around the native calls for both worker operations.
+                proof_request[8] = (2 * zk + 1) as u8;
+                let envelope = execute(&proof_request).unwrap();
+                let profile = if zk == 1 { Profile::Zk } else { Profile::Raw };
+                let (_, proof) = unpack_profile(profile, &envelope, 1).unwrap();
+                let mut verify_request = proof_request[..proof_request.len() - sig.len()].to_vec();
+                verify_request[8] -= 1;
+                verify_request.extend_from_slice(&(envelope.len() as u32).to_be_bytes());
+                verify_request.extend_from_slice(&envelope);
+                assert_eq!(execute(&verify_request).unwrap(), b"VERIFIED");
                 let wrong_target = target(&pk, &sig[1..41], b"different message");
                 let wrong = Job(dg_labrador_new(
                     1,

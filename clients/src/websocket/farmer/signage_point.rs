@@ -14,7 +14,7 @@ use dg_xch_core::protocols::{
 use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
 use log::{debug, warn};
 use std::collections::HashMap;
-use std::io::{Cursor, Error};
+use std::io::Error;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::RwLock;
@@ -40,14 +40,13 @@ impl MessageHandler for NewSignagePointHandle {
         peer_id: Arc<Bytes32>,
         peers: PeerMap,
     ) -> Result<(), Error> {
-        let mut cursor = Cursor::new(msg.data.as_slice());
         let peer = peers.read().await.get(&peer_id).cloned();
         let protocol_version = if let Some(peer) = peer.as_ref() {
             *peer.protocol_version.read().await
         } else {
             ChiaProtocolVersion::default()
         };
-        let sp = NewSignagePoint::from_bytes(&mut cursor, protocol_version)?;
+        let sp = NewSignagePoint::from_peer_bytes(msg.data.as_slice(), protocol_version)?;
         let mut pool_difficulties = vec![];
         for (p2_singleton_puzzle_hash, pool_dict) in self.pool_state.read().await.iter() {
             if let Some(config) = &pool_dict.pool_config {
@@ -76,6 +75,8 @@ impl MessageHandler for NewSignagePointHandle {
             sp.signage_point_index, sp.challenge_hash
         );
         let harvester_point = NewSignagePointHarvester {
+            peak_height: sp.peak_height,
+            filter_challenge: sp.filter_challenge,
             challenge_hash: sp.challenge_hash,
             difficulty: sp.difficulty,
             sub_slot_iters: sp.sub_slot_iters,
@@ -85,6 +86,24 @@ impl MessageHandler for NewSignagePointHandle {
             filter_prefix_bits: calculate_prefix_bits(&self.constants, sp.peak_height),
             last_tx_height: sp.last_tx_height,
         };
+        // A remote harvester may respond while the next peer is still being notified.
+        {
+            let mut points = self.signage_points.write().await;
+            let entries = points.entry(sp.challenge_chain_sp).or_default();
+            if entries.contains(&sp) {
+                return Ok(());
+            }
+            entries.push(sp.clone());
+        }
+        *self.most_recent_sp.write().await = MostRecentSignagePoint {
+            hash: sp.challenge_chain_sp,
+            index: sp.signage_point_index,
+            timestamp: Instant::now(),
+        };
+        self.cache_time
+            .write()
+            .await
+            .insert(sp.challenge_chain_sp, Instant::now());
         let peers: Vec<Arc<SocketPeer>> = self
             .harvester_peers
             .read()
@@ -115,13 +134,6 @@ impl MessageHandler for NewSignagePointHandle {
                     .await;
             }
         }
-        {
-            //Lock Scope
-            let mut signage_points = self.signage_points.write().await;
-            if signage_points.get(&sp.challenge_chain_sp).is_none() {
-                signage_points.insert(sp.challenge_chain_sp, vec![]);
-            }
-        }
         #[cfg(feature = "metrics")]
         {
             let now = Instant::now();
@@ -142,23 +154,6 @@ impl MessageHandler for NewSignagePointHandle {
                 }
             }
         }
-        if let Some(sps) = self
-            .signage_points
-            .write()
-            .await
-            .get_mut(&sp.challenge_chain_sp)
-        {
-            sps.push(sp.clone());
-        }
-        *self.most_recent_sp.write().await = MostRecentSignagePoint {
-            hash: sp.challenge_chain_sp,
-            index: sp.signage_point_index,
-            timestamp: Instant::now(),
-        };
-        self.cache_time
-            .write()
-            .await
-            .insert(sp.challenge_chain_sp, Instant::now());
         Ok(())
     }
 }

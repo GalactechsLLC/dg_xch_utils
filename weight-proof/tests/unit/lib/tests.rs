@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn sampled_weight_search_preserves_strict_boundaries() {
+    let boundaries = [0, 1, 2, 3, 4, u128::MAX - 1, u128::MAX];
+    let draws = [
+        vec![],
+        vec![0],
+        vec![u128::MAX],
+        vec![1, 1, 1],
+        vec![0, 1, 1, 3, u128::MAX - 1, u128::MAX],
+    ];
+    for start in boundaries {
+        for end in boundaries {
+            assert!(sample_sub_epoch(start, end, None));
+            for weights in &draws {
+                let expected = weights.iter().any(|&w| start < w && w < end);
+                assert_eq!(
+                    sample_sub_epoch(start, end, Some(weights)),
+                    expected,
+                    "band ({start}, {end}), draws {weights:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn segment_groups_preserve_order_and_missing_sub_epochs() {
+    let segments: Vec<_> = [0, 0, 1, 3, 3]
+        .into_iter()
+        .map(|sub_epoch_n| SubEpochChallengeSegment {
+            sub_epoch_n,
+            sub_slots: vec![],
+            rc_slot_end_info: None,
+        })
+        .collect();
+    let groups = map_segments_by_sub_epoch(&segments);
+    assert_eq!(
+        groups,
+        vec![
+            (0, &segments[..2]),
+            (1, &segments[2..3]),
+            (3, &segments[3..])
+        ]
+    );
+    assert!(map_segments_by_sub_epoch(&[]).is_empty());
+}
+
+#[test]
 fn rejects_out_of_order_segments() {
     let segment = |sub_epoch_n| SubEpochChallengeSegment {
         sub_epoch_n,
@@ -170,4 +217,39 @@ fn an_incomplete_validator_fails_closed_never_accepts() {
         validate_weight_proof(&wp, &dg_xch_core::consensus::constants::MAINNET),
         Err(WeightProofError::Malformed(_))
     ));
+}
+
+#[test]
+fn sparse_private_pos2_uses_the_committed_challenge_during_migration() {
+    use dg_xch_core::blockchain::proof_of_space::{ProofOfSpace, calculate_pos_challenge};
+    use dg_xch_core::consensus::constants::MAINNET;
+
+    let c = ConsensusConstants {
+        chia_hf2_activation_height: Some(100),
+        sub_epoch_blocks: 32,
+        ..MAINNET
+    };
+    let slot = [1; 32].into();
+    let sp = [2; 32].into();
+    let mut proof = ProofOfSpace::v2(
+        Bytes32::default(),
+        None,
+        Some([3; 32].into()),
+        [4; 48].into(),
+        2,
+        3,
+        2,
+        vec![].into(),
+    );
+    let sample = |n, end, pos: &ProofOfSpace| sampled_proof_rules_height(&c, n, end, pos, slot, sp);
+    assert_eq!(sample(3, 127, &proof), 127);
+    proof.challenge = calculate_pos_challenge(proof.get_plot_id().unwrap(), slot, sp);
+    assert_eq!(sample(2, 95, &proof), 95);
+    assert_eq!(sample(3, 127, &proof), 99);
+    assert_eq!(sample(4, 159, &proof), 99);
+    assert_eq!(sample(5, 191, &proof), 191);
+    assert_eq!(
+        sampled_proof_rules_height(&MAINNET, 3, 127, &proof, slot, sp),
+        127
+    );
 }

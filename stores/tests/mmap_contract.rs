@@ -184,6 +184,65 @@ async fn mmap_sub_epoch_segments_round_trip_replace_and_survive_reopen() {
     );
 }
 
+#[tokio::test]
+async fn mmap_mmr_checkpoints_follow_batch_publication_and_survive_branch_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MmapStore::open(dir.path()).await.unwrap();
+    let rig = reorg_rig();
+    store
+        .add_block_records(&[rig.f.clone(), rig.a.clone(), rig.b.clone()])
+        .await
+        .unwrap();
+    let mut batch = store.begin().await.unwrap();
+    store
+        .put_mmr_checkpoint_in(&mut batch, &rig.b.header_hash, &[0xbb; 32])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_mmr_checkpoint(&rig.b.header_hash).await.unwrap(),
+        None
+    );
+    drop(batch);
+
+    let mut batch = store.begin().await.unwrap();
+    store
+        .put_mmr_checkpoint_in(&mut batch, &rig.f.header_hash, &[0xff; 64])
+        .await
+        .unwrap();
+    store.commit(batch).await.unwrap();
+    store.set_peak(&rig.f.header_hash).await.unwrap();
+    let fork = store.savepoint().await.unwrap();
+    let mut batch = store.begin().await.unwrap();
+    store
+        .put_mmr_checkpoint_in(&mut batch, &rig.a.header_hash, &[0xaa; 32])
+        .await
+        .unwrap();
+    store
+        .set_peak_in(&mut batch, &rig.a.header_hash)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_mmr_checkpoint(&rig.a.header_hash).await.unwrap(),
+        Some(vec![0xaa; 32])
+    );
+    store.commit(batch).await.unwrap();
+    store.rollback(fork).await.unwrap();
+    drop(store);
+
+    let reopened = MmapStore::open(dir.path()).await.unwrap();
+    assert_eq!(
+        reopened.get_peak().await.unwrap(),
+        Some((rig.f.header_hash, rig.f.height))
+    );
+    for (hash, expected) in [
+        (rig.b.header_hash, None),
+        (rig.f.header_hash, Some(vec![0xff; 64])),
+        (rig.a.header_hash, Some(vec![0xaa; 32])),
+    ] {
+        assert_eq!(reopened.get_mmr_checkpoint(&hash).await.unwrap(), expected);
+    }
+}
+
 // --- Batched sync-before-link ---------------------------------
 // `apply_block_in` stages coin-table links in the batch; they publish at the batch's durability
 // point (set_peak_in / commit) behind ONE log fsync + ONE ordering msync — never before. These

@@ -62,7 +62,7 @@ fn chain_bound_signatures_cannot_replay_between_chia_and_fork() {
 }
 
 #[test]
-fn fork_preserves_chia_rules_except_identity_and_prefarm() {
+fn legacy_fork_preserves_its_launch_rules_identity_and_prefarm() {
     let definition: ChainDefinition =
         serde_json::from_str(r#"{"network_id":"dgx","genesis_seed":"dg_xch/dgx/no-prefarm/v1","rewards":{"genesis_pool":0,"genesis_farmer":0,"initial_pool":1750000000000,"initial_farmer":250000000000,"halving_interval":5045760,"max_halvings":4}}"#).unwrap();
     assert_eq!(definition, ChainDefinition::default());
@@ -107,7 +107,7 @@ fn fork_preserves_chia_rules_except_identity_and_prefarm() {
     fork.genesis_pre_farm_pool_puzzle_hash = MAINNET.genesis_pre_farm_pool_puzzle_hash;
     fork.genesis_pre_farm_farmer_puzzle_hash = MAINNET.genesis_pre_farm_farmer_puzzle_hash;
     fork.bech32_prefix = MAINNET.bech32_prefix;
-    assert_eq!(fork, MAINNET);
+    assert_eq!(fork, crate::consensus::constants::LEGACY_MAINNET);
 }
 
 #[test]
@@ -284,7 +284,7 @@ fn launch_parameters_require_at_least_one_valid_plot_strength() {
 fn pos2_test_preserves_every_testnet11_rule_except_chain_identity_and_activation() {
     let definition = ChainDefinition::dg_pos2_test();
     let mut constants = definition.constants().unwrap();
-    let baseline = crate::consensus::constants::TESTNET_11;
+    let baseline = crate::consensus::constants::LEGACY_TESTNET_11;
     assert_eq!(constants.hard_fork2_height, 0);
     assert_eq!(constants.bech32_prefix, "txch");
     assert!(constants.is_testnet);
@@ -359,4 +359,28 @@ fn fn_dsa_v2_profiles_reject_legacy_falcon_chain_definitions() {
         value["falcon_aggregation"] = serde_json::json!(old_name);
         assert!(serde_json::from_value::<ChainDefinition>(value).is_err());
     }
+}
+
+#[test]
+fn scheduled_falcon_upgrade_preserves_the_existing_chain_and_historical_rules() {
+    let mut definition = ChainDefinition::falcon_development("historical-replay".into());
+    let old = definition.constants().unwrap();
+    definition.chia_hf2_activation_height = Some(150_000);
+    let new = definition.constants().unwrap();
+    assert_eq!(old.genesis_challenge, new.genesis_challenge);
+    assert_eq!(
+        old.agg_sig_me_additional_data,
+        new.agg_sig_me_additional_data
+    );
+    assert_eq!(old.signature_profile, new.signature_profile);
+    assert!(!new.proof_rules_at_height(149_999).uses_chia_hf2());
+    assert!(new.chia_hf2_active(150_000));
+    assert_eq!(
+        new.proof_rules_at_height(150_000).hard_fork2_height,
+        150_000
+    );
+    assert_eq!(
+        old.number_zero_bits_plot_filter_v2,
+        new.number_zero_bits_plot_filter_v2
+    );
 }

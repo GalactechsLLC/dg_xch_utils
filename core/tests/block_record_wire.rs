@@ -103,3 +103,41 @@ fn golden_set_covers_the_variable_layout() {
         "need a sub-epoch-summary boundary record"
     );
 }
+
+#[test]
+fn mempool_rules_change_only_after_a_transaction_peak_reaches_the_fork() {
+    use dg_xch_core::consensus::block_generator::{BlockGeneratorFlags, mempool_execution_height};
+    use dg_xch_core::consensus::constants::{ConsensusConstants, MAINNET};
+    let mut peak = decode(&goldens()[0].record);
+    peak.height = 100;
+    peak.prev_transaction_block_height = 97;
+    let public = ConsensusConstants {
+        hard_fork2_height: 100,
+        ..MAINNET
+    };
+    let scheduled = ConsensusConstants {
+        chia_hf2_activation_height: Some(100),
+        ..public
+    };
+    let legacy = ConsensusConstants {
+        filter_window_size: 0,
+        ..public
+    };
+    for timestamp in [None, Some(333)] {
+        peak.timestamp = timestamp;
+        let tx_height = peak.latest_transaction_height();
+        assert_eq!(tx_height, if timestamp.is_some() { 100 } else { 97 });
+        for constants in [&public, &scheduled] {
+            let height = mempool_execution_height(constants, peak.height + 1, tx_height);
+            assert_eq!(height, tx_height);
+            assert_eq!(
+                BlockGeneratorFlags::for_height(constants, height).interned_spend_list,
+                timestamp.is_some()
+            );
+        }
+        assert_eq!(
+            mempool_execution_height(&legacy, peak.height + 1, tx_height),
+            101
+        );
+    }
+}

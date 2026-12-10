@@ -93,6 +93,7 @@ fn build_ancestors(chain: &[HeaderBlock]) -> HashMap<Bytes32, BlockRecord> {
             if let Some(ses_hash) = ss.challenge_chain.subepoch_summary_hash {
                 ses = Some(
                     dg_xch_core::blockchain::sub_epoch_summary::SubEpochSummary {
+                        challenge_merkle_root: None,
                         prev_subepoch_summary_hash: ses_hash,
                         reward_chain_hash: ses_hash,
                         num_blocks_overflow: 0,

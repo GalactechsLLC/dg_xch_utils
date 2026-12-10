@@ -29,8 +29,8 @@ pub struct App {
     pub nodes: Vec<telemetry::Node>,
     pub observatory_error: Mutex<Option<String>>,
     summary_cache: Mutex<Option<(Instant, Summary)>>,
-    chain_cache: Mutex<Option<(Instant, serde_json::Value)>>,
-    insights_cache: Mutex<std::collections::BTreeMap<u32, (Instant, serde_json::Value)>>,
+    chain_cache: Mutex<Option<(Instant, Arc<serde_json::Value>)>>,
+    insights_cache: Mutex<std::collections::BTreeMap<u32, (Instant, Arc<serde_json::Value>)>>,
     seed_error: Mutex<Option<String>>,
     worker_tick: AtomicU64,
     started: Instant,
@@ -93,18 +93,27 @@ impl App {
         Ok(value)
     }
     pub async fn chain(&self) -> Result<serde_json::Value, Error> {
+        Ok((*self.chain_snapshot().await?).clone())
+    }
+    async fn chain_snapshot(&self) -> Result<Arc<serde_json::Value>, Error> {
         let mut cache = self.chain_cache.lock().await;
         if let Some((at, value)) = &*cache
             && at.elapsed() < Duration::from_secs(15)
         {
             return Ok(value.clone());
         }
-        let value =
-            telemetry::dashboard(&self.store, self.config.telemetry.interval_seconds).await?;
+        let value = Arc::new(
+            telemetry::dashboard(&self.store, self.config.telemetry.interval_seconds).await?,
+        );
         *cache = Some((Instant::now(), value.clone()));
         Ok(value)
     }
     pub async fn insights(&self, days: u32) -> Result<serde_json::Value, Error> {
+        Ok((*self.insights_snapshot(days).await?).clone())
+    }
+    // Dashboard and metric readers share immutable snapshots; cloning a chain
+    // history for every request would copy thousands of samples under the lock.
+    async fn insights_snapshot(&self, days: u32) -> Result<Arc<serde_json::Value>, Error> {
         let days = match days {
             0..=1 => 1,
             2..=7 => 7,
@@ -117,7 +126,7 @@ impl App {
         {
             return Ok(value.clone());
         }
-        let chain = self.chain().await?;
+        let chain = self.chain_snapshot().await?;
         let height = if chain["quorum"] == true {
             telemetry::integer(&chain["checkpoint_height"]).and_then(|n| u32::try_from(n).ok())
         } else {
@@ -129,6 +138,7 @@ impl App {
             .await?;
         value["geography"] = self.geography.read().await.status();
         value["error"] = serde_json::json!(self.observatory_error.lock().await.clone());
+        let value = Arc::new(value);
         cache.insert(days, (Instant::now(), value.clone()));
         Ok(value)
     }

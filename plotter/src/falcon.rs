@@ -17,6 +17,13 @@ pub struct FalconPlotRequest {
 
 impl FalconPlotRequest {
     pub fn identity(&self) -> Result<(ProofParams, Vec<u8>), Error> {
+        self.identity_for_format(false)
+    }
+
+    pub(crate) fn identity_for_format(
+        &self,
+        grouped: bool,
+    ) -> Result<(ProofParams, Vec<u8>), Error> {
         let (pool, contract) = match self.pool {
             PoolBinding::PublicKey(id) => (Some(id.into()), None),
             PoolBinding::Contract(hash) => (None, Some(hash.into())),
@@ -36,10 +43,21 @@ impl FalconPlotRequest {
             PoolBinding::Contract(hash) => memo.extend_from_slice(&hash),
         }
         memo.extend_from_slice(&self.plot_public_key_id);
-        Ok((
-            ProofParams::new(id, self.k, self.strength, self.testnet)?,
-            memo,
-        ))
+        let params = if grouped {
+            if self.index != 0 {
+                return Err(Error::other("plot groups start at member index zero"));
+            }
+            ProofParams::for_group(
+                crate::falcon_group_id(&memo, self.strength)?,
+                0,
+                self.meta_group,
+                self.k,
+                self.strength,
+            )?
+        } else {
+            ProofParams::new(id, self.k, self.strength, self.testnet)?
+        };
+        Ok((params, memo))
     }
 }
 
@@ -50,7 +68,8 @@ pub fn create_with_engine(
     cancelled: &AtomicBool,
     engine: impl FnOnce(ProofParams, PlotLimits, &AtomicBool) -> Result<CompactPlot, Error>,
 ) -> Result<PlotInfo, Error> {
-    let (params, memo) = request.identity()?;
+    let (params, memo) =
+        request.identity_for_format(destination.extension().is_some_and(|ext| ext == "gplot"))?;
     publish_with_writer(
         params,
         &memo,

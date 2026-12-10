@@ -96,6 +96,7 @@ fn conds(spends: Vec<Spend>, fee: u64, cost: u64) -> SpendBundleConditions {
         before_seconds_absolute: None,
         agg_sig_unsafe: vec![],
         falcon_signatures: vec![],
+        amount_encoding: None,
         cost,
         removal_amount: removal,
         addition_amount: removal - u128::from(fee),

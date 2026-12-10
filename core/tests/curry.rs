@@ -38,3 +38,21 @@ pub fn test_curry_and_treehash() {
         assert_eq!(puzzle_hash_via_curry, puzzle_hash_via_f);
     }
 }
+
+#[test]
+fn curry_hash_preserves_empty_and_many_argument_order() {
+    use dg_xch_core::clvm::program::Program;
+    use dg_xch_core::curry_and_treehash::{calculate_hash_of_quoted_mod_hash, curry_and_treehash};
+
+    let module = Program::to(1);
+    let quoted_module = calculate_hash_of_quoted_mod_hash(&module.tree_hash());
+    for count in [0, 1, 2, 16, 128] {
+        let arguments: Vec<_> = (0..count).map(|index| Program::to(index + 2)).collect();
+        let hashes: Vec<_> = arguments.iter().map(Program::tree_hash).collect();
+        assert_eq!(
+            curry_and_treehash(&quoted_module, &hashes),
+            module.curry(&arguments).tree_hash(),
+            "argument count {count}",
+        );
+    }
+}

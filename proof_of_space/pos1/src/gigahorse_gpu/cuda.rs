@@ -500,114 +500,6 @@ fn parse_dense_targets(value: Option<&OsStr>) -> Result<bool, Error> {
     }
 }
 
-#[cfg(test)]
-mod configuration_tests {
-    use super::*;
-
-    #[test]
-    fn dense_target_modulo_fold_matches_remainder() {
-        for parity_term in 0_u32..=127 {
-            let square = parity_term * parity_term;
-            let mut folded = (square & 127) + (square >> 7);
-            if folded >= 127 {
-                folded -= 127;
-            }
-            assert_eq!(folded, square % 127);
-        }
-    }
-
-    #[test]
-    fn dense_collision_modulo_fold_matches_remainder() {
-        for parity_term in 0_u32..128 {
-            for column in 0_u32..127 {
-                let square_column = parity_term * parity_term + column;
-                assert!(square_column <= 16255);
-                let mut target_column = (square_column & 127) + (square_column >> 7);
-                if target_column >= 127 {
-                    target_column -= 127;
-                }
-                assert_eq!(target_column, square_column % 127);
-            }
-        }
-    }
-
-    #[test]
-    fn dense_targets_default_to_eight_and_overrides_are_strict() {
-        assert!(parse_dense_targets(None).unwrap());
-        assert!(!parse_dense_targets(Some(OsStr::new("1"))).unwrap());
-        assert!(parse_dense_targets(Some(OsStr::new("8"))).unwrap());
-        for value in ["", "0", "2", "08", " 8", "8 "] {
-            assert_eq!(
-                parse_dense_targets(Some(OsStr::new(value)))
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::InvalidInput
-            );
-        }
-    }
-
-    #[test]
-    fn local_csr_threads_override_is_strict() {
-        assert_eq!(parse_local_csr_threads(None).unwrap(), None);
-        for threads in [0_u32, 256, 512] {
-            assert_eq!(
-                parse_local_csr_threads(Some(OsStr::new(&threads.to_string()))).unwrap(),
-                Some(threads)
-            );
-        }
-        for value in ["", "128", "384", "1024", "0256", " 256", "256 "] {
-            assert_eq!(
-                parse_local_csr_threads(Some(OsStr::new(value)))
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::InvalidInput
-            );
-        }
-    }
-
-    #[test]
-    fn grouped_partition_scatter_override_is_strict() {
-        assert_eq!(parse_grouped_partition_scatter(None).unwrap(), None);
-        assert_eq!(
-            parse_grouped_partition_scatter(Some(OsStr::new("0"))).unwrap(),
-            Some(false)
-        );
-        assert_eq!(
-            parse_grouped_partition_scatter(Some(OsStr::new("1"))).unwrap(),
-            Some(true)
-        );
-        for value in ["", "2", "true", "false", "01", " 1", "1 "] {
-            assert_eq!(
-                parse_grouped_partition_scatter(Some(OsStr::new(value)))
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::InvalidInput,
-            );
-        }
-    }
-
-    #[test]
-    fn partition_second_override_is_strict() {
-        assert_eq!(parse_partition_second(None).unwrap(), None);
-        assert_eq!(
-            parse_partition_second(Some(OsStr::new("0"))).unwrap(),
-            Some(false)
-        );
-        assert_eq!(
-            parse_partition_second(Some(OsStr::new("1"))).unwrap(),
-            Some(true)
-        );
-        for value in ["", "2", "true", "false", "01", " 1", "1 "] {
-            assert_eq!(
-                parse_partition_second(Some(OsStr::new(value)))
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::InvalidInput,
-            );
-        }
-    }
-}
-
 impl super::Device for Device {
     type Memory = Memory;
 
@@ -761,5 +653,113 @@ impl super::Device for Device {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod configuration_tests {
+    use super::*;
+
+    #[test]
+    fn dense_target_modulo_fold_matches_remainder() {
+        for parity_term in 0_u32..=127 {
+            let square = parity_term * parity_term;
+            let mut folded = (square & 127) + (square >> 7);
+            if folded >= 127 {
+                folded -= 127;
+            }
+            assert_eq!(folded, square % 127);
+        }
+    }
+
+    #[test]
+    fn dense_collision_modulo_fold_matches_remainder() {
+        for parity_term in 0_u32..128 {
+            for column in 0_u32..127 {
+                let square_column = parity_term * parity_term + column;
+                assert!(square_column <= 16255);
+                let mut target_column = (square_column & 127) + (square_column >> 7);
+                if target_column >= 127 {
+                    target_column -= 127;
+                }
+                assert_eq!(target_column, square_column % 127);
+            }
+        }
+    }
+
+    #[test]
+    fn dense_targets_default_to_eight_and_overrides_are_strict() {
+        assert!(parse_dense_targets(None).unwrap());
+        assert!(!parse_dense_targets(Some(OsStr::new("1"))).unwrap());
+        assert!(parse_dense_targets(Some(OsStr::new("8"))).unwrap());
+        for value in ["", "0", "2", "08", " 8", "8 "] {
+            assert_eq!(
+                parse_dense_targets(Some(OsStr::new(value)))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn local_csr_threads_override_is_strict() {
+        assert_eq!(parse_local_csr_threads(None).unwrap(), None);
+        for threads in [0_u32, 256, 512] {
+            assert_eq!(
+                parse_local_csr_threads(Some(OsStr::new(&threads.to_string()))).unwrap(),
+                Some(threads)
+            );
+        }
+        for value in ["", "128", "384", "1024", "0256", " 256", "256 "] {
+            assert_eq!(
+                parse_local_csr_threads(Some(OsStr::new(value)))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_partition_scatter_override_is_strict() {
+        assert_eq!(parse_grouped_partition_scatter(None).unwrap(), None);
+        assert_eq!(
+            parse_grouped_partition_scatter(Some(OsStr::new("0"))).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            parse_grouped_partition_scatter(Some(OsStr::new("1"))).unwrap(),
+            Some(true)
+        );
+        for value in ["", "2", "true", "false", "01", " 1", "1 "] {
+            assert_eq!(
+                parse_grouped_partition_scatter(Some(OsStr::new(value)))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput,
+            );
+        }
+    }
+
+    #[test]
+    fn partition_second_override_is_strict() {
+        assert_eq!(parse_partition_second(None).unwrap(), None);
+        assert_eq!(
+            parse_partition_second(Some(OsStr::new("0"))).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            parse_partition_second(Some(OsStr::new("1"))).unwrap(),
+            Some(true)
+        );
+        for value in ["", "2", "true", "false", "01", " 1", "1 "] {
+            assert_eq!(
+                parse_partition_second(Some(OsStr::new(value)))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput,
+            );
+        }
     }
 }

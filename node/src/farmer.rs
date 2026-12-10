@@ -15,7 +15,7 @@ use dg_xch_core::blockchain::subslot_bundle::SubSlotBundle;
 use dg_xch_core::blockchain::unfinished_block::UnfinishedBlock;
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::consensus::pot_iterations::{
-    calculate_ip_iters, calculate_iterations_quality_for_proof, calculate_sp_iters,
+    calculate_ip_iters, calculate_iterations_quality_for_proof_at_height, calculate_sp_iters,
 };
 use dg_xch_core::consensus::producer::{
     FarmerSignatures, RewardBlockClaim, calculate_infusion_point_total_iters,
@@ -105,6 +105,26 @@ pub fn validate_declared_proof_with_context(
     lookup_sp: impl Fn(&Bytes32) -> Option<SignagePoint>,
     sub_slot_present: impl Fn(&Bytes32) -> bool,
 ) -> DeclareVerdict {
+    validate_declared_proof_with_filter(
+        constants,
+        declare,
+        height,
+        previous_transaction_height,
+        lookup_sp,
+        sub_slot_present,
+        |_, _| None,
+    )
+}
+
+pub fn validate_declared_proof_with_filter(
+    constants: &ConsensusConstants,
+    declare: &DeclareProofOfSpace,
+    height: u32,
+    previous_transaction_height: u32,
+    lookup_sp: impl Fn(&Bytes32) -> Option<SignagePoint>,
+    sub_slot_present: impl Fn(&Bytes32) -> bool,
+    filter_lookup: impl Fn(&Bytes32, u8) -> Option<Bytes32>,
+) -> DeclareVerdict {
     if constants.signature_profile.is_bls() {
         if !declare.authorization.is_none() {
             return DeclareVerdict::InvalidProof;
@@ -166,14 +186,27 @@ pub fn validate_declared_proof_with_context(
         return DeclareVerdict::UnknownSubSlot;
     }
     // The proof of space itself must verify against our checker.
-    match verify_and_get_quality_string_with_context(
-        &declare.proof_of_space,
-        constants,
-        cc_hash,
-        declare.challenge_chain_sp,
-        height,
-        previous_transaction_height,
-    ) {
+    let quality = match filter_lookup(&cc_hash, declare.signage_point_index) {
+        Some(filter) => dg_xch_pos::verify_and_get_quality_string_with_filter(
+            &declare.proof_of_space,
+            constants,
+            cc_hash,
+            declare.challenge_chain_sp,
+            height,
+            previous_transaction_height,
+            filter,
+            declare.signage_point_index,
+        ),
+        None => verify_and_get_quality_string_with_context(
+            &declare.proof_of_space,
+            constants,
+            cc_hash,
+            declare.challenge_chain_sp,
+            height,
+            previous_transaction_height,
+        ),
+    };
+    match quality {
         Some(quality) => DeclareVerdict::Accepted(quality),
         None => DeclareVerdict::InvalidProof,
     }
@@ -206,6 +239,7 @@ pub fn new_signage_point_for_farmers(
         signage_point_index,
         peak_height,
         last_tx_height,
+        filter_challenge: None,
         sp_source_data: Some(SignagePointSourceData {
             sub_slot_data: None,
             vdf_data: Some(SPVDFSourceData {
@@ -483,12 +517,40 @@ pub fn resolve_candidate_iters(
     cc_sp_hash: Bytes32,
     total_iters_pos_slot: u128,
 ) -> Option<CandidateIters> {
-    let required_iters = calculate_iterations_quality_for_proof(
+    resolve_candidate_iters_at_height(
+        constants,
+        quality_string,
+        pos,
+        difficulty,
+        sub_slot_iters,
+        signage_point_index,
+        cc_sp_hash,
+        total_iters_pos_slot,
+        0,
+    )
+}
+
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_candidate_iters_at_height(
+    constants: &ConsensusConstants,
+    quality_string: Bytes32,
+    pos: &ProofOfSpace,
+    difficulty: u64,
+    sub_slot_iters: u64,
+    signage_point_index: u8,
+    // The cc SP output hash the quality is bound to.
+    cc_sp_hash: Bytes32,
+    total_iters_pos_slot: u128,
+    pre_sp_tx_height: u32,
+) -> Option<CandidateIters> {
+    let required_iters = calculate_iterations_quality_for_proof_at_height(
         constants,
         pos,
         quality_string,
         difficulty,
         cc_sp_hash,
+        pre_sp_tx_height,
     );
     let sp_iters = calculate_sp_iters(constants, sub_slot_iters, signage_point_index).ok()?;
     let ip_iters = calculate_ip_iters(

@@ -66,10 +66,54 @@ impl MmapStore {
             Some(off) => Ok(Some(decode_record(&self.records.read(off).await?)?)),
         }
     }
+
+    async fn flush_mmr_checkpoints(&self, batch: &mut BatchHandle) -> Result<(), StoreError> {
+        let pending = &mut batch.mmap_batch()?.mmr_checkpoints;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let _writer = self.write_lock.lock().await;
+        let mut entries = Vec::with_capacity(pending.len());
+        for (hash, peaks) in pending.iter() {
+            if self.mmr_tbl.find(hash)?.is_none() {
+                let offset = self.mmr.append(peaks).await?;
+                entries.push((*hash, offset.to_le_bytes()));
+            }
+        }
+        if !entries.is_empty() {
+            self.mmr.sync().await?;
+            self.mmr_tbl.insert_batch(&entries)?;
+            self.mmr_tbl.sync()?;
+        }
+        pending.clear();
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl BlockStore for MmapStore {
+    async fn get_mmr_checkpoint(&self, hash: &Bytes32) -> Result<Option<Vec<u8>>, StoreError> {
+        let Some(index) = self.mmr_tbl.find(hash)? else {
+            return Ok(None);
+        };
+        let offset = u64::from_le_bytes(self.mmr_tbl.payload(index)?);
+        self.mmr.read(offset).await.map(Some)
+    }
+
+    async fn put_mmr_checkpoint_in(
+        &self,
+        batch: &mut BatchHandle,
+        hash: &Bytes32,
+        peaks: &[u8],
+    ) -> Result<(), StoreError> {
+        batch
+            .mmap_batch()?
+            .mmr_checkpoints
+            .entry(*hash)
+            .or_insert_with(|| peaks.to_vec());
+        Ok(())
+    }
+
     async fn get_block_record(&self, hh: &Bytes32) -> Result<Option<BlockRecord>, StoreError> {
         match self.block_entry(hh)? {
             None => Ok(None),
@@ -138,7 +182,7 @@ impl BlockStore for MmapStore {
             Some(hh) => Ok(self
                 .get_block(&hh)
                 .await?
-                .and_then(|b| b.transactions_generator)),
+                .and_then(|b| b.transactions_generator.or(b.transactions_generator_buffer))),
         }
     }
 
@@ -263,6 +307,7 @@ impl BlockStore for MmapStore {
         // Coin mutations staged under the batch land here when no set_peak_in drained them earlier
         // (a peak-less batch: the write-through download path, or a confirm that stopped short).
         self.flush_coin_batch(&mut batch).await?;
+        self.flush_mmr_checkpoints(&mut batch).await?;
         // One durability point for everything appended under the batch.
         self.bodies.sync().await?;
         self.blocks_tbl.sync()?;
@@ -358,6 +403,7 @@ impl BlockStore for MmapStore {
         // arms the journal before its first published mutation; once the peak meta is durable the
         // reorg is complete and the journal comes off (a crash in between converges at open).
         self.flush_coin_batch(batch).await?;
+        self.flush_mmr_checkpoints(batch).await?;
         let links = self.set_peak(new_peak).await?;
         self.clear_reorg_journal()?;
         Ok(links)

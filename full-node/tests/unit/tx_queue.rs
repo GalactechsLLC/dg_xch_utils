@@ -12,6 +12,59 @@ fn empty_bundle() -> SpendBundle {
     }
 }
 
+#[test]
+fn priority_insertion_preserves_stable_order_after_queue_wraps() {
+    let mut queue = TxQueue::new(256, 256, BIG_COST);
+    let source = peer(1);
+    for tag in 0..8 {
+        let mut bundle = empty_bundle();
+        bundle.aggregated_signature = Bytes96::from([tag; 96]);
+        assert!(queue.push(source, bundle, false, 5, 10));
+    }
+    for _ in 0..5 {
+        queue.pop_untrusted().unwrap();
+    }
+    let mut expected = vec![(5_u8, 5_u64, 10_u64), (6, 5, 10), (7, 5, 10)];
+    for (index, (fee, cost)) in [
+        (1, 2),
+        (0, 0),
+        (u64::MAX, 1),
+        (10, 20),
+        (0, 1),
+        (u64::MAX, u64::MAX),
+        (1, 0),
+        (2, 4),
+        (1, u64::MAX),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tag = index as u8 + 8;
+        let mut bundle = empty_bundle();
+        bundle.aggregated_signature = Bytes96::from([tag; 96]);
+        assert!(queue.push(source, bundle, false, fee, cost));
+        expected.push((tag, fee, cost));
+    }
+    expected.sort_by(|left, right| match (left.2, right.2) {
+        (0, 0) => Ordering::Equal,
+        (0, _) => Ordering::Greater,
+        (_, 0) => Ordering::Less,
+        (a, b) => (u128::from(right.1) * u128::from(a)).cmp(&(u128::from(left.1) * u128::from(b))),
+    });
+    let actual: Vec<_> = queue
+        .drain_batch()
+        .into_iter()
+        .map(|(_, bundle)| bundle.aggregated_signature)
+        .collect();
+    assert_eq!(
+        actual,
+        expected
+            .into_iter()
+            .map(|(tag, _, _)| Bytes96::from([tag; 96]))
+            .collect::<Vec<_>>()
+    );
+}
+
 fn peer(byte: u8) -> Bytes32 {
     Bytes32::from([byte; 32])
 }

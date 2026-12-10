@@ -24,6 +24,10 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
+#[path = "../tests/unit/stack_wallet.rs"]
+mod tests;
+
 struct Scenario<'a> {
     clients: &'a [FullnodeClient],
     constants: &'a ConsensusConstants,
@@ -139,12 +143,13 @@ impl Scenario<'_> {
         );
         // Keep the exact randomized signatures while the block prover works.
         let ids: Vec<_> = inputs.iter().chain(&outputs).map(|c| c.name()).collect();
+        let (input_ids, output_ids) = ids.split_at(inputs.len());
         loop {
             let mut confirmed = None;
             let mut block_hash = None;
             let mut ready = true;
             for client in self.clients {
-                let mut records = HashMap::new();
+                let mut records = HashMap::with_capacity(ids.len());
                 for chunk in ids.chunks(128) {
                     records.extend(
                         client
@@ -154,21 +159,21 @@ impl Scenario<'_> {
                             .map(|r| (r.coin.name(), r)),
                     );
                 }
-                if inputs
+                if input_ids
                     .iter()
-                    .any(|c| records.get(&c.name()).is_none_or(|r| !r.spent))
-                    || outputs.iter().any(|c| !records.contains_key(&c.name()))
+                    .any(|id| records.get(id).is_none_or(|r| !r.spent))
+                    || output_ids.iter().any(|id| !records.contains_key(id))
                 {
                     ready = false;
                     continue;
                 }
-                let height = records[&inputs[0].name()].spent_block_index;
-                if inputs.iter().any(|c| {
-                    records[&c.name()].coin != *c || records[&c.name()].spent_block_index != height
-                }) || outputs.iter().any(|c| {
-                    records[&c.name()].coin != *c
-                        || records[&c.name()].spent
-                        || records[&c.name()].confirmed_block_index != height
+                let height = records[&input_ids[0]].spent_block_index;
+                if inputs.iter().zip(input_ids).any(|(coin, id)| {
+                    let record = &records[id];
+                    record.coin != *coin || record.spent_block_index != height
+                }) || outputs.iter().zip(output_ids).any(|(coin, id)| {
+                    let record = &records[id];
+                    record.coin != *coin || record.spent || record.confirmed_block_index != height
                 }) {
                     return Err(Error::other(format!(
                         "{label}: confirmed coin state differs from wallet spend"
@@ -228,18 +233,20 @@ impl Scenario<'_> {
 }
 
 fn funding(snapshot: &WalletSnapshot, needed: u64) -> Result<Vec<CoinRecord>, Error> {
-    let mut candidates = snapshot.native.clone();
-    candidates.sort_by_key(|r| (r.coin.amount, r.coin.name().const_bytes()));
+    if needed == 0 {
+        return Ok(Vec::new());
+    }
+    let mut candidates: Vec<_> = snapshot.native.iter().filter(|r| !r.spent).collect();
+    // Coin names hash their contents; compute each eligible coin's key only once.
+    candidates.sort_by_cached_key(|r| (r.coin.amount, r.coin.name().const_bytes()));
     let mut result = Vec::new();
     let mut total = 0u128;
     for record in candidates {
         if total >= u128::from(needed) {
             break;
         }
-        if !record.spent {
-            total += u128::from(record.coin.amount);
-            result.push(record);
-        }
+        total += u128::from(record.coin.amount);
+        result.push(*record);
     }
     if total < u128::from(needed) {
         return Err(Error::other("wallet scenario has insufficient funds"));

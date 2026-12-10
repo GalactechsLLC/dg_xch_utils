@@ -104,3 +104,18 @@ pub fn test_sized_bytes_helpers() {
         u64_to_bytes(numeric_value)
     );
 }
+
+#[test]
+fn amount_bytes_match_chia_at_each_sign_boundary() {
+    use dg_xch_core::formatting::u64_to_bytes;
+    assert!(u64_to_bytes(0).is_empty());
+    for bit in (7..64).step_by(8) {
+        let at = 1u64 << bit;
+        for value in [at - 1, at, at + 1] {
+            assert_eq!(
+                u64_to_bytes(value),
+                num_bigint::BigInt::from(value).to_signed_bytes_be()
+            );
+        }
+    }
+}

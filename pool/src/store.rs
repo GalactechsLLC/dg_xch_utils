@@ -126,6 +126,8 @@ impl PoolStore {
             "CREATE TABLE IF NOT EXISTS reward_claims (id TEXT PRIMARY KEY, data TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS reward_rounds (cutoff INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, launcher TEXT NOT NULL REFERENCES farmers(launcher), key TEXT NOT NULL, expires INTEGER NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS tokens_expiry ON tokens(expires)",
+            "CREATE INDEX IF NOT EXISTS tokens_farmer ON tokens(launcher)",
             "CREATE TABLE IF NOT EXISTS falcon_updates (launcher TEXT PRIMARY KEY REFERENCES farmers(launcher), timestamp INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS web_accounts (id TEXT PRIMARY KEY, created INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS web_farmers (launcher TEXT PRIMARY KEY REFERENCES farmers(launcher), account TEXT NOT NULL REFERENCES web_accounts(id), name TEXT NOT NULL DEFAULT '')",
@@ -133,7 +135,12 @@ impl PoolStore {
             "CREATE TABLE IF NOT EXISTS web_proofs (nonce TEXT PRIMARY KEY, expires INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS web_proofs_expiry ON web_proofs(expires)",
             "CREATE TABLE IF NOT EXISTS web_tickets (hash TEXT PRIMARY KEY, account TEXT NOT NULL REFERENCES web_accounts(id), launcher TEXT NOT NULL, expires INTEGER NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS web_tickets_expiry ON web_tickets(expires)",
+            "CREATE INDEX IF NOT EXISTS web_tickets_account ON web_tickets(account)",
+            "CREATE INDEX IF NOT EXISTS web_tickets_farmer ON web_tickets(launcher)",
             "CREATE TABLE IF NOT EXISTS web_sessions (hash TEXT PRIMARY KEY, account TEXT NOT NULL REFERENCES web_accounts(id), launcher TEXT NOT NULL, csrf TEXT NOT NULL, expires INTEGER NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS web_sessions_expiry ON web_sessions(expires)",
+            "CREATE INDEX IF NOT EXISTS web_sessions_account ON web_sessions(account, expires DESC)",
         ] {
             sqlx::query(statement)
                 .execute(&mut *transaction)
@@ -495,20 +502,32 @@ impl PoolStore {
         let shares: Vec<RewardShare> = if let Some(snapshot) = snapshot {
             serde_json::from_str(&snapshot).map_err(Error::other)?
         } else {
-            let rows = sqlx::query("SELECT farmers.data, partials.points FROM partials JOIN farmers USING(launcher) WHERE batch IS NULL AND received<=? ORDER BY launcher, id")
+            let rows = sqlx::query("SELECT launcher, farmers.data, partials.points FROM partials JOIN farmers USING(launcher) WHERE batch IS NULL AND received<=? ORDER BY launcher, id")
             .bind(cutoff).fetch_all(&mut *connection).await.map_err(Error::other)?;
             let mut shares = std::collections::BTreeMap::<[u8; 32], RewardShare>::new();
-            for row in rows {
-                #[derive(Deserialize)]
-                struct AccountingIdentity {
-                    launcher_id: Bytes32,
-                    payout_puzzle_hash: Bytes32,
-                }
-                let farmer: AccountingIdentity =
-                    serde_json::from_str(&row.try_get::<String, _>("data").map_err(Error::other)?)
+            #[derive(Clone, Copy, Deserialize)]
+            struct AccountingIdentity {
+                launcher_id: Bytes32,
+                payout_puzzle_hash: Bytes32,
+            }
+            // The query groups each farmer's partials together. Decode that
+            // farmer's identity only once, including when it has large keys.
+            let mut previous = None;
+            for row in &rows {
+                let launcher = row.try_get::<&str, _>("launcher").map_err(Error::other)?;
+                let farmer = match previous {
+                    Some((previous_launcher, farmer)) if previous_launcher == launcher => farmer,
+                    _ => {
+                        let farmer: AccountingIdentity = serde_json::from_str(
+                            row.try_get::<&str, _>("data").map_err(Error::other)?,
+                        )
                         .map_err(Error::other)?;
+                        previous = Some((launcher, farmer));
+                        farmer
+                    }
+                };
                 let points = row
-                    .try_get::<String, _>("points")
+                    .try_get::<&str, _>("points")
                     .map_err(Error::other)?
                     .parse::<u64>()
                     .map_err(Error::other)?;
@@ -925,6 +944,82 @@ mod tests {
         }
         assert_eq!(claims, expected_claims.into_iter().collect::<Vec<_>>());
         assert!(!store.has_claim([0; 32].into()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn reward_rounds_group_repeated_partials_with_exact_unsigned_points() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = PoolStore::open(
+            &directory.path().join("pool.sqlite"),
+            [1; 32].into(),
+            [2; 32].into(),
+        )
+        .await
+        .unwrap();
+        let mut first = farmer(1);
+        first.difficulty = u64::MAX / 2;
+        let second = farmer(2);
+        store.register(&first).await.unwrap();
+        store.register(&second).await.unwrap();
+        for (id, farmer) in [(1, &second), (2, &first), (3, &second), (4, &first)] {
+            store
+                .credit_partial([id; 32].into(), farmer, 100)
+                .await
+                .unwrap();
+        }
+        let mut replacement = first.clone();
+        replacement.payout_puzzle_hash = [8; 32].into();
+        store.update(&first, &replacement).await.unwrap();
+        let expected = vec![
+            RewardShare {
+                launcher_id: first.launcher_id,
+                payout_puzzle_hash: replacement.payout_puzzle_hash,
+                points: u64::MAX - 1,
+            },
+            RewardShare {
+                launcher_id: second.launcher_id,
+                payout_puzzle_hash: second.payout_puzzle_hash,
+                points: second.difficulty * 2,
+            },
+        ];
+        let distribution = store
+            .prepare_distribution([9; 32].into(), u64::MAX, 100, 1, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            distribution,
+            distribute(u64::MAX, 100, 1, &expected).unwrap()
+        );
+        let snapshot: String =
+            sqlx::query_scalar("SELECT snapshot FROM reward_rounds WHERE cutoff=100")
+                .fetch_one(&mut store.connection)
+                .await
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<RewardShare>>(&snapshot).unwrap(),
+            expected
+        );
+
+        for id in 5..8 {
+            store
+                .credit_partial([id; 32].into(), &replacement, 101)
+                .await
+                .unwrap();
+        }
+        let error = store
+            .prepare_distribution([10; 32].into(), 100, 0, 0, 101)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "reward points overflow");
+        assert!(store.has_payout_shares(101).await.unwrap());
+        assert!(store.batch([10; 32].into()).await.unwrap().is_none());
+        let reserved: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM partials WHERE received=101 AND batch IS NOT NULL",
+        )
+        .fetch_one(&mut store.connection)
+        .await
+        .unwrap();
+        assert_eq!(reserved, 0);
     }
 
     #[tokio::test]

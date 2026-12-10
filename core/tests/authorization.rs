@@ -285,11 +285,13 @@ mod bls {
         ];
         let puzzle = Program::to(1_u8);
         let solution = Program::to(conditions.iter().map(SExp::from).collect::<Vec<_>>());
-        // Pin the existing signed-message amount encoding, including its high-bit case.
+        // Chia encodes amount scopes as canonical non-negative CLVM integers.
         for (amount, amount_bytes) in [
             (0, vec![]),
             (127, vec![127]),
-            (128, vec![128]),
+            (128, vec![0, 128]),
+            (255, vec![0, 255]),
+            (0x8000, vec![0, 128, 0]),
             (u64::MAX, vec![0, 255, 255, 255, 255, 255, 255, 255, 255]),
         ] {
             let coin = Coin {

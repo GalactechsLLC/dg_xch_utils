@@ -213,6 +213,7 @@ DEVICE void blake(INPUT(uint, message, 16), uint length, OUTPUT(uint, hash, 8)) 
     mix(state, 3u,4u,9u,14u, message[7], message[13]);
     for (uint index = 0u; index < 8u; ++index) hash[index] = swap_bytes(state[index] ^ state[index + 8u]);
 }
+#ifndef GH_PRIMITIVES_ONLY
 DEVICE Address value_at(Address nodes, uint index, uint stride) {
     if (stride == 2u) return Address(read_word(nodes, index * 2u)) << 6u | Address(read_word(nodes, index * 2u + 1u) >> 26u);
     return Address(read_word(nodes, index * stride)) | (Address(read_word(nodes, index * stride + 1u)) << 32u);
@@ -1504,3 +1505,4 @@ GH_KERNEL(21)
 #else
 void main() { run(Address(0), gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u, gl_LocalInvocationID.x); }
 #endif
+#endif // GH_PRIMITIVES_ONLY

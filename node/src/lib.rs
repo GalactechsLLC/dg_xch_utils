@@ -20,6 +20,7 @@ pub use dg_xch_vdf::memo::metrics as vdf_cache_metrics;
 pub use engine::{
     AddBlockOutcome, BlockDelta, Engine, PrecomputedBody, ReorgReport,
     header_block_from_full_block, run_body_expensive, validate_unfinished_block_body,
+    validate_unfinished_block_body_at_sp,
 };
 pub use error::NodeError;
 pub use fee_estimator::{FeeEstimator, FeeTracker};

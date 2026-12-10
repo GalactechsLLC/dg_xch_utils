@@ -104,6 +104,27 @@ async fn send_output(socket: &mut Socket, output: Output) -> Result<(), Error> {
     Ok(())
 }
 
+fn next_deadline(
+    initialized: bool,
+    connected: Instant,
+    resync: Option<Instant>,
+    ready: Option<Instant>,
+) -> Option<Instant> {
+    (!initialized)
+        .then(|| connected + Duration::from_secs(30))
+        .into_iter()
+        .chain(resync)
+        .chain(ready)
+        .min()
+}
+
+async fn wait_for_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 async fn session(
     config: &Config,
     tls: Arc<rustls::ClientConfig>,
@@ -131,8 +152,6 @@ async fn session(
     let mut ready: Option<(WorkPlan, WorkResult)> = None;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut clock = tokio::time::interval(Duration::from_millis(50));
-    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let connected = Instant::now();
     let mut last_message = Instant::now();
     eprintln!(
@@ -140,6 +159,12 @@ async fn session(
         config.fullnode_host, config.fullnode_port
     );
     loop {
+        if !scheduler.initialized() && connected.elapsed() >= Duration::from_secs(30) {
+            return Err(Error::new(
+                ErrorKind::TimedOut,
+                "full node has not authorized chain work; reconnecting",
+            ));
+        }
         if scheduler.needs_resync() {
             return Err(Error::new(
                 ErrorKind::TimedOut,
@@ -227,12 +252,16 @@ async fn session(
             active_started = None;
             continue;
         }
+        // Chain messages and worker completions wake the loop themselves. Only timed
+        // transitions need a timer, including proof pacing and peak confirmation.
+        let deadline = next_deadline(
+            scheduler.initialized(),
+            connected,
+            scheduler.resync_deadline(),
+            ready.as_ref().map(|(plan, _)| plan.not_before),
+        );
         tokio::select! {
-            _ = clock.tick() => {
-                if !scheduler.initialized() && connected.elapsed() > Duration::from_secs(30) {
-                    return Err(Error::new(ErrorKind::TimedOut, "full node has not authorized chain work; reconnecting"));
-                }
-            }
+            _ = wait_for_deadline(deadline) => {}
             _ = heartbeat.tick() => {
                 if last_message.elapsed() > Duration::from_secs(90) {
                     return Err(Error::new(ErrorKind::TimedOut, "full node heartbeat expired"));
@@ -276,7 +305,7 @@ async fn session(
                             }
                             ProtocolMessageTypes::NewUnfinishedBlockTimelord => {
                                 let unfinished: NewUnfinishedBlockTimelord = decode_exact(message.data.as_slice())?;
-                                let hash = unfinished.reward_chain_block.hash()?;
+                                let hash = unfinished.foliage.foliage_block_data.unfinished_reward_block_hash;
                                 eprintln!("timelord event=unfinished_block_received unfinished_hash={hash} sp_index={} total_iters={}", unfinished.reward_chain_block.signage_point_index, unfinished.reward_chain_block.total_iters);
                                 match scheduler.add_unfinished_with_disposition(unfinished) {
                                     Ok(UnfinishedDisposition::Accepted) => eprintln!("timelord event=unfinished_block_accepted unfinished_hash={hash}"),
@@ -327,4 +356,49 @@ pub async fn serve(config: Config) -> Result<(), Error> {
         }
     }
     }, listen, snapshot).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[test]
+    fn deadlines_follow_initialization_pacing_and_peak_confirmation() {
+        let connected = Instant::now();
+        let initialization = connected + Duration::from_secs(30);
+        let pacing = connected + Duration::from_millis(7);
+        let resync = connected + Duration::from_secs(5);
+        assert_eq!(
+            next_deadline(false, connected, None, None),
+            Some(initialization)
+        );
+        assert_eq!(next_deadline(true, connected, None, None), None);
+        assert_eq!(
+            next_deadline(true, connected, None, Some(pacing)),
+            Some(pacing)
+        );
+        assert_eq!(
+            next_deadline(true, connected, Some(resync), None),
+            Some(resync)
+        );
+        assert_eq!(
+            next_deadline(true, connected, Some(resync), Some(pacing)),
+            Some(pacing)
+        );
+        assert_eq!(
+            next_deadline(true, connected, Some(resync), Some(initialization)),
+            Some(resync)
+        );
+    }
+
+    #[tokio::test]
+    async fn timer_waits_for_the_actual_deadline_and_idle_has_no_wakeup() {
+        assert!(wait_for_deadline(None).now_or_never().is_none());
+        let deadline = Instant::now() + Duration::from_millis(7);
+        tokio::time::timeout(Duration::from_secs(1), wait_for_deadline(Some(deadline)))
+            .await
+            .unwrap();
+        assert!(Instant::now() >= deadline);
+    }
 }

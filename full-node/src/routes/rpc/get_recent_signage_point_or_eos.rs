@@ -30,6 +30,10 @@ pub async fn route(
                     .received_time(sp_hash)
                     .ok_or_else(|| sp_not_in_cache(sp_hash))?;
                 let mut response = Map::new();
+                if let Some((index, filter)) = slots.recent_filter_context(sp_hash) {
+                    response.insert("signage_point_index".into(), Value::from(index));
+                    response.insert("filter_challenge".into(), to_value(&filter)?);
+                }
                 response.insert("signage_point".to_string(), to_value(&signage_point)?);
                 response.insert("time_received".to_string(), Value::from(received));
                 response.insert("reverted".to_string(), Value::from(false));
@@ -51,6 +55,10 @@ pub async fn route(
                     .received_time(challenge_hash)
                     .ok_or_else(|| eos_not_in_cache(challenge_hash))?;
                 let mut response = Map::new();
+                if let Some((index, filter)) = slots.recent_filter_context(challenge_hash) {
+                    response.insert("signage_point_index".into(), Value::from(index));
+                    response.insert("filter_challenge".into(), to_value(&filter)?);
+                }
                 response.insert("eos".to_string(), to_value(&eos)?);
                 response.insert("time_received".to_string(), Value::from(received));
                 response.insert("reverted".to_string(), Value::from(false));

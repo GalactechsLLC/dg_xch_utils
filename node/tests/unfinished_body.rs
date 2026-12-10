@@ -30,6 +30,8 @@ fn unfinished_5000004() -> UnfinishedBlock {
         transactions_info: fb.transactions_info.clone(),
         transactions_generator: fb.transactions_generator.clone(),
         transactions_generator_ref_list: fb.transactions_generator_ref_list.clone(),
+        transactions_generator_buffer: fb.transactions_generator_buffer.clone(),
+        version: fb.version,
     }
 }
 

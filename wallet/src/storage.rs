@@ -14,6 +14,7 @@ use std::time::Duration;
 
 const SCHEMA_VERSION: i64 = 1;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+const COIN_WRITE_BATCH: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -238,7 +239,9 @@ impl WalletDatabase {
         stored
             .snapshot
             .coins
-            .sort_by_key(|coin| (coin.confirmed_block_index, coin.coin.name().bytes()));
+            // SQL already ordered by coin ID. A stable height sort preserves
+            // that tie-breaker without rehashing coins in every comparison.
+            .sort_by_key(|coin| coin.confirmed_block_index);
         for row in
             sqlx::query("SELECT transaction_id, record FROM transactions ORDER BY transaction_id")
                 .fetch_all(&mut self.connection)
@@ -308,10 +311,20 @@ impl WalletDatabase {
                 .await
                 .map_err(Error::other)?;
         }
-        for coin in &state.snapshot.coins {
-            sqlx::query("INSERT INTO coins VALUES (?, ?)")
-                .bind(coin.coin.name().bytes().to_vec())
-                .bind(encode(coin)?)
+        for chunk in state.snapshot.coins.chunks(COIN_WRITE_BATCH) {
+            // Bound both temporary encoded data and SQLite bind parameters.
+            // All batches remain inside the same atomic snapshot transaction.
+            let rows = chunk
+                .iter()
+                .map(|coin| Ok((coin.coin.name().bytes(), encode(coin)?)))
+                .collect::<Result<Vec<_>, Error>>()?;
+            let mut query = sqlx::QueryBuilder::new("INSERT INTO coins ");
+            query.push_values(&rows, |mut bindings, (name, record)| {
+                bindings.push_bind(name.as_slice()).push_bind(record);
+            });
+            query
+                .build()
+                .persistent(chunk.len() == 1 || chunk.len() == COIN_WRITE_BATCH)
                 .execute(&mut *transaction)
                 .await
                 .map_err(Error::other)?;

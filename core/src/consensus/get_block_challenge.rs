@@ -122,6 +122,63 @@ pub fn get_block_challenge(
         })
 }
 
+/// Resolve the older challenge used by the predictable v2 filter on this branch.
+pub fn get_filter_challenge_from_chain(
+    constants: &ConsensusConstants,
+    blocks: &HashMap<Bytes32, BlockRecord>,
+    finished_sub_slots: &[crate::blockchain::subslot_bundle::SubSlotBundle],
+    prev_header_hash: Bytes32,
+    current_challenge: Bytes32,
+    signage_point_index: u8,
+) -> Result<Option<Bytes32>, Error> {
+    let distance = if signage_point_index < constants.filter_window_size {
+        2
+    } else {
+        1
+    };
+    let mut hashes = finished_sub_slots
+        .iter()
+        .rev()
+        .map(|slot| slot.challenge_chain.hash())
+        .collect::<Result<Vec<_>, _>>()?;
+    if prev_header_hash == constants.genesis_challenge {
+        hashes.push(constants.genesis_challenge);
+    } else {
+        let mut next = prev_header_hash;
+        loop {
+            let record = blocks.get(&next).ok_or_else(|| missing(next))?;
+            if let Some(finished) = &record.finished_challenge_slot_hashes {
+                hashes.extend(finished.iter().rev().copied());
+            }
+            if record.height == 0 || hashes.len() > distance + 3 {
+                break;
+            }
+            next = record.prev_hash;
+        }
+    }
+    Ok(hashes
+        .iter()
+        .position(|hash| *hash == current_challenge)
+        .and_then(|index| hashes.get(index + distance))
+        .copied())
+}
+
+/// Compare the candidate infusion with a signage point, including both overflow adjustments.
+pub fn is_infused_before_sp(
+    constants: &ConsensusConstants,
+    candidate_sp_index: u8,
+    sp_index: u8,
+    slots_crossed: usize,
+    overflow: bool,
+) -> Result<bool, Error> {
+    let slots = i128::try_from(slots_crossed).map_err(Error::other)?
+        + i128::from(is_overflow_block(constants, candidate_sp_index)?)
+        - i128::from(overflow);
+    let distance = i128::from(sp_index) - i128::from(candidate_sp_index)
+        + slots * i128::from(constants.num_sps_sub_slot);
+    Ok(distance > i128::from(constants.num_sp_intervals_extra))
+}
+
 /// Return the transaction block preceding the signage point.
 pub fn pre_sp_tx_block<'a>(
     constants: &ConsensusConstants,
@@ -136,10 +193,19 @@ pub fn pre_sp_tx_block<'a>(
     let mut curr = blocks
         .get(&prev_b_hash)
         .ok_or_else(|| missing(prev_b_hash))?;
+    let use_chia_traversal = constants.uses_chia_pos2_at(curr.height.saturating_add(1));
     let overflow = is_overflow_block(constants, sp_index)?;
     let mut slots_crossed = finished_sub_slots;
     while curr.height > 0 {
-        let before_sp = if overflow {
+        let before_sp = if use_chia_traversal {
+            is_infused_before_sp(
+                constants,
+                curr.signage_point_index,
+                sp_index,
+                slots_crossed,
+                overflow,
+            )?
+        } else if overflow {
             slots_crossed >= 2 || (slots_crossed == 1 && curr.signage_point_index < sp_index)
         } else {
             curr.signage_point_index < sp_index || slots_crossed > 0
@@ -167,5 +233,63 @@ pub fn pre_sp_tx_block_height(
     Ok(
         pre_sp_tx_block(constants, blocks, prev_b_hash, sp_index, finished_sub_slots)?
             .map_or(0, |b| b.height),
+    )
+}
+
+/// Sub-slots crossed since the parent infusion, including an unfinished overflow's missing final slot.
+pub fn unfinished_pre_sp_height(
+    constants: &ConsensusConstants,
+    blocks: &HashMap<Bytes32, BlockRecord>,
+    block: &crate::blockchain::unfinished_block::UnfinishedBlock,
+    ssi: u64,
+) -> Result<u32, Error> {
+    let rcb = &block.reward_chain_block;
+    let prev = block.foliage.prev_block_hash;
+    let missing_slot = is_overflow_block(constants, rcb.signage_point_index)?
+        && (prev == constants.genesis_challenge
+            || !final_eos_is_already_included(
+                block.finished_sub_slots.len(),
+                prev,
+                rcb.total_iters,
+                ssi,
+                blocks,
+            )?);
+    pre_sp_tx_block_height(
+        constants,
+        blocks,
+        prev,
+        rcb.signage_point_index,
+        block.finished_sub_slots.len() + usize::from(missing_slot),
+    )
+}
+
+/// Activation for a prospective block, measured at its signage point.
+pub fn post_hard_fork2(
+    constants: &ConsensusConstants,
+    blocks: &HashMap<Bytes32, BlockRecord>,
+    prev_b_hash: Bytes32,
+    sp_index: u8,
+    finished_sub_slots: usize,
+) -> Result<bool, Error> {
+    if !constants.uses_chia_hf2() {
+        return Ok(false);
+    }
+    let Some(prev) = blocks.get(&prev_b_hash) else {
+        if prev_b_hash == constants.genesis_challenge {
+            return Ok(constants.chia_hf2_height() == 0);
+        }
+        return Err(missing(prev_b_hash));
+    };
+    let next = u64::from(prev.height) + 1;
+    let activation = u64::from(constants.chia_hf2_height());
+    if next < activation {
+        return Ok(false);
+    }
+    if next >= activation + u64::from(constants.sub_epoch_blocks) {
+        return Ok(true);
+    }
+    Ok(
+        pre_sp_tx_block_height(constants, blocks, prev_b_hash, sp_index, finished_sub_slots)?
+            >= constants.chia_hf2_height(),
     )
 }

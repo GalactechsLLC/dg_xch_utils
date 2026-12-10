@@ -168,9 +168,8 @@ impl PoolHttp {
             request
                 .consume_body_bytes_limited(128 * 1024, Duration::from_secs(5))
                 .await?
-                .to_vec()
         } else {
-            Vec::new()
+            Default::default()
         };
         if path.starts_with("/api/") {
             return Ok(crate::browser::secure(

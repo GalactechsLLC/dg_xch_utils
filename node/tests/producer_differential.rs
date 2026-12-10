@@ -119,6 +119,7 @@ fn block_transactions_from(
         .collect();
     let spend_removals: Vec<Coin> = removals.iter().map(|c| c.coin).collect();
     Some(BlockTransactions {
+        interned_spend_list: false,
         authorization: Default::default(),
         program,
         block_refs: full.transactions_generator_ref_list.clone(),
@@ -240,6 +241,8 @@ fn expected_unfinished(full: &FullBlock) -> UnfinishedBlock {
         transactions_info: full.transactions_info.clone(),
         transactions_generator: full.transactions_generator.clone(),
         transactions_generator_ref_list: full.transactions_generator_ref_list.clone(),
+        transactions_generator_buffer: full.transactions_generator_buffer.clone(),
+        version: full.version,
     }
 }
 

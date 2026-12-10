@@ -75,6 +75,7 @@ fn farmer_greeting_uses_only_cached_signage_still_in_current_slot() {
         signage_point_index: 18,
         peak_height: 0,
         last_tx_height: 0,
+        filter_challenge: None,
         sp_source_data: None,
     };
     state.finished_sub_slots[0].sps[18] = Some(point);

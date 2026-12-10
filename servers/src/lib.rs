@@ -1,5 +1,6 @@
 pub mod app_config;
 pub mod chain_config;
+pub mod desktop_profile;
 pub mod observability;
 pub mod transport;
 pub mod web_theme;

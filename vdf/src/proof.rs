@@ -633,14 +633,17 @@ fn generate_wesolowski_parallel(
     let checkpoints = num_iterations.div_ceil(stride);
     let range = |start: u64, end: u64, first: u64, last: u64| -> Result<crate::form::LimbForm> {
         let mut x = context.identity();
+        // Reuse this worker's bucket storage across spacing rows. A bucket contains three
+        // wide fixed-limb integers, so allocating the entire table per row is substantial.
+        let mut ys = Vec::new();
+        ys.try_reserve_exact(bucket_count)
+            .map_err(|_| Error::ProverMemoryLimit)?;
         for j in (start..end).rev() {
             for _ in 0..k {
                 x = context.square(x);
             }
 
-            let mut ys = Vec::new();
-            ys.try_reserve_exact(bucket_count)
-                .map_err(|_| Error::ProverMemoryLimit)?;
+            ys.clear();
             ys.resize(bucket_count, None);
             let mut residue = None;
             // Reverse checkpoint traversal lets each quotient digit reuse the previous modular

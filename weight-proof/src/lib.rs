@@ -10,11 +10,11 @@ use dg_xch_core::blockchain::weight_proof::{
 };
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::consensus::pot_iterations::{
-    calculate_ip_iters, calculate_iterations_quality_for_proof, calculate_sp_iters,
+    calculate_ip_iters, calculate_iterations_quality_for_proof_at_height, calculate_sp_iters,
     is_overflow_block,
 };
 use dg_xch_core::utils::hash_256;
-use dg_xch_pos::verify_and_get_quality_string;
+use dg_xch_pos::{verify_and_get_quality_string, verify_and_get_quality_string_without_activation};
 use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
 use dg_xch_vdf::{default_classgroup_element, validate_vdf_info_serial};
 use log::{debug, info};
@@ -182,10 +182,17 @@ pub fn sub_epoch_summaries_of(
 /// blockchain (not network) type, so its streamable encoding — hence this hash — is independent of the
 /// negotiated protocol version.
 fn ses_hash(ses: &SubEpochSummary) -> Result<Bytes32, WeightProofError> {
-    let bytes = ses
-        .to_bytes(ChiaProtocolVersion::default())
+    ses_hash_with_buffer(ses, &mut Vec::new())
+}
+
+fn ses_hash_with_buffer(
+    ses: &SubEpochSummary,
+    bytes: &mut Vec<u8>,
+) -> Result<Bytes32, WeightProofError> {
+    bytes.clear();
+    ses.append_bytes(bytes, ChiaProtocolVersion::default())
         .map_err(|_| WeightProofError::Malformed("sub_epoch_summary serialization"))?;
-    Ok(Bytes32::from(hash_256(bytes)))
+    Ok(Bytes32::from(hash_256(bytes.as_slice())))
 }
 
 /// Find the last on-chain sub-epoch-summary hash (and its block height) in the recent chain: walk from
@@ -227,9 +234,11 @@ fn map_sub_epoch_summaries(
     let n = sub_epoch_data.len();
     let mut summaries: Vec<SubEpochSummary> = Vec::with_capacity(n);
     let mut sub_epoch_weight_list: Vec<u128> = Vec::with_capacity(n + 1);
+    let mut summary_bytes = Vec::new();
 
     for (idx, data) in sub_epoch_data.iter().enumerate() {
         let ses = SubEpochSummary {
+            challenge_merkle_root: data.challenge_merkle_root,
             prev_subepoch_summary_hash: prev_ses_hash,
             reward_chain_hash: data.reward_chain_hash,
             num_blocks_overflow: data.num_blocks_overflow,
@@ -259,7 +268,7 @@ fn map_sub_epoch_summaries(
             curr_difficulty = u128::from(new_difficulty);
         }
 
-        prev_ses_hash = ses_hash(&ses)?;
+        prev_ses_hash = ses_hash_with_buffer(&ses, &mut summary_bytes)?;
         summaries.push(ses);
     }
     sub_epoch_weight_list.push(total_weight + curr_difficulty);
@@ -495,30 +504,16 @@ fn get_weights_for_sampling(
     Ok(Some(weight_to_check))
 }
 
-/// Does the sampling hit this sub-epoch's `[start, end)` weight band? `weight_to_check` is sorted; `None`
+/// Does the sampling hit this sub-epoch's `(start, end)` weight band? `weight_to_check` is sorted; `None`
 /// means sample-everything. (ref: `_sample_sub_epoch`.)
 fn sample_sub_epoch(start: u128, end: u128, weight_to_check: Option<&[u128]>) -> bool {
     let Some(wtc) = weight_to_check else {
         return true;
     };
-    if wtc.is_empty() {
-        return false;
-    }
-    if *wtc.last().unwrap() < start {
-        return false;
-    }
-    if wtc[0] > end {
-        return false;
-    }
-    for &w in wtc {
-        if w > end {
-            return false;
-        }
-        if start < w && w < end {
-            return true;
-        }
-    }
-    false
+    // Both boundaries are strict in the reference. Skip every draw at or below the
+    // lower boundary in logarithmic time, including duplicate draws.
+    let first_above_start = wtc.partition_point(|&w| w <= start);
+    wtc.get(first_above_start).is_some_and(|&w| w < end)
 }
 
 fn validate_sub_epoch_sampling(
@@ -672,17 +667,11 @@ fn validate_segment_order(segments: &[SubEpochChallengeSegment]) -> Result<(), W
 /// Groups ordered segments by `sub_epoch_n`.
 fn map_segments_by_sub_epoch(
     segments: &[SubEpochChallengeSegment],
-) -> Vec<(u32, Vec<&SubEpochChallengeSegment>)> {
-    let mut out: Vec<(u32, Vec<&SubEpochChallengeSegment>)> = Vec::new();
-    let mut curr: i64 = -1;
-    for seg in segments {
-        if curr < i64::from(seg.sub_epoch_n) {
-            curr = i64::from(seg.sub_epoch_n);
-            out.push((seg.sub_epoch_n, Vec::new()));
-        }
-        out.last_mut().unwrap().1.push(seg);
-    }
-    out
+) -> Vec<(u32, &[SubEpochChallengeSegment])> {
+    segments
+        .chunk_by(|left, right| left.sub_epoch_n == right.sub_epoch_n)
+        .map(|group| (group[0].sub_epoch_n, group))
+        .collect()
 }
 
 /// The current difficulty and sub-slot-iters entering sub-epoch `idx`: the most recent prior summary that
@@ -996,6 +985,37 @@ fn get_rc_sub_slot(
     Ok(Some(rc_sub_slot))
 }
 
+/// Sparse segments carry neither the block height nor its pre-signage-point transaction height.
+/// A private upgrade can change the V2 proof algorithm itself. In the transition window the
+/// committed proof challenge distinguishes the legacy member ID from the grouped challenge ID.
+fn sampled_proof_rules_height(
+    c: &ConsensusConstants,
+    sub_epoch_n: u32,
+    upper: u32,
+    pos: &dg_xch_core::blockchain::proof_of_space::ProofOfSpace,
+    challenge: Bytes32,
+    cc_sp_hash: Bytes32,
+) -> u32 {
+    use dg_xch_core::blockchain::proof_of_space::calculate_pos_challenge;
+    let Some(at) = c.chia_hf2_activation_height else {
+        return upper;
+    };
+    let earliest_block = u64::from(sub_epoch_n) * u64::from(c.sub_epoch_blocks);
+    if pos.version == 1
+        && at > 0
+        && upper >= at
+        && earliest_block < u64::from(at) + u64::from(c.sub_epoch_blocks)
+        && pos
+            .get_plot_id()
+            .is_some_and(|id| calculate_pos_challenge(id, challenge, cc_sp_hash) == pos.challenge)
+    {
+        at - 1
+    } else {
+        upper
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_pospace(
     c: &ConsensusConstants,
     segment: &SubEpochChallengeSegment,
@@ -1004,6 +1024,7 @@ fn validate_pospace(
     ses: Option<&SubEpochSummary>,
     first_in_sub_epoch: bool,
     height: u32,
+    pre_sp_tx_height_bound: u32,
 ) -> Result<Option<u64>, WeightProofError> {
     let cc_sub_slot_hash = if first_in_sub_epoch && segment.sub_epoch_n == 0 && idx == 0 {
         c.genesis_challenge
@@ -1042,13 +1063,35 @@ fn validate_pospace(
         .proof_of_space
         .as_ref()
         .ok_or(WeightProofError::Rejected("no proof of space"))?;
-    let q_str = match verify_and_get_quality_string(pos, c, challenge, cc_sp_hash, height) {
+    let rules_height = sampled_proof_rules_height(
+        c,
+        segment.sub_epoch_n,
+        pre_sp_tx_height_bound,
+        pos,
+        challenge,
+        cc_sp_hash,
+    );
+    let mut proof_rules = c.proof_rules_at_height(rules_height);
+    // Freeze the selected private era before passing the proof tip height to the filter.
+    proof_rules.chia_hf2_activation_height = None;
+    let verify = if c.chia_hf2_activation_height.is_some() || c.uses_chia_pos2_at(rules_height) {
+        verify_and_get_quality_string_without_activation
+    } else {
+        verify_and_get_quality_string
+    };
+    let q_str = match verify(pos, &proof_rules, challenge, cc_sp_hash, height) {
         Some(q) => q,
         None => return Ok(None),
     };
     // difficulty_constant_factor pinned from the target chain's constants — never defaulted.
-    let required_iters =
-        calculate_iterations_quality_for_proof(c, pos, q_str, curr_diff, cc_sp_hash);
+    let required_iters = calculate_iterations_quality_for_proof_at_height(
+        c,
+        pos,
+        q_str,
+        curr_diff,
+        cc_sp_hash,
+        rules_height,
+    );
     Ok(Some(required_iters))
 }
 
@@ -1269,6 +1312,7 @@ fn validate_segment(
     first_segment_in_se: bool,
     sampled: bool,
     height: u32,
+    pre_sp_tx_height_bound: u32,
     count: &AtomicUsize,
 ) -> Result<bool, WeightProofError> {
     if segment.sub_slots.len() > MAX_SUB_SLOTS_PER_SEGMENT {
@@ -1287,6 +1331,7 @@ fn validate_segment(
                 ses,
                 first_segment_in_se,
                 height,
+                pre_sp_tx_height_bound,
             )? {
                 Some(ri) => ri,
                 None => return Ok(false),
@@ -1339,8 +1384,7 @@ fn validate_sub_epoch_segments(
     // PoSpace work — every non-sampled segment's `validate_segment` is a no-op past its size-bound check,
     // which is preserved below for all segments.)
     let mut tasks: Vec<SampledSegment> = Vec::with_capacity(segments_by_sub_epoch.len());
-    for (sub_epoch_n, segments) in &segments_by_sub_epoch {
-        let sub_epoch_n = *sub_epoch_n;
+    for &(sub_epoch_n, segments) in &segments_by_sub_epoch {
         if segments.len() > max_seg {
             return Err(WeightProofError::TooLarge("segments per sub-epoch"));
         }
@@ -1357,7 +1401,7 @@ fn validate_sub_epoch_segments(
 
         let mut prev_ses: Option<&SubEpochSummary> = None;
         if sub_epoch_n > 0 {
-            let rc_sub_slot = get_rc_sub_slot(c, segments[0], summaries, curr_ssi)?.ok_or(
+            let rc_sub_slot = get_rc_sub_slot(c, &segments[0], summaries, curr_ssi)?.ok_or(
                 WeightProofError::Rejected("could not reconstruct rc sub slot"),
             )?;
             prev_ses = Some(&summaries[(sub_epoch_n - 1) as usize]);
@@ -1379,7 +1423,7 @@ fn validate_sub_epoch_segments(
         // index 0 in the serial loop (it reset `prev_ses` to None after idx 0), so they hold here iff the
         // sampled index is 0.
         tasks.push(SampledSegment {
-            segment: segments[sampled_seg_index],
+            segment: &segments[sampled_seg_index],
             curr_ssi,
             curr_difficulty,
             ses: if sampled_seg_index == 0 {
@@ -1389,6 +1433,14 @@ fn validate_sub_epoch_segments(
             },
             first_in_se: sampled_seg_index == 0,
             height,
+            pre_sp_tx_height_bound: summaries.get(sub_epoch_n as usize + 1).map_or(
+                height,
+                |next| {
+                    let next_start = (u64::from(sub_epoch_n) + 1) * u64::from(c.sub_epoch_blocks)
+                        + u64::from(next.num_blocks_overflow);
+                    u64::from(height).min(next_start.saturating_sub(1)) as u32
+                },
+            ),
         });
     }
 
@@ -1411,6 +1463,7 @@ fn validate_sub_epoch_segments(
                     task.first_in_se,
                     true,
                     task.height,
+                    task.pre_sp_tx_height_bound,
                     &vdf_count,
                 )?;
                 if valid {
@@ -1438,6 +1491,7 @@ struct SampledSegment<'a> {
     ses: Option<&'a SubEpochSummary>,
     first_in_se: bool,
     height: u32,
+    pre_sp_tx_height_bound: u32,
 }
 
 fn validate_recent_blocks(

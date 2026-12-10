@@ -14,6 +14,67 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 #[test]
+fn a_plot_specific_search_does_not_read_other_plots() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let keys = PlotKeys::derive(7, 1).expect("keys");
+    let plot_id = keys.plot_id(STRENGTH, 1, 0);
+    let path = dir.path().join("empty.plot");
+    let params = ProofParams::new(plot_id, K, STRENGTH, false).expect("params");
+    // A valid empty plot exercises the reader without building a plot or solving a proof.
+    dg_xch_plotter::format::write_packed_chunks(
+        &mut std::fs::File::create(&path).expect("create"),
+        &params,
+        1u64 << (K - 16),
+        1,
+        0,
+        &keys.memo(),
+        &AtomicBool::new(false),
+        |_| {
+            Ok(dg_xch_plotter::format::PackedChunk {
+                count: 0,
+                deltas: Vec::new(),
+                stubs: Vec::new(),
+            })
+        },
+    )
+    .expect("write empty plot");
+    let set = PlotSet {
+        dir: dir.path().to_path_buf(),
+        k: K,
+        strength: STRENGTH,
+        testnet: false,
+        plots: vec![
+            Plot {
+                path: dir.path().join("unavailable.plot"),
+                plot_id,
+                keys: keys.clone(),
+                created: false,
+            },
+            Plot {
+                path,
+                plot_id,
+                keys,
+                created: false,
+            },
+        ],
+    };
+    let challenge = Bytes32::from([0; 32]);
+    assert!(
+        set.qualities_for_plot(1, challenge)
+            .expect("qualities")
+            .is_empty()
+    );
+    assert!(set.qualities_for_plot(0, challenge).is_err());
+    assert!(set.qualities_for_challenge(challenge).is_err());
+    assert_eq!(
+        set.qualities_for_plot(2, challenge)
+            .unwrap_err()
+            .to_string(),
+        "invalid plot index"
+    );
+}
+
+#[test]
 fn a_plot_set_is_created_once_and_reused() {
     let dir = scratch("reuse");
     let first = PlotSet::setup(&dir, 1, 2, K, STRENGTH, false).expect("setup");
@@ -98,21 +159,18 @@ fn a_farmed_proof_passes_the_consensus_verifier() {
     use dg_xch_core::blockchain::proof_of_space::{
         ProofOfSpace, calculate_pos_challenge, calculate_prefix_bits_v2, passes_plot_filter,
     };
-    use dg_xch_core::consensus::constants::MAINNET;
-    use dg_xch_core::consensus::overrides::{ConsensusOverrides, apply_overrides};
+    use dg_xch_core::consensus::constants::{ConsensusConstants, SIMULATOR};
     use dg_xch_pos::pos2::quality::quality_hash;
     use dg_xch_pos::verify_and_get_quality_string;
 
     let dir = scratch("consensus");
-    let set = PlotSet::setup(&dir, 11, 8, K, STRENGTH, false).expect("setup");
-    let constants = apply_overrides(
-        MAINNET,
-        &ConsensusOverrides {
-            hard_fork2_height: Some(0),
-            plot_size_v2: Some(K),
-            ..Default::default()
-        },
-    );
+    let constants = ConsensusConstants {
+        hard_fork2_height: 0,
+        plot_size_v2: K,
+        number_zero_bits_plot_filter_v2: 0,
+        ..SIMULATOR
+    };
+    let set = PlotSet::setup_for_constants(&dir, 11, 8, STRENGTH, &constants).expect("setup");
 
     let mut verified = 0;
     'search: for attempt in 0u8..=255 {

@@ -11,25 +11,53 @@ use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
 fn seed_authentication_checks_every_hash_link() {
     let original = fixture();
     let height = original.height();
-    assert!(verified_seed_generator(&original, height).is_some());
+    assert!(
+        verified_seed_generator(
+            &dg_xch_core::consensus::constants::MAINNET,
+            &original,
+            height
+        )
+        .is_some()
+    );
     let mut changed = original.clone();
     let generator = SerializedProgram::from(vec![0x01, 0x02, 0x03]);
     changed.transactions_generator = Some(generator.clone());
-    assert!(verified_seed_generator(&changed, height).is_none());
+    assert!(
+        verified_seed_generator(
+            &dg_xch_core::consensus::constants::MAINNET,
+            &changed,
+            height
+        )
+        .is_none()
+    );
     changed.transactions_info.as_mut().unwrap().generator_root =
         transactions_generator_root(&generator);
     assert_eq!(
         changed.header_hash().unwrap(),
         original.header_hash().unwrap()
     );
-    assert!(verified_seed_generator(&changed, height).is_none());
+    assert!(
+        verified_seed_generator(
+            &dg_xch_core::consensus::constants::MAINNET,
+            &changed,
+            height
+        )
+        .is_none()
+    );
     changed
         .foliage_transaction_block
         .as_mut()
         .unwrap()
         .transactions_info_hash =
         transactions_info_hash(changed.transactions_info.as_ref().unwrap()).unwrap();
-    assert!(verified_seed_generator(&changed, height).is_none());
+    assert!(
+        verified_seed_generator(
+            &dg_xch_core::consensus::constants::MAINNET,
+            &changed,
+            height
+        )
+        .is_none()
+    );
     changed.foliage.foliage_transaction_block_hash = Some(
         hash_256(
             changed
@@ -41,13 +69,27 @@ fn seed_authentication_checks_every_hash_link() {
         )
         .into(),
     );
-    assert!(verified_seed_generator(&changed, height).is_some());
+    assert!(
+        verified_seed_generator(
+            &dg_xch_core::consensus::constants::MAINNET,
+            &changed,
+            height
+        )
+        .is_some()
+    );
     assert_ne!(
         changed.header_hash().unwrap(),
         original.header_hash().unwrap()
     );
     changed.reward_chain_block.height += 1;
-    assert!(verified_seed_generator(&changed, height + 1).is_none());
+    assert!(
+        verified_seed_generator(
+            &dg_xch_core::consensus::constants::MAINNET,
+            &changed,
+            height + 1
+        )
+        .is_none()
+    );
 }
 
 #[tokio::test]
@@ -115,7 +157,10 @@ async fn stored_record_authenticates_seed_and_overrides_witness() {
     node.seed_ref_cache.lock().await.clear();
     let mut forged = block;
     forged.foliage.prev_block_hash = Bytes32::default();
-    assert!(verified_seed_generator(&forged, height).is_some());
+    assert!(
+        verified_seed_generator(&dg_xch_core::consensus::constants::MAINNET, &forged, height)
+            .is_some()
+    );
     let source: Arc<dyn BlockRangeSource> = Source::new(1, vec![forged.clone()]);
     let witness: Arc<dyn BlockRangeSource> = Source::new(2, vec![forged]);
     assert!(

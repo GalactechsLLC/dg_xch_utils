@@ -1,7 +1,8 @@
 use crate::config::P2pSettings;
 use dg_xch_core::blockchain::peer_info::TimestampedPeerInfo;
-use rand::seq::IndexedRandom;
+use rand::seq::index::sample;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -103,21 +104,30 @@ impl AddressBook {
     }
 
     fn take_at(&mut self, now: Instant) -> Option<TimestampedPeerInfo> {
-        let ready: Vec<usize> = self
-            .pool
-            .iter()
-            .enumerate()
-            .filter_map(|(index, peer)| {
-                self.retry
-                    .get(&endpoint(peer))
-                    .is_none_or(|state| state.ready_at <= now)
-                    .then_some(index)
-            })
-            .collect();
-        if ready.is_empty() {
+        if self.pool.is_empty() {
             return None;
         }
-        let idx = ready[rand::random_range(0..ready.len())];
+        let idx = if self.retry.is_empty() {
+            // The common healthy-pool path needs neither a full scan nor a
+            // temporary vector of every index.
+            rand::random_range(0..self.pool.len())
+        } else {
+            let ready: Vec<usize> = self
+                .pool
+                .iter()
+                .enumerate()
+                .filter_map(|(index, peer)| {
+                    self.retry
+                        .get(&endpoint(peer))
+                        .is_none_or(|state| state.ready_at <= now)
+                        .then_some(index)
+                })
+                .collect();
+            if ready.is_empty() {
+                return None;
+            }
+            ready[rand::random_range(0..ready.len())]
+        };
         let picked = self.pool.remove(idx)?;
         let ep = endpoint(&picked);
         self.pooled.remove(&ep);
@@ -132,6 +142,9 @@ impl AddressBook {
     }
 
     fn has_ready_at(&self, now: Instant) -> bool {
+        if self.retry.is_empty() {
+            return !self.pool.is_empty();
+        }
         self.pool.iter().any(|peer| {
             self.retry
                 .get(&endpoint(peer))
@@ -207,29 +220,27 @@ impl AddressBook {
             rand::random_range(lo..=hi)
         };
         let mut rng = rand::rng();
-        self.pool
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .sample(&mut rng, n)
-            .cloned()
+        // IndexedRandom::sample uses this same index sampler. Address the ring
+        // directly so only the selected hosts are cloned, not the entire pool.
+        sample(&mut rng, self.pool.len(), n)
+            .into_iter()
+            .map(|index| self.pool[index].clone())
             .collect()
     }
 
     // Drop entries older than the recent-peer threshold.
     pub fn age(&mut self, now: u64, threshold_secs: u64) {
         let cutoff = now.saturating_sub(threshold_secs);
-        let mut kept = VecDeque::with_capacity(self.pool.len());
-        self.pooled.clear();
-        while let Some(p) = self.pool.pop_front() {
-            if p.timestamp >= cutoff {
-                self.pooled.insert(endpoint(&p));
-                kept.push_back(p);
+        self.pool.retain(|peer| {
+            if peer.timestamp >= cutoff {
+                true
             } else {
-                self.retry.remove(&endpoint(&p));
+                let ep = endpoint(peer);
+                self.pooled.remove(&ep);
+                self.retry.remove(&ep);
+                false
             }
-        }
-        self.pool = kept;
+        });
     }
 
     // Persisted hosts file (libbitcoin hosts load/save): a restart does not re-bootstrap
@@ -238,7 +249,8 @@ impl AddressBook {
     pub fn serialize(&self) -> String {
         let mut out = String::new();
         for p in &self.pool {
-            out.push_str(&format!("{}\t{}\t{}\n", p.host, p.port, p.timestamp));
+            writeln!(out, "{}\t{}\t{}", p.host, p.port, p.timestamp)
+                .expect("writing to a String cannot fail");
         }
         out
     }

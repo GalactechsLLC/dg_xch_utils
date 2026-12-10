@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use dg_xch_core::blockchain::proof_of_space::{
-    ProofBytes, ProofOfSpace, calculate_pos_challenge, passes_plot_filter,
+    ProofBytes, ProofOfSpace, calculate_plot_filter_input, calculate_prefix_bits,
+    passes_plot_filter_input,
 };
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::consensus::constants::ConsensusConstants;
@@ -9,6 +10,7 @@ use dg_xch_core::consensus::pot_iterations::{
 };
 use dg_xch_core::protocols::harvester::{NewProofOfSpace, NewSignagePointHarvester};
 use dg_xch_core::protocols::{ChiaMessage, MessageHandler, PeerMap, ProtocolMessageTypes};
+use dg_xch_core::utils::hash_256;
 use dg_xch_pos::PlotManagerAsync;
 use dg_xch_pos::verifier::proof_to_bytes;
 use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
@@ -18,7 +20,7 @@ use hex::encode;
 use log::{debug, error, info, trace, warn};
 use std::io::{Cursor, Error};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio::time::timeout;
@@ -26,12 +28,12 @@ use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Default)]
 struct PlotCounts {
-    og_passed: Arc<AtomicUsize>,
-    og_total: Arc<AtomicUsize>,
-    pool_total: Arc<AtomicUsize>,
-    pool_passed: Arc<AtomicUsize>,
-    compressed_passed: Arc<AtomicUsize>,
-    compressed_total: Arc<AtomicUsize>,
+    og_passed: usize,
+    og_total: usize,
+    pool_total: usize,
+    pool_passed: usize,
+    compressed_passed: usize,
+    compressed_total: usize,
 }
 pub struct NewSignagePointHarvesterHandle<T: PlotManagerAsync> {
     pub constants: ConsensusConstants,
@@ -58,143 +60,155 @@ impl<T: PlotManagerAsync + Send + Sync> MessageHandler for NewSignagePointHarves
             ChiaProtocolVersion::default()
         };
         let mut cursor = Cursor::new(msg.data.as_slice());
-        let harvester_point = NewSignagePointHarvester::from_bytes(&mut cursor, protocol_version)?;
+        let mut harvester_point =
+            NewSignagePointHarvester::from_bytes(&mut cursor, protocol_version)?;
+        if protocol_version >= ChiaProtocolVersion::Chia0_0_39 {
+            harvester_point.filter_prefix_bits =
+                calculate_prefix_bits(&self.constants, harvester_point.peak_height);
+        }
         trace!("{:#?}", harvester_point);
-        let plot_counts = Arc::new(PlotCounts::default());
+        let mut plot_counts = PlotCounts::default();
         let harvester_point = Arc::new(harvester_point);
         let constants = Arc::new(self.constants);
         let mut jobs = FuturesUnordered::new();
-        self.plot_manager.read().await.plots().iter().map(|(path_info, plot_info)|{
-            (path_info.clone(), plot_info.clone())
-        }).for_each(|(path, plot_info)| {
-            let data_arc = harvester_point.clone();
-            let constants_arc = constants.clone();
-            let plot_counts = plot_counts.clone();
-            let mut responses = vec![];
-            let plot_handle = timeout(Duration::from_secs(15), tokio::spawn(async move {
+        {
+            let plot_manager = self.plot_manager.read().await;
+            for (path, plot_info) in plot_manager.plots() {
                 let plot_id = plot_info.reader.header().id();
-                let k = plot_info.reader.header().k();
-                let memo = plot_info.reader.header().memo();
                 let c_level = plot_info.reader.header().compression_level();
-                if plot_info.pool_public_key.is_some(){
-                    plot_counts.og_total.fetch_add(1, Ordering::Relaxed);
+                let (total, passed) = if plot_info.pool_public_key.is_some() {
+                    (&mut plot_counts.og_total, &mut plot_counts.og_passed)
                 } else if c_level > 0 {
-                    plot_counts.compressed_total.fetch_add(1, Ordering::Relaxed);
+                    (
+                        &mut plot_counts.compressed_total,
+                        &mut plot_counts.compressed_passed,
+                    )
                 } else {
-                    plot_counts.pool_total.fetch_add(1, Ordering::Relaxed);
-                }
-                if passes_plot_filter(
-                    data_arc.filter_prefix_bits,
-                    plot_id,
-                    data_arc.challenge_hash,
-                    data_arc.sp_hash,
-                ) {
-                    if plot_info.pool_public_key.is_some() {
-                        plot_counts.og_passed.fetch_add(1, Ordering::Relaxed);
-                    } else if c_level > 0 {
-                        plot_counts.compressed_passed.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        plot_counts.pool_passed.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let sp_challenge_hash = calculate_pos_challenge(
-                        plot_id,
-                        data_arc.challenge_hash,
-                        data_arc.sp_hash,
-                    );
-                    debug!("Starting Search for challenge {sp_challenge_hash} in plot {}", path.file_name);
-                    let qualities = match plot_info
-                        .reader
-                        .fetch_qualities_for_challenge(sp_challenge_hash.as_ref()).await {
-                        Ok(qualities) => {
-                            qualities
-                        }
-                        Err(e) => {
-                            debug!("Plot({:?}) - Error for Hash: {}", path.file_name, sp_challenge_hash);
-                            return Err(e);
-                        }
-                    };
-                    if !qualities.is_empty() {
-                        debug!("Plot: {} Qualities Found: {}", path.file_name, qualities.len());
-                        let mut dif = data_arc.difficulty;
-                        let mut sub_slot_iters = data_arc.sub_slot_iters;
-                        let mut is_partial = false;
-                        if let Some(pool_contract_puzzle_hash) =
-                            &memo.pool_contract_puzzle_hash
+                    (&mut plot_counts.pool_total, &mut plot_counts.pool_passed)
+                };
+                *total += 1;
+                let Some(sp_challenge_hash) = plot_challenge(&harvester_point, plot_id) else {
+                    continue;
+                };
+                *passed += 1;
+                // Rejected plots need no cloned metadata, task, timer, or completion entry.
+                let path = path.clone();
+                let plot_info = plot_info.clone();
+                let data_arc = harvester_point.clone();
+                let constants_arc = constants.clone();
+                let mut responses = vec![];
+                let plot_handle = timeout(
+                    Duration::from_secs(15),
+                    tokio::spawn(async move {
+                        let k = plot_info.reader.header().k();
+                        let memo = plot_info.reader.header().memo();
+                        debug!(
+                            "Starting Search for challenge {sp_challenge_hash} in plot {}",
+                            path.file_name
+                        );
+                        let qualities = match plot_info
+                            .reader
+                            .fetch_qualities_for_challenge(sp_challenge_hash.as_ref())
+                            .await
                         {
-                            if let Some(p_dif) = data_arc.pool_difficulties.iter().find(|p| {
-                                p.pool_contract_puzzle_hash == *pool_contract_puzzle_hash
-                            }) {
-                                debug!("Setting Difficulty for pool: {dif}");
-                                dif = p_dif.difficulty;
-                                sub_slot_iters = p_dif.sub_slot_iters;
-                                is_partial = true;
-                            } else if memo.pool_contract_puzzle_hash.is_some() {
-                                warn!("Failed to find Pool Contract Difficulties for PH: {pool_contract_puzzle_hash} ");
+                            Ok(qualities) => qualities,
+                            Err(e) => {
+                                debug!(
+                                    "Plot({:?}) - Error for Hash: {}",
+                                    path.file_name, sp_challenge_hash
+                                );
+                                return Err(e);
                             }
-                        }
-                        for (index, quality) in qualities {
-                            let required_iters = calculate_iterations_quality(
-                                constants_arc.difficulty_constant_factor,
-                                quality,
-                                k,
-                                dif,
-                                data_arc.sp_hash,
+                        };
+                        if !qualities.is_empty() {
+                            debug!(
+                                "Plot: {} Qualities Found: {}",
+                                path.file_name,
+                                qualities.len()
                             );
-                            if let Ok(sp_interval_iters) =
-                                calculate_sp_interval_iters(&constants_arc, sub_slot_iters)
+                            let mut dif = data_arc.difficulty;
+                            let mut sub_slot_iters = data_arc.sub_slot_iters;
+                            let mut is_partial = false;
+                            if let Some(pool_contract_puzzle_hash) = &memo.pool_contract_puzzle_hash
                             {
-                                if required_iters < sp_interval_iters {
-                                    info!("Plot: {}, Passed Required Iterations, Loading Index: {}", path.file_name, index);
-                                    match plot_info.reader.fetch_ordered_proof(index).await {
-                                        Ok(proof) => {
-                                            let proof_bytes = proof_to_bytes(&proof);
-                                            debug!(
-                                                "File: {:?} Plot ID: {}, challenge: {sp_challenge_hash}, Quality Str: {}, proof: {:?}",
-                                                path,
-                            plot_id,
-                                                encode(quality.to_bytes(protocol_version)?),
-                                                encode(&proof_bytes)
-                                            );
-                                            responses.push((
-                                                quality,
-                                                ProofOfSpace {
-                                                    version: 0,
-                                                    plot_index: 0,
-                                                    meta_group: 0,
-                                                    strength: 0,
-                                                    challenge: sp_challenge_hash,
-                                                    pool_contract_puzzle_hash: plot_info
-                                                        .pool_contract_puzzle_hash,
-                                                    plot_public_key: plot_info
-                                                        .plot_public_key,
-                                                    pool_public_key: plot_info
-                                                        .pool_public_key,
-                                                    proof: ProofBytes::from(proof_bytes),
-                                                    size: k,
-                                                },
-                                                (is_partial, c_level)
-                                            ));
-                                        }
-                                        Err(e) => {
-                                            error!("Failed to read Proof: {e:?}");
-                                        }
-                                    }
-                                } else {
-                                    debug!(
-                                        "Not Enough Iterations: {required_iters} > {sp_interval_iters}"
+                                if let Some(p_dif) = data_arc.pool_difficulties.iter().find(|p| {
+                                    p.pool_contract_puzzle_hash == *pool_contract_puzzle_hash
+                                }) {
+                                    debug!("Setting Difficulty for pool: {dif}");
+                                    dif = p_dif.difficulty;
+                                    sub_slot_iters = p_dif.sub_slot_iters;
+                                    is_partial = true;
+                                } else if memo.pool_contract_puzzle_hash.is_some() {
+                                    warn!(
+                                        "Failed to find Pool Contract Difficulties for PH: {pool_contract_puzzle_hash} "
                                     );
                                 }
                             }
+                            for (index, quality) in qualities {
+                                let required_iters = calculate_iterations_quality(
+                                    constants_arc.difficulty_constant_factor,
+                                    quality,
+                                    k,
+                                    dif,
+                                    data_arc.sp_hash,
+                                );
+                                if let Ok(sp_interval_iters) =
+                                    calculate_sp_interval_iters(&constants_arc, sub_slot_iters)
+                                {
+                                    if required_iters < sp_interval_iters {
+                                        info!(
+                                            "Plot: {}, Passed Required Iterations, Loading Index: {}",
+                                            path.file_name, index
+                                        );
+                                        match plot_info.reader.fetch_ordered_proof(index).await {
+                                            Ok(proof) => {
+                                                let proof_bytes = proof_to_bytes(&proof);
+                                                debug!(
+                                                    "File: {:?} Plot ID: {}, challenge: {sp_challenge_hash}, Quality Str: {}, proof: {:?}",
+                                                    path,
+                                                    plot_id,
+                                                    encode(quality.to_bytes(protocol_version)?),
+                                                    encode(&proof_bytes)
+                                                );
+                                                responses.push((
+                                                    quality,
+                                                    ProofOfSpace {
+                                                        version: 0,
+                                                        plot_index: 0,
+                                                        meta_group: 0,
+                                                        strength: 0,
+                                                        challenge: sp_challenge_hash,
+                                                        pool_contract_puzzle_hash: plot_info
+                                                            .pool_contract_puzzle_hash,
+                                                        plot_public_key: plot_info.plot_public_key,
+                                                        pool_public_key: plot_info.pool_public_key,
+                                                        proof: ProofBytes::from(proof_bytes),
+                                                        size: k,
+                                                    },
+                                                    (is_partial, c_level),
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                error!("Failed to read Proof: {e:?}");
+                                            }
+                                        }
+                                    } else {
+                                        debug!(
+                                            "Not Enough Iterations: {required_iters} > {sp_interval_iters}"
+                                        );
+                                    }
+                                }
+                            }
                         }
-                    }
-                }
-                Ok((path.clone(), responses))
-            }));
-            jobs.push(plot_handle);
-        });
-        let proofs = AtomicU64::new(0);
-        let nft_partials = AtomicU64::new(0);
-        let compressed_partials = AtomicU64::new(0);
+                        Ok((path, responses))
+                    }),
+                );
+                jobs.push(plot_handle);
+            }
+        }
+        let mut proofs = 0u64;
+        let mut nft_partials = 0u64;
+        let mut compressed_partials = 0u64;
         while let Some(timeout_result) = jobs.next().await {
             match timeout_result {
                 Ok(join_result) => match join_result {
@@ -231,12 +245,12 @@ impl<T: PlotManagerAsync + Send + Sync> MessageHandler for NewSignagePointHarves
                                         .await;
                                     if is_partial {
                                         if c_level > 0 {
-                                            compressed_partials.fetch_add(1, Ordering::Relaxed);
+                                            compressed_partials += 1;
                                         } else {
-                                            nft_partials.fetch_add(1, Ordering::Relaxed);
+                                            nft_partials += 1;
                                         }
                                     } else {
-                                        proofs.fetch_add(1, Ordering::Relaxed);
+                                        proofs += 1;
                                     }
                                 }
                             } else {
@@ -258,16 +272,60 @@ impl<T: PlotManagerAsync + Send + Sync> MessageHandler for NewSignagePointHarves
         }
         info!(
             "Passed Filter - OG: {}/{}. NFT: {}/{}. Compressed: {}/{}. Proofs Found: {}. Partials Found: NFT({}), Compressed({})",
-            plot_counts.og_passed.load(Ordering::Relaxed),
-            plot_counts.og_total.load(Ordering::Relaxed),
-            plot_counts.pool_passed.load(Ordering::Relaxed),
-            plot_counts.pool_total.load(Ordering::Relaxed),
-            plot_counts.compressed_passed.load(Ordering::Relaxed),
-            plot_counts.compressed_total.load(Ordering::Relaxed),
-            proofs.load(Ordering::Relaxed),
-            nft_partials.load(Ordering::Relaxed),
-            compressed_partials.load(Ordering::Relaxed),
+            plot_counts.og_passed,
+            plot_counts.og_total,
+            plot_counts.pool_passed,
+            plot_counts.pool_total,
+            plot_counts.compressed_passed,
+            plot_counts.compressed_total,
+            proofs,
+            nft_partials,
+            compressed_partials,
         );
         Ok(())
+    }
+}
+
+// The plot filter and proof challenge share their first hash. Compute it once, before
+// scheduling any disk work, and only derive the proof challenge for eligible plots.
+fn plot_challenge(point: &NewSignagePointHarvester, plot_id: Bytes32) -> Option<Bytes32> {
+    let input = calculate_plot_filter_input(plot_id, point.challenge_hash, point.sp_hash);
+    passes_plot_filter_input(point.filter_prefix_bits, input).then(|| hash_256(input).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dg_xch_core::blockchain::proof_of_space::{calculate_pos_challenge, passes_plot_filter};
+
+    #[test]
+    fn prefiltered_challenges_match_consensus_for_all_prefixes() {
+        let mut point = NewSignagePointHarvester {
+            peak_height: 0,
+            filter_challenge: None,
+            challenge_hash: [42; 32].into(),
+            difficulty: 1,
+            sub_slot_iters: 1,
+            signage_point_index: 0,
+            sp_hash: [7; 32].into(),
+            pool_difficulties: vec![],
+            filter_prefix_bits: 0,
+            last_tx_height: 0,
+        };
+        for prefix in i8::MIN..=i8::MAX {
+            point.filter_prefix_bits = prefix;
+            for seed in 0..=255u8 {
+                let plot_id = [seed; 32].into();
+                let expected =
+                    passes_plot_filter(prefix, plot_id, point.challenge_hash, point.sp_hash).then(
+                        || calculate_pos_challenge(plot_id, point.challenge_hash, point.sp_hash),
+                    );
+                assert_eq!(
+                    plot_challenge(&point, plot_id),
+                    expected,
+                    "prefix={prefix}, seed={seed}"
+                );
+            }
+        }
     }
 }

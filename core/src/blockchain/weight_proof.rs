@@ -14,6 +14,9 @@ pub struct SubEpochData {
     pub num_blocks_overflow: u8,
     pub new_sub_slot_iters: Option<u64>,
     pub new_difficulty: Option<u64>,
+    #[serde(default)]
+    #[chia_optional_with_previous]
+    pub challenge_merkle_root: Option<Bytes32>,
 }
 
 #[derive(ChiaSerial, Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]

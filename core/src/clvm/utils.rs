@@ -18,6 +18,9 @@ pub const IGNORE_ASSERT_CONCURRENT_NULL: u32 = 0x0800_0000;
 pub const ENABLE_KECCAK_OPS_OUTSIDE_FORK: u32 = 0x0000_0100;
 // Selects the revised division-family cost formulas.
 pub const NEW_COST_MODEL: u32 = 0x0000_2000;
+/// The completed 3.0 beta cost schedule and operator set. Earlier custom
+/// chains activated the preliminary division schedule independently.
+pub const CHIA_HF2_OPS: u32 = 0x0000_8000;
 // Disables modpow and caps modulus operands before the bounded cost model activates.
 pub const DISABLE_OP: u32 = 0x0000_0200;
 // Enables operand-size limits for division-family operators.

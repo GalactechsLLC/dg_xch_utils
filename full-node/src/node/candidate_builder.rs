@@ -254,8 +254,27 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> StoreApi<S> {
             candidate_difficulty_and_ssi(&self.constants, peak_pair, &finished_sub_slots);
 
         // ---- Phase E: iters + latency/empty-block guards ----
-        let Some(iters) = resolve_candidate_iters(
+        let sp_iters = dg_xch_core::consensus::pot_iterations::calculate_sp_iters(
             &self.constants,
+            sub_slot_iters,
+            declare.signage_point_index,
+        )
+        .ok()?;
+        let total_sp = total_iters_pos_slot.checked_add(u128::from(sp_iters))?;
+        let pre_sp_height = if self.constants.uses_chia_hf2() {
+            pre_sp_transaction_height(self.store.as_ref(), prev_b.as_ref(), total_sp).await?
+        } else {
+            prev_b.as_ref().map_or(0, |rec| {
+                if rec.is_transaction_block() {
+                    rec.height
+                } else {
+                    rec.prev_transaction_block_height
+                }
+            })
+        };
+        let rules = self.constants.proof_rules_at_height(pre_sp_height);
+        let Some(iters) = dg_xch_node::farmer::resolve_candidate_iters_at_height(
+            &rules,
             quality_string,
             &declare.proof_of_space,
             difficulty,
@@ -263,6 +282,7 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> StoreApi<S> {
             declare.signage_point_index,
             declare.challenge_chain_sp,
             total_iters_pos_slot,
+            pre_sp_height,
         ) else {
             self.producer
                 .candidate_dropped("required_iters_out_of_range");
@@ -351,7 +371,12 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> StoreApi<S> {
                 mp.peak().map(|(h, _)| h),
                 prev.prev_transaction_block_height,
             ) {
-                mp.create_block_generator(&self.constants, height, BLOCK_CREATION_TIMEOUT)
+                mp.create_block_generator_at_sp(
+                    &rules,
+                    height,
+                    pre_sp_height,
+                    BLOCK_CREATION_TIMEOUT,
+                )
             } else {
                 debug!(
                     "candidate: no mempool payload (non-tx, coerced, or frame mismatch); empty block is_tx={} coerce_empty={} mempool_peak={:?} prev_tx_height={}",
@@ -372,8 +397,8 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> StoreApi<S> {
         } else {
             Some(&sp)
         };
-        let Some((candidate, request)) = assemble_candidate(
-            &self.constants,
+        let Some((mut candidate, request)) = assemble_candidate(
+            &rules,
             declare,
             quality_string,
             sp_for_block,
@@ -395,9 +420,14 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> StoreApi<S> {
             return None;
         };
 
+        if self.constants.chia_hf2_active(pre_sp_height) {
+            candidate.version = 1;
+            candidate.transactions_generator_buffer = candidate.transactions_generator.take();
+        }
+
         // S3 success — the candidate exists. `partial` (the reward-chain-block hash) is the S6/S7 join
         // key; logging it here bridges the qs-keyed build events to the partial-keyed driver events.
-        let partial = candidate.reward_chain_block.hash().ok();
+        let partial = candidate.reward_chain_block.hash_for_constants(&rules).ok();
         // `full_node_store.add_candidate_block`(quality_string, height, unfinished_block).
         self.candidates
             .lock()
@@ -593,5 +623,25 @@ pub(crate) async fn candidate_timestamp<S: BlockStore + Send + Sync>(
     match curr.timestamp {
         Some(ts) if now <= ts => ts + 1,
         _ => now,
+    }
+}
+
+/// Most recent transaction infused strictly before this signage point on the candidate branch.
+pub(super) async fn pre_sp_transaction_height<S: BlockStore + Send + Sync>(
+    store: &S,
+    parent: Option<&BlockRecord>,
+    sp_total_iters: u128,
+) -> Option<u32> {
+    let Some(parent) = parent else {
+        return Some(0);
+    };
+    let mut current = parent.clone();
+    loop {
+        if current.height == 0
+            || (current.is_transaction_block() && current.total_iters < sp_total_iters)
+        {
+            return Some(current.height);
+        }
+        current = store.get_block_record(&current.prev_hash).await.ok()??;
     }
 }

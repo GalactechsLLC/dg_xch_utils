@@ -22,6 +22,17 @@ impl ProofFragmentCodec {
         })
     }
 
+    pub(crate) fn for_params(params: &crate::params::ProofParams) -> Result<Self, Error> {
+        let k = u32::from(params.k());
+        if params.group_id().is_some() {
+            Ok(Self {
+                cipher: FeistelCipher::for_group_plot(params.plot_id(), k)?,
+            })
+        } else {
+            Self::new(params.plot_id(), k)
+        }
+    }
+
     #[must_use]
     pub fn k(&self) -> u32 {
         self.cipher.k()

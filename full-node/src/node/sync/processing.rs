@@ -161,7 +161,7 @@ pub(super) async fn block_processor<S: BlockStore + CoinStore + Send + Sync + 's
         if let Some(next_from) = next.first().map(FullBlock::height)
             && next
                 .iter()
-                .any(|b| b.is_transaction_block() && b.transactions_generator.is_some())
+                .any(|b| b.is_transaction_block() && b.generator_program().is_some())
         {
             let extra = {
                 let chaser = node.chaser.lock().await;

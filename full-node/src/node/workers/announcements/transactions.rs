@@ -19,9 +19,10 @@ pub(in crate::node) async fn record_tx_origin(
     origin: TxOrigin,
 ) {
     let mut o = origins.lock().await;
-    o.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(60));
+    let now = Instant::now();
+    o.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(60));
     if o.len() < 4096 {
-        o.insert(txid, (origin, Instant::now()));
+        o.insert(txid, (origin, now));
     }
 }
 
@@ -139,16 +140,15 @@ pub(in crate::node) async fn broadcast_new_peak<
         return;
     };
     let version = ChiaProtocolVersion::default();
-    let unfinished = block.reward_chain_block.get_unfinished();
-    let Ok(unfinished_bytes) = unfinished.to_bytes(version) else {
-        return;
-    };
     let peak = NewPeak {
         header_hash,
         height,
         weight: block.reward_chain_block.weight,
         fork_point_with_previous_peak: height.saturating_sub(1),
-        unfinished_reward_block_hash: dg_xch_core::utils::hash_256(&unfinished_bytes).into(),
+        unfinished_reward_block_hash: block
+            .foliage
+            .foliage_block_data
+            .unfinished_reward_block_hash,
     };
     let Ok(msg) = dg_xch_core::protocols::ChiaMessage::new(
         dg_xch_core::protocols::ProtocolMessageTypes::NewPeak,
