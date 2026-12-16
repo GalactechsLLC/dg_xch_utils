@@ -156,6 +156,8 @@ pub struct NodeServices {
     pub peer_run: Arc<AtomicBool>,
     pub peer_server: Arc<WebsocketServer>,
     pub introducer: Option<(String, u16)>,
+    /// `--peer` endpoints: each gets a dedicated, forever-redialing manual slot.
+    pub manual_peers: Vec<(String, u16)>,
     pub supervisor: tokio::sync::Mutex<Option<Supervisor>>,
 }
 
@@ -168,6 +170,9 @@ impl NodeServices {
             };
             if let Some((host, port)) = &self.introducer {
                 supervisor.start_introducer_registration(host, *port);
+            }
+            for (host, port) in &self.manual_peers {
+                supervisor.start_manual(host, *port);
             }
             supervisor.start_outbound();
         }

@@ -310,24 +310,12 @@ where
         }
 
         if !self.config.manual_peers.is_empty() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let manual: Vec<TimestampedPeerInfo> = self
-                .config
-                .manual_peers
-                .iter()
-                .map(|(host, port)| TimestampedPeerInfo {
-                    host: host.clone(),
-                    port: *port,
-                    timestamp: now,
-                })
-                .collect();
-            let seeded = supervisor.seed_addresses(&manual).await;
+            // Not seeded into the shared address book: there a manual peer is an ordinary
+            // evictable candidate and is never guaranteed a redial. Each one gets a dedicated
+            // manual slot instead (`NodeServices::run_peer_supervisor`).
             info!(
-                "seeded manual peers seeded={} configured={}",
-                seeded,
-                manual.len()
+                "manual peers configured count={} (dedicated redial slots)",
+                self.config.manual_peers.len()
             );
         }
 
@@ -340,6 +328,7 @@ where
             peer_run,
             peer_server: Arc::new(peer_server),
             introducer: self.config.introducer.clone(),
+            manual_peers: self.config.manual_peers.clone(),
             supervisor: tokio::sync::Mutex::new(Some(supervisor)),
         })
     }

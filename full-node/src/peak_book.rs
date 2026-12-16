@@ -10,6 +10,12 @@ pub const MAX_TRACKED_CLAIMS: usize = 256;
 pub const BAD_PEAK_CACHE_SIZE: usize = 100;
 /// Claim-liveness backstop: a claim not re-announced within this window stops being selectable.
 pub const STALE_CLAIM_TTL: Duration = Duration::from_secs(300);
+/// A claim HEAVIER than our confirmed peak yet more than this many blocks SHORTER is not a
+/// credible fork of our chain: out-weighing it from that far behind would need sustained higher
+/// difficulty for longer than a sub-epoch. Such a claim is a different chain (or a lie), and
+/// left selectable it becomes a sync target BELOW our own height, which every consumer band reads
+/// as "caught up", so the node silently stops following the real tip.
+pub const MAX_HEAVIER_SHORTER_BLOCKS: u32 = 384;
 
 /// One peer's announced peak (`header_hash`, `height`, `weight`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -162,6 +168,31 @@ impl PeakBook {
             }
         }
         self.republish(&mut g);
+    }
+
+    /// Quarantine every live claim heavier than the local peak (`local_weight`) yet more than
+    /// [`MAX_HEAVIER_SHORTER_BLOCKS`] shorter than it (`local_height`). Returns the claims it
+    /// quarantined so the caller can log them. A no-op on an empty or honest book.
+    pub fn quarantine_implausible(&self, local_height: u32, local_weight: u128) -> Vec<PeakClaim> {
+        let implausible: Vec<PeakClaim> = {
+            let g = self.lock();
+            let mut seen: Vec<PeakClaim> = Vec::new();
+            for e in g.claims.values() {
+                let c = e.claim;
+                if c.weight > local_weight
+                    && c.height.saturating_add(MAX_HEAVIER_SHORTER_BLOCKS) < local_height
+                    && !g.bad.iter().any(|(h, _)| *h == c.header_hash)
+                    && !seen.iter().any(|s| s.header_hash == c.header_hash)
+                {
+                    seen.push(c);
+                }
+            }
+            seen
+        };
+        for c in &implausible {
+            self.quarantine(c.header_hash, c.height);
+        }
+        implausible
     }
 
     #[must_use]

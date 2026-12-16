@@ -260,6 +260,12 @@ async fn manual_slot(
 ) {
     let mut attempt = 0u32;
     while run.load(Ordering::Relaxed) {
+        // Same endpoint reservation as an outbound slot, so a manual peer that is also reachable
+        // through the address book (or already connected inbound) is never held twice.
+        if registry.reserve_outbound(&endpoint).await.is_err() {
+            sleep(settings.jittered_backoff(0)).await;
+            continue;
+        }
         let peer_run = Arc::new(AtomicBool::new(true));
         let dial_started = std::time::Instant::now();
         match dial_with_identity(
@@ -309,6 +315,7 @@ async fn manual_slot(
                 }
             }
             Err(error) => {
+                registry.release_outbound(&endpoint).await;
                 attempt = attempt.saturating_add(1);
                 if error.to_string().starts_with("Chia handshake failed") {
                     log::debug!(

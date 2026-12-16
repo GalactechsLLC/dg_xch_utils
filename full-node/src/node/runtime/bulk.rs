@@ -289,14 +289,21 @@ where
         Ok(false)
     }
 
+    #[cfg(test)]
     pub(in crate::node) async fn local_peak_weight(&self) -> Option<u128> {
-        let (hash, _) = self.store.get_peak().await.ok().flatten()?;
+        self.local_peak_height_weight()
+            .await
+            .map(|(_, weight)| weight)
+    }
+
+    async fn local_peak_height_weight(&self) -> Option<(u32, u128)> {
+        let (hash, height) = self.store.get_peak().await.ok().flatten()?;
         self.store
             .get_block_record(&hash)
             .await
             .ok()
             .flatten()
-            .map(|rec| rec.weight)
+            .map(|rec| (height, rec.weight))
     }
 
     /// The sync target: the HEAVIEST live peer claim (`sync_store.get_heaviest_peak`, already
@@ -306,10 +313,27 @@ where
     /// ("already caught up"). `None` means caught up or nothing (heavier) claimed: a longer-but-
     /// LIGHTER fork is not a target, and every consumer band (tip_follower / FOLLOW fill / bulk)
     /// idles instead of grinding toward it.
+    ///
+    /// Before selecting, claims heavier than our peak but far SHORTER than it are quarantined
+    /// ([`PeakBook::quarantine_implausible`]): left in, such a claim wins on weight, sits below
+    /// our height, and every band reads it as "caught up" while the real tip moves on. The
+    /// weight-proof gate that would otherwise reject it is skipped under `--genesis-sync`.
     pub(crate) async fn sync_target(&self) -> Option<PeakClaim> {
+        let local = self.local_peak_height_weight().await;
+        if let Some((local_height, local_weight)) = local {
+            for bogus in self
+                .peak_book
+                .quarantine_implausible(local_height, local_weight)
+            {
+                warn!(
+                    "quarantined implausible peak claim (heavier than local peak but far shorter) claim_height={} claim_hash={} local_height={local_height}",
+                    bogus.height, bogus.header_hash
+                );
+            }
+        }
         let heaviest = self.peak_book.heaviest()?;
-        match self.local_peak_weight().await {
-            Some(local_weight) if heaviest.weight <= local_weight => None,
+        match local {
+            Some((_, local_weight)) if heaviest.weight <= local_weight => None,
             _ => Some(heaviest),
         }
     }

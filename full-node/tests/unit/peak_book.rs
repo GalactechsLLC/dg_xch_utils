@@ -202,3 +202,51 @@ fn retract_hash_drops_all_claimants_of_that_tip() {
     assert_eq!(b.heaviest(), Some(claim([0xAA; 32], 100, 1_000)));
     assert_eq!(published.load(Ordering::Relaxed), 100);
 }
+
+// A claim heavier than our peak but far SHORTER (a different chain announcing a bigger weight)
+// is quarantined instead of becoming a target below our own height. Observed on mainnet: a
+// peer announcing height ~4.76M with a heavier weight froze a node at 9.72M for 6.5 hours.
+#[test]
+fn heavier_but_far_shorter_claims_are_quarantined() {
+    let (b, published) = book();
+    let local_height = 9_719_552;
+    let local_weight = 1_000_000;
+    let honest = claim([0xAA; 32], local_height + 3, local_weight + 30);
+    let bogus = claim([0xEE; 32], 4_763_357, local_weight * 10);
+    b.record(Bytes32::const_new([1; 32]), false, honest);
+    b.record(Bytes32::const_new([2; 32]), false, bogus);
+    assert_eq!(b.heaviest(), Some(bogus));
+
+    let quarantined = b.quarantine_implausible(local_height, local_weight);
+    assert_eq!(quarantined, vec![bogus]);
+    assert!(b.is_quarantined(&bogus.header_hash));
+    assert_eq!(b.heaviest(), Some(honest));
+    assert_eq!(published.load(Ordering::Relaxed), local_height + 3);
+    // Idempotent: nothing new to quarantine on the next tick.
+    assert!(
+        b.quarantine_implausible(local_height, local_weight)
+            .is_empty()
+    );
+}
+
+// A heavier fork only slightly shorter (a plausible reorg) stays selectable, and so does a
+// shorter claim that is not heavier (it is never a target anyway).
+#[test]
+fn plausible_heavier_forks_are_left_alone() {
+    let (b, _) = book();
+    let local_height = 1_000_000;
+    let local_weight = 5_000;
+    let near_fork = claim(
+        [0xAB; 32],
+        local_height - MAX_HEAVIER_SHORTER_BLOCKS,
+        local_weight + 1,
+    );
+    let lighter_old = claim([0xCD; 32], 10, 1);
+    b.record(Bytes32::const_new([1; 32]), true, near_fork);
+    b.record(Bytes32::const_new([2; 32]), true, lighter_old);
+    assert!(
+        b.quarantine_implausible(local_height, local_weight)
+            .is_empty()
+    );
+    assert_eq!(b.heaviest(), Some(near_fork));
+}
