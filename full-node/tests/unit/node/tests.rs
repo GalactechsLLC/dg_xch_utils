@@ -743,9 +743,7 @@ fn peak(hash: [u8; 32], height: u32, weight: u128) -> NewPeak {
     }
 }
 
-// WEIGHT is the
-// fork-choice ordering key, not height. A heavier-but-shorter peak must be the sync/weight-proof
-// target over a longer-but-lighter fork, regardless of announcement order.
+// With no confirmed local peak, weight ranks all live claims regardless of arrival order.
 #[tokio::test]
 async fn peak_selection_prefers_weight_over_height() {
     let heavy_short = peak([0xAA; 32], 100, 1_000);
@@ -783,6 +781,23 @@ async fn peak_selection_prefers_weight_over_height() {
         "heaviest claim is the target even when it is shorter than an earlier claim"
     );
     assert_eq!(claimed_peak.load(Ordering::Relaxed), 100);
+}
+
+#[tokio::test]
+async fn forward_announcement_wakes_follower_under_a_heavier_short_fork() {
+    use futures_util::FutureExt;
+
+    let (claimed_peak, book) = test_book();
+    let api = peak_test_api(&claimed_peak, &book, None).await;
+    assert_eq!(book.forward_target(Some((100, 1_000))), None);
+    api.on_new_peak(Bytes32::const_new([1; 32]), peak([0xAA; 32], 99, 2_000))
+        .await;
+    assert!(api.new_peak_signal.notified().now_or_never().is_none());
+    api.on_new_peak(Bytes32::const_new([2; 32]), peak([0xBB; 32], 101, 1_001))
+        .await;
+    assert!(api.new_peak_signal.notified().now_or_never().is_some());
+    assert_eq!(claimed_peak.load(Ordering::Relaxed), 101);
+    assert_eq!(book.heaviest().unwrap().height, 99);
 }
 
 // A peer's
@@ -908,7 +923,10 @@ async fn sync_target_weight_gates_against_the_local_peak() {
         .await
         .expect("records");
     node.store.set_peak(&rec.header_hash).await.expect("peak");
-    assert_eq!(node.local_peak_weight().await, Some(rec.weight));
+    assert_eq!(
+        node.store.get_peak().await.unwrap(),
+        Some((rec.header_hash, rec.height))
+    );
 
     // A longer-but-LIGHTER fork claim: taller than local, lighter than local — refused.
     let peer = Bytes32::const_new([1; 32]);
@@ -927,7 +945,17 @@ async fn sync_target_weight_gates_against_the_local_peak() {
         "a longer-but-lighter fork must not become the sync target"
     );
 
-    // A strictly heavier claim IS the target.
+    // A heavier fork at our height cannot be fetched by the forward sync pipeline.
+    let competing = PeakClaim {
+        header_hash: Bytes32::const_new([0xDD; 32]),
+        height: rec.height,
+        weight: rec.weight + 200,
+    };
+    node.peak_book
+        .record(Bytes32::const_new([3; 32]), true, competing);
+    assert_eq!(node.sync_target().await, None);
+
+    // A claim that advances both height and weight becomes the target.
     let heavy = PeakClaim {
         header_hash: Bytes32::const_new([0xCC; 32]),
         height: rec.height + 1,
@@ -936,6 +964,8 @@ async fn sync_target_weight_gates_against_the_local_peak() {
     node.peak_book
         .record(Bytes32::const_new([2; 32]), true, heavy);
     assert_eq!(node.sync_target().await, Some(heavy));
+    assert_eq!(node.peak_book.heaviest(), Some(competing));
+    assert_eq!(node.claimed_peak.load(Ordering::Relaxed), heavy.height);
 
     // Quarantined (its weight proof failed): never re-selected, even though still claimed.
     node.peak_book.quarantine(heavy.header_hash, heavy.height);

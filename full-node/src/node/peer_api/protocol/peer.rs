@@ -62,9 +62,8 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> StoreApi<S> {
                 weight: peak.weight,
             },
         );
-        // Event-driven near-tip follow: a change of the
-        // heaviest claim wakes the tip_follower to close the gap block-by-block. notify_one stores a
-        // permit if the follower is busy, so an advance is never missed.
+        // Wake on changes to the forward target even when a shorter fork has more weight.
+        // notify_one stores a permit if the follower is busy.
         if changed {
             self.new_peak_signal.notify_one();
         }

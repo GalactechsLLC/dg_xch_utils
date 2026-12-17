@@ -49,8 +49,7 @@ pub(crate) async fn tip_follower<S: BlockStore + CoinStore + Send + Sync + 'stat
             // No confirmed peak yet: from-zero catch-up is the driver's bulk/batch job.
             continue;
         };
-        // The weight-gated heaviest claim (lighter-than-local announcements are
-        // dropped, so a longer-but-lighter fork never becomes the near-tip pull target).
+        // Follow the heaviest live claim that advances both height and weight.
         let Some(target) = node.sync_target().await else {
             continue;
         };
@@ -303,7 +302,7 @@ pub(crate) async fn sync_driver<S: BlockStore + CoinStore + Send + Sync + 'stati
         // whole-pipeline stall here. If the confirmed frontier has not advanced for RECLAIM_TIMEOUT while
         // work remains, peers are live, and no confirm is legitimately in flight, force a rebase (bumps the
         // queue generation → the fetch_scheduler aborts its readahead and replans + is woken off
-        // wait_space) and count the reclaim. `claimed` is the heaviest claim (the work frontier). A confirm
+        // wait_space) and count the reclaim. `claimed` is the forward target height. A confirm
         // is "legitimately in flight" only while its marker is fresh; a marker older than the reclaim bound
         // is itself a wedged confirm and must not suppress the reclaim.
         {

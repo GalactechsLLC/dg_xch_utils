@@ -220,9 +220,8 @@ pub struct FullNode<S = SqliteStore> {
     constants: ConsensusConstants,
     primitives: ChainPrimitives,
     claimed_peak: Arc<AtomicU32>,
-    // The per-peer peak-claim book (`sync_store`): per-connection claims, heaviest-claim selection,
-    // disconnect retraction, and the bad-peak quarantine. Publishes the heaviest claim's height into
-    // `claimed_peak` (the metrics gauge + declare plot-filter height), rolling it BACK on retraction.
+    // Retain competing peer claims and publish the forward sync target's height to
+    // `claimed_peak` for sync progress and lag reporting.
     peak_book: Arc<PeakBook>,
     // Wakes the tip_follower on a NewPeak announcement (shared with the StoreApi handler).
     new_peak_signal: Arc<Notify>,

@@ -8,7 +8,7 @@ impl<S> FullNode<S>
 where
     S: BlockStore + CoinStore + Send + Sync + 'static,
 {
-    /// From-zero bulk sync: fetch the weight proof to the highest peer-announced tip, verify it, epoch-anchor
+    /// From-zero bulk sync: fetch the weight proof for the heaviest live claim, verify it, epoch-anchor
     /// the recent-chain headers, and download + confirm the recent bodies through the reservation window
     /// across all live outbound peers (the W==P contract). Returns the confirmed peak, or `None` if no tip or
     /// no live peer is available yet (retry next tick). After this lands, the cheap tip-follow driver takes
@@ -92,8 +92,7 @@ where
         self.sync_from_anchor.read().await.is_some()
     }
 
-    /// Establish — once per landing — the `_sync` trust anchor for a MID-CHAIN deep gap
-    ///: a validated weight proof for the heaviest claim (cached
+    /// Establish the trust anchor for a deep gap using a validated weight proof (cached
     /// across ticks by [`FullNode::validated_proof`]), the fork point of its summaries against our
     /// chain (`get_fork_point`), the `check_fork_next_block` peer
     /// probe, and — when the fork point is below our
@@ -289,28 +288,18 @@ where
         Ok(false)
     }
 
-    pub(in crate::node) async fn local_peak_weight(&self) -> Option<u128> {
-        let (hash, _) = self.store.get_peak().await.ok().flatten()?;
-        self.store
-            .get_block_record(&hash)
-            .await
-            .ok()
-            .flatten()
-            .map(|rec| rec.weight)
-    }
-
-    /// The sync target: the HEAVIEST live peer claim (`sync_store.get_heaviest_peak`, already
-    /// net of quarantined peaks and retracted/stale claims), gated to claims strictly heavier than
-    /// our confirmed peak — lighter announcements drop at `new_peak` ("Not interested in less
-    /// heavy peaks") and `request_validate_wp` refuses a target not heavier than the local peak
-    /// ("already caught up"). `None` means caught up or nothing (heavier) claimed: a longer-but-
-    /// LIGHTER fork is not a target, and every consumer band (tip_follower / FOLLOW fill / bulk)
-    /// idles instead of grinding toward it.
+    /// Forward sync starts at the next height. Rank only claims that advance both height
+    /// and weight so a heavier competing fork cannot hide a reachable target.
     pub(crate) async fn sync_target(&self) -> Option<PeakClaim> {
-        let heaviest = self.peak_book.heaviest()?;
-        match self.local_peak_weight().await {
-            Some(local_weight) if heaviest.weight <= local_weight => None,
-            _ => Some(heaviest),
+        // Only an empty store allows an unrestricted target. Retry an unreadable peak
+        // on the next tick without clearing the last confirmed height and weight.
+        let Some((hash, height)) = self.store.get_peak().await.ok()? else {
+            return self.peak_book.forward_target(None);
+        };
+        let record = self.store.get_block_record(&hash).await.ok()??;
+        if record.height != height || record.header_hash != hash {
+            return None;
         }
+        self.peak_book.forward_target(Some((height, record.weight)))
     }
 }

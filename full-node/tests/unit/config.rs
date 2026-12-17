@@ -237,3 +237,32 @@ fn rocksdb_urls_and_chain_identity_use_a_directory() {
     config.backend = Backend::Rocksdb(occupied);
     assert!(config.bind_chain_identity().is_err());
 }
+
+#[test]
+fn manual_peers_exclude_local_endpoints_and_count_distinct_slots() {
+    let mut c = cfg(&[
+        "127.0.0.1:8444",
+        "localhost:8444",
+        "PEER.example:8444",
+        "peer.example:8444",
+        "peer.example:8445",
+    ])
+    .unwrap();
+    assert_eq!(
+        c.manual_peers,
+        vec![("peer.example".into(), 8444), ("peer.example".into(), 8445)]
+    );
+    c.advertise = Some("[2001:db8::1]:8555".parse().unwrap());
+    c.manual_peers.push(("[2001:db8:0::1]".into(), 8555));
+    c.p2p.target_outbound = 2;
+    c.normalize_manual_peers().unwrap();
+    assert_eq!(c.manual_peers.len(), 2);
+    c.p2p.target_outbound = 1;
+    assert!(
+        c.normalize_manual_peers()
+            .unwrap_err()
+            .contains("--target-outbound")
+    );
+    assert!(cfg(&["peer.example:0"]).is_err());
+    assert!(cfg(&[":8444"]).is_err());
+}

@@ -58,14 +58,14 @@ pub fn render_metrics(s: &MetricsSnapshot) -> String {
     g(
         &mut out,
         "fullnode_claimed_peak_height",
-        "Highest peer-announced peak height.",
+        "Height of the heaviest peer claim eligible for forward sync, or 0 without a target.",
         "gauge",
         s.claimed_peak,
     );
     g(
         &mut out,
         "fullnode_tip_lag",
-        "Blocks behind the best peer-announced tip (claimed - confirmed, floored at 0; also 0 before any peer announces - read with the peer gauges).",
+        "Blocks behind the forward sync target, or 0 without a target.",
         "gauge",
         s.tip_lag,
     );

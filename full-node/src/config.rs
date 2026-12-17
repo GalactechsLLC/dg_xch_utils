@@ -1,7 +1,8 @@
 use dg_xch_core::consensus::chain_definition::{ChainDefinition, ChainSelection, ResolvedChain};
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_p2p::P2pSettings;
-use std::net::SocketAddr;
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -189,11 +190,61 @@ impl Config {
             .is_ok_and(|chain| chain.allows_bootstrap)
     }
 
+    // Manual slots are reserved for the life of the node. Count each remote endpoint once,
+    // including when a caller constructs Config directly instead of going through the CLI.
+    pub(crate) fn normalize_manual_peers(&mut self) -> Result<(), String> {
+        self.p2p.validate()?;
+        let mut unique = HashSet::new();
+        let mut peers = Vec::new();
+        for (host, port) in &self.manual_peers {
+            let host = host.trim();
+            if host.is_empty() || *port == 0 {
+                return Err("--peer requires a host and a nonzero port".into());
+            }
+            let ip = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host)
+                .parse::<IpAddr>()
+                .ok()
+                .map(|ip| ip.to_canonical());
+            let host = match ip {
+                Some(IpAddr::V6(addr)) => format!("[{addr}]"),
+                Some(addr) => addr.to_string(),
+                None => host.to_ascii_lowercase(),
+            };
+            let local = [Some(self.listen), self.advertise]
+                .into_iter()
+                .flatten()
+                .any(|addr| {
+                    let own = addr.ip().to_canonical();
+                    addr.port() == *port
+                        && (ip == Some(own)
+                            || (own.is_unspecified() && ip.is_some_and(|ip| ip.is_loopback()))
+                            || (host == "localhost" && (own.is_loopback() || own.is_unspecified())))
+                });
+            if local {
+                log::warn!("ignoring local --peer {host}:{port}");
+            } else if unique.insert((host.clone(), *port)) {
+                peers.push((host, *port));
+            }
+        }
+        if peers.len() > self.p2p.target_outbound {
+            return Err(format!(
+                "{} distinct --peer endpoints exceed --target-outbound {}",
+                peers.len(),
+                self.p2p.target_outbound
+            ));
+        }
+        self.manual_peers = peers;
+        Ok(())
+    }
+
     /// Build a config from the parsed CLI strings.
     ///
     /// # Errors
     /// Returns an error string if `--listen`, `--rpc`, `--introducer`, `--peer`, or `--advertise` fail to
-    /// parse.
+    /// parse, or if the configured peers exceed the outbound target.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         listen: &str,
@@ -223,8 +274,7 @@ impl Config {
         let advertise = advertise
             .map(|a| SocketAddr::from_str(a).map_err(|e| format!("bad --advertise: {e}")))
             .transpose()?;
-        p2p.validate()?;
-        Ok(Self {
+        let mut config = Self {
             chain_definition: None,
             performance: PerformanceConfig::default(),
             listen,
@@ -245,7 +295,9 @@ impl Config {
             trusted_cidrs: trusted_cidrs.to_vec(),
             rpc_tls: RpcTlsMode::default(),
             debug_endpoints: false,
-        })
+        };
+        config.normalize_manual_peers()?;
+        Ok(config)
     }
 }
 

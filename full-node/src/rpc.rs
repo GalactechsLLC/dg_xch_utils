@@ -110,7 +110,7 @@ pub struct NodeLive {
     /// The `--network` id (`selected_network`).
     pub network_id: String,
     pub local_port: u16,
-    /// The heaviest claimed peer peak — sync_tip_height.
+    /// Forward sync target height, or zero when no live peer can advance the local peak.
     pub claimed_peak: Arc<AtomicU32>,
     /// Phase-2 slot state: recent signage points + finished sub-slots.
     pub slot_state: Arc<Mutex<SlotState>>,
