@@ -409,6 +409,7 @@ pub(super) fn write(
     if params.group_id().is_some()
         && group_pack_enabled()
         && crate::group_packing::try_write(
+            crate::group_packing::Layout::Chia,
             output,
             &context,
             &stream,

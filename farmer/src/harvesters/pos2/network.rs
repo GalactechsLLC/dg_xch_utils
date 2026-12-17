@@ -860,6 +860,10 @@ fn discover(
         match FarmingPlot::open(path.clone(), keys, constants) {
             Ok(plot) => {
                 if !plot_ids.insert((plot.info.group_id.is_some(), plot.info.plot_id)) {
+                    warn!(
+                        "Skipping duplicate PoS2 plot {}. Only one copy of a plot identity can farm.",
+                        path.display()
+                    );
                     continue;
                 }
                 if plots.len() == MAX_DISCOVERED_PLOTS {
@@ -1417,6 +1421,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "creates and farms a two-member k18 beta plot group in release mode"]
     async fn farms_public_grouped_signage_point() {
+        farm_public_group(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "creates and farms an experimental k18 packed group in release mode"]
+    async fn farms_packed_signage_point() {
+        farm_public_group(true).await;
+    }
+
+    async fn farm_public_group(packed: bool) {
         let farmer = SecretKey::key_gen(&[3; 32], &[]).unwrap();
         let pool = SecretKey::key_gen(&[4; 32], &[]).unwrap();
         let mut constants = dg_xch_core::consensus::constants::MAINNET;
@@ -1435,6 +1449,7 @@ mod tests {
             keys,
             farmer.sk_to_pk().to_bytes(),
             pool.sk_to_pk().to_bytes(),
+            packed,
         )
         .await;
     }
@@ -1458,7 +1473,7 @@ mod tests {
             pool_public_keys: Vec::new(),
             pool_contract_hashes: Vec::new(),
         };
-        farm_grouped_signage_point(constants, keys, farmer, pool).await;
+        farm_grouped_signage_point(constants, keys, farmer, pool, false).await;
     }
 
     async fn farm_grouped_signage_point(
@@ -1466,6 +1481,7 @@ mod tests {
         keys: FarmingKeys,
         farmer: [u8; 48],
         pool: [u8; 48],
+        packed: bool,
     ) {
         let directory = tempfile::tempdir().unwrap();
         let request = dg_xch_plotter::PlotRequest {
@@ -1477,16 +1493,22 @@ mod tests {
             meta_group: 0,
             testnet: constants.is_testnet,
         };
-        dg_xch_plotter::create_group_for_profile_with_engine(
+        let (name, members) = if packed {
+            ("fixture.dgplot", 1)
+        } else {
+            ("fixture.gplot", 2)
+        };
+        let info = dg_xch_plotter::create_group_for_profile_with_engine(
             &request,
             constants.signature_profile,
-            &directory.path().join("fixture.gplot"),
-            2,
+            &directory.path().join(name),
+            members,
             PlotLimits::default(),
             &AtomicBool::new(false),
             dg_xch_pos::pos2::compact::CompactPlot::build,
         )
         .unwrap();
+        assert_eq!(info.is_packed(), packed);
         let backend = match std::env::var("POS2_TEST_BACKEND").as_deref() {
             Ok("vulkan") => Pos2Backend::Vulkan,
             Ok("cuda") => Pos2Backend::Cuda,
@@ -1548,7 +1570,7 @@ mod tests {
                 .await
                 .unwrap();
             if let Some(found) = recv.recv().await
-                && found.proof.plot_index == 1
+                && found.proof.plot_index == members - 1
             {
                 assert!(
                     dg_xch_pos::verify_and_get_quality_string_with_filter(
@@ -1567,7 +1589,7 @@ mod tests {
             }
         }
         panic!(
-            "no proof farmed for the second member: {:?}",
+            "no proof farmed for the last member: {:?}",
             harvester.status()
         );
     }

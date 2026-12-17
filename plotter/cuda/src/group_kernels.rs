@@ -1,4 +1,4 @@
-//! Single-member k28 group chunks. Each lane owns one 512-byte slot until
+//! Single-member k28 group chunks. Each lane owns one fixed-size slot until
 //! compaction. A zero size signals that the host must use the CPU writer.
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
 use cuda_device::{cuda_module, kernel, thread};
@@ -7,6 +7,12 @@ pub(super) const REGIONS: usize = 1 << 22;
 const SLOT_WORDS: usize = 128;
 pub(super) const SLOT_BYTES: usize = SLOT_WORDS * size_of::<u32>();
 const SPAN_BITS: u32 = 34;
+// Larger packed regions amortize directory and padding costs within the same 2 GiB.
+pub(super) const PACK_EXTRA: u32 = 2;
+pub(super) const PACK_REGIONS: usize = REGIONS >> PACK_EXTRA;
+pub(super) const PACK_SLOT: usize = SLOT_BYTES << PACK_EXTRA;
+const PACK_WORDS: usize = PACK_SLOT / size_of::<u32>();
+const PACK_BITS: u32 = SPAN_BITS + PACK_EXTRA;
 const LOW_BITS: u32 = 20;
 const SYMBOLS: u32 = 178;
 const TABLE_SIZE: u32 = 1 << 11;
@@ -17,10 +23,15 @@ fn fragment(entry: [u32; 4]) -> u64 {
 }
 
 #[inline]
-fn lower_bound(entries: &[[u32; 4]], mut lo: usize, mut hi: usize, region: u32) -> usize {
+fn lower_bound<const BITS: u32>(
+    entries: &[[u32; 4]],
+    mut lo: usize,
+    mut hi: usize,
+    region: u32,
+) -> usize {
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if entries[mid][1] >> (SPAN_BITS - 32) < region {
+        if entries[mid][1] >> (BITS - 32) < region {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -30,36 +41,36 @@ fn lower_bound(entries: &[[u32; 4]], mut lo: usize, mut hi: usize, region: u32) 
 }
 
 #[inline]
-fn bounds(entries: &[[u32; 4]], count: usize, region: u32) -> (usize, usize) {
+fn bounds<const BITS: u32>(entries: &[[u32; 4]], count: usize, region: u32) -> (usize, usize) {
     // Both binary searches take identical steps until the first hit. Split
     // there so adjacent lanes still compute exactly the same shared boundary.
     let mut lo = 0;
     let mut hi = count;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let key = entries[mid][1] >> (SPAN_BITS - 32);
+        let key = entries[mid][1] >> (BITS - 32);
         if key < region {
             lo = mid + 1;
         } else if key > region {
             hi = mid;
         } else {
             return (
-                lower_bound(entries, lo, mid, region),
-                lower_bound(entries, mid + 1, hi, region + 1),
+                lower_bound::<BITS>(entries, lo, mid, region),
+                lower_bound::<BITS>(entries, mid + 1, hi, region + 1),
             );
         }
     }
     (lo, lo)
 }
 
-struct Stream {
+struct Stream<const WORDS: usize> {
     slot: *mut u32,
     bits: u32,
     first: u32,
     pending: u32,
 }
 
-impl Stream {
+impl<const WORDS: usize> Stream<WORDS> {
     // The caller supplies at most 32 bits with all higher bits clear. Keep
     // the first word in a register until the ANS byte count is known.
     #[inline(always)]
@@ -67,7 +78,7 @@ impl Stream {
         let shift = self.bits & 31;
         let word = (self.bits >> 5) as usize;
         self.bits += width;
-        if self.bits > SLOT_WORDS as u32 * 32 {
+        if self.bits > WORDS as u32 * 32 {
             return false;
         }
         let packed = u64::from(self.pending) | (u64::from(value) << shift);
@@ -102,6 +113,32 @@ impl Stream {
         }
         self.put((1u32 << q) - 1, q + 1)
     }
+
+    #[inline(always)]
+    fn golomb(&mut self, delta: u64) -> bool {
+        let high = (delta >> 24) as u32;
+        let mut zeros = high / 11;
+        let b = high % 11;
+        // Store the three-bit prefix first, then the extra bit when present.
+        let (suffix, width) = if b < 5 {
+            (b, 3)
+        } else {
+            let extended = b + 5;
+            ((extended >> 1) | ((extended & 1) << 3), 4)
+        };
+        let low = delta as u32 & 0x00ff_ffff;
+        let code = 1 | (suffix << 1) | (low << (width + 1));
+        let bits = 1 + width + 24;
+        // Most complete codes fit in one put. Split longer unary runs into words.
+        while zeros + bits > 32 {
+            let skip = zeros.min(32);
+            if !self.put(0, skip) {
+                return false;
+            }
+            zeros -= skip;
+        }
+        self.put(code << zeros, zeros + bits)
+    }
 }
 
 #[inline]
@@ -113,12 +150,12 @@ fn encode(
     states: &[u32],
     slot: *mut u32,
 ) -> u32 {
-    let (first, end) = bounds(entries, count, region as u32);
+    let (first, end) = bounds::<SPAN_BITS>(entries, count, region as u32);
     if first >= end || (region == 0 && first != 0) || (region + 1 == REGIONS && end != count) {
         return 0;
     }
     let base = (region as u64) << SPAN_BITS;
-    let mut stream = Stream {
+    let mut stream = Stream::<SLOT_WORDS> {
         slot,
         bits: 8,
         first: 0,
@@ -207,31 +244,113 @@ fn encode(
     stream.bits.div_ceil(8)
 }
 
+#[inline]
+fn encode_packed(entries: &[[u32; 4]], count: usize, region: usize, slot: *mut u32) -> u32 {
+    let (first, end) = bounds::<PACK_BITS>(entries, count, region as u32);
+    if first >= end || (region == 0 && first != 0) || (region + 1 == PACK_REGIONS && end != count) {
+        return 0;
+    }
+    let mut stream = Stream::<PACK_WORDS> {
+        slot,
+        bits: 0,
+        first: 0,
+        pending: 0,
+    };
+    let mut previous = (region as u64) << PACK_BITS;
+    for position in first..end {
+        let current = fragment(entries[position]);
+        if current >> PACK_BITS != region as u64 || current < previous {
+            return 0;
+        }
+        if (position == first || current != previous) && !stream.golomb(current - previous) {
+            return 0;
+        }
+        previous = current;
+    }
+    // A single short code can leave the entire region in the pending word.
+    if stream.bits >= 32 {
+        unsafe { slot.write(stream.first) };
+    }
+    if stream.bits & 31 != 0 {
+        let word = (stream.bits >> 5) as usize;
+        if word >= PACK_WORDS {
+            return 0;
+        }
+        unsafe { slot.add(word).write(stream.pending) };
+    }
+    stream.bits.div_ceil(8)
+}
+
+// One warp per region, with disjoint output ranges derived from verified sizes.
+#[inline(always)]
+fn compact<const N: usize, const SLOT: usize>(
+    idx: usize,
+    slots: *const u8,
+    offsets: &[u32],
+    output: *mut u8,
+    capacity: u32,
+) {
+    let region = idx / 32;
+    if region >= N || region + 1 >= offsets.len() {
+        return;
+    }
+    let start = offsets[region];
+    let end = offsets[region + 1];
+    if end > capacity || end < start || end - start > SLOT as u32 {
+        return;
+    }
+    let mut i = idx % 32;
+    while i < (end - start) as usize {
+        unsafe {
+            output
+                .add(start as usize + i)
+                .write(slots.add(region * SLOT + i).read());
+        }
+        i += 32;
+    }
+}
+
 #[cuda_module]
 pub mod kernels {
     use super::*;
 
-    // One warp per region, with disjoint output ranges derived from verified sizes.
     #[kernel]
     pub fn group_compact(slots: *const u8, offsets: &[u32], output: *mut u8, capacity: u32) {
-        let idx = thread::index_1d().get();
-        let region = idx / 32;
-        if region >= REGIONS || region + 1 >= offsets.len() {
+        compact::<REGIONS, SLOT_BYTES>(thread::index_1d().get(), slots, offsets, output, capacity);
+    }
+
+    #[kernel]
+    pub fn packed_compact(slots: *const u8, offsets: &[u32], output: *mut u8, capacity: u32) {
+        compact::<PACK_REGIONS, PACK_SLOT>(
+            thread::index_1d().get(),
+            slots,
+            offsets,
+            output,
+            capacity,
+        );
+    }
+
+    #[kernel]
+    pub fn packed_encode(
+        entries: &[[u32; 4]],
+        count: u32,
+        output: *mut u32,
+        sizes: *mut u32,
+        errors: *mut u32,
+    ) {
+        let region = thread::index_1d().get();
+        if region >= PACK_REGIONS {
             return;
         }
-        let start = offsets[region];
-        let end = offsets[region + 1];
-        if end > capacity || end < start || end - start > SLOT_BYTES as u32 {
-            return;
-        }
-        let mut i = idx % 32;
-        while i < (end - start) as usize {
-            unsafe {
-                output
-                    .add(start as usize + i)
-                    .write(slots.add(region * SLOT_BYTES + i).read());
-            }
-            i += 32;
+        let size = if count as usize > entries.len() {
+            0
+        } else {
+            let slot = unsafe { output.add(region * PACK_WORDS) };
+            encode_packed(entries, count as usize, region, slot)
+        };
+        unsafe { sizes.add(region).write(size) };
+        if size == 0 {
+            unsafe { DeviceAtomicU32::from_ptr(errors) }.fetch_or(1, AtomicOrdering::Relaxed);
         }
     }
 
@@ -307,6 +426,108 @@ mod tests {
             .collect()
     }
 
+    fn packed_bytes(values: &[u64], region: usize) -> Vec<u8> {
+        let input = entries(values);
+        let mut slot = [GUARD; PACK_WORDS + 2];
+        let size = encode_packed(&input, input.len(), region, slot[1..].as_mut_ptr()) as usize;
+        assert_eq!(slot[0], GUARD);
+        assert_eq!(slot[PACK_WORDS + 1], GUARD);
+        assert!(size <= PACK_SLOT);
+        slot[1..]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .take(size)
+            .collect()
+    }
+
+    fn check_packed_region(values: &[u64], region: usize) {
+        let base = (region as u64) << PACK_BITS;
+        let mut distinct: Vec<_> = values
+            .iter()
+            .copied()
+            .filter(|v| *v >> PACK_BITS == region as u64)
+            .collect();
+        distinct.dedup();
+        let mut cpu = Vec::new();
+        dg_xch_plotter::packed::encode_region(&distinct, 28, base, &mut cpu).unwrap();
+        assert_eq!(packed_bytes(values, region), cpu, "region {region}");
+    }
+
+    #[test]
+    fn k28_packed_regions_match_cpu_golomb_codes() {
+        let span = 1u64 << PACK_BITS;
+        // Every valid high part, including unary runs crossing multiple full words.
+        for high in 0..(span >> 24) {
+            let region = high as usize + 1;
+            let base = (region as u64) << PACK_BITS;
+            for low in [0, 0x00ab_cdef, 0x00ff_ffff] {
+                let value = base + (high << 24) + low;
+                check_packed_region(&[value], region);
+                check_packed_region(
+                    &[
+                        base - 1,
+                        base,
+                        base,
+                        value,
+                        value,
+                        base + span - 1,
+                        base + span,
+                    ],
+                    region,
+                );
+            }
+        }
+        let limit = 1u64 << 56;
+        check_packed_region(&[limit - span, limit - 2, limit - 1], PACK_REGIONS - 1);
+    }
+
+    #[test]
+    fn k28_packed_slot_checks_overflow_and_invalid_fragments() {
+        // Fill the slot with short codes and use the first unary run for the spare bits.
+        let bits = PACK_SLOT as u64 * 8;
+        let first = ((bits % 28) * 11) << 24;
+        let values: Vec<_> = (0..bits / 28).map(|i| first + i).collect();
+        check_packed_region(&values, 0);
+        assert_eq!(packed_bytes(&values, 0).len(), PACK_SLOT);
+        let over: Vec<_> = values.iter().map(|v| v + (11 << 24)).collect();
+        assert!(packed_bytes(&over, 0).is_empty());
+        assert!(packed_bytes(&[], 0).is_empty());
+        assert!(packed_bytes(&[0, 2, 1], 0).is_empty());
+        assert!(packed_bytes(&[0, 2 << PACK_BITS], 1).is_empty());
+        let limit = 1u64 << 56;
+        assert!(packed_bytes(&[limit - 1, limit], PACK_REGIONS - 1).is_empty());
+    }
+
+    #[test]
+    fn k28_compaction_respects_slot_widths_and_output_bounds() {
+        fn check<const SLOT: usize>() {
+            let mut slots = vec![0x11; SLOT * 2];
+            slots[SLOT..].fill(0x22);
+            let bytes = SLOT + 7;
+            let mut output = vec![0x33; bytes + 2];
+            let offsets = [0, 7, bytes as u32];
+            for idx in 0..64 {
+                compact::<2, SLOT>(
+                    idx,
+                    slots.as_ptr(),
+                    &offsets,
+                    output[1..].as_mut_ptr(),
+                    bytes as u32,
+                );
+            }
+            assert_eq!(output[0], 0x33);
+            assert_eq!(output[bytes + 1], 0x33);
+            assert_eq!(&output[1..8], &[0x11; 7]);
+            assert!(output[8..=bytes].iter().all(|v| *v == 0x22));
+            for invalid in [[0, SLOT as u32 + 1], [2, 1], [0, 7]] {
+                compact::<2, SLOT>(0, slots.as_ptr(), &invalid, output.as_mut_ptr(), 6);
+                assert_eq!(output[0], 0x33);
+            }
+        }
+        check::<SLOT_BYTES>();
+        check::<PACK_SLOT>();
+    }
+
     #[test]
     fn k28_group_regions_match_canonical_cpu_bytes() {
         let mut fragments = Vec::new();
@@ -354,7 +575,10 @@ mod tests {
         for region in 0..224 {
             let base = (region as u64) << SPAN_BITS;
             let end = plot.fragments().partition_point(|v| *v < base + (1 << 34));
-            assert_eq!(bounds(&input, input.len(), region as u32), (first, end));
+            assert_eq!(
+                bounds::<SPAN_BITS>(&input, input.len(), region as u32),
+                (first, end)
+            );
             let mut previous = base;
             let mut suffix_bits = 0usize;
             for &value in &plot.fragments()[first..end] {
@@ -408,7 +632,7 @@ mod tests {
     #[test]
     fn k28_group_slot_accepts_last_bit_and_rejects_overrun() {
         let mut slot = [GUARD; SLOT_WORDS + 1];
-        let mut stream = Stream {
+        let mut stream = Stream::<SLOT_WORDS> {
             slot: slot.as_mut_ptr(),
             bits: 4095,
             first: 0,

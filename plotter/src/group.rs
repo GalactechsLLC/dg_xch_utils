@@ -12,7 +12,8 @@ use rayon::prelude::*;
 use std::io::{BufWriter, Error, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, atomic::AtomicBool};
 
-const HEADER_BYTES: u64 = 51;
+pub(crate) const HEADER_BYTES: u64 = 51;
+const MAGIC: &[u8; 5] = b"PoS2\x02";
 const LOG: u32 = 11;
 const MAX_SYMBOL: u32 = 177;
 
@@ -148,19 +149,31 @@ pub(crate) fn inspect(input: &mut (impl Read + Seek), file_bytes: u64) -> Result
             .map_err(|_| invalid("invalid group index offset"))?,
     );
     let memo_len = header[50] as usize;
-    if &header[..5] != b"PoS2\x02" || group_size == 0 || ![112, 128].contains(&memo_len) {
+    let packed = &header[..5] == crate::packed::MAGIC;
+    if (!packed && &header[..5] != MAGIC) || group_size == 0 || ![112, 128].contains(&memo_len) {
         return Err(invalid("invalid PoS2 group header or farming memo length"));
     }
     let params = ProofParams::for_group(group_id.into(), 0, meta_group, k, strength)?;
-    let chunks = 1u64 << (k - 6);
+    let chunks = 1u64
+        << (k - if packed {
+            crate::packed::REGION_BITS
+        } else {
+            6
+        });
     if index_offset <= HEADER_BYTES + memo_len as u64 || index_offset >= file_bytes {
         return Err(invalid("invalid group index offset"));
     }
-    let (_, rice) = index_params(group_size);
     let index_bytes = file_bytes - index_offset;
-    if !((chunks * u64::from(rice + 2)).div_ceil(8)..=(chunks * u64::from(rice + 65)).div_ceil(8))
-        .contains(&index_bytes)
-    {
+    let valid = if packed {
+        group_size == 1
+            && index_offset <= u64::from(u32::MAX)
+            && (chunks..=chunks * 3).contains(&index_bytes)
+    } else {
+        let (_, rice) = index_params(group_size);
+        ((chunks * u64::from(rice + 2)).div_ceil(8)..=(chunks * u64::from(rice + 65)).div_ceil(8))
+            .contains(&index_bytes)
+    };
+    if !valid {
         return Err(invalid("invalid group index length"));
     }
     let mut memo = zeroize::Zeroizing::new(vec![0; memo_len]);
@@ -439,8 +452,9 @@ pub fn group_encoding_tables() -> Result<GroupEncodingTables, Error> {
     ))
 }
 
-fn write_header(
+pub(crate) fn write_header(
     output: &mut impl Write,
+    magic: &[u8; 5],
     params: &ProofParams,
     meta_group: u8,
     group_size: u16,
@@ -450,10 +464,15 @@ fn write_header(
     let group = params
         .group_id()
         .ok_or_else(|| invalid("missing plot group ID"))?;
+    if params.plot_id() != crate::plot_id_from_group(group, 0, meta_group) {
+        return Err(invalid(
+            "group header requires member zero and matching meta group",
+        ));
+    }
     if group_size == 0 || ![112, 128].contains(&memo.len()) {
         return Err(invalid("invalid plot group size or memo"));
     }
-    output.write_all(b"PoS2\x02")?;
+    output.write_all(magic)?;
     output.write_all(group.as_ref())?;
     output.write_all(&[params.k(), params.strength()])?;
     output.write_all(&group_size.to_le_bytes())?;
@@ -502,7 +521,7 @@ pub fn write_encoded_group<W: Write + Seek>(
     }
     index.finish();
     let offset = HEADER_BYTES + memo.len() as u64 + u64::from(offsets[offsets.len() - 1]);
-    write_header(output, params, meta_group, 1, memo, offset)?;
+    write_header(output, MAGIC, params, meta_group, 1, memo, offset)?;
     payload(output)?;
     check_cancelled(cancelled)?;
     if output.stream_position()? != offset {
@@ -525,7 +544,7 @@ pub(crate) fn write(
     check_cancelled(cancelled)?;
     // Keep the plot-local master key out of the payload buffer, including
     // when cancellation or an early error prevents the first full batch.
-    write_header(output, params, meta_group, group_size, memo, 0)?;
+    write_header(output, MAGIC, params, meta_group, group_size, memo, 0)?;
     let mut output = BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, output);
     let mut offset = HEADER_BYTES + memo.len() as u64;
     let table = build_ctable(&normalized_counts(), MAX_SYMBOL, LOG)?;

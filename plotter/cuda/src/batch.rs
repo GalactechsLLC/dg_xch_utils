@@ -2,8 +2,9 @@
 //! the queue and applies backpressure when durable storage is slower than CUDA.
 use crate::{full_resident, gpu_error, group_packing, packing};
 use cuda_core::{CudaContext, IntoResult, PinnedHostBuffer};
-use dg_xch_plotter::{PlotRequest, PreparedGroup, SignatureProfile, format::write_encoded_group};
+use dg_xch_plotter::{PlotRequest, PreparedGroup, SignatureProfile};
 use dg_xch_pos2::{compute::check_cancelled, plotting::PlotLimits};
+use group_packing::Layout;
 use std::io::{Error, ErrorKind, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -21,6 +22,7 @@ fn finish(publisher: Publisher<'_>) -> Result<Slot, Error> {
 }
 
 pub(super) fn create(
+    layout: Layout,
     request: &PlotRequest,
     directory: &Path,
     count: u32,
@@ -31,7 +33,7 @@ pub(super) fn create(
     let started = Instant::now();
     let group_pack = packing::group_pack_enabled();
     if group_pack {
-        // One pinned payload, offsets and Rice index can coexist with the next plot's tables.
+        // One pinned payload, offsets and directory can coexist with the next plot's tables.
         limits.memory_bytes = limits
             .memory_bytes
             .checked_sub(HOST_BYTES as u64 + (64 << 20))
@@ -41,13 +43,18 @@ pub(super) fn create(
     }
     let context = CudaContext::new(device).map_err(gpu_error)?;
     let meta_group = request.meta_group;
+    let extension = if layout == Layout::Packed {
+        "dgplot"
+    } else {
+        "gplot"
+    };
     scope(|threads| {
         let mut pending: Option<Publisher<'_>> = None;
         for ordinal in 1..=count {
             check_cancelled(cancelled)?;
             let job = PreparedGroup::new(request, SignatureProfile::Bls12381Aug)?;
             let name = format!(
-                "{}.gplot",
+                "{}.{extension}",
                 hex::encode(job.params().plot_id().const_bytes())
             );
             let path = directory.join(name);
@@ -58,6 +65,7 @@ pub(super) fn create(
                     })?;
             let encoded = if group_pack {
                 group_packing::encode(
+                    layout,
                     &context,
                     &plot.stream,
                     &plot.entries,
@@ -69,11 +77,16 @@ pub(super) fn create(
                 None
             };
             let slot = pending.take().map(finish).transpose()?;
-            let Some(encoded) = encoded.filter(|payload| payload.packed.len() <= HOST_BYTES) else {
-                // Opt-out and oversized payloads both use the original resident
-                // fragments directly, without allocating a slot or encoding again.
+            let Some(encoded) = encoded else {
+                // The host writer still has access to the original resident fragments.
                 drop(slot);
                 let info = job.publish(&path, cancelled, |params, file, memo| {
+                    if layout == Layout::Packed {
+                        let compact = plot.download(cancelled)?;
+                        return dg_xch_plotter::packed::write_compact(
+                            file, &compact, meta_group, memo, cancelled,
+                        );
+                    }
                     packing::write_streaming(
                         file,
                         plot.context,
@@ -96,13 +109,55 @@ pub(super) fn create(
                 );
                 continue;
             };
+            let bytes = encoded.packed.len();
+            let slot = match slot {
+                _ if bytes > HOST_BYTES => None,
+                Some(slot) => Some(slot),
+                None => match Slot::zeroed(&context, HOST_BYTES) {
+                    Ok(slot) => Some(slot),
+                    Err(e) if e.0 == cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY => {
+                        None
+                    }
+                    Err(e) => return Err(gpu_error(e)),
+                },
+            };
+            let Some(mut slot) = slot else {
+                // Keep already encoded bytes if a full pinned buffer is unavailable.
+                // Publish synchronously with the smaller single-file transfer buffers.
+                context.check_err().map_err(gpu_error)?;
+                if std::env::var_os("DGX_POS2_PROFILE").is_some() {
+                    eprintln!(
+                        "pos2_cuda_group layout={layout:?} fallback=stream_transfer bytes={bytes}"
+                    );
+                }
+                let info = job.publish(&path, cancelled, |params, file, memo| {
+                    layout.write(
+                        file,
+                        &params,
+                        meta_group,
+                        memo,
+                        &encoded.offsets,
+                        cancelled,
+                        |out| {
+                            group_packing::stream_payload(
+                                out,
+                                &plot.stream,
+                                &encoded.packed,
+                                cancelled,
+                            )
+                        },
+                    )
+                })?;
+                println!(
+                    "plot={ordinal} elapsed={:.6} bytes={} path={}",
+                    started.elapsed().as_secs_f64(),
+                    info.file_bytes,
+                    path.display()
+                );
+                continue;
+            };
             drop(plot);
             context.check_err().map_err(gpu_error)?;
-            let mut slot = match slot {
-                Some(slot) => slot,
-                None => Slot::zeroed(&context, HOST_BYTES).map_err(gpu_error)?,
-            };
-            let bytes = encoded.packed.len();
             // The producer owns the slot exclusively until the synchronous
             // transfer completes. The publisher returns it after both fsyncs.
             unsafe {
@@ -117,7 +172,7 @@ pub(super) fn create(
             let offsets = encoded.offsets;
             pending = Some(threads.spawn(move || {
                 let info = job.publish(&path, cancelled, |params, file, memo| {
-                    write_encoded_group(
+                    layout.write(
                         file,
                         &params,
                         meta_group,

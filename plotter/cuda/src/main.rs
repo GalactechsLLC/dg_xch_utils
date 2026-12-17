@@ -472,7 +472,8 @@ impl PlotOutput {
 
     #[allow(clippy::too_many_arguments)]
     fn write(
-        &self,
+        self,
+        packed: bool,
         output: &mut (impl std::io::Write + std::io::Seek),
         index: u16,
         meta_group: u8,
@@ -480,6 +481,34 @@ impl PlotOutput {
         memory_bytes: u64,
         cancelled: &AtomicBool,
     ) -> Result<(), Error> {
+        if packed {
+            let compact = match self {
+                Self::Device(plot) => {
+                    if packing::group_pack_enabled()
+                        && group_packing::try_write(
+                            group_packing::Layout::Packed,
+                            output,
+                            &plot.context,
+                            &plot.stream,
+                            &plot.entries,
+                            plot.count,
+                            &plot.params,
+                            meta_group,
+                            memo,
+                            memory_bytes,
+                            cancelled,
+                        )?
+                    {
+                        return plot.context.check_err().map_err(gpu_error);
+                    }
+                    plot.download(cancelled)?
+                }
+                Self::Host(plot) => plot,
+            };
+            return dg_xch_plotter::packed::write_compact(
+                output, &compact, meta_group, memo, cancelled,
+            );
+        }
         match self {
             Self::Device(plot) => packing::write(
                 output,
@@ -495,7 +524,7 @@ impl PlotOutput {
                 cancelled,
             ),
             Self::Host(plot) => dg_xch_plotter::format::write_compact(
-                output, plot, index, meta_group, memo, cancelled,
+                output, &plot, index, meta_group, memo, cancelled,
             ),
         }
     }
@@ -514,9 +543,12 @@ struct Arguments {
         conflicts_with = "prove_plot"
     )]
     output: Option<PathBuf>,
-    /// Produce multiple independent BLS k28 strength-2 .gplot files in an existing directory.
+    /// Produce multiple independent BLS k28 strength-2 groups in an existing directory.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..), conflicts_with_all = ["probe_device", "prove_plot"])]
     count: u32,
+    /// Use experimental DGX storage for a batch. For one file, use the .dgplot extension.
+    #[arg(long, conflicts_with_all = ["probe_device", "prove_plot"])]
+    packed: bool,
     #[arg(env = "DGX_PLOTTER_FARMER_KEY", long, required_unless_present_any = ["prove_plot", "probe_device"])]
     farmer_key: Option<String>,
     #[arg(env = "DGX_PLOTTER_PROBE_DEVICE", long, conflicts_with_all = ["output", "prove_plot", "farmer_key", "pool_key", "contract", "challenge"])]
@@ -561,6 +593,22 @@ struct Arguments {
 impl Arguments {
     fn validate_batch(&self) -> Result<(), Error> {
         if self.count == 1 {
+            let packed_name = self
+                .output
+                .as_deref()
+                .is_some_and(dg_xch_plotter::packed::destination);
+            if self.packed && !packed_name {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "single packed output requires a .dgplot path",
+                ));
+            }
+            if packed_name && (self.full_gpu_tables || self.index != 0) {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "packed output requires member index zero and compact tables",
+                ));
+            }
             return Ok(());
         }
         if self.falcon {
@@ -703,6 +751,11 @@ fn main() -> Result<(), Error> {
     let cancelled = AtomicBool::new(false);
     if args.count > 1 {
         return batch::create(
+            if args.packed {
+                group_packing::Layout::Packed
+            } else {
+                group_packing::Layout::Chia
+            },
             &request,
             output,
             args.count,
@@ -716,6 +769,7 @@ fn main() -> Result<(), Error> {
     } else {
         dg_xch_plotter::SignatureProfile::Bls12381Aug
     };
+    let packed = dg_xch_plotter::packed::destination(output);
     let info = dg_xch_plotter::create_with_writer_for_profile(
         &request,
         profile,
@@ -749,6 +803,7 @@ fn main() -> Result<(), Error> {
                 )?),
             };
             plot.write(
+                packed,
                 output,
                 request.index,
                 request.meta_group,
@@ -842,7 +897,13 @@ mod tests {
                 "benchmark input must be a k28 strength-2 legacy plot or single-member group",
             ));
         }
-        // Group parameters select both the group-specific Feistel keys and the .gplot writer.
+        let packed = dg_xch_plotter::packed::destination(&destination);
+        if packed && fixture.group_id.is_none() {
+            return Err(Error::other(
+                "packed benchmark output requires a grouped seed",
+            ));
+        }
+        // Preserve the seed's hash domain regardless of the destination layout.
         let params = match fixture.group_id {
             Some(id) => {
                 ProofParams::for_group(id.into(), fixture.index, fixture.meta_group, 28, 2)?
@@ -900,7 +961,9 @@ mod tests {
             .prefix(".pos2-benchmark-")
             .suffix(".partial")
             .tempfile_in(parent)?;
+        let table_counts = plot.table_counts();
         plot.write(
+            packed,
             temporary.as_file_mut(),
             fixture.index,
             fixture.meta_group,
@@ -923,6 +986,7 @@ mod tests {
             replay.memo.as_slice() == seed.memo.as_slice(),
             "memo changed"
         );
+        assert_eq!(info.is_packed(), packed);
         assert_eq!(info.plot_id, fixture.plot_id);
         assert_eq!(info.group_id, fixture.group_id);
         assert_eq!(info.group_size, fixture.group_size);
@@ -934,7 +998,7 @@ mod tests {
             hex::encode(info.plot_id),
             info.file_bytes,
             info.chunks,
-            plot.table_counts(),
+            table_counts,
             limits.memory_bytes,
             limits.max_entries,
             limits.max_work,
@@ -1067,6 +1131,12 @@ mod tests {
         assert!(error.to_string().contains("--falcon"));
         args.count = 1;
         args.validate_batch().unwrap();
+        args.packed = true;
+        assert!(args.validate_batch().is_err());
+        args.output = Some(directory.path().join("example.dgplot"));
+        args.validate_batch().unwrap();
+        args.full_gpu_tables = true;
+        assert!(args.validate_batch().is_err());
     }
 
     #[test]

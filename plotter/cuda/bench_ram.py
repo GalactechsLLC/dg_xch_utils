@@ -41,13 +41,15 @@ def run(args, tool, work):
         HOME=str(work), TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp),
         CUDA_CACHE_PATH=str(cache), XDG_CACHE_HOME=str(cache),
     )
-    if tool == "dgx":
+    if tool != "xchplot2":
         cmd = [
             args.dgx, "--device", "0", "--k", "28", "--strength", "2",
             "--farmer-key", FARMER, "--contract", "44" * 32,
             "--memory-mib", "12288", "--max-entries", "310000000",
             "--max-work", "10000000000", "--count", str(count), "--output", output,
         ]
+        if tool == "packed":
+            cmd.append("--packed")
     else:
         cmd = [
             args.xchplot2, "bench", "--devices", "gpu0", "--tier", "auto",
@@ -62,11 +64,18 @@ def run(args, tool, work):
     io = [end - begin for end, begin in zip(counters(), before)]
     if proc.returncode:
         raise SystemExit(f"{tool} failed with exit code {proc.returncode}\n{proc.stderr}")
-    files = list(output.glob("*.gplot"))
-    if len(files) != count or any(not 990_000_000 < f.stat().st_size < 1_020_000_000 for f in files):
+    packed = tool == "packed"
+    files = list(output.glob("*.dgplot" if packed else "*.gplot"))
+    if len(files) != count or any(not 980_000_000 < f.stat().st_size < 1_020_000_000 for f in files):
         raise SystemExit(f"{tool} did not retain {count} complete k28 files")
+    for path in files:
+        with path.open("rb") as plot:
+            header = plot.read(41)
+        if (header[:5] != (b"DGXP\x01" if packed else b"PoS2\x02")
+                or header[37:] != bytes([28, 2, 1, 0])):
+            raise SystemExit(f"{tool} unexpected file layout in {path.name}")
 
-    if tool == "dgx":
+    if tool != "xchplot2":
         rows = re.findall(r"^plot=(\d+) elapsed=([0-9.]+) ", proc.stdout, re.M)
         if [int(row[0]) for row in rows] != list(range(1, count + 1)):
             raise SystemExit("Missing DGX publication timestamps")
@@ -76,7 +85,8 @@ def run(args, tool, work):
         if report["plots_written"] != count or report["plots_measured"] != args.plots:
             raise SystemExit("Unexpected xchplot2 measurement window")
         seconds = report["s_per_plot"]
-    print(f"{tool}  {seconds:.6f} s/plot  {wall:.3f} s wall  "
+    mean_size = statistics.mean(f.stat().st_size for f in files)
+    print(f"{tool}  {seconds:.6f} s/plot  {wall:.3f} s wall  {mean_size:.0f} bytes/plot  "
           f"input/output blocks {io[:2]}  system swap pages in/out {io[2:]}", flush=True)
     if any(io):
         raise SystemExit("Physical I/O or system swapping detected. Repeat on an idle, warmed host.")
@@ -89,6 +99,7 @@ def main():
     parser.add_argument("xchplot2", type=Path, help="path to the native CUDA reference binary")
     parser.add_argument("--plots", type=int, default=10, help="measured plots per run, plus one warmup")
     parser.add_argument("--ram", type=Path, default=Path("/dev/shm"))
+    parser.add_argument("--packed", action="store_true", help="also time experimental DGX .dgplot batches")
     args = parser.parse_args()
     if args.plots < 1:
         parser.error("--plots must be positive")
@@ -99,8 +110,11 @@ def main():
     if mount.strip() != "tmpfs":
         parser.error("--ram must reside on a tmpfs mount")
 
-    times = {"dgx": [], "xchplot2": []}
-    for tool in ("xchplot2", "dgx", "dgx", "xchplot2"):
+    order = ["xchplot2", "dgx"]
+    if args.packed:
+        order.append("packed")
+    times = {tool: [] for tool in order}
+    for tool in order + order[::-1]:
         # A plot is about 1 GB. Keep an extra GiB for temporary data and caches.
         if shutil.disk_usage(ram).free < (args.plots + 2) * (1 << 30):
             parser.error("insufficient free tmpfs space, reduce --plots")
@@ -110,6 +124,10 @@ def main():
     ref = statistics.mean(times["xchplot2"])
     print(f"{args.plots * 2} measured plots each  DGX {dgx:.6f} s/plot  "
           f"xchplot2 {ref:.6f} s/plot  DGX throughput change {ref / dgx - 1:+.2%}")
+    if args.packed:
+        packed = statistics.mean(times["packed"])
+        print(f"DGX packed {packed:.6f} s/plot  throughput vs standard DGX "
+              f"{dgx / packed - 1:+.2%}  vs xchplot2 {ref / packed - 1:+.2%}")
 
 
 if __name__ == "__main__":

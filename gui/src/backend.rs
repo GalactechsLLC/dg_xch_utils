@@ -878,7 +878,7 @@ async fn command_worker(
                             match std::fs::read_dir(&directory) {
                                 Ok(entries) => for entry in entries.flatten().take(100_000) {
                                     let path = entry.path();
-                                    if !matches!(path.extension().and_then(|value| value.to_str()), Some("plot" | "gplot")) { continue; }
+                                    if !matches!(path.extension().and_then(|value| value.to_str()), Some("plot" | "gplot")) && !dg_xch_plotter::packed::destination(&path) { continue; }
                                     let description = match dg_xch_plotter::inspect(&path) {
                                         Ok(info) => format!("PoS2 · k{} · strength {} · {} bytes", info.k, info.strength, info.file_bytes),
                                         Err(_) => "Legacy plot or invalid PoS2 header; farmer validates legacy plots on load".into(),

@@ -50,7 +50,9 @@ impl Engine {
         cancelled: &AtomicBool,
     ) -> Result<dg_xch_plotter::PlotInfo, Error> {
         #[cfg(feature = "vulkan")]
-        if matches!(self.backend, Backend::Vulkan) {
+        if matches!(self.backend, Backend::Vulkan)
+            && !dg_xch_plotter::packed::destination(destination)
+        {
             return dg_xch_plotter::vulkan::create(
                 request,
                 destination,
@@ -203,6 +205,11 @@ enum Command {
     },
     #[command(about = "List hardware Vulkan devices; software adapters are excluded")]
     Devices,
+    /// Convert a single-member .gplot to experimental .dgplot storage or back.
+    Transcode {
+        source: PathBuf,
+        destination: PathBuf,
+    },
     #[command(
         about = "Read challenge fragments and reconstruct independently verified proofs with bounded memory"
     )]
@@ -224,7 +231,7 @@ enum Command {
         /// Number of plots in a public .gplot group.
         #[arg(long, default_value_t = 1)]
         group_size: u16,
-        /// Write a Chia beta group to .gplot or a native plot to .plot.
+        /// Write a Chia group (.gplot), experimental packed group (.dgplot), or legacy file (.plot).
         #[arg(env = "DGX_PLOTTER_OUTPUT", long)]
         output: PathBuf,
         #[arg(
@@ -374,6 +381,13 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                 "Verified {} GH3 k32 proofs",
                 dg_xch_plotter::gh3::check(&path, device, challenges)?
             );
+        }
+        Command::Transcode {
+            source,
+            destination,
+        } => {
+            let info = dg_xch_plotter::packed::transcode(&source, &destination, &cancelled)?;
+            println!("{info:?}");
         }
         Command::Devices => {
             #[cfg(feature = "vulkan")]

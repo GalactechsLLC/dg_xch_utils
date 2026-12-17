@@ -1,5 +1,5 @@
 //! Compress grouped k28 regions directly from sorted CUDA fragments. The CPU
-//! writes the small Rice directory and streams the compacted bytes to the file.
+//! writes the directory and streams the compacted bytes to the file.
 use crate::{gpu_error, group_kernels, packing::wait};
 use cuda_core::simt::{LaunchConfig, memory};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, IntoResult, PinnedHostBuffer};
@@ -10,17 +10,48 @@ use std::io::{Error, Seek, Write};
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Instant;
 
-const REGIONS: usize = group_kernels::REGIONS;
-const SLOT: usize = group_kernels::SLOT_BYTES;
 const STAGING: usize = 8 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Layout {
+    Chia,
+    Packed,
+}
+
+impl Layout {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write<W: Write + Seek>(
+        self,
+        output: &mut W,
+        params: &ProofParams,
+        meta_group: u8,
+        memo: &[u8],
+        offsets: &[u32],
+        cancelled: &AtomicBool,
+        payload: impl FnOnce(&mut W) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Chia => write_encoded_group(
+                output, params, meta_group, memo, offsets, cancelled, payload,
+            ),
+            Self::Packed => dg_xch_plotter::packed::write_encoded(
+                output, params, meta_group, memo, offsets, cancelled, payload,
+            ),
+        }
+    }
+}
+
+// The device codec operates on the same address ranges as the CPU reader.
+const _: () = assert!(dg_xch_plotter::packed::REGION_BITS as u32 == 6 + group_kernels::PACK_EXTRA);
 
 pub(super) struct Encoded {
     pub offsets: Vec<u32>,
     pub packed: DeviceBuffer<u8>,
 }
 
-/// Valid regions too large for a fixed GPU slot use the streaming group writer.
+/// Return None if the selected layout needs host encoding.
 pub(super) fn encode(
+    layout: Layout,
     context: &Arc<CudaContext>,
     stream: &Arc<CudaStream>,
     entries: &DeviceBuffer<[u32; 4]>,
@@ -41,8 +72,15 @@ pub(super) fn encode(
     // Table construction has released its second table and the matching index.
     // Allow room for both worst-case 2 GiB payload buffers, region offsets on
     // device and host, FSE metadata, staging and the Rice directory.
-    let need = 2 * (REGIONS * SLOT) as u64 + (128u64 << 20);
+    let (regions, slot) = match layout {
+        Layout::Chia => (group_kernels::REGIONS, group_kernels::SLOT_BYTES),
+        Layout::Packed => (group_kernels::PACK_REGIONS, group_kernels::PACK_SLOT),
+    };
+    let need = 2 * (regions * slot) as u64 + (128u64 << 20);
     if (entries.num_bytes() as u64).saturating_add(need) > memory_bytes {
+        if std::env::var_os("DGX_POS2_PROFILE").is_some() {
+            eprintln!("pos2_cuda_group layout={layout:?} fallback=budget");
+        }
         return Ok(None);
     }
     context.bind_to_thread().map_err(gpu_error)?;
@@ -53,31 +91,59 @@ pub(super) fn encode(
         .result()
         .map_err(gpu_error)?;
     if (available as u64) < need {
+        if std::env::var_os("DGX_POS2_PROFILE").is_some() {
+            eprintln!("pos2_cuda_group layout={layout:?} fallback=free_vram");
+        }
         return Ok(None);
     }
-    let (transforms, states) = group_encoding_tables()?;
-    let tables = DeviceBuffer::from_host(stream, &transforms).map_err(gpu_error)?;
-    let transitions = DeviceBuffer::from_host(stream, &states).map_err(gpu_error)?;
-    let slots = DeviceBuffer::<u32>::zeroed(stream, REGIONS * (SLOT / 4)).map_err(gpu_error)?;
-    let sizes = DeviceBuffer::<u32>::zeroed(stream, REGIONS).map_err(gpu_error)?;
+    let slots = DeviceBuffer::<u32>::zeroed(stream, regions * (slot / 4)).map_err(gpu_error)?;
+    let sizes = DeviceBuffer::<u32>::zeroed(stream, regions).map_err(gpu_error)?;
     let errors = DeviceBuffer::<u32>::zeroed(stream, 1).map_err(gpu_error)?;
     let encoder = group_kernels::kernels::load(context).map_err(gpu_error)?;
-    // Each region owns one slot and one size, with a shared atomic error word.
-    unsafe {
-        encoder.group_encode(
-            stream,
-            LaunchConfig::for_num_elems(REGIONS as u32),
-            entries,
-            count as u32,
-            &tables,
-            &transitions,
-            slots.cu_deviceptr() as *mut u32,
-            sizes.cu_deviceptr() as *mut u32,
-            errors.cu_deviceptr() as *mut u32,
-        )
+    let launch = LaunchConfig::for_num_elems(regions as u32);
+    // Both kernels assign each lane one slot and one size, with a shared error word.
+    let destinations = (
+        slots.cu_deviceptr() as *mut u32,
+        sizes.cu_deviceptr() as *mut u32,
+        errors.cu_deviceptr() as *mut u32,
+    );
+    match layout {
+        Layout::Chia => {
+            let (transforms, states) = group_encoding_tables()?;
+            let tables = DeviceBuffer::from_host(stream, &transforms).map_err(gpu_error)?;
+            let transitions = DeviceBuffer::from_host(stream, &states).map_err(gpu_error)?;
+            unsafe {
+                encoder.group_encode(
+                    stream,
+                    launch,
+                    entries,
+                    count as u32,
+                    &tables,
+                    &transitions,
+                    destinations.0,
+                    destinations.1,
+                    destinations.2,
+                )
+            }
+            .map_err(gpu_error)?;
+            wait(context, stream, cancelled)?;
+        }
+        Layout::Packed => {
+            unsafe {
+                encoder.packed_encode(
+                    stream,
+                    launch,
+                    entries,
+                    count as u32,
+                    destinations.0,
+                    destinations.1,
+                    destinations.2,
+                )
+            }
+            .map_err(gpu_error)?;
+            wait(context, stream, cancelled)?;
+        }
     }
-    .map_err(gpu_error)?;
-    wait(context, stream, cancelled)?;
     let mut status = [0];
     errors
         .copy_to_host(stream, &mut status)
@@ -85,24 +151,24 @@ pub(super) fn encode(
     if status[0] != 0 {
         if std::env::var_os("DGX_POS2_PROFILE").is_some() {
             eprintln!(
-                "pos2_cuda_group region limit flags={:#x}, using streaming writer",
+                "pos2_cuda_group layout={layout:?} fallback=region_limit flags={:#x}",
                 status[0]
             );
         }
         return Ok(None);
     }
     let encoded = start.elapsed();
-    let mut offsets = allocate(REGIONS + 1)?;
-    offsets.resize(REGIONS, 0u32);
+    let mut offsets = allocate(regions + 1)?;
+    offsets.resize(regions, 0u32);
     sizes
         .copy_to_host(stream, &mut offsets)
         .map_err(gpu_error)?;
     let mut bytes = 0u32;
     for size in &mut offsets {
-        if *size == 0 || *size as usize > SLOT {
+        if *size == 0 || *size as usize > slot {
             return Err(Error::other("invalid encoded CUDA region size"));
         }
-        // At most 2^22 * 512 bytes, including the last slot.
+        // Both layouts have a combined slot capacity of 2 GiB.
         let length = *size;
         *size = bytes;
         bytes += length;
@@ -111,10 +177,15 @@ pub(super) fn encode(
     let ranges = DeviceBuffer::from_host(stream, &offsets).map_err(gpu_error)?;
     let packed = DeviceBuffer::<u8>::zeroed(stream, bytes as usize).map_err(gpu_error)?;
     // The exclusive scan above proves all output ranges are disjoint and fit.
+    let compact = match layout {
+        Layout::Chia => group_kernels::kernels::LoadedModule::group_compact,
+        Layout::Packed => group_kernels::kernels::LoadedModule::packed_compact,
+    };
     unsafe {
-        encoder.group_compact(
+        compact(
+            &encoder,
             stream,
-            LaunchConfig::for_num_elems((REGIONS * 32) as u32),
+            LaunchConfig::for_num_elems((regions * 32) as u32),
             slots.cu_deviceptr() as *const u8,
             &ranges,
             packed.cu_deviceptr() as *mut u8,
@@ -125,7 +196,7 @@ pub(super) fn encode(
     wait(context, stream, cancelled)?;
     if std::env::var_os("DGX_POS2_PROFILE").is_some() {
         eprintln!(
-            "pos2_cuda_group encode={:.3} compact={:.3} bytes={bytes}",
+            "pos2_cuda_group encode={:.3} compact={:.3} bytes={bytes} layout={layout:?}",
             encoded.as_secs_f64(),
             (start.elapsed() - encoded).as_secs_f64()
         );
@@ -143,7 +214,7 @@ impl Drop for Drain<'_> {
     }
 }
 
-fn stream_payload(
+pub(super) fn stream_payload(
     out: &mut impl Write,
     stream: &CudaStream,
     packed: &DeviceBuffer<u8>,
@@ -178,6 +249,7 @@ fn stream_payload(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_write(
+    layout: Layout,
     output: &mut (impl Write + Seek),
     context: &Arc<CudaContext>,
     stream: &Arc<CudaStream>,
@@ -189,13 +261,20 @@ pub(super) fn try_write(
     memory_bytes: u64,
     cancelled: &AtomicBool,
 ) -> Result<bool, Error> {
-    let Some(Encoded { offsets, packed }) =
-        encode(context, stream, entries, count, memory_bytes, cancelled)?
+    let Some(Encoded { offsets, packed }) = encode(
+        layout,
+        context,
+        stream,
+        entries,
+        count,
+        memory_bytes,
+        cancelled,
+    )?
     else {
         return Ok(false);
     };
     let started = Instant::now();
-    write_encoded_group(
+    layout.write(
         output,
         params,
         meta_group,

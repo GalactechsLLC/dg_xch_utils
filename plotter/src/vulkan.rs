@@ -89,6 +89,12 @@ pub fn create_for_profile(
     cancelled: &AtomicBool,
     ordinal: usize,
 ) -> Result<PlotInfo, Error> {
+    if crate::packed::destination(destination) {
+        return Err(Error::new(
+            std::io::ErrorKind::Unsupported,
+            "the Vulkan resident writer requires .gplot or .plot output",
+        ));
+    }
     create_with_writer_for_profile(
         request,
         profile,

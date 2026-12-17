@@ -17,11 +17,16 @@ use std::io::{Error, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, atomic::AtomicBool};
 
+enum GroupDirectory {
+    Standard(crate::group::Directory),
+    Packed(crate::packed::Directory),
+}
+
 pub struct PlotReader<R = File> {
     pub info: PlotInfo,
     input: R,
     offsets: Vec<u64>,
-    group: Option<crate::group::Directory>,
+    group: Option<GroupDirectory>,
     params: ProofParams,
     memory_bytes: u64,
 }
@@ -41,7 +46,19 @@ impl<R: Read + Seek> PlotReader<R> {
         if let Some(id) = info.group_id {
             let params =
                 ProofParams::for_group(id.into(), 0, info.meta_group, info.k, info.strength)?;
-            let group = crate::group::Directory::load(&mut input, &info, memory_bytes)?;
+            let group = if info.is_packed() {
+                GroupDirectory::Packed(crate::packed::Directory::load(
+                    &mut input,
+                    &info,
+                    memory_bytes,
+                )?)
+            } else {
+                GroupDirectory::Standard(crate::group::Directory::load(
+                    &mut input,
+                    &info,
+                    memory_bytes,
+                )?)
+            };
             return Ok(Self {
                 info,
                 input,
@@ -90,7 +107,16 @@ impl<R: Read + Seek> PlotReader<R> {
     }
 
     fn span_bits(&self) -> u32 {
-        u32::from(self.info.k) + if self.group.is_some() { 6 } else { 16 }
+        u32::from(self.info.k)
+            + match self.group {
+                Some(GroupDirectory::Packed(_)) => u32::from(crate::packed::REGION_BITS),
+                Some(GroupDirectory::Standard(_)) => 6,
+                None => 16,
+            }
+    }
+
+    pub fn is_packed(&self) -> bool {
+        matches!(self.group, Some(GroupDirectory::Packed(_)))
     }
 
     pub fn params(&self) -> &ProofParams {
@@ -104,7 +130,12 @@ impl<R: Read + Seek> PlotReader<R> {
     ) -> Result<Vec<u64>, Error> {
         check_cancelled(cancelled)?;
         if let Some(group) = &self.group {
-            return group.read(&mut self.input, &self.info, index, self.memory_bytes);
+            return match group {
+                GroupDirectory::Standard(dir) => {
+                    dir.read(&mut self.input, &self.info, index, self.memory_bytes)
+                }
+                GroupDirectory::Packed(dir) => dir.read(&mut self.input, index),
+            };
         }
         let Some(offset) = self.offsets.get(index).copied() else {
             return Ok(Vec::new());

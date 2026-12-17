@@ -33,6 +33,7 @@ The example creates a single-member group. Chia testnet11 activates PoS2 at heig
 The output extension selects the PoS2 format.
 
 - `.gplot` uses the grouped format in `chia-pos2 1.0.1`. Members start at index zero. Set `--group-size` to write multiple members. The writer retains fragments from earlier members, so larger groups require more RAM.
+- `.dgplot` selects experimental DGX storage for one group member at index zero. It keeps the group identity, memo and exact fragments. DGX stores sorted deltas in byte-aligned Golomb streams with an average of 256 fragments per region. Use matching DGX reader, farmer and CUDA helper versions. Chia tools require a standard `.gplot`.
 - Chia mainnet and testnet11 specify k28. Their maximum eligible strength is 17 minus the current base filter width. At activation, that permits strengths 2–8 on mainnet and 2–9 on testnet11 under the current schedule.
 - `.plot` uses the legacy DGX PoS2 format. Its even k18–k32 range and separate `--testnet` hash domain apply to legacy plots. Grouped plots use the same hashing rules across networks.
 - Pass `--experimental-size` for sizes other than k28. Grouped plots support even k18–k28.
@@ -40,6 +41,18 @@ The output extension selects the PoS2 format.
 CPU table budgets are roughly 9.04 GiB for k28, 36.04 GiB for k30, and 144.04 GiB for k32, **plus** process overhead. Higher strengths increase work sharply. The default 512 MiB limit is intentionally too small for large plots.
 
 Checkpoint/resume, disk-backed sorting, and format-2 Benes plots are not implemented. Full k32 plotting has not been validated on available hardware.
+
+## Experimental packed plots
+
+Choose a `.dgplot` output for direct creation or convert a single-member group in either direction. The converter leaves the source intact and refuses to overwrite a destination. Keep the backup outside watched plot directories. Both copies have the same plot identity and only one can farm. Keep the original until you verify the conversion. Export requires enough fragments per standard chunk for Chia's FSE encoder.
+
+```sh
+dgx plotter transcode original.gplot packed.dgplot
+dgx plotter transcode packed.dgplot restored.gplot
+cargo run --release -p dg_xch_plotter --example packed -- compare original.gplot packed.dgplot --exhaustive
+```
+
+The comparison alternates read order for the same ranges and challenges. The optional exhaustive pass compares every fragment. Use a RAM disk for both files to measure the codecs separately from storage latency.
 
 ## GPUs and proof checks
 
