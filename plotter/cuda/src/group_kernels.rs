@@ -3,6 +3,9 @@
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
 use cuda_device::{cuda_module, kernel, thread};
 
+#[path = "indexed_kernels.rs"]
+pub(super) mod indexed;
+
 pub(super) const REGIONS: usize = 1 << 22;
 const SLOT_WORDS: usize = 128;
 pub(super) const SLOT_BYTES: usize = SLOT_WORDS * size_of::<u32>();
@@ -407,6 +410,81 @@ fn compact<const N: usize, const SLOT: usize>(
 #[cuda_module]
 pub mod kernels {
     use super::*;
+
+    #[kernel]
+    pub fn indexed_compact(
+        slots: *const u8,
+        pages: &[u32],
+        segments: &[u32],
+        headers: &[u8],
+        output: *mut u8,
+        capacity: u32,
+        errors: *mut u32,
+    ) {
+        let idx = thread::index_1d().get();
+        if idx < REGIONS * 32
+            && !unsafe { indexed::compact(idx, slots, pages, segments, headers, output, capacity) }
+        {
+            unsafe { DeviceAtomicU32::from_ptr(errors) }.fetch_or(4, AtomicOrdering::Relaxed);
+        }
+    }
+
+    #[kernel]
+    pub fn indexed_plan(
+        slots: *const u8,
+        segments: *mut u32,
+        headers: *mut u8,
+        tokens: *mut u32,
+        shapes: &[u32],
+        cuts: &[u32],
+        errors: *mut u32,
+    ) {
+        let page = thread::index_1d().get();
+        if page >= REGIONS / indexed::LISTS {
+            return;
+        }
+        // One lane owns the sixteen descriptors and one page header.
+        let token = unsafe {
+            let first = page * indexed::LISTS;
+            indexed::plan(
+                segments.add(first),
+                headers.add(page * indexed::HEADER_SLOT),
+                slots.add(first * SLOT_BYTES + 2),
+                shapes,
+                cuts,
+            )
+        };
+        unsafe {
+            tokens.add(page).write(token);
+        }
+        if token == 0 {
+            unsafe { DeviceAtomicU32::from_ptr(errors) }.fetch_or(2, AtomicOrdering::Relaxed);
+        }
+    }
+
+    #[kernel]
+    pub fn indexed_encode(
+        entries: &[[u32; 4]],
+        count: u32,
+        shapes: &[u32],
+        cuts: &[u32],
+        output: *mut u32,
+        tokens: *mut u32,
+        errors: *mut u32,
+    ) {
+        let region = thread::index_1d().get();
+        if region >= REGIONS {
+            return;
+        }
+        let slot = unsafe { output.add(region * SLOT_WORDS) } as *mut u8;
+        let token = unsafe { indexed::encode(entries, count as usize, region, shapes, cuts, slot) };
+        unsafe {
+            tokens.add(region).write(token);
+        }
+        if token == 0 {
+            unsafe { DeviceAtomicU32::from_ptr(errors) }.fetch_or(1, AtomicOrdering::Relaxed);
+        }
+    }
 
     #[kernel]
     pub fn group_compact(slots: *const u8, offsets: &[u32], output: *mut u8, capacity: u32) {

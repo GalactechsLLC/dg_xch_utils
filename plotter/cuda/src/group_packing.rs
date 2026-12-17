@@ -16,6 +16,7 @@ const STAGING: usize = 8 << 20;
 pub(super) enum Layout {
     Chia,
     Dgx(dg_xch_plotter::packed::Layout),
+    Indexed,
 }
 
 impl Layout {
@@ -26,16 +27,19 @@ impl Layout {
         params: &ProofParams,
         meta_group: u8,
         memo: &[u8],
-        offsets: &[u32],
+        directory: &[u32],
         cancelled: &AtomicBool,
         payload: impl FnOnce(&mut W) -> Result<(), Error>,
     ) -> Result<(), Error> {
         match self {
             Self::Chia => write_encoded_group(
-                output, params, meta_group, memo, offsets, cancelled, payload,
+                output, params, meta_group, memo, directory, cancelled, payload,
             ),
             Self::Dgx(variant) => variant.write_encoded(
-                output, params, meta_group, memo, offsets, cancelled, payload,
+                output, params, meta_group, memo, directory, cancelled, payload,
+            ),
+            Self::Indexed => dg_xch_plotter::packed::write_indexed_encoded(
+                output, params, meta_group, memo, directory, cancelled, payload,
             ),
         }
     }
@@ -45,10 +49,15 @@ impl Layout {
 const _: () = assert!(dg_xch_plotter::packed::REGION_BITS as u32 == 6 + group_kernels::PACK_EXTRA);
 
 const _: () = assert!(dg_xch_plotter::packed::DENSE_BITS as u32 == 6 + group_kernels::DENSE_EXTRA);
+const _: () =
+    assert!(dg_xch_plotter::packed::INDEXED_LIST_LIMIT == group_kernels::indexed::LIST_LIMIT);
+const _: () =
+    assert!(1usize << (dg_xch_plotter::packed::INDEXED_BITS - 6) == group_kernels::indexed::LISTS);
 use dg_xch_plotter::packed::Layout::{Dense, Packed};
 
 pub(super) struct Encoded {
-    pub offsets: Vec<u32>,
+    /// Exclusive offsets for Chia, V1 and V2. V3 uses (count, prefix) page tokens.
+    pub directory: Vec<u32>,
     pub packed: DeviceBuffer<u8>,
 }
 
@@ -76,11 +85,12 @@ pub(super) fn encode(
     // Allow room for both worst-case 2 GiB payload buffers, region offsets on
     // device and host, FSE metadata, staging and the Rice directory.
     let (regions, slot) = match layout {
-        Layout::Chia => (group_kernels::REGIONS, group_kernels::SLOT_BYTES),
+        Layout::Chia | Layout::Indexed => (group_kernels::REGIONS, group_kernels::SLOT_BYTES),
         Layout::Dgx(Packed) => (group_kernels::PACK_REGIONS, group_kernels::PACK_SLOT),
         Layout::Dgx(Dense) => (group_kernels::DENSE_REGIONS, group_kernels::DENSE_SLOT),
     };
-    let need = 2 * (regions * slot) as u64 + (128u64 << 20);
+    let scratch = if layout == Layout::Indexed { 256 } else { 128 };
+    let need = 2 * (regions * slot) as u64 + (scratch << 20);
     if (entries.num_bytes() as u64).saturating_add(need) > memory_bytes {
         if std::env::var_os("DGX_POS2_PROFILE").is_some() {
             eprintln!("pos2_cuda_group layout={layout:?} fallback=budget");
@@ -111,7 +121,52 @@ pub(super) fn encode(
         sizes.cu_deviceptr() as *mut u32,
         errors.cu_deviceptr() as *mut u32,
     );
+    let mut pages = None;
     match layout {
+        Layout::Indexed => {
+            let (shapes, cuts) = dg_xch_plotter::packed::indexed_encoding_tables();
+            let shapes = DeviceBuffer::from_host(stream, shapes).map_err(gpu_error)?;
+            let cuts = DeviceBuffer::from_host(stream, cuts).map_err(gpu_error)?;
+            let count_pages = regions / group_kernels::indexed::LISTS;
+            let headers = DeviceBuffer::<u8>::zeroed(
+                stream,
+                count_pages * group_kernels::indexed::HEADER_SLOT,
+            )
+            .map_err(gpu_error)?;
+            let tokens = DeviceBuffer::<u32>::zeroed(stream, count_pages).map_err(gpu_error)?;
+            unsafe {
+                encoder.indexed_encode(
+                    stream,
+                    launch,
+                    entries,
+                    count as u32,
+                    &shapes,
+                    &cuts,
+                    destinations.0,
+                    destinations.1,
+                    destinations.2,
+                )
+            }
+            .map_err(gpu_error)?;
+            // The same stream orders both kernels. Every page lane reads
+            // sixteen complete tokens and replaces them with relative offsets.
+            unsafe {
+                encoder.indexed_plan(
+                    stream,
+                    LaunchConfig::for_num_elems(count_pages as u32),
+                    slots.cu_deviceptr() as *const u8,
+                    destinations.1,
+                    headers.cu_deviceptr() as *mut u8,
+                    tokens.cu_deviceptr() as *mut u32,
+                    &shapes,
+                    &cuts,
+                    destinations.2,
+                )
+            }
+            .map_err(gpu_error)?;
+            wait(context, stream, cancelled)?;
+            pages = Some((headers, tokens));
+        }
         Layout::Chia | Layout::Dgx(Dense) => {
             let (transforms, states) = if layout == Layout::Chia {
                 group_encoding_tables()?
@@ -172,43 +227,106 @@ pub(super) fn encode(
         return Ok(None);
     }
     let encoded = start.elapsed();
-    let mut offsets = allocate(regions + 1)?;
-    offsets.resize(regions, 0u32);
-    sizes
-        .copy_to_host(stream, &mut offsets)
-        .map_err(gpu_error)?;
+    let mut index = None;
     let mut bytes = 0u32;
-    for size in &mut offsets {
-        if *size == 0 || *size as usize > slot {
-            return Err(Error::other("invalid encoded CUDA region size"));
+    let mut offsets;
+    if let Some((headers, tokens)) = pages {
+        let mut directory = allocate(tokens.len())?;
+        directory.resize(tokens.len(), 0u32);
+        tokens
+            .copy_to_host(stream, &mut directory)
+            .map_err(gpu_error)?;
+        let (shapes, _) = dg_xch_plotter::packed::indexed_encoding_tables();
+        let pages = &shapes[group_kernels::indexed::LIST_LIMIT + 1..];
+        offsets = allocate(directory.len() + 1)?;
+        for &word in &directory {
+            let count = (word >> 16) as usize;
+            let shape = pages
+                .get(count)
+                .copied()
+                .ok_or_else(|| Error::other("invalid CUDA page size"))?;
+            if count < group_kernels::indexed::LISTS || word & 65535 >= shape >> 16 {
+                return Err(Error::other("invalid CUDA page token"));
+            }
+            offsets.push(bytes);
+            bytes = bytes
+                .checked_add(shape & 65535)
+                .ok_or_else(|| Error::other("indexed CUDA payload overflow"))?;
         }
-        // All layouts have a combined slot capacity of 2 GiB.
-        let length = *size;
-        *size = bytes;
-        bytes += length;
+        index = Some((headers, directory));
+    } else {
+        offsets = allocate(regions + 1)?;
+        offsets.resize(regions, 0u32);
+        sizes
+            .copy_to_host(stream, &mut offsets)
+            .map_err(gpu_error)?;
+        for size in &mut offsets {
+            if *size == 0 || *size as usize > slot {
+                return Err(Error::other("invalid encoded CUDA region size"));
+            }
+            let length = *size;
+            *size = bytes;
+            bytes += length;
+        }
     }
     offsets.push(bytes);
+    check_cancelled(cancelled)?;
     let ranges = DeviceBuffer::from_host(stream, &offsets).map_err(gpu_error)?;
     let packed = DeviceBuffer::<u8>::zeroed(stream, bytes as usize).map_err(gpu_error)?;
     // The exclusive scan above proves all output ranges are disjoint and fit.
-    let compact = match layout {
-        Layout::Chia => group_kernels::kernels::LoadedModule::group_compact,
-        Layout::Dgx(Packed) => group_kernels::kernels::LoadedModule::packed_compact,
-        Layout::Dgx(Dense) => group_kernels::kernels::LoadedModule::dense_compact,
+    let launch = LaunchConfig::for_num_elems((regions * 32) as u32);
+    let directory = if let Some((headers, tokens)) = index {
+        let compact_start = Instant::now();
+        unsafe {
+            encoder.indexed_compact(
+                stream,
+                launch,
+                slots.cu_deviceptr() as *const u8,
+                &ranges,
+                &sizes,
+                &headers,
+                packed.cu_deviceptr() as *mut u8,
+                bytes,
+                destinations.2,
+            )
+        }
+        .map_err(gpu_error)?;
+        wait(context, stream, cancelled)?;
+        errors
+            .copy_to_host(stream, &mut status)
+            .map_err(gpu_error)?;
+        if status[0] != 0 {
+            return Err(Error::other("inconsistent indexed CUDA segment boundaries"));
+        }
+        if std::env::var_os("DGX_POS2_PROFILE").is_some() {
+            eprintln!(
+                "pos2_cuda_index compact_kernel={:.4}",
+                compact_start.elapsed().as_secs_f64()
+            );
+        }
+        tokens
+    } else {
+        let compact = match layout {
+            Layout::Chia => group_kernels::kernels::LoadedModule::group_compact,
+            Layout::Dgx(Packed) => group_kernels::kernels::LoadedModule::packed_compact,
+            Layout::Dgx(Dense) => group_kernels::kernels::LoadedModule::dense_compact,
+            Layout::Indexed => return Err(Error::other("missing indexed CUDA headers")),
+        };
+        unsafe {
+            compact(
+                &encoder,
+                stream,
+                launch,
+                slots.cu_deviceptr() as *const u8,
+                &ranges,
+                packed.cu_deviceptr() as *mut u8,
+                bytes,
+            )
+        }
+        .map_err(gpu_error)?;
+        wait(context, stream, cancelled)?;
+        offsets
     };
-    unsafe {
-        compact(
-            &encoder,
-            stream,
-            LaunchConfig::for_num_elems((regions * 32) as u32),
-            slots.cu_deviceptr() as *const u8,
-            &ranges,
-            packed.cu_deviceptr() as *mut u8,
-            bytes,
-        )
-    }
-    .map_err(gpu_error)?;
-    wait(context, stream, cancelled)?;
     if std::env::var_os("DGX_POS2_PROFILE").is_some() {
         eprintln!(
             "pos2_cuda_group encode={:.3} compact={:.3} bytes={bytes} layout={layout:?}",
@@ -216,7 +334,7 @@ pub(super) fn encode(
             (start.elapsed() - encoded).as_secs_f64()
         );
     }
-    Ok(Some(Encoded { offsets, packed }))
+    Ok(Some(Encoded { directory, packed }))
 }
 
 /// Finish any transfer before its source or pinned destination can be freed,
@@ -276,7 +394,7 @@ pub(super) fn try_write(
     memory_bytes: u64,
     cancelled: &AtomicBool,
 ) -> Result<bool, Error> {
-    let Some(Encoded { offsets, packed }) = encode(
+    let Some(Encoded { directory, packed }) = encode(
         layout,
         context,
         stream,
@@ -294,7 +412,7 @@ pub(super) fn try_write(
         params,
         meta_group,
         memo,
-        &offsets,
+        &directory,
         cancelled,
         |out| stream_payload(out, stream, &packed, cancelled),
     )?;

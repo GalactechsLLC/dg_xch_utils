@@ -843,6 +843,7 @@ dependencies = [
  "dg_xch_plotter",
  "dg_xch_pos2",
  "hex",
+ "rayon",
  "tempfile",
 ]
 

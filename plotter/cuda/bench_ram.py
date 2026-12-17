@@ -42,13 +42,14 @@ def run(args, tool, work):
         CUDA_CACHE_PATH=str(cache), XDG_CACHE_HOME=str(cache),
     )
     if tool != "xchplot2":
+        env["DGX_POS2_BENCHMARK_BATCH"] = "1"
         cmd = [
             args.dgx, "--device", "0", "--k", "28", "--strength", "2",
             "--farmer-key", FARMER, "--contract", "44" * 32,
             "--memory-mib", "12288", "--max-entries", "310000000",
             "--max-work", "10000000000", "--count", str(count), "--output", output,
         ]
-        if tool in ("packed", "dense"):
+        if tool in ("packed", "dense", "indexed"):
             cmd.append(f"--{tool}")
     else:
         cmd = [
@@ -64,8 +65,8 @@ def run(args, tool, work):
     io = [end - begin for end, begin in zip(counters(), before)]
     if proc.returncode:
         raise SystemExit(f"{tool} failed with exit code {proc.returncode}\n{proc.stderr}")
-    packed = tool in ("packed", "dense")
-    magic = {"packed": b"DGXP\x01", "dense": b"DGXP\x02"}.get(tool, b"PoS2\x02")
+    packed = tool in ("packed", "dense", "indexed")
+    magic = {"packed": b"DGXP\x01", "dense": b"DGXP\x02", "indexed": b"DGXP\x03"}.get(tool, b"PoS2\x02")
     files = list(output.glob("*.dgplot" if packed else "*.gplot"))
     if len(files) != count or any(not 980_000_000 < f.stat().st_size < 1_020_000_000 for f in files):
         raise SystemExit(f"{tool} did not retain {count} complete k28 files")
@@ -77,8 +78,20 @@ def run(args, tool, work):
 
     if tool != "xchplot2":
         rows = re.findall(r"^plot=(\d+) elapsed=([0-9.]+) ", proc.stdout, re.M)
-        if [int(row[0]) for row in rows] != list(range(1, count + 1)):
+        expected = list(range(1, count + 1))
+        if [int(row[0]) for row in rows] != expected:
             raise SystemExit("Missing DGX publication timestamps")
+        encoders = re.findall(r"^benchmark_encoding plot=(\d+) backend=(\w+)$", proc.stdout, re.M)
+        if [int(i) for i, _ in encoders] != expected:
+            raise SystemExit(
+                f"{tool} missing or invalid encoding markers. Rebuild the DGX CUDA helper."
+            )
+        for ordinal, backend in encoders:
+            if backend != "cuda":
+                raise SystemExit(
+                    f"{tool} plot {ordinal} used {backend} encoding. "
+                    "Every retained plot, including the warmup, must use CUDA group packing."
+                )
         seconds = (float(rows[-1][1]) - float(rows[0][1])) / args.plots
     else:
         report = json.loads(proc.stdout)["passes"][0]
@@ -101,6 +114,7 @@ def main():
     parser.add_argument("--ram", type=Path, default=Path("/dev/shm"))
     parser.add_argument("--packed", action="store_true", help="also time experimental DGX .dgplot batches")
     parser.add_argument("--dense", action="store_true", help="also time denser DGXP v2 batches")
+    parser.add_argument("--indexed", action="store_true", help="also time indexed DGXP v3 batches")
     args = parser.parse_args()
     if args.plots < 1:
         parser.error("--plots must be positive")
@@ -116,6 +130,8 @@ def main():
         order.append("packed")
     if args.dense:
         order.append("dense")
+    if args.indexed:
+        order.append("indexed")
     times = {tool: [] for tool in order}
     for tool in order + order[::-1]:
         # A plot is about 1 GB. Keep an extra GiB for temporary data and caches.

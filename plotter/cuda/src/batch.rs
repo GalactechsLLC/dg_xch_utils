@@ -1,6 +1,6 @@
 //! One CUDA producer and one publisher. A single reusable host slot bounds
 //! the queue and applies backpressure when durable storage is slower than CUDA.
-use crate::{full_resident, gpu_error, group_packing, packing};
+use crate::{PlotOutput, full_resident, gpu_error, group_packing, packing};
 use cuda_core::{CudaContext, IntoResult, PinnedHostBuffer};
 use dg_xch_plotter::{PlotRequest, PreparedGroup, SignatureProfile};
 use dg_xch_pos2::{compute::check_cancelled, plotting::PlotLimits};
@@ -21,6 +21,14 @@ fn finish(publisher: Publisher<'_>) -> Result<Slot, Error> {
         .map_err(|_| Error::other("plot publisher panicked"))?
 }
 
+fn plot_name(layout: Layout, plot_id: [u8; 32]) -> String {
+    let extension = match layout {
+        Layout::Chia => "gplot",
+        Layout::Dgx(_) | Layout::Indexed => "dgplot",
+    };
+    format!("{}.{extension}", hex::encode(plot_id))
+}
+
 pub(super) fn create(
     layout: Layout,
     request: &PlotRequest,
@@ -30,7 +38,19 @@ pub(super) fn create(
     mut limits: PlotLimits,
     cancelled: &AtomicBool,
 ) -> Result<(), Error> {
+    check_cancelled(cancelled)?;
     let started = Instant::now();
+    let benchmark = std::env::var_os("DGX_POS2_BENCHMARK_BATCH").is_some();
+    let report = move |ordinal: u32, bytes: u64, path: &Path, backend: &str| {
+        println!(
+            "plot={ordinal} elapsed={:.6} bytes={bytes} path={}",
+            started.elapsed().as_secs_f64(),
+            path.display()
+        );
+        if benchmark {
+            println!("benchmark_encoding plot={ordinal} backend={backend}");
+        }
+    };
     let group_pack = packing::group_pack_enabled();
     if group_pack {
         // One pinned payload, offsets and directory can coexist with the next plot's tables.
@@ -43,21 +63,12 @@ pub(super) fn create(
     }
     let context = CudaContext::new(device).map_err(gpu_error)?;
     let meta_group = request.meta_group;
-    let extension = if matches!(layout, Layout::Dgx(_)) {
-        "dgplot"
-    } else {
-        "gplot"
-    };
     scope(|threads| {
         let mut pending: Option<Publisher<'_>> = None;
         for ordinal in 1..=count {
             check_cancelled(cancelled)?;
             let job = PreparedGroup::new(request, SignatureProfile::Bls12381Aug)?;
-            let name = format!(
-                "{}.{extension}",
-                hex::encode(job.params().plot_id().const_bytes())
-            );
-            let path = directory.join(name);
+            let path = directory.join(plot_name(layout, job.params().plot_id().const_bytes()));
             let plot =
                 full_resident::build_device(context.clone(), job.params(), limits, cancelled)?
                     .ok_or_else(|| {
@@ -77,13 +88,23 @@ pub(super) fn create(
                 None
             };
             let slot = pending.take().map(finish).transpose()?;
+            check_cancelled(cancelled)?;
             let Some(encoded) = encoded else {
                 // The host writer still has access to the original resident fragments.
                 drop(slot);
                 let info = job.publish(&path, cancelled, |params, file, memo| {
-                    if let Layout::Dgx(variant) = layout {
-                        let compact = plot.download(cancelled)?;
-                        return variant.write_compact(file, &compact, meta_group, memo, cancelled);
+                    if layout != Layout::Chia {
+                        return PlotOutput::Host(plot.download(cancelled)?)
+                            .write(
+                                layout,
+                                file,
+                                0,
+                                meta_group,
+                                memo,
+                                limits.memory_bytes,
+                                cancelled,
+                            )
+                            .map(|_| ());
                     }
                     packing::write_streaming(
                         file,
@@ -99,12 +120,7 @@ pub(super) fn create(
                         cancelled,
                     )
                 })?;
-                println!(
-                    "plot={ordinal} elapsed={:.6} bytes={} path={}",
-                    started.elapsed().as_secs_f64(),
-                    info.file_bytes,
-                    path.display()
-                );
+                report(ordinal, info.file_bytes, &path, "fallback");
                 continue;
             };
             let bytes = encoded.packed.len();
@@ -134,7 +150,7 @@ pub(super) fn create(
                         &params,
                         meta_group,
                         memo,
-                        &encoded.offsets,
+                        &encoded.directory,
                         cancelled,
                         |out| {
                             group_packing::stream_payload(
@@ -146,16 +162,12 @@ pub(super) fn create(
                         },
                     )
                 })?;
-                println!(
-                    "plot={ordinal} elapsed={:.6} bytes={} path={}",
-                    started.elapsed().as_secs_f64(),
-                    info.file_bytes,
-                    path.display()
-                );
+                report(ordinal, info.file_bytes, &path, "cuda");
                 continue;
             };
             drop(plot);
             context.check_err().map_err(gpu_error)?;
+            check_cancelled(cancelled)?;
             // The producer owns the slot exclusively until the synchronous
             // transfer completes. The publisher returns it after both fsyncs.
             unsafe {
@@ -167,7 +179,8 @@ pub(super) fn create(
             }
             .result()
             .map_err(gpu_error)?;
-            let offsets = encoded.offsets;
+            check_cancelled(cancelled)?;
+            let encoded_directory = encoded.directory;
             pending = Some(threads.spawn(move || {
                 let info = job.publish(&path, cancelled, |params, file, memo| {
                     layout.write(
@@ -175,7 +188,7 @@ pub(super) fn create(
                         &params,
                         meta_group,
                         memo,
-                        &offsets,
+                        &encoded_directory,
                         cancelled,
                         |out| {
                             for part in slot.as_slice()[..bytes].chunks(8 << 20) {
@@ -186,12 +199,7 @@ pub(super) fn create(
                         },
                     )
                 })?;
-                println!(
-                    "plot={ordinal} elapsed={:.6} bytes={} path={}",
-                    started.elapsed().as_secs_f64(),
-                    info.file_bytes,
-                    path.display()
-                );
+                report(ordinal, info.file_bytes, &path, "cuda");
                 Ok(slot)
             }));
         }
@@ -200,4 +208,21 @@ pub(super) fn create(
         }
         context.check_err().map_err(gpu_error)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_names_keep_the_member_id_and_layout_extension() {
+        use dg_xch_plotter::packed::Layout::{Dense, Packed};
+
+        let id = [0xab; 32];
+        let stem = hex::encode(id);
+        assert_eq!(plot_name(Layout::Chia, id), format!("{stem}.gplot"));
+        for layout in [Layout::Dgx(Packed), Layout::Dgx(Dense), Layout::Indexed] {
+            assert_eq!(plot_name(layout, id), format!("{stem}.dgplot"));
+        }
+    }
 }
