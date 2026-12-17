@@ -76,11 +76,21 @@ pub struct PlotInfo {
 }
 
 impl PlotInfo {
-    /// Single-member DGX regions cover four standard group chunks each.
-    pub fn is_packed(&self) -> bool {
+    fn has_packed_regions(&self, bits: u8) -> bool {
         self.group_id.is_some()
+            && self.group_size == 1
             && (18..=28).contains(&self.k)
-            && self.chunks == 1u64 << (self.k - packed::REGION_BITS)
+            && self.chunks == 1u64 << (self.k - bits)
+    }
+
+    /// Both DGXP versions store a single-member group in larger regions.
+    pub fn is_packed(&self) -> bool {
+        self.has_packed_regions(packed::REGION_BITS) || self.is_dense()
+    }
+
+    /// DGXP v2 groups 32 standard regions into each dense region.
+    pub fn is_dense(&self) -> bool {
+        self.has_packed_regions(packed::DENSE_BITS)
     }
 }
 
@@ -251,7 +261,10 @@ pub fn inspect_reader(file: &mut (impl Read + Seek)) -> Result<PlotInfo, Error> 
     file.rewind()?;
     let mut header = [0; 43];
     file.read_exact(&mut header)?;
-    if &header[..4] == b"PoS2" || &header[..5] == packed::MAGIC {
+    if &header[..4] == b"PoS2"
+        || &header[..5] == packed::MAGIC
+        || &header[..5] == packed::DENSE_MAGIC
+    {
         return group::inspect(file, file_bytes);
     }
     if &header[..4] != b"pos2" || !matches!(header[4], 1 | 2) {

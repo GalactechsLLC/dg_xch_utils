@@ -149,25 +149,31 @@ pub(crate) fn inspect(input: &mut (impl Read + Seek), file_bytes: u64) -> Result
             .map_err(|_| invalid("invalid group index offset"))?,
     );
     let memo_len = header[50] as usize;
-    let packed = &header[..5] == crate::packed::MAGIC;
+    let dense = &header[..5] == crate::packed::DENSE_MAGIC;
+    let packed = dense || &header[..5] == crate::packed::MAGIC;
     if (!packed && &header[..5] != MAGIC) || group_size == 0 || ![112, 128].contains(&memo_len) {
         return Err(invalid("invalid PoS2 group header or farming memo length"));
     }
     let params = ProofParams::for_group(group_id.into(), 0, meta_group, k, strength)?;
-    let chunks = 1u64
-        << (k - if packed {
-            crate::packed::REGION_BITS
-        } else {
-            6
-        });
+    let region_bits = if dense {
+        crate::packed::DENSE_BITS
+    } else if packed {
+        crate::packed::REGION_BITS
+    } else {
+        6
+    };
+    let chunks = 1u64 << (k - region_bits);
     if index_offset <= HEADER_BYTES + memo_len as u64 || index_offset >= file_bytes {
         return Err(invalid("invalid group index offset"));
     }
     let index_bytes = file_bytes - index_offset;
     let valid = if packed {
-        group_size == 1
-            && index_offset <= u64::from(u32::MAX)
-            && (chunks..=chunks * 3).contains(&index_bytes)
+        let valid_size = if dense {
+            index_bytes == chunks * 2
+        } else {
+            (chunks..=chunks * 3).contains(&index_bytes)
+        };
+        group_size == 1 && index_offset <= u64::from(u32::MAX) && valid_size
     } else {
         let (_, rice) = index_params(group_size);
         ((chunks * u64::from(rice + 2)).div_ceil(8)..=(chunks * u64::from(rice + 65)).div_ceil(8))
@@ -429,7 +435,14 @@ pub type GroupEncodingTables = (Vec<[u32; 4]>, Vec<u32>);
 /// Build the same FSE tables used by the grouped plot writer.
 /// The third transform word is the initial state for that symbol.
 pub fn group_encoding_tables() -> Result<GroupEncodingTables, Error> {
-    let table = build_ctable(&normalized_counts(), MAX_SYMBOL, LOG)?;
+    encoding_tables(&normalized_counts(), MAX_SYMBOL)
+}
+
+pub(crate) fn encoding_tables(
+    counts: &[i16],
+    max_symbol: u32,
+) -> Result<GroupEncodingTables, Error> {
+    let table = build_ctable(counts, max_symbol, LOG)?;
     let mut transforms = Vec::with_capacity(table.symbol_tt.len());
     for symbol in table.symbol_tt {
         let bits = symbol.delta_nb_bits.wrapping_add(1 << 15) >> 16;
@@ -621,6 +634,37 @@ mod tests {
     fn fixture(size: u16) -> (Vec<u8>, Vec<u64>) {
         fixture_for_memo(size, memo(), crate::SignatureProfile::Bls12381Aug)
     }
+
+    #[test]
+    fn dense_header_requires_one_member_and_two_index_bytes_per_region() {
+        let memo = memo();
+        let id =
+            crate::group_id_for_profile(&memo, 2, crate::SignatureProfile::Bls12381Aug).unwrap();
+        let params = ProofParams::for_group(id, 0, 3, 18, 2).unwrap();
+        let mut header = Vec::new();
+        let index_offset = HEADER_BYTES + memo.len() as u64 + 512;
+        write_header(
+            &mut header,
+            crate::packed::DENSE_MAGIC,
+            &params,
+            3,
+            1,
+            &memo,
+            index_offset,
+        )
+        .unwrap();
+        // Header inspection checks the index bounds without decoding the payload.
+        let file_bytes = index_offset + 2 * 128;
+        let info = inspect(&mut Cursor::new(&header), file_bytes).unwrap();
+        assert_eq!(info.chunks, 128);
+        assert!(info.is_dense() && info.is_packed());
+        for length in [file_bytes - 1, file_bytes + 1] {
+            assert!(inspect(&mut Cursor::new(&header), length).is_err());
+        }
+        header[39..41].copy_from_slice(&2u16.to_le_bytes());
+        assert!(inspect(&mut Cursor::new(&header), file_bytes).is_err());
+    }
+
     fn fixture_for_memo(
         size: u16,
         memo: Vec<u8>,

@@ -48,8 +48,8 @@ def run(args, tool, work):
             "--memory-mib", "12288", "--max-entries", "310000000",
             "--max-work", "10000000000", "--count", str(count), "--output", output,
         ]
-        if tool == "packed":
-            cmd.append("--packed")
+        if tool in ("packed", "dense"):
+            cmd.append(f"--{tool}")
     else:
         cmd = [
             args.xchplot2, "bench", "--devices", "gpu0", "--tier", "auto",
@@ -64,15 +64,15 @@ def run(args, tool, work):
     io = [end - begin for end, begin in zip(counters(), before)]
     if proc.returncode:
         raise SystemExit(f"{tool} failed with exit code {proc.returncode}\n{proc.stderr}")
-    packed = tool == "packed"
+    packed = tool in ("packed", "dense")
+    magic = {"packed": b"DGXP\x01", "dense": b"DGXP\x02"}.get(tool, b"PoS2\x02")
     files = list(output.glob("*.dgplot" if packed else "*.gplot"))
     if len(files) != count or any(not 980_000_000 < f.stat().st_size < 1_020_000_000 for f in files):
         raise SystemExit(f"{tool} did not retain {count} complete k28 files")
     for path in files:
         with path.open("rb") as plot:
             header = plot.read(41)
-        if (header[:5] != (b"DGXP\x01" if packed else b"PoS2\x02")
-                or header[37:] != bytes([28, 2, 1, 0])):
+        if header[:5] != magic or header[37:] != bytes([28, 2, 1, 0]):
             raise SystemExit(f"{tool} unexpected file layout in {path.name}")
 
     if tool != "xchplot2":
@@ -100,6 +100,7 @@ def main():
     parser.add_argument("--plots", type=int, default=10, help="measured plots per run, plus one warmup")
     parser.add_argument("--ram", type=Path, default=Path("/dev/shm"))
     parser.add_argument("--packed", action="store_true", help="also time experimental DGX .dgplot batches")
+    parser.add_argument("--dense", action="store_true", help="also time denser DGXP v2 batches")
     args = parser.parse_args()
     if args.plots < 1:
         parser.error("--plots must be positive")
@@ -113,6 +114,8 @@ def main():
     order = ["xchplot2", "dgx"]
     if args.packed:
         order.append("packed")
+    if args.dense:
+        order.append("dense")
     times = {tool: [] for tool in order}
     for tool in order + order[::-1]:
         # A plot is about 1 GB. Keep an extra GiB for temporary data and caches.
@@ -124,10 +127,10 @@ def main():
     ref = statistics.mean(times["xchplot2"])
     print(f"{args.plots * 2} measured plots each  DGX {dgx:.6f} s/plot  "
           f"xchplot2 {ref:.6f} s/plot  DGX throughput change {ref / dgx - 1:+.2%}")
-    if args.packed:
-        packed = statistics.mean(times["packed"])
-        print(f"DGX packed {packed:.6f} s/plot  throughput vs standard DGX "
-              f"{dgx / packed - 1:+.2%}  vs xchplot2 {ref / packed - 1:+.2%}")
+    for tool in order[2:]:
+        seconds = statistics.mean(times[tool])
+        print(f"DGX {tool} {seconds:.6f} s/plot  throughput vs standard DGX "
+              f"{dgx / seconds - 1:+.2%}  vs xchplot2 {ref / seconds - 1:+.2%}")
 
 
 if __name__ == "__main__":

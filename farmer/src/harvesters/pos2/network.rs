@@ -1421,16 +1421,22 @@ mod tests {
     #[tokio::test]
     #[ignore = "creates and farms a two-member k18 beta plot group in release mode"]
     async fn farms_public_grouped_signage_point() {
-        farm_public_group(false).await;
+        farm_public_group(None).await;
     }
 
     #[tokio::test]
     #[ignore = "creates and farms an experimental k18 packed group in release mode"]
     async fn farms_packed_signage_point() {
-        farm_public_group(true).await;
+        farm_public_group(Some(dg_xch_plotter::packed::Layout::Packed)).await;
     }
 
-    async fn farm_public_group(packed: bool) {
+    #[tokio::test]
+    #[ignore = "creates and farms a dense k18 group in release mode"]
+    async fn farms_dense_signage_point() {
+        farm_public_group(Some(dg_xch_plotter::packed::Layout::Dense)).await;
+    }
+
+    async fn farm_public_group(packed: Option<dg_xch_plotter::packed::Layout>) {
         let farmer = SecretKey::key_gen(&[3; 32], &[]).unwrap();
         let pool = SecretKey::key_gen(&[4; 32], &[]).unwrap();
         let mut constants = dg_xch_core::consensus::constants::MAINNET;
@@ -1473,7 +1479,7 @@ mod tests {
             pool_public_keys: Vec::new(),
             pool_contract_hashes: Vec::new(),
         };
-        farm_grouped_signage_point(constants, keys, farmer, pool, false).await;
+        farm_grouped_signage_point(constants, keys, farmer, pool, None).await;
     }
 
     async fn farm_grouped_signage_point(
@@ -1481,7 +1487,7 @@ mod tests {
         keys: FarmingKeys,
         farmer: [u8; 48],
         pool: [u8; 48],
-        packed: bool,
+        packed: Option<dg_xch_plotter::packed::Layout>,
     ) {
         let directory = tempfile::tempdir().unwrap();
         let request = dg_xch_plotter::PlotRequest {
@@ -1493,7 +1499,7 @@ mod tests {
             meta_group: 0,
             testnet: constants.is_testnet,
         };
-        let (name, members) = if packed {
+        let (name, members) = if packed.is_some() {
             ("fixture.dgplot", 1)
         } else {
             ("fixture.gplot", 2)
@@ -1508,7 +1514,16 @@ mod tests {
             dg_xch_pos::pos2::compact::CompactPlot::build,
         )
         .unwrap();
-        assert_eq!(info.is_packed(), packed);
+        assert_eq!(info.is_packed(), packed.is_some());
+        if packed == Some(dg_xch_plotter::packed::Layout::Dense) {
+            let source = directory.path().join(name);
+            let dense = directory.path().join("dense.dgplot");
+            let info =
+                dg_xch_plotter::packed::transcode_dense(&source, &dense, &AtomicBool::new(false))
+                    .unwrap();
+            assert!(info.is_dense());
+            std::fs::remove_file(source).unwrap();
+        }
         let backend = match std::env::var("POS2_TEST_BACKEND").as_deref() {
             Ok("vulkan") => Pos2Backend::Vulkan,
             Ok("cuda") => Pos2Backend::Cuda,

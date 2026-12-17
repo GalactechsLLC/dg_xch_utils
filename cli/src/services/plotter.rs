@@ -205,8 +205,11 @@ enum Command {
     },
     #[command(about = "List hardware Vulkan devices; software adapters are excluded")]
     Devices,
-    /// Convert a single-member .gplot to experimental .dgplot storage or back.
+    /// Convert a single-member .gplot to DGXP v1 .dgplot by default, or restore either version.
     Transcode {
+        /// Write a denser, slower experimental DGXP v2 .dgplot from a .gplot or DGXP v1 .dgplot.
+        #[arg(long)]
+        dense: bool,
         source: PathBuf,
         destination: PathBuf,
     },
@@ -383,10 +386,15 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             );
         }
         Command::Transcode {
+            dense,
             source,
             destination,
         } => {
-            let info = dg_xch_plotter::packed::transcode(&source, &destination, &cancelled)?;
+            let info = if dense {
+                dg_xch_plotter::packed::transcode_dense(&source, &destination, &cancelled)?
+            } else {
+                dg_xch_plotter::packed::transcode(&source, &destination, &cancelled)?
+            };
             println!("{info:?}");
         }
         Command::Devices => {
@@ -655,6 +663,21 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_transcoding_is_opt_in() {
+        for dense in [false, true] {
+            let mut args = vec!["plotter", "transcode"];
+            if dense {
+                args.push("--dense");
+            }
+            args.extend(["input.gplot", "output.dgplot"]);
+            assert!(matches!(
+                Cli::try_parse_from(args).unwrap().command,
+                Command::Transcode { dense: enabled, .. } if enabled == dense
+            ));
+        }
+    }
 
     #[test]
     fn verify_accepts_a_chia_group_proof_only_for_its_member() {

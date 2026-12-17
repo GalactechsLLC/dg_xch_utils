@@ -109,6 +109,9 @@ impl<R: Read + Seek> PlotReader<R> {
     fn span_bits(&self) -> u32 {
         u32::from(self.info.k)
             + match self.group {
+                Some(GroupDirectory::Packed(_)) if self.info.is_dense() => {
+                    u32::from(crate::packed::DENSE_BITS)
+                }
                 Some(GroupDirectory::Packed(_)) => u32::from(crate::packed::REGION_BITS),
                 Some(GroupDirectory::Standard(_)) => 6,
                 None => 16,

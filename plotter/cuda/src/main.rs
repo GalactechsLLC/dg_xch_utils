@@ -473,7 +473,7 @@ impl PlotOutput {
     #[allow(clippy::too_many_arguments)]
     fn write(
         self,
-        packed: bool,
+        packed: Option<dg_xch_plotter::packed::Layout>,
         output: &mut (impl std::io::Write + std::io::Seek),
         index: u16,
         meta_group: u8,
@@ -481,12 +481,12 @@ impl PlotOutput {
         memory_bytes: u64,
         cancelled: &AtomicBool,
     ) -> Result<(), Error> {
-        if packed {
+        if let Some(variant) = packed {
             let compact = match self {
                 Self::Device(plot) => {
                     if packing::group_pack_enabled()
                         && group_packing::try_write(
-                            group_packing::Layout::Packed,
+                            group_packing::Layout::Dgx(variant),
                             output,
                             &plot.context,
                             &plot.stream,
@@ -505,9 +505,7 @@ impl PlotOutput {
                 }
                 Self::Host(plot) => plot,
             };
-            return dg_xch_plotter::packed::write_compact(
-                output, &compact, meta_group, memo, cancelled,
-            );
+            return variant.write_compact(output, &compact, meta_group, memo, cancelled);
         }
         match self {
             Self::Device(plot) => packing::write(
@@ -549,6 +547,9 @@ struct Arguments {
     /// Use experimental DGX storage for a batch. For one file, use the .dgplot extension.
     #[arg(long, conflicts_with_all = ["probe_device", "prove_plot"])]
     packed: bool,
+    /// Select denser DGXP v2 storage. Use a .dgplot path for one file.
+    #[arg(long, conflicts_with_all = ["probe_device", "prove_plot", "packed"])]
+    dense: bool,
     #[arg(env = "DGX_PLOTTER_FARMER_KEY", long, required_unless_present_any = ["prove_plot", "probe_device"])]
     farmer_key: Option<String>,
     #[arg(env = "DGX_PLOTTER_PROBE_DEVICE", long, conflicts_with_all = ["output", "prove_plot", "farmer_key", "pool_key", "contract", "challenge"])]
@@ -597,7 +598,7 @@ impl Arguments {
                 .output
                 .as_deref()
                 .is_some_and(dg_xch_plotter::packed::destination);
-            if self.packed && !packed_name {
+            if (self.packed || self.dense) && !packed_name {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
                     "single packed output requires a .dgplot path",
@@ -749,10 +750,15 @@ fn main() -> Result<(), Error> {
         .as_deref()
         .ok_or_else(|| Error::other("output required"))?;
     let cancelled = AtomicBool::new(false);
+    let variant = if args.dense {
+        dg_xch_plotter::packed::Layout::Dense
+    } else {
+        dg_xch_plotter::packed::Layout::Packed
+    };
     if args.count > 1 {
         return batch::create(
-            if args.packed {
-                group_packing::Layout::Packed
+            if args.packed || args.dense {
+                group_packing::Layout::Dgx(variant)
             } else {
                 group_packing::Layout::Chia
             },
@@ -769,7 +775,7 @@ fn main() -> Result<(), Error> {
     } else {
         dg_xch_plotter::SignatureProfile::Bls12381Aug
     };
-    let packed = dg_xch_plotter::packed::destination(output);
+    let packed = dg_xch_plotter::packed::destination(output).then_some(variant);
     let info = dg_xch_plotter::create_with_writer_for_profile(
         &request,
         profile,
@@ -962,8 +968,14 @@ mod tests {
             .suffix(".partial")
             .tempfile_in(parent)?;
         let table_counts = plot.table_counts();
+        let dense = packed && std::env::var_os("DGX_POS2_BENCHMARK_DENSE").is_some();
+        let layout = if dense {
+            dg_xch_plotter::packed::Layout::Dense
+        } else {
+            dg_xch_plotter::packed::Layout::Packed
+        };
         plot.write(
-            packed,
+            packed.then_some(layout),
             temporary.as_file_mut(),
             fixture.index,
             fixture.meta_group,
@@ -987,6 +999,7 @@ mod tests {
             "memo changed"
         );
         assert_eq!(info.is_packed(), packed);
+        assert_eq!(info.is_dense(), dense);
         assert_eq!(info.plot_id, fixture.plot_id);
         assert_eq!(info.group_id, fixture.group_id);
         assert_eq!(info.group_size, fixture.group_size);
@@ -1132,6 +1145,9 @@ mod tests {
         args.count = 1;
         args.validate_batch().unwrap();
         args.packed = true;
+        assert!(args.validate_batch().is_err());
+        args.packed = false;
+        args.dense = true;
         assert!(args.validate_batch().is_err());
         args.output = Some(directory.path().join("example.dgplot"));
         args.validate_batch().unwrap();

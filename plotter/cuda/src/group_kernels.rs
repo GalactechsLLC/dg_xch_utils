@@ -13,6 +13,13 @@ pub(super) const PACK_REGIONS: usize = REGIONS >> PACK_EXTRA;
 pub(super) const PACK_SLOT: usize = SLOT_BYTES << PACK_EXTRA;
 const PACK_WORDS: usize = PACK_SLOT / size_of::<u32>();
 const PACK_BITS: u32 = SPAN_BITS + PACK_EXTRA;
+pub(super) const DENSE_EXTRA: u32 = 5;
+pub(super) const DENSE_REGIONS: usize = REGIONS >> DENSE_EXTRA;
+pub(super) const DENSE_SLOT: usize = SLOT_BYTES << DENSE_EXTRA;
+const DENSE_WORDS: usize = DENSE_SLOT / size_of::<u32>();
+const DENSE_BITS: u32 = SPAN_BITS + DENSE_EXTRA;
+const DENSE_LOW_BITS: u32 = 22;
+const DENSE_SYMBOLS: u32 = 44;
 const LOW_BITS: u32 = 20;
 const SYMBOLS: u32 = 178;
 const TABLE_SIZE: u32 = 1 << 11;
@@ -138,6 +145,22 @@ impl<const WORDS: usize> Stream<WORDS> {
             zeros -= skip;
         }
         self.put(code << zeros, zeros + bits)
+    }
+
+    #[inline(always)]
+    fn finish_packed(self) -> u32 {
+        // A single short code can leave the entire region in the pending word.
+        if self.bits >= 32 {
+            unsafe { self.slot.write(self.first) };
+        }
+        if self.bits & 31 != 0 {
+            let word = (self.bits >> 5) as usize;
+            if word >= WORDS {
+                return 0;
+            }
+            unsafe { self.slot.add(word).write(self.pending) };
+        }
+        self.bits.div_ceil(8)
     }
 }
 
@@ -267,18 +290,89 @@ fn encode_packed(entries: &[[u32; 4]], count: usize, region: usize, slot: *mut u
         }
         previous = current;
     }
-    // A single short code can leave the entire region in the pending word.
-    if stream.bits >= 32 {
-        unsafe { slot.write(stream.first) };
+    stream.finish_packed()
+}
+
+#[inline]
+fn encode_dense(
+    entries: &[[u32; 4]],
+    count: usize,
+    region: usize,
+    transforms: &[[u32; 4]],
+    states: &[u32],
+    slot: *mut u32,
+) -> u32 {
+    let (first, end) = bounds::<DENSE_BITS>(entries, count, region as u32);
+    if first >= end || (region == 0 && first != 0) || (region + 1 == DENSE_REGIONS && end != count)
+    {
+        return 0;
     }
-    if stream.bits & 31 != 0 {
-        let word = (stream.bits >> 5) as usize;
-        if word >= PACK_WORDS {
+    let mut stream = Stream::<DENSE_WORDS> {
+        slot,
+        bits: 0,
+        first: 0,
+        pending: 0,
+    };
+    let base = (region as u64) << DENSE_BITS;
+    let mut state = TABLE_SIZE;
+    let mut symbols = 0u32;
+    let mut position = end;
+    let mut current = fragment(entries[end - 1]);
+    // Reverse order puts the first delta immediately below the final state.
+    while position > first {
+        position -= 1;
+        let previous = if position == first {
+            base
+        } else {
+            fragment(entries[position - 1])
+        };
+        if current >> DENSE_BITS != region as u64 || current < previous {
             return 0;
         }
-        unsafe { slot.add(word).write(stream.pending) };
+        if position == first || current != previous {
+            if symbols == 4096 {
+                return 0;
+            }
+            let delta = current - previous;
+            let low = delta as u32 & ((1 << DENSE_LOW_BITS) - 1);
+            let high = (delta >> DENSE_LOW_BITS) as u32;
+            let transform = transforms[(high % DENSE_SYMBOLS) as usize];
+            let width = state.wrapping_add(transform[0]) >> 16;
+            if width != 5 && width != 6 {
+                return 0;
+            }
+            let index = (state >> width).wrapping_add(transform[1]);
+            if index >= TABLE_SIZE {
+                return 0;
+            }
+            let transition = (state & ((1 << width) - 1)) | (1 << width);
+            state = states[index as usize];
+            if state < TABLE_SIZE || state >= TABLE_SIZE * 2 {
+                return 0;
+            }
+            // The transition and its unary marker fit with the low bits in
+            // one word. Long quotients add only zero bits to subsequent words.
+            let code = low | (transition << DENSE_LOW_BITS);
+            let bits = DENSE_LOW_BITS + width + 1 + high / DENSE_SYMBOLS;
+            if !stream.put(code, bits.min(32)) {
+                return 0;
+            }
+            let mut written = 32;
+            while written < bits {
+                if !stream.put(0, (bits - written).min(32)) {
+                    return 0;
+                }
+                written += 32;
+            }
+            symbols += 1;
+        }
+        current = previous;
     }
-    stream.bits.div_ceil(8)
+    let trailer = (state - TABLE_SIZE) | ((symbols - 1) << 11) | (1 << 23);
+    if !stream.put(trailer, 24) {
+        return 0;
+    }
+    stream.finish_packed()
 }
 
 // One warp per region, with disjoint output ranges derived from verified sizes.
@@ -328,6 +422,46 @@ pub mod kernels {
             output,
             capacity,
         );
+    }
+
+    #[kernel]
+    pub fn dense_compact(slots: *const u8, offsets: &[u32], output: *mut u8, capacity: u32) {
+        compact::<DENSE_REGIONS, DENSE_SLOT>(
+            thread::index_1d().get(),
+            slots,
+            offsets,
+            output,
+            capacity,
+        );
+    }
+
+    #[kernel]
+    pub fn dense_encode(
+        entries: &[[u32; 4]],
+        count: u32,
+        transforms: &[[u32; 4]],
+        states: &[u32],
+        output: *mut u32,
+        sizes: *mut u32,
+        errors: *mut u32,
+    ) {
+        let region = thread::index_1d().get();
+        if region >= DENSE_REGIONS {
+            return;
+        }
+        let size = if count as usize > entries.len()
+            || transforms.len() < DENSE_SYMBOLS as usize
+            || states.len() < TABLE_SIZE as usize
+        {
+            0
+        } else {
+            let slot = unsafe { output.add(region * DENSE_WORDS) };
+            encode_dense(entries, count as usize, region, transforms, states, slot)
+        };
+        unsafe { sizes.add(region).write(size) };
+        if size == 0 {
+            unsafe { DeviceAtomicU32::from_ptr(errors) }.fetch_or(1, AtomicOrdering::Relaxed);
+        }
     }
 
     #[kernel]
@@ -498,6 +632,94 @@ mod tests {
         assert!(packed_bytes(&[limit - 1, limit], PACK_REGIONS - 1).is_empty());
     }
 
+    fn dense_bytes(
+        values: &[u64],
+        region: usize,
+        transforms: &[[u32; 4]],
+        states: &[u32],
+    ) -> Vec<u8> {
+        let input = entries(values);
+        let mut slot = [GUARD; DENSE_WORDS + 2];
+        let size = encode_dense(
+            &input,
+            input.len(),
+            region,
+            transforms,
+            states,
+            slot[1..].as_mut_ptr(),
+        ) as usize;
+        assert_eq!(slot[0], GUARD);
+        assert_eq!(slot[DENSE_WORDS + 1], GUARD);
+        assert!(size <= DENSE_SLOT);
+        slot[1..]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .take(size)
+            .collect()
+    }
+
+    #[test]
+    fn k28_dense_regions_match_cpu_fse_bytes() {
+        use dg_xch_plotter::packed::{dense_encoding_tables, encode_dense_region};
+        let (transforms, states) = dense_encoding_tables().unwrap();
+        let check = |values: &[u64], region: usize| {
+            let mut distinct: Vec<_> = values
+                .iter()
+                .copied()
+                .filter(|v| *v >> DENSE_BITS == region as u64)
+                .collect();
+            distinct.dedup();
+            let mut cpu = Vec::new();
+            let base = (region as u64) << DENSE_BITS;
+            encode_dense_region(&distinct, 28, base, &mut cpu).unwrap();
+            assert_eq!(
+                dense_bytes(values, region, &transforms, &states),
+                cpu,
+                "region {region}"
+            );
+        };
+        let span = 1u64 << DENSE_BITS;
+        let limit = 1u64 << 56;
+        check(&[0, 0], 0);
+        check(&[limit - 1], DENSE_REGIONS - 1);
+        // Exercise every FSE symbol, partial bytes and unary runs spanning words.
+        for symbol in 0..44u64 {
+            let base = (symbol + 1) * span;
+            for q in [0, 1, 3, 4, 5, 31, 32, 33, 64, 2977] {
+                let v = base + (((q * 44 + symbol + 1) << 22) - 1);
+                check(
+                    &[base - 1, base, base, v, v, base + span - 1, base + span],
+                    symbol as usize + 1,
+                );
+            }
+        }
+        // The 12-bit count stores distinct fragments only, even at its limit.
+        let mut values = Vec::new();
+        let mut current = 0;
+        for i in 0..4096u64 {
+            current += ((i % 44) << 22) | ((i * 7919) & 0x3f_ffff);
+            values.extend([current, current]);
+        }
+        check(&values, 0);
+    }
+
+    #[test]
+    fn k28_dense_encoder_rejects_overflow_and_invalid_inputs() {
+        let (mut transforms, mut states) = dg_xch_plotter::packed::dense_encoding_tables().unwrap();
+        let bytes = |values: &[u64], region| dense_bytes(values, region, &transforms, &states);
+        let limit = 1u64 << 56;
+        assert!(bytes(&[], 0).is_empty());
+        assert!(bytes(&[0, 2, 1], 0).is_empty());
+        assert!(bytes(&[0, 2 << DENSE_BITS], 1).is_empty());
+        assert!(bytes(&[limit - 1, limit], DENSE_REGIONS - 1).is_empty());
+        assert!(bytes(&(0..4097).collect::<Vec<_>>(), 0).is_empty());
+        states.fill(TABLE_SIZE * 2);
+        assert!(dense_bytes(&[0], 0, &transforms, &states).is_empty());
+        states.fill(TABLE_SIZE);
+        transforms[0][0] = u32::MAX >> 1;
+        assert!(dense_bytes(&[0], 0, &transforms, &states).is_empty());
+    }
+
     #[test]
     fn k28_compaction_respects_slot_widths_and_output_bounds() {
         fn check<const SLOT: usize>() {
@@ -526,6 +748,7 @@ mod tests {
         }
         check::<SLOT_BYTES>();
         check::<PACK_SLOT>();
+        check::<DENSE_SLOT>();
     }
 
     #[test]

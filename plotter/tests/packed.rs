@@ -62,16 +62,25 @@ fn fixture(dir: &Path) -> (PathBuf, PathBuf) {
     (standard, packed)
 }
 
-fn check_round_trip(standard: &Path, packed: &Path) {
+fn check_round_trip(standard: &Path, packed: &Path, dense: bool) {
     let original = read_metadata(standard).unwrap();
     let encoded = read_metadata(packed).unwrap();
+    assert!(!original.info.is_packed());
+    assert!(!original.info.is_dense());
+    assert!(encoded.info.is_packed());
+    assert_eq!(encoded.info.is_dense(), dense);
+    let bits = if dense {
+        packed::DENSE_BITS
+    } else {
+        packed::REGION_BITS
+    };
     let mut expected = original.info.clone();
-    expected.chunks /= 4;
+    expected.chunks = 1u64 << (expected.k - bits);
     expected.file_bytes = fs::metadata(packed).unwrap().len();
     assert_eq!(encoded.info, expected);
     assert!(original.memo.as_slice() == encoded.memo.as_slice());
 
-    let restored = standard.with_file_name("restored.gplot");
+    let restored = packed.with_extension("restored.gplot");
     let info = packed::transcode(packed, &restored, &RUN).unwrap();
     assert_eq!(info, original.info);
     // The source uses the canonical CPU group encoder. Avoid printing the
@@ -83,31 +92,47 @@ fn check_round_trip(standard: &Path, packed: &Path) {
 fn conversion_preserves_identity_memo_and_inclusive_region_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let (standard, packed) = fixture(dir.path());
-    check_round_trip(&standard, &packed);
+    let dense = dir.path().join("dense.dgplot");
+    let info = packed::transcode_dense(&standard, &dense, &RUN).unwrap();
+    assert_eq!(info, read_metadata(&dense).unwrap().info);
+    let repacked = dir.path().join("repacked.dgplot");
+    assert_eq!(
+        packed::transcode_dense(&packed, &repacked, &RUN).unwrap(),
+        info
+    );
+    assert!(fs::read(&dense).unwrap() == fs::read(&repacked).unwrap());
+    check_round_trip(&standard, &packed, false);
+    check_round_trip(&standard, &dense, true);
     let mut a = PlotReader::open(&standard, false, MEMORY).unwrap();
-    let mut b = PlotReader::open(&packed, false, MEMORY).unwrap();
+    let mut readers = [&packed, &dense].map(|path| PlotReader::open(path, false, MEMORY).unwrap());
     assert!(!a.is_packed());
-    assert!(b.is_packed());
-    assert_eq!(a.params(), b.params());
-    assert_eq!(b.info.chunks, 1 << (K - 8));
+    for reader in &readers {
+        assert!(reader.is_packed());
+        assert_eq!(a.params(), reader.params());
+    }
     for index in 0..a.info.chunks {
         let start = index * SPAN;
         let end = start + SPAN - 1;
         let range = Range { start, end };
-        let actual = b.fragments_in_range(range, &RUN).unwrap();
-        assert_eq!(actual, a.fragments_in_range(range, &RUN).unwrap());
-        assert_eq!(actual.first(), Some(&start));
-        assert_eq!(actual.last(), Some(&end));
+        let expected = a.fragments_in_range(range, &RUN).unwrap();
+        assert_eq!(expected.first(), Some(&start));
+        assert_eq!(expected.last(), Some(&end));
+        for reader in &mut readers {
+            assert_eq!(reader.fragments_in_range(range, &RUN).unwrap(), expected);
+        }
     }
-    for start in [SPAN - 1, 4 * SPAN - 1] {
+    for bits in [6, packed::REGION_BITS, packed::DENSE_BITS] {
+        let start = (1u64 << (K + bits)) - 1;
         let range = Range {
             start,
             end: start + 1,
         };
-        assert_eq!(
-            b.fragments_in_range(range, &RUN).unwrap(),
-            [start, start + 1]
-        );
+        for reader in &mut readers {
+            assert_eq!(
+                reader.fragments_in_range(range, &RUN).unwrap(),
+                [start, start + 1]
+            );
+        }
     }
 }
 
@@ -181,6 +206,42 @@ fn packed_reader_rejects_truncation_invalid_directory_and_damaged_payload() {
     assert!(packed::transcode(&packed, &target, &RUN).is_err());
     assert!(!target.exists());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn dense_reader_rejects_truncated_and_inconsistent_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let (standard, _) = fixture(dir.path());
+    let dense = dir.path().join("dense.dgplot");
+    packed::transcode_dense(&standard, &dense, &RUN).unwrap();
+    let mut bytes = fs::read(&dense).unwrap();
+    assert_eq!(&bytes[..5], b"DGXP\x02");
+    let start = 51 + usize::from(bytes[50]);
+    let index = u64::from_le_bytes(bytes[42..50].try_into().unwrap()) as usize;
+    assert_eq!(
+        bytes.len() - index,
+        2 * (1usize << (K - packed::DENSE_BITS))
+    );
+    let (lengths, tail) = bytes[index..].as_chunks::<2>();
+    assert!(tail.is_empty());
+    let total: usize = lengths
+        .iter()
+        .map(|pair| usize::from(u16::from_le_bytes(*pair)))
+        .sum();
+    assert_eq!(total, index - start);
+    let rejects = |data: &[u8]| {
+        assert!(PlotReader::from_reader(Cursor::new(data), false, MEMORY).is_err());
+    };
+    rejects(&bytes[..bytes.len() - 1]);
+    bytes.push(0);
+    rejects(&bytes);
+    bytes.truncate(bytes.len() - 1);
+    bytes[index] ^= 1;
+    rejects(&bytes);
+    fs::write(&dense, bytes).unwrap();
+    let target = dir.path().join("failed.gplot");
+    assert!(packed::transcode(&dense, &target, &RUN).is_err());
+    assert!(!target.exists());
 }
 
 #[test]
@@ -271,13 +332,18 @@ fn packed_k18_is_smaller_and_recovers_independently_validated_proof() {
     let dir = tempfile::tempdir().unwrap();
     let standard = dir.path().join("source.gplot");
     let packed = dir.path().join("packed.dgplot");
+    let dense = dir.path().join("dense.dgplot");
     let limits = PlotLimits::default();
     let original = create(&request(), &standard, limits, &RUN).unwrap();
     let encoded = packed::transcode(&standard, &packed, &RUN).unwrap();
+    let compressed = packed::transcode_dense(&standard, &dense, &RUN).unwrap();
     assert!(encoded.file_bytes < original.file_bytes);
-    check_round_trip(&standard, &packed);
+    assert!(compressed.file_bytes < original.file_bytes);
+    check_round_trip(&standard, &packed, false);
+    check_round_trip(&standard, &dense, true);
     let mut a = PlotReader::open(&standard, false, limits.memory_bytes).unwrap();
-    let mut b = PlotReader::open(&packed, false, limits.memory_bytes).unwrap();
+    let mut readers =
+        [&packed, &dense].map(|path| PlotReader::open(path, false, limits.memory_bytes).unwrap());
     let validator = ProofValidator::new(a.params().clone()).unwrap();
     let search = SearchLimits {
         max_hashes: 10_000_000,
@@ -287,14 +353,18 @@ fn packed_k18_is_smaller_and_recovers_independently_validated_proof() {
         let mut challenge = [0u8; 32];
         challenge[0] = attempt;
         let challenge = challenge.into();
-        let chains = b.qualities(challenge, search, &RUN).unwrap();
-        assert_eq!(chains, a.qualities(challenge, search, &RUN).unwrap());
+        let chains = a.qualities(challenge, search, &RUN).unwrap();
+        for reader in &mut readers {
+            assert_eq!(reader.qualities(challenge, search, &RUN).unwrap(), chains);
+        }
         if let Some(chain) = chains.first() {
-            let proof = b.prove(chain, challenge, limits, &RUN).unwrap();
-            assert_eq!(
-                validator.validate_packed_proof(&proof, challenge),
-                Some(chain.fragments)
-            );
+            for reader in &mut readers {
+                let proof = reader.prove(chain, challenge, limits, &RUN).unwrap();
+                assert_eq!(
+                    validator.validate_packed_proof(&proof, challenge),
+                    Some(chain.fragments)
+                );
+            }
             return;
         }
     }

@@ -16,7 +16,13 @@ static CANCELLED: AtomicBool = AtomicBool::new(false);
 #[command(name = "packed")]
 enum Command {
     /// Convert a single-member group between .gplot and .dgplot.
-    Convert { input: PathBuf, output: PathBuf },
+    Convert {
+        input: PathBuf,
+        output: PathBuf,
+        /// Encode a single-member .gplot or repack a V1 .dgplot using dense storage.
+        #[arg(long)]
+        dense: bool,
+    },
     /// Compare two encodings of the same single-member group using standard-sized ranges.
     Compare {
         standard: PathBuf,
@@ -27,7 +33,7 @@ enum Command {
         /// Alternate which file is read first on successive passes.
         #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(2..))]
         passes: u32,
-        /// Also compare every fragment by scanning all 2^(k+6) ranges in order.
+        /// Compare every fragment in order, reading each packed region once.
         #[arg(long)]
         exhaustive: bool,
     },
@@ -35,14 +41,23 @@ enum Command {
 
 fn main() -> Result<(), Error> {
     match Command::parse() {
-        Command::Convert { input, output } => {
+        Command::Convert {
+            input,
+            output,
+            dense,
+        } => {
             let start = Instant::now();
-            let info = packed::transcode(&input, &output, &CANCELLED)?;
+            let info = if dense {
+                packed::transcode_dense(&input, &output, &CANCELLED)?
+            } else {
+                packed::transcode(&input, &output, &CANCELLED)?
+            };
             println!(
-                "convert plot_id={} output_bytes={} elapsed_ms={}",
+                "convert plot_id={} output_bytes={} elapsed_ms={} dense={}",
                 hex::encode(info.plot_id),
                 info.file_bytes,
-                start.elapsed().as_millis()
+                start.elapsed().as_millis(),
+                info.is_dense()
             );
             Ok(())
         }
@@ -126,11 +141,16 @@ fn compare(
     {
         return Err(Error::other("expected the same single-member group"));
     }
-    // Four standard regions share a packed chunk. Query the same inclusive
-    // fragment ranges in both readers, even when doing an exhaustive scan.
+    // Keep random queries aligned to the standard 2^(k+6) span.
+    let dense = packed.info.is_dense();
+    let packed_bits = if dense {
+        packed::DENSE_BITS
+    } else {
+        packed::REGION_BITS
+    };
     let regions = 1u64 << (info.k - 6);
     let span = 1u64 << (info.k + 6);
-    if info.chunks != regions || packed.info.chunks != regions / 4 {
+    if info.chunks != regions || packed.info.chunks != 1u64 << (info.k - packed_bits) {
         return Err(Error::other("unexpected plot chunk counts"));
     }
     let standard_bytes = info.file_bytes;
@@ -146,7 +166,7 @@ fn compare(
     );
 
     println!(
-        "layout standard_chunks={} packed_chunks={} lookup_span={span}",
+        "layout standard_chunks={} packed_chunks={} lookup_span={span} dense={dense}",
         info.chunks, packed.info.chunks
     );
     let mut readers = [standard, packed];
@@ -207,13 +227,27 @@ fn compare(
     if exhaustive {
         let mut times = [Duration::ZERO; 2];
         let mut fragments = 0;
+        // Use the same large range on both sides to avoid decoding each
+        // 2,048-fragment region 32 times during a full equality check.
+        let regions = readers[1].info.chunks;
+        let span = 1u64 << (readers[1].info.k + packed_bits);
+        let read_block = |reader: &mut PlotReader, index: u64| {
+            let start = index * span;
+            reader.fragments_in_range(
+                Range {
+                    start,
+                    end: start + span - 1,
+                },
+                &CANCELLED,
+            )
+        };
         for (batch, start) in (0..regions).step_by(BATCH).enumerate() {
             let queries: Vec<_> = (start..(start + BATCH as u64).min(regions)).collect();
-            fragments += compare_batch(&mut readers, batch % 2, &queries, &mut times, read_region)?;
+            fragments += compare_batch(&mut readers, batch % 2, &queries, &mut times, read_block)?;
         }
         report(
-            &format!("exhaustive fragments={fragments}"),
-            "lookup",
+            &format!("exhaustive fragments={fragments} span={span}"),
+            "region",
             times,
             regions,
         );

@@ -15,7 +15,7 @@ const STAGING: usize = 8 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Layout {
     Chia,
-    Packed,
+    Dgx(dg_xch_plotter::packed::Layout),
 }
 
 impl Layout {
@@ -34,7 +34,7 @@ impl Layout {
             Self::Chia => write_encoded_group(
                 output, params, meta_group, memo, offsets, cancelled, payload,
             ),
-            Self::Packed => dg_xch_plotter::packed::write_encoded(
+            Self::Dgx(variant) => variant.write_encoded(
                 output, params, meta_group, memo, offsets, cancelled, payload,
             ),
         }
@@ -43,6 +43,9 @@ impl Layout {
 
 // The device codec operates on the same address ranges as the CPU reader.
 const _: () = assert!(dg_xch_plotter::packed::REGION_BITS as u32 == 6 + group_kernels::PACK_EXTRA);
+
+const _: () = assert!(dg_xch_plotter::packed::DENSE_BITS as u32 == 6 + group_kernels::DENSE_EXTRA);
+use dg_xch_plotter::packed::Layout::{Dense, Packed};
 
 pub(super) struct Encoded {
     pub offsets: Vec<u32>,
@@ -74,7 +77,8 @@ pub(super) fn encode(
     // device and host, FSE metadata, staging and the Rice directory.
     let (regions, slot) = match layout {
         Layout::Chia => (group_kernels::REGIONS, group_kernels::SLOT_BYTES),
-        Layout::Packed => (group_kernels::PACK_REGIONS, group_kernels::PACK_SLOT),
+        Layout::Dgx(Packed) => (group_kernels::PACK_REGIONS, group_kernels::PACK_SLOT),
+        Layout::Dgx(Dense) => (group_kernels::DENSE_REGIONS, group_kernels::DENSE_SLOT),
     };
     let need = 2 * (regions * slot) as u64 + (128u64 << 20);
     if (entries.num_bytes() as u64).saturating_add(need) > memory_bytes {
@@ -101,19 +105,29 @@ pub(super) fn encode(
     let errors = DeviceBuffer::<u32>::zeroed(stream, 1).map_err(gpu_error)?;
     let encoder = group_kernels::kernels::load(context).map_err(gpu_error)?;
     let launch = LaunchConfig::for_num_elems(regions as u32);
-    // Both kernels assign each lane one slot and one size, with a shared error word.
+    // All encoders assign each lane one slot and one size, with a shared error word.
     let destinations = (
         slots.cu_deviceptr() as *mut u32,
         sizes.cu_deviceptr() as *mut u32,
         errors.cu_deviceptr() as *mut u32,
     );
     match layout {
-        Layout::Chia => {
-            let (transforms, states) = group_encoding_tables()?;
+        Layout::Chia | Layout::Dgx(Dense) => {
+            let (transforms, states) = if layout == Layout::Chia {
+                group_encoding_tables()?
+            } else {
+                dg_xch_plotter::packed::dense_encoding_tables()?
+            };
+            let encode = if layout == Layout::Chia {
+                group_kernels::kernels::LoadedModule::group_encode
+            } else {
+                group_kernels::kernels::LoadedModule::dense_encode
+            };
             let tables = DeviceBuffer::from_host(stream, &transforms).map_err(gpu_error)?;
             let transitions = DeviceBuffer::from_host(stream, &states).map_err(gpu_error)?;
             unsafe {
-                encoder.group_encode(
+                encode(
+                    &encoder,
                     stream,
                     launch,
                     entries,
@@ -128,7 +142,7 @@ pub(super) fn encode(
             .map_err(gpu_error)?;
             wait(context, stream, cancelled)?;
         }
-        Layout::Packed => {
+        Layout::Dgx(Packed) => {
             unsafe {
                 encoder.packed_encode(
                     stream,
@@ -168,7 +182,7 @@ pub(super) fn encode(
         if *size == 0 || *size as usize > slot {
             return Err(Error::other("invalid encoded CUDA region size"));
         }
-        // Both layouts have a combined slot capacity of 2 GiB.
+        // All layouts have a combined slot capacity of 2 GiB.
         let length = *size;
         *size = bytes;
         bytes += length;
@@ -179,7 +193,8 @@ pub(super) fn encode(
     // The exclusive scan above proves all output ranges are disjoint and fit.
     let compact = match layout {
         Layout::Chia => group_kernels::kernels::LoadedModule::group_compact,
-        Layout::Packed => group_kernels::kernels::LoadedModule::packed_compact,
+        Layout::Dgx(Packed) => group_kernels::kernels::LoadedModule::packed_compact,
+        Layout::Dgx(Dense) => group_kernels::kernels::LoadedModule::dense_compact,
     };
     unsafe {
         compact(

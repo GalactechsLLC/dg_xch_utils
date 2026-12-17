@@ -43,7 +43,7 @@ pub(super) fn create(
     }
     let context = CudaContext::new(device).map_err(gpu_error)?;
     let meta_group = request.meta_group;
-    let extension = if layout == Layout::Packed {
+    let extension = if matches!(layout, Layout::Dgx(_)) {
         "dgplot"
     } else {
         "gplot"
@@ -81,11 +81,9 @@ pub(super) fn create(
                 // The host writer still has access to the original resident fragments.
                 drop(slot);
                 let info = job.publish(&path, cancelled, |params, file, memo| {
-                    if layout == Layout::Packed {
+                    if let Layout::Dgx(variant) = layout {
                         let compact = plot.download(cancelled)?;
-                        return dg_xch_plotter::packed::write_compact(
-                            file, &compact, meta_group, memo, cancelled,
-                        );
+                        return variant.write_compact(file, &compact, meta_group, memo, cancelled);
                     }
                     packing::write_streaming(
                         file,
