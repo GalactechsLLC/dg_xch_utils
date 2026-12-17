@@ -1,4 +1,4 @@
-use crate::{PlotInfo, inspect_reader, invalid, read_u64};
+use crate::{PlotInfo, group::GroupChunk, inspect_reader, invalid, read_u64};
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_pos_common::finite_state_entropy::{
     decompress::{build_dtable, decompress_using_dtable},
@@ -8,6 +8,7 @@ use dg_xch_pos2::{
     ProofCore,
     chainer::{Chain, Chainer, SearchLimits},
     compute::{HashEngine, allocate, check_cancelled},
+    constants::{CHAIN_SET_BITS, NUM_CHALLENGE_SETS},
     params::{ProofParams, Range},
     plotting::PlotLimits,
     solver,
@@ -22,11 +23,18 @@ enum GroupDirectory {
     Packed(crate::packed::Directory),
 }
 
+struct GroupChallenge {
+    challenge: Bytes32,
+    next_member: u16,
+    chunks: [GroupChunk; NUM_CHALLENGE_SETS],
+}
+
 pub struct PlotReader<R = File> {
     pub info: PlotInfo,
     input: R,
     offsets: Vec<u64>,
     group: Option<GroupDirectory>,
+    prepared: Option<Box<GroupChallenge>>,
     params: ProofParams,
     memory_bytes: u64,
 }
@@ -63,6 +71,7 @@ impl<R: Read + Seek> PlotReader<R> {
                 info,
                 input,
                 group: Some(group),
+                prepared: None,
                 offsets: Vec::new(),
                 params,
                 memory_bytes,
@@ -81,12 +90,14 @@ impl<R: Read + Seek> PlotReader<R> {
             input,
             offsets,
             group: None,
+            prepared: None,
             params,
             memory_bytes,
         })
     }
 
     pub fn select_group_member(&mut self, index: u16) -> Result<(), Error> {
+        let prepared = self.prepared.take();
         if let Some(id) = self.info.group_id {
             if index >= self.info.group_size {
                 return Err(invalid("plot group index out of range"));
@@ -103,6 +114,7 @@ impl<R: Read + Seek> PlotReader<R> {
         } else if index != self.info.index {
             return Err(invalid("plot index mismatch"));
         }
+        self.prepared = prepared.filter(|snapshot| snapshot.next_member == index);
         Ok(())
     }
 
@@ -126,11 +138,34 @@ impl<R: Read + Seek> PlotReader<R> {
         &self.params
     }
 
+    pub(crate) fn group_chunk(
+        &mut self,
+        index: usize,
+        remaining_bytes: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<GroupChunk>, Error> {
+        self.prepared = None;
+        check_cancelled(cancelled)?;
+        let Some(GroupDirectory::Standard(dir)) = &self.group else {
+            return Err(invalid("expected a standard plot group"));
+        };
+        let chunk = dir.read_chunk(
+            &mut self.input,
+            &self.info,
+            index,
+            None,
+            remaining_bytes.min(self.memory_bytes),
+        )?;
+        check_cancelled(cancelled)?;
+        Ok(chunk)
+    }
+
     pub(crate) fn chunk(
         &mut self,
         index: usize,
         cancelled: &AtomicBool,
     ) -> Result<Vec<u64>, Error> {
+        self.prepared = None;
         check_cancelled(cancelled)?;
         if let Some(group) = &self.group {
             return match group {
@@ -256,6 +291,7 @@ impl<R: Read + Seek> PlotReader<R> {
         range: Range,
         cancelled: &AtomicBool,
     ) -> Result<Vec<u64>, Error> {
+        self.prepared = None;
         if range.start > range.end {
             return Err(invalid("invalid fragment range"));
         }
@@ -279,25 +315,78 @@ impl<R: Read + Seek> PlotReader<R> {
         Ok(selected)
     }
 
+    /// Snapshot the four shared regions for one sequential scan of members
+    /// starting at zero. Call again for a new scan, including after a source change.
+    /// Other reads, failed lookups or out-of-order selections discard the snapshot.
+    /// Single-member groups and tight memory budgets use the existing read path.
+    pub fn prepare_group_challenge(
+        &mut self,
+        challenge: Bytes32,
+        cancelled: &AtomicBool,
+    ) -> Result<(), Error> {
+        self.prepared = None;
+        check_cancelled(cancelled)?;
+        if self.info.group_size <= 1 || !matches!(self.group, Some(GroupDirectory::Standard(_))) {
+            return Ok(());
+        }
+        // One Chia group chunk spans exactly one challenge set. The group ID
+        // selects the sets, while each member still has its own chaining keys.
+        const { assert!(CHAIN_SET_BITS == 6) };
+        let core = ProofCore::new(self.params.clone())?;
+        let indexes = core.select_challenge_sets(challenge).indexes;
+        let mut chunks = std::array::from_fn(|_| GroupChunk::default());
+        let mut remaining = self.memory_bytes;
+        for (chunk, index) in chunks.iter_mut().zip(indexes) {
+            let Some(decoded) = self.group_chunk(index as usize, remaining, cancelled)? else {
+                return Ok(());
+            };
+            remaining = remaining.saturating_sub(decoded.memory_bytes());
+            *chunk = decoded;
+        }
+        self.prepared = Some(Box::new(GroupChallenge {
+            challenge,
+            next_member: 0,
+            chunks,
+        }));
+        Ok(())
+    }
+
     pub fn qualities(
         &mut self,
         challenge: Bytes32,
         limits: SearchLimits,
         cancelled: &AtomicBool,
     ) -> Result<Vec<Chain>, Error> {
+        let member = self.info.index;
+        let prepared = self
+            .prepared
+            .take()
+            .filter(|snapshot| snapshot.challenge == challenge && snapshot.next_member == member);
+        check_cancelled(cancelled)?;
         let core = ProofCore::new(self.params.clone())?;
+        let search = |sets: [&[u64]; NUM_CHALLENGE_SETS]| {
+            Chainer::new(&core, challenge)
+                .search(sets, limits, cancelled)
+                .map_err(|error| Error::other(format!("quality search failed: {error:?}")))
+        };
+        if let Some(mut snapshot) = prepared {
+            let mut sets: [&[u64]; NUM_CHALLENGE_SETS] = [&[]; NUM_CHALLENGE_SETS];
+            for (set, chunk) in sets.iter_mut().zip(&snapshot.chunks) {
+                *set = chunk.member(member)?;
+            }
+            let chains = search(sets)?;
+            snapshot.next_member += 1;
+            if snapshot.next_member < self.info.group_size {
+                self.prepared = Some(snapshot);
+            }
+            return Ok(chains);
+        }
         let ranges = core.select_challenge_sets(challenge).ranges;
-        let mut sets = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut sets = std::array::from_fn(|_| Vec::new());
         for (set, range) in sets.iter_mut().zip(ranges) {
             *set = self.fragments_in_range(range, cancelled)?;
         }
-        Chainer::new(&core, challenge)
-            .search(
-                std::array::from_fn(|index| sets[index].as_slice()),
-                limits,
-                cancelled,
-            )
-            .map_err(|error| Error::other(format!("quality search failed: {error:?}")))
+        search(sets.each_ref().map(Vec::as_slice))
     }
 
     pub fn prove(
@@ -319,6 +408,7 @@ impl<R: Read + Seek> PlotReader<R> {
         cancelled: &AtomicBool,
         engine: &mut impl HashEngine,
     ) -> Result<Vec<u8>, Error> {
+        self.prepared = None;
         // Chain links often share a chunk. Validate them in chunk order so a
         // proof reads and decompresses each required chunk only once.
         let mut fragments = chain.fragments;

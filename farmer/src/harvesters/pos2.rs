@@ -42,6 +42,14 @@ impl DiskHarvester {
         self.plot.select_group_member(index)
     }
 
+    fn prepare_group_challenge(
+        &mut self,
+        challenge: Bytes32,
+        cancelled: &AtomicBool,
+    ) -> Result<(), Error> {
+        self.plot.prepare_group_challenge(challenge, cancelled)
+    }
+
     pub fn params(&self) -> &ProofParams {
         self.plot.params()
     }

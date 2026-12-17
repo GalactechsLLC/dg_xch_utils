@@ -581,11 +581,12 @@ impl Pos2Harvester {
             let testnet = self.constants.is_testnet;
             let selection = tokio::task::spawn_blocking(move || {
                 let _permit = work_permit;
-                let disk =
+                let mut disk =
                     DiskHarvester::open(&work_plot.path.path, testnet, limits, &work_cancelled)?;
                 if disk.info() != &work_plot.info {
                     return Err(Error::other("PoS2 plot changed since discovery"));
                 }
+                disk.prepare_group_challenge(challenge, &work_cancelled)?;
                 Ok::<_, Error>(disk)
             })
             .await

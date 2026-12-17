@@ -214,6 +214,29 @@ pub(crate) struct Directory {
     table: Arc<DTable>,
 }
 
+/// Absolute fragment values, grouped by member in the order stored on disk.
+#[derive(Default)]
+pub(crate) struct GroupChunk {
+    fragments: Vec<u64>,
+    bounds: Vec<usize>,
+}
+
+impl GroupChunk {
+    pub(crate) fn member(&self, index: u16) -> Result<&[u64], Error> {
+        let bounds = self
+            .bounds
+            .get(usize::from(index)..)
+            .and_then(|tail| tail.first_chunk::<2>())
+            .ok_or_else(|| invalid("group chunk member out of range"))?;
+        Ok(&self.fragments[bounds[0]..bounds[1]])
+    }
+
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        self.fragments.capacity() as u64 * 8
+            + self.bounds.capacity() as u64 * size_of::<usize>() as u64
+    }
+}
+
 impl Directory {
     pub(crate) fn load(
         input: &mut (impl Read + Seek),
@@ -272,6 +295,21 @@ impl Directory {
         chunk: usize,
         budget: u64,
     ) -> Result<Vec<u64>, Error> {
+        self.read_chunk(input, info, chunk, Some(info.index), budget)?
+            .map(|decoded| decoded.fragments)
+            .ok_or_else(|| invalid("group chunk exceeds memory budget"))
+    }
+
+    /// With no member filter retain the whole chunk. Insufficient scratch space
+    /// is a cache miss, while any malformed data is always an error.
+    pub(crate) fn read_chunk(
+        &self,
+        input: &mut (impl Read + Seek),
+        info: &PlotInfo,
+        chunk: usize,
+        member: Option<u16>,
+        budget: u64,
+    ) -> Result<Option<GroupChunk>, Error> {
         let pair = self
             .offsets
             .get(chunk..)
@@ -281,8 +319,13 @@ impl Directory {
         let scratch_budget = budget.saturating_sub(65536 + self.offsets.len() as u64 * 8);
         // A decoded high byte requires at least k-7 suffix bits; the two
         // decoded vectors together use at most nine bytes per high byte.
-        if size.saturating_mul(10) > scratch_budget {
-            return Err(invalid("group chunk exceeds memory budget"));
+        let bounds = if member.is_none() {
+            (u64::from(info.group_size) + 1) * size_of::<usize>() as u64
+        } else {
+            0
+        };
+        if size.saturating_mul(10).saturating_add(bounds) > scratch_budget {
+            return Ok(None);
         }
         input.seek(SeekFrom::Start(pair[0]))?;
         let size = usize::try_from(size).map_err(Error::other)?;
@@ -293,10 +336,11 @@ impl Directory {
             &buf,
             info.k,
             info.group_size,
-            info.index,
+            member,
             chunk as u64,
             self.table.clone(),
         )
+        .map(Some)
     }
 }
 
@@ -304,10 +348,10 @@ fn decode_chunk(
     bytes: &[u8],
     k: u8,
     group_size: u16,
-    member: u16,
+    member: Option<u16>,
     chunk: u64,
     table: Arc<DTable>,
-) -> Result<Vec<u64>, Error> {
+) -> Result<GroupChunk, Error> {
     let mut ans_size = 0u64;
     let mut cursor = 0;
     loop {
@@ -343,7 +387,18 @@ fn decode_chunk(
     let span = 1u64 << (k + 6);
     let mut prev = 0u64;
     let mut last_member = 0;
-    let mut fragments = Vec::new();
+    let mut fragments = allocate(if member.is_none() || group_size == 1 {
+        count
+    } else {
+        count.min(64)
+    })?;
+    let mut bounds = if member.is_none() {
+        let mut bounds = allocate(usize::from(group_size) + 1)?;
+        bounds.push(0);
+        bounds
+    } else {
+        Vec::new()
+    };
     for (i, h) in high[..count].iter().enumerate() {
         let remainder = (u64::from(*h) << low_bits) | bits.take(low_bits)?;
         let delta = bits.unary()? * threshold + remainder;
@@ -358,8 +413,11 @@ fn decode_chunk(
         {
             return Err(invalid("invalid grouped fragment sequence"));
         }
+        if member.is_none() && plot != last_member {
+            bounds.push(fragments.len());
+        }
         last_member = plot;
-        if plot == u64::from(member) {
+        if member.is_none_or(|selected| plot == u64::from(selected)) {
             fragments.push(chunk * span + (prev % span));
         }
     }
@@ -367,7 +425,10 @@ fn decode_chunk(
     if count == 0 || last_member + 1 != u64::from(group_size) {
         return Err(invalid("group chunk missing member fragments"));
     }
-    Ok(fragments)
+    if member.is_none() {
+        bounds.push(fragments.len());
+    }
+    Ok(GroupChunk { fragments, bounds })
 }
 
 #[derive(Default)]
@@ -617,7 +678,8 @@ mod tests {
     use super::*;
     use crate::reader::PlotReader;
     use blst::min_pk::SecretKey;
-    use dg_xch_pos2::params::Range;
+    use dg_xch_pos2::{Chain, ProofCore, Range, chainer::SearchLimits, plotting::PlotLimits};
+    use std::cell::Cell;
     use std::io::Cursor;
 
     fn memo() -> Vec<u8> {
@@ -974,6 +1036,15 @@ mod tests {
     fn group_member_selection_returns_its_own_fragments_and_plot_id() {
         let (bytes, values) = fixture(2);
         let mut reader = PlotReader::from_reader(Cursor::new(bytes), true, 1 << 20).unwrap();
+        let cancelled = AtomicBool::new(false);
+        assert!(reader.group_chunk(0, 1024, &cancelled).unwrap().is_none());
+        let chunk = reader.group_chunk(0, 1 << 20, &cancelled).unwrap().unwrap();
+        assert_eq!(chunk.member(0).unwrap(), values);
+        assert_eq!(
+            chunk.member(1).unwrap(),
+            values.iter().map(|v| v + 13).collect::<Vec<_>>()
+        );
+        assert!(chunk.member(2).is_err());
         let first = reader.info.plot_id;
         let range = Range {
             start: 0,
@@ -995,5 +1066,123 @@ mod tests {
             values.iter().map(|v| v + 13).collect::<Vec<_>>()
         );
         assert!(reader.select_group_member(2).is_err());
+    }
+
+    struct LimitedReads<'a> {
+        input: Cursor<&'a [u8]>,
+        left: &'a Cell<usize>,
+    }
+
+    impl Read for LimitedReads<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+            let Some(left) = self.left.get().checked_sub(1) else {
+                return Err(Error::other("source unavailable"));
+            };
+            self.left.set(left);
+            self.input.read(buf)
+        }
+    }
+
+    impl Seek for LimitedReads<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64, Error> {
+            self.input.seek(pos)
+        }
+    }
+
+    fn limited_reader<'a>(bytes: &'a [u8], left: &'a Cell<usize>) -> PlotReader<LimitedReads<'a>> {
+        let input = LimitedReads {
+            input: Cursor::new(bytes),
+            left,
+        };
+        PlotReader::from_reader(input, false, 1 << 20).unwrap()
+    }
+
+    const SEARCH: SearchLimits = SearchLimits {
+        max_hashes: 10_000_000,
+        max_results: 1024,
+    };
+
+    #[test]
+    fn group_scan_reads_four_regions_and_matches_independent_member_lookups() {
+        let running = AtomicBool::new(false);
+        for size in [1, 3] {
+            let (bytes, _) = fixture(size);
+            let left = Cell::new(usize::MAX);
+            let mut reader = limited_reader(&bytes, &left);
+            let mut reference =
+                PlotReader::from_reader(Cursor::new(&bytes), false, 1 << 20).unwrap();
+            for nonce in 0..4 {
+                let challenge = [nonce; 32].into();
+                left.set(4);
+                reader.prepare_group_challenge(challenge, &running).unwrap();
+                assert_eq!(left.get(), if size == 1 { 4 } else { 0 });
+                for index in 0..size {
+                    reader.select_group_member(index).unwrap();
+                    reference.select_group_member(index).unwrap();
+                    assert_eq!(
+                        reader.qualities(challenge, SEARCH, &running).unwrap(),
+                        reference.qualities(challenge, SEARCH, &running).unwrap()
+                    );
+                }
+                assert_eq!(left.get(), 0);
+                reader.select_group_member(0).unwrap();
+                assert!(reader.qualities(challenge, SEARCH, &running).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn group_snapshot_is_discarded_on_errors_new_scans_and_proofs() {
+        let (bytes, values) = fixture(2);
+        let left = Cell::new(usize::MAX);
+        let mut reader = limited_reader(&bytes, &left);
+        let running = AtomicBool::new(false);
+        let challenge = [7; 32].into();
+        let prepare = |reader: &mut PlotReader<LimitedReads<'_>>| {
+            reader.select_group_member(0).unwrap();
+            left.set(4);
+            reader.prepare_group_challenge(challenge, &running).unwrap();
+            assert_eq!(left.get(), 0);
+        };
+
+        prepare(&mut reader);
+        assert!(reader.qualities([8; 32].into(), SEARCH, &running).is_err());
+        assert!(reader.qualities(challenge, SEARCH, &running).is_err());
+
+        prepare(&mut reader);
+        reader.select_group_member(1).unwrap();
+        assert!(reader.qualities(challenge, SEARCH, &running).is_err());
+
+        prepare(&mut reader);
+        let cancelled = AtomicBool::new(true);
+        assert!(reader.qualities(challenge, SEARCH, &cancelled).is_err());
+        assert!(reader.qualities(challenge, SEARCH, &running).is_err());
+
+        prepare(&mut reader);
+        let limited = SearchLimits {
+            max_hashes: 0,
+            ..SEARCH
+        };
+        assert!(reader.qualities(challenge, limited, &running).is_err());
+        reader.select_group_member(1).unwrap();
+        assert!(reader.qualities(challenge, SEARCH, &running).is_err());
+
+        prepare(&mut reader);
+        left.set(2);
+        assert!(reader.prepare_group_challenge(challenge, &running).is_err());
+        assert!(reader.qualities(challenge, SEARCH, &running).is_err());
+
+        prepare(&mut reader);
+        let core = ProofCore::new(reader.params().clone()).unwrap();
+        let range = core.select_challenge_sets(challenge).ranges[0];
+        let chain = Chain {
+            fragments: [range.start + values[0]; 16],
+        };
+        // Even an exact hit must check the fragment against the source again.
+        let error = reader
+            .prove(&chain, challenge, PlotLimits::default(), &running)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "source unavailable");
+        assert!(reader.qualities(challenge, SEARCH, &running).is_err());
     }
 }
