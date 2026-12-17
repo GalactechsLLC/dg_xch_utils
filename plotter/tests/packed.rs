@@ -80,7 +80,7 @@ fn check_round_trip(standard: &Path, packed: &Path, dense: bool) {
     assert_eq!(encoded.info, expected);
     assert!(original.memo.as_slice() == encoded.memo.as_slice());
 
-    let restored = packed.with_extension("restored.gplot");
+    let restored = packed.with_extension("restored.GPLOT");
     let info = packed::transcode(packed, &restored, &RUN).unwrap();
     assert_eq!(info, original.info);
     // The source uses the canonical CPU group encoder. Avoid printing the

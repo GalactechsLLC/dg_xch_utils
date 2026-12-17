@@ -18,9 +18,10 @@ use std::io::{Error, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, atomic::AtomicBool};
 
-enum GroupDirectory {
+pub(crate) enum GroupDirectory {
     Standard(crate::group::Directory),
     Packed(crate::packed::Directory),
+    Indexed(crate::packed::indexed::Directory),
 }
 
 struct GroupChallenge {
@@ -43,10 +44,30 @@ impl PlotReader<File> {
     pub fn open(path: &Path, testnet: bool, memory_bytes: u64) -> Result<Self, Error> {
         Self::from_reader(File::open(path)?, testnet, memory_bytes)
     }
+
+    /// Open a short-lived farming reader. For indexed files only the run
+    /// table is loaded up front. Each requested run is validated on demand.
+    /// Use [Self::open] to amortize index expansion over many challenges.
+    pub fn open_for_challenge(
+        path: &Path,
+        testnet: bool,
+        memory_bytes: u64,
+    ) -> Result<Self, Error> {
+        Self::open_reader(File::open(path)?, testnet, memory_bytes, true)
+    }
 }
 
 impl<R: Read + Seek> PlotReader<R> {
-    pub fn from_reader(mut input: R, testnet: bool, memory_bytes: u64) -> Result<Self, Error> {
+    pub fn from_reader(input: R, testnet: bool, memory_bytes: u64) -> Result<Self, Error> {
+        Self::open_reader(input, testnet, memory_bytes, false)
+    }
+
+    fn open_reader(
+        mut input: R,
+        testnet: bool,
+        memory_bytes: u64,
+        single_challenge: bool,
+    ) -> Result<Self, Error> {
         if memory_bytes < 1024 * 1024 {
             return Err(invalid("plot reader needs at least 1 MiB"));
         }
@@ -54,7 +75,14 @@ impl<R: Read + Seek> PlotReader<R> {
         if let Some(id) = info.group_id {
             let params =
                 ProofParams::for_group(id.into(), 0, info.meta_group, info.k, info.strength)?;
-            let group = if info.is_packed() {
+            let group = if info.is_indexed() {
+                GroupDirectory::Indexed(crate::packed::indexed::Directory::load(
+                    &mut input,
+                    &info,
+                    memory_bytes,
+                    single_challenge,
+                )?)
+            } else if info.is_packed() {
                 GroupDirectory::Packed(crate::packed::Directory::load(
                     &mut input,
                     &info,
@@ -125,17 +153,28 @@ impl<R: Read + Seek> PlotReader<R> {
                     u32::from(crate::packed::DENSE_BITS)
                 }
                 Some(GroupDirectory::Packed(_)) => u32::from(crate::packed::REGION_BITS),
-                Some(GroupDirectory::Standard(_)) => 6,
+                Some(GroupDirectory::Standard(_) | GroupDirectory::Indexed(_)) => 6,
                 None => 16,
             }
     }
 
     pub fn is_packed(&self) -> bool {
-        matches!(self.group, Some(GroupDirectory::Packed(_)))
+        matches!(
+            self.group,
+            Some(GroupDirectory::Packed(_) | GroupDirectory::Indexed(_))
+        )
     }
 
     pub fn params(&self) -> &ProofParams {
         &self.params
+    }
+
+    pub(crate) fn into_group(self) -> Result<(R, GroupDirectory), Error> {
+        Ok((
+            self.input,
+            self.group
+                .ok_or_else(|| invalid("expected a grouped plot"))?,
+        ))
     }
 
     pub(crate) fn group_chunk(
@@ -146,16 +185,16 @@ impl<R: Read + Seek> PlotReader<R> {
     ) -> Result<Option<GroupChunk>, Error> {
         self.prepared = None;
         check_cancelled(cancelled)?;
-        let Some(GroupDirectory::Standard(dir)) = &self.group else {
-            return Err(invalid("expected a standard plot group"));
+        let budget = remaining_bytes.min(self.memory_bytes);
+        let chunk = match &mut self.group {
+            Some(GroupDirectory::Standard(dir)) => {
+                dir.read_chunk(&mut self.input, &self.info, index, None, budget)?
+            }
+            Some(GroupDirectory::Indexed(dir)) => {
+                dir.read_chunk(&mut self.input, &self.info, index, None, budget)?
+            }
+            _ => return Err(invalid("expected a standard or indexed plot group")),
         };
-        let chunk = dir.read_chunk(
-            &mut self.input,
-            &self.info,
-            index,
-            None,
-            remaining_bytes.min(self.memory_bytes),
-        )?;
         check_cancelled(cancelled)?;
         Ok(chunk)
     }
@@ -167,12 +206,22 @@ impl<R: Read + Seek> PlotReader<R> {
     ) -> Result<Vec<u64>, Error> {
         self.prepared = None;
         check_cancelled(cancelled)?;
-        if let Some(group) = &self.group {
+        if let Some(group) = &mut self.group {
             return match group {
                 GroupDirectory::Standard(dir) => {
                     dir.read(&mut self.input, &self.info, index, self.memory_bytes)
                 }
                 GroupDirectory::Packed(dir) => dir.read(&mut self.input, index),
+                GroupDirectory::Indexed(dir) => dir
+                    .read_chunk(
+                        &mut self.input,
+                        &self.info,
+                        index,
+                        Some(self.info.index),
+                        self.memory_bytes,
+                    )?
+                    .map(|chunk| chunk.fragments)
+                    .ok_or_else(|| invalid("indexed chunk exceeds memory budget")),
             };
         }
         let Some(offset) = self.offsets.get(index).copied() else {
@@ -297,10 +346,44 @@ impl<R: Read + Seek> PlotReader<R> {
         }
         let span_bits = self.span_bits();
         let first = range.start >> span_bits;
-        let last = (range.end >> span_bits).min(self.info.chunks.saturating_sub(1));
+        let regions = if self.info.is_indexed() {
+            self.info.chunks * 16
+        } else {
+            self.info.chunks
+        };
+        let last = (range.end >> span_bits).min(regions.saturating_sub(1));
         let mut selected = Vec::new();
-        for index in first..=last {
-            let chunk = self.chunk(index as usize, cancelled)?;
+        let mut index = first;
+        while index <= last {
+            let chunk = match &mut self.group {
+                Some(GroupDirectory::Indexed(dir)) if self.info.group_size == 1 && index < last => {
+                    check_cancelled(cancelled)?;
+                    let end = last.min(index | 15);
+                    let chunk = dir.read_regions(
+                        &mut self.input,
+                        &self.info,
+                        index,
+                        end,
+                        self.memory_bytes,
+                    )?;
+                    index = end + 1;
+                    chunk
+                }
+                _ => {
+                    let chunk = self.chunk(index as usize, cancelled)?;
+                    index += 1;
+                    chunk
+                }
+            };
+            if index > last
+                && selected.is_empty()
+                && self.info.is_indexed()
+                && chunk.len() <= 4096
+                && chunk.first().is_some_and(|&v| v >= range.start)
+                && chunk.last().is_some_and(|&v| v <= range.end)
+            {
+                return Ok(chunk);
+            }
             let start = chunk.partition_point(|fragment| *fragment < range.start);
             let end = chunk.partition_point(|fragment| *fragment <= range.end);
             if selected.len() + end - start > 4096 {
@@ -326,7 +409,12 @@ impl<R: Read + Seek> PlotReader<R> {
     ) -> Result<(), Error> {
         self.prepared = None;
         check_cancelled(cancelled)?;
-        if self.info.group_size <= 1 || !matches!(self.group, Some(GroupDirectory::Standard(_))) {
+        if self.info.group_size <= 1
+            || !matches!(
+                self.group,
+                Some(GroupDirectory::Standard(_) | GroupDirectory::Indexed(_))
+            )
+        {
             return Ok(());
         }
         // One Chia group chunk spans exactly one challenge set. The group ID

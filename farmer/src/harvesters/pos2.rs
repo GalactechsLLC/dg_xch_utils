@@ -33,7 +33,11 @@ impl DiskHarvester {
     ) -> Result<Self, Error> {
         dg_xch_pos::pos2::compute::check_cancelled(cancelled)?;
         Ok(Self {
-            plot: dg_xch_plotter::reader::PlotReader::open(path, testnet, limits.memory_bytes)?,
+            plot: dg_xch_plotter::reader::PlotReader::open_for_challenge(
+                path,
+                testnet,
+                limits.memory_bytes,
+            )?,
             limits,
         })
     }

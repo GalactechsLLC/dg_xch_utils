@@ -1,7 +1,7 @@
 use clap::Parser;
 use dg_xch_plotter::{packed, reader::PlotReader};
 use dg_xch_pos2::{chainer::SearchLimits, params::Range};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use std::fmt::Debug;
 use std::io::Error;
 use std::path::{Path, PathBuf};
@@ -10,30 +10,34 @@ use std::time::{Duration, Instant};
 
 const SEED: u64 = 42;
 const BATCH: usize = 256;
+const MEMORY_BYTES: u64 = 256 << 20;
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Parser)]
 #[command(name = "packed")]
 enum Command {
-    /// Convert a single-member group between .gplot and .dgplot.
+    /// Convert a single-member .gplot to DGXP v1 by default, or restore any DGXP version.
     Convert {
         input: PathBuf,
         output: PathBuf,
         /// Encode a single-member .gplot or repack a V1 .dgplot using dense storage.
         #[arg(long)]
         dense: bool,
+        /// Encode a .gplot with one or more members using experimental indexed DGXP v3.
+        #[arg(long, conflicts_with = "dense")]
+        indexed: bool,
     },
-    /// Compare two encodings of the same single-member group using standard-sized ranges.
+    /// Compare two encodings of the same group using identical member and range queries.
     Compare {
         standard: PathBuf,
         packed: PathBuf,
-        /// Number of random 2^(k+6) ranges per pass.
+        /// Number of random member and 2^(k+6) range pairs per pass.
         #[arg(long, default_value_t = 4096, value_parser = clap::value_parser!(u32).range(1..))]
         lookups: u32,
         /// Alternate which file is read first on successive passes.
         #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(2..))]
         passes: u32,
-        /// Compare every fragment in order, reading each packed region once.
+        /// Compare every fragment in a single-member group in order.
         #[arg(long)]
         exhaustive: bool,
     },
@@ -45,19 +49,24 @@ fn main() -> Result<(), Error> {
             input,
             output,
             dense,
+            indexed,
         } => {
             let start = Instant::now();
-            let info = if dense {
+            let info = if indexed {
+                packed::transcode_indexed(&input, &output, &CANCELLED)?
+            } else if dense {
                 packed::transcode_dense(&input, &output, &CANCELLED)?
             } else {
                 packed::transcode(&input, &output, &CANCELLED)?
             };
             println!(
-                "convert plot_id={} output_bytes={} elapsed_ms={} dense={}",
+                "convert plot_id={} output_bytes={} elapsed_ms={} dense={} indexed={} members={}",
                 hex::encode(info.plot_id),
                 info.file_bytes,
                 start.elapsed().as_millis(),
-                info.is_dense()
+                info.is_dense(),
+                info.is_indexed(),
+                info.group_size
             );
             Ok(())
         }
@@ -73,7 +82,7 @@ fn main() -> Result<(), Error> {
 
 fn open(path: &Path) -> Result<(PlotReader, Duration), Error> {
     let start = Instant::now();
-    let reader = PlotReader::open(path, false, 1 << 30)?;
+    let reader = PlotReader::open(path, false, MEMORY_BYTES)?;
     Ok((reader, start.elapsed()))
 }
 
@@ -122,6 +131,7 @@ fn compare(
     passes: u32,
     exhaustive: bool,
 ) -> Result<(), Error> {
+    let paths = [standard, packed];
     let (standard, standard_open) = open(standard)?;
     let (packed, packed_open) = open(packed)?;
     if standard.is_packed() || !packed.is_packed() {
@@ -130,20 +140,29 @@ fn compare(
         ));
     }
     let info = &standard.info;
-    if info.group_size != 1
-        || packed.info.group_size != 1
+    let members = info.group_size;
+    if members != packed.info.group_size
         || info.group_id.is_none()
+        || info.group_id != packed.info.group_id
         || info.plot_id != packed.info.plot_id
         || info.signature_profile != packed.info.signature_profile
         || info.meta_group != packed.info.meta_group
         || info.portable != packed.info.portable
         || standard.params() != packed.params()
     {
-        return Err(Error::other("expected the same single-member group"));
+        return Err(Error::other("expected the same plot group"));
+    }
+    if exhaustive && members > 1 {
+        return Err(Error::other(
+            "for exhaustive group checks, restore the .dgplot with 'packed convert' and compare the two .gplot files byte for byte",
+        ));
     }
     // Keep random queries aligned to the standard 2^(k+6) span.
     let dense = packed.info.is_dense();
-    let packed_bits = if dense {
+    let indexed = packed.info.is_indexed();
+    let packed_bits = if indexed {
+        packed::INDEXED_BITS
+    } else if dense {
         packed::DENSE_BITS
     } else {
         packed::REGION_BITS
@@ -166,11 +185,14 @@ fn compare(
     );
 
     println!(
-        "layout standard_chunks={} packed_chunks={} lookup_span={span} dense={dense}",
+        "layout standard_chunks={} packed_chunks={} lookup_span={span} dense={dense} indexed={indexed} members={members} memory_bytes_per_reader={MEMORY_BYTES}",
         info.chunks, packed.info.chunks
     );
     let mut readers = [standard, packed];
-    let read_region = |reader: &mut PlotReader, index: u64| {
+    let read_region = |reader: &mut PlotReader, (member, index): (u16, u64)| {
+        if members > 1 {
+            reader.select_group_member(member)?;
+        }
         let start = index * span;
         let end = start | (span - 1);
         reader.fragments_in_range(Range { start, end }, &CANCELLED)
@@ -183,18 +205,25 @@ fn compare(
         let mut times = [Duration::ZERO; 2];
         for offset in (0..lookups).step_by(BATCH) {
             let queries: Vec<_> = (0..(lookups - offset).min(BATCH as u32))
-                .map(|_| rng.next_u64() & (regions - 1))
+                .map(|_| {
+                    let member = if members == 1 {
+                        0
+                    } else {
+                        rng.random_range(0..members)
+                    };
+                    (member, rng.next_u64() & (regions - 1))
+                })
                 .collect();
             compare_batch(&mut readers, first, &queries, &mut times, read_region)?;
         }
         let order = ["standard", "packed"][first];
-        let label = format!("random pass={} first={order}", pass + 1);
+        let label = format!("random pass={} first={order} mode=reused", pass + 1);
         report(&label, "lookup", times, u64::from(lookups));
         total[0] += times[0];
         total[1] += times[1];
     }
     report(
-        "random_total",
+        "random_total mode=reused",
         "lookup",
         total,
         u64::from(lookups) * u64::from(passes),
@@ -210,43 +239,84 @@ fn compare(
         max_hashes: 10_000_000,
         max_results: 1024,
     };
-    let mut times = [Duration::ZERO; 2];
-    let mut chains = 0;
-    for (batch, queries) in challenges.chunks(4).enumerate() {
-        chains += compare_batch(&mut readers, batch % 2, queries, &mut times, |reader, q| {
-            reader.qualities(q.into(), limits, &CANCELLED)
-        })?;
+    let indices: Vec<_> = (0..members).collect();
+    // Reopening mirrors the farmer's reader lifetime. No OS page cache eviction is requested.
+    for mode in ["reused", "reopen"] {
+        let mut times = [Duration::ZERO; 2];
+        let mut chains = 0;
+        for (i, challenge) in challenges.iter().copied().enumerate() {
+            let first = i % 2;
+            let mut fresh;
+            let pair = if mode == "reopen" {
+                let mut timed = |slot: usize| -> Result<PlotReader, Error> {
+                    let start = Instant::now();
+                    let reader = PlotReader::open_for_challenge(paths[slot], false, MEMORY_BYTES)?;
+                    times[slot] += start.elapsed();
+                    Ok(reader)
+                };
+                fresh = [timed(first)?, timed(1 - first)?];
+                fresh.swap(0, first);
+                &mut fresh
+            } else {
+                &mut readers
+            };
+            let challenge = challenge.into();
+            // Keep one prepared scan across batches while bounding retained chains.
+            for batch in indices.chunks(BATCH) {
+                chains += compare_batch(pair, first, batch, &mut times, |reader, member| {
+                    if member == 0 {
+                        reader.prepare_group_challenge(challenge, &CANCELLED)?;
+                    }
+                    reader.select_group_member(member)?;
+                    reader.qualities(challenge, limits, &CANCELLED)
+                })?;
+            }
+        }
+        report(
+            &format!("qualities chains={chains} members_per_challenge={members} mode={mode}"),
+            "challenge",
+            times,
+            challenges.len() as u64,
+        );
     }
-    report(
-        &format!("qualities chains={chains}"),
-        "challenge",
-        times,
-        challenges.len() as u64,
-    );
 
     if exhaustive {
         let mut times = [Duration::ZERO; 2];
         let mut fragments = 0;
-        // Use the same large range on both sides to avoid decoding each
-        // 2,048-fragment region 32 times during a full equality check.
+        // Give both readers the same full packed region on each lookup.
         let regions = readers[1].info.chunks;
+        let region_span = span;
         let span = 1u64 << (readers[1].info.k + packed_bits);
         let read_block = |reader: &mut PlotReader, index: u64| {
             let start = index * span;
-            reader.fragments_in_range(
+            let result = reader.fragments_in_range(
                 Range {
                     start,
                     end: start + span - 1,
                 },
                 &CANCELLED,
-            )
+            );
+            // A legal indexed page may exceed the 4096-value challenge
+            // limit. Verify its smaller lists individually in that case.
+            if indexed
+                && result
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData)
+            {
+                let mut all = Vec::new();
+                for i in start / region_span..(start + span) / region_span {
+                    all.extend(read_region(reader, (0, i))?);
+                }
+                return Ok(all);
+            }
+            result
         };
         for (batch, start) in (0..regions).step_by(BATCH).enumerate() {
             let queries: Vec<_> = (start..(start + BATCH as u64).min(regions)).collect();
             fragments += compare_batch(&mut readers, batch % 2, &queries, &mut times, read_block)?;
         }
         report(
-            &format!("exhaustive fragments={fragments} span={span}"),
+            &format!("exhaustive fragments={fragments} span={span} mode=reused"),
             "region",
             times,
             regions,

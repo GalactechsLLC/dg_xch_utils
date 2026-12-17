@@ -115,6 +115,26 @@ impl<'a> Bits<'a> {
         Err(invalid("invalid plot group unary quotient"))
     }
 
+    /// A fixed-width field followed by the unary quotient. Both the group
+    /// directory and fragment tails use this order. Most pairs fit in one
+    /// word. Longer runs and the final bytes use the checked bit reader.
+    #[inline]
+    fn field_and_unary(&mut self, width: u32) -> Result<(u64, u64), Error> {
+        debug_assert!((1..=20).contains(&width));
+        let byte = self.position / 8;
+        if let Some(&word) = self.bytes[byte..].first_chunk::<8>() {
+            let shift = (self.position & 7) as u32;
+            let bits = u64::from_le_bytes(word) >> shift;
+            let q = (bits >> width).trailing_ones();
+            let used = width + q + 1;
+            if used + shift <= 64 {
+                self.position += used as usize;
+                return Ok((bits & ((1 << width) - 1), u64::from(q)));
+            }
+        }
+        Ok((self.take(width)?, self.unary()?))
+    }
+
     fn finish(&mut self) -> Result<(), Error> {
         let padding = (8 - self.position % 8) % 8;
         if self.take(padding as u32)? != 0 || self.position / 8 != self.bytes.len() {
@@ -130,6 +150,14 @@ fn index_params(group_size: u16) -> (u64, u32) {
     let floor = median.ilog2();
     let rice = floor + u32::from(median * median >= 1 << (2 * floor + 1));
     ((g * 60301) >> 8, rice)
+}
+
+/// A standard chunk's size delta has a unary quotient of at most 63.
+/// Each fragment needs at least k-8 low bits and one unary stop bit.
+pub(crate) fn max_chunk_fragments(k: u8, group_size: u16) -> usize {
+    let (expected, rice) = index_params(group_size);
+    let max_bytes = expected + (64 << rice) - 1;
+    (max_bytes * 8 / u64::from(k - 7)) as usize
 }
 
 pub(crate) fn inspect(input: &mut (impl Read + Seek), file_bytes: u64) -> Result<PlotInfo, Error> {
@@ -150,12 +178,15 @@ pub(crate) fn inspect(input: &mut (impl Read + Seek), file_bytes: u64) -> Result
     );
     let memo_len = header[50] as usize;
     let dense = &header[..5] == crate::packed::DENSE_MAGIC;
-    let packed = dense || &header[..5] == crate::packed::MAGIC;
+    let indexed = &header[..5] == crate::packed::INDEXED_MAGIC;
+    let packed = indexed || dense || &header[..5] == crate::packed::MAGIC;
     if (!packed && &header[..5] != MAGIC) || group_size == 0 || ![112, 128].contains(&memo_len) {
         return Err(invalid("invalid PoS2 group header or farming memo length"));
     }
     let params = ProofParams::for_group(group_id.into(), 0, meta_group, k, strength)?;
-    let region_bits = if dense {
+    let region_bits = if indexed {
+        crate::packed::INDEXED_BITS
+    } else if dense {
         crate::packed::DENSE_BITS
     } else if packed {
         crate::packed::REGION_BITS
@@ -167,7 +198,9 @@ pub(crate) fn inspect(input: &mut (impl Read + Seek), file_bytes: u64) -> Result
         return Err(invalid("invalid group index offset"));
     }
     let index_bytes = file_bytes - index_offset;
-    let valid = if packed {
+    let valid = if indexed {
+        crate::packed::indexed::valid_index(chunks * u64::from(group_size), index_bytes)
+    } else if packed {
         let valid_size = if dense {
             index_bytes == chunks * 2
         } else {
@@ -217,8 +250,8 @@ pub(crate) struct Directory {
 /// Absolute fragment values, grouped by member in the order stored on disk.
 #[derive(Default)]
 pub(crate) struct GroupChunk {
-    fragments: Vec<u64>,
-    bounds: Vec<usize>,
+    pub(crate) fragments: Vec<u64>,
+    pub(crate) bounds: Vec<usize>,
 }
 
 impl GroupChunk {
@@ -264,10 +297,9 @@ impl Directory {
         let mut offset = HEADER_BYTES + if info.portable { 112 } else { 128 };
         offsets.push(offset);
         for _ in 0..info.chunks {
-            let negative = bits.take(1)? != 0;
-            let low = bits.take(rice)?;
-            let magnitude = (bits.unary()? << rice) | low;
-            let size = if negative {
+            let (field, quotient) = bits.field_and_unary(rice + 1)?;
+            let magnitude = (quotient << rice) | (field >> 1);
+            let size = if field & 1 != 0 {
                 expected.checked_sub(magnitude)
             } else {
                 expected.checked_add(magnitude)
@@ -286,6 +318,58 @@ impl Directory {
         }
         let table = Arc::new(build_dtable(&normalized_counts(), MAX_SYMBOL, LOG)?);
         Ok(Self { offsets, table })
+    }
+
+    /// Sequential conversion can decode many adjacent regions from one read.
+    /// Bound both the contiguous input and the number of independently allocated lists.
+    pub(crate) fn read_batch(
+        &self,
+        input: &mut (impl Read + Seek),
+        info: &PlotInfo,
+        first: usize,
+        budget: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<GroupChunk>, Error> {
+        check_cancelled(cancelled)?;
+        let offsets = self
+            .offsets
+            .get(first..)
+            .filter(|s| s.len() >= 2)
+            .ok_or_else(|| invalid("standard batch starts outside plot"))?;
+        let origin = offsets[0];
+        let limit = 8192usize
+            .div_ceil(info.group_size as usize)
+            .min(offsets.len() - 1);
+        let count = offsets[1..=limit]
+            .partition_point(|&end| end - origin <= 4 << 20)
+            .max(1);
+        let size = offsets[count] - origin;
+        let scratch = budget.saturating_sub(65536 + self.offsets.len() as u64 * 8);
+        let bounds = count as u64 * (u64::from(info.group_size) + 1) * size_of::<usize>() as u64;
+        if size.saturating_mul(10).saturating_add(bounds) > scratch {
+            return Err(invalid("standard input exceeds conversion memory"));
+        }
+        let mut buf = allocate(usize::try_from(size).map_err(Error::other)?)?;
+        buf.resize(size as usize, 0);
+        input.seek(SeekFrom::Start(origin))?;
+        input.read_exact(&mut buf)?;
+        let table = &self.table;
+        offsets[..=count]
+            .par_windows(2)
+            .enumerate()
+            .map(|(i, pair)| {
+                check_cancelled(cancelled)?;
+                let span = (pair[0] - origin) as usize..(pair[1] - origin) as usize;
+                decode_chunk(
+                    &buf[span],
+                    info.k,
+                    info.group_size,
+                    None,
+                    (first + i) as u64,
+                    table.clone(),
+                )
+            })
+            .collect()
     }
 
     pub(crate) fn read(
@@ -400,8 +484,9 @@ fn decode_chunk(
         Vec::new()
     };
     for (i, h) in high[..count].iter().enumerate() {
-        let remainder = (u64::from(*h) << low_bits) | bits.take(low_bits)?;
-        let delta = bits.unary()? * threshold + remainder;
+        let (low, quotient) = bits.field_and_unary(low_bits)?;
+        let remainder = (u64::from(*h) << low_bits) | low;
+        let delta = quotient * threshold + remainder;
         prev = prev
             .checked_add(delta)
             .ok_or_else(|| invalid("group fragment overflow"))?;
@@ -695,6 +780,36 @@ mod tests {
 
     fn fixture(size: u16) -> (Vec<u8>, Vec<u64>) {
         fixture_for_memo(size, memo(), crate::SignatureProfile::Bls12381Aug)
+    }
+
+    #[test]
+    fn combined_group_fields_match_the_checked_bit_reader() {
+        for prefix in 0..8 {
+            for width in 1..=20 {
+                for quotient in 0..=63 {
+                    let mut writer = Writer::default();
+                    if prefix > 0 {
+                        writer.put(0, prefix);
+                    }
+                    writer.put(0x9df37, width);
+                    writer.unary(quotient).unwrap();
+                    writer.finish();
+                    for extra in [0, 8] {
+                        writer.bytes.extend(std::iter::repeat_n(0xff, extra));
+                        let mut fast = Bits::new(&writer.bytes);
+                        fast.take(prefix).unwrap();
+                        let mut reference = Bits::new(&writer.bytes);
+                        reference.take(prefix).unwrap();
+                        let expected = (reference.take(width).unwrap(), reference.unary().unwrap());
+                        assert_eq!(fast.field_and_unary(width).unwrap(), expected);
+                        assert_eq!(fast.position, reference.position);
+                    }
+                }
+            }
+        }
+        for len in 0..=12 {
+            assert!(Bits::new(&[0xff; 12][..len]).field_and_unary(12).is_err());
+        }
     }
 
     #[test]

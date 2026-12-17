@@ -1,12 +1,19 @@
-//! Experimental DGX storage for single-member PoS2 groups. The plot identity,
+//! Experimental DGX storage for PoS2 groups. The plot identity,
 //! fragment space, challenge selection and proof format are unchanged.
 //!
 //! The header follows a grouped plot except for the magic. V1 uses Golomb
 //! streams covering 2^(k+8) addresses and one biased byte length per region
 //! with a u16 escape. V2 uses 2^(k+11) addresses and fixed u16 byte lengths.
-//! The reader expands lengths to absolute u32 offsets once, at open time.
+//! Both are single-member formats. V3 indexes pages of sixteen independently
+//! decodable lists in region-major, member-minor order, including multi-member groups.
 mod codec;
 mod dense;
+pub(crate) mod indexed;
+pub use indexed::accelerator::{
+    INDEXED_LIST_LIMIT, IndexedMember, indexed_encoding_tables, write_indexed_encoded,
+    write_indexed_members,
+};
+pub use indexed::{create_indexed_with_engine, transcode_indexed, write_indexed_compact};
 
 use crate::{
     PlotInfo, PlotRequest, PreparedGroup, SignatureProfile, group, invalid, reader::PlotReader,
@@ -25,9 +32,11 @@ pub const MAGIC: &[u8; 5] = b"DGXP\x01";
 pub const REGION_BITS: u8 = 8;
 pub const DENSE_MAGIC: &[u8; 5] = b"DGXP\x02";
 pub const DENSE_BITS: u8 = 11;
+pub const INDEXED_MAGIC: &[u8; 5] = b"DGXP\x03";
+pub const INDEXED_BITS: u8 = 10;
 const ESCAPE: u8 = 255;
 
-/// Select the DGXP wire format for a single-member group.
+/// Select the V1 or V2 wire format for a single-member group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
     Packed,
@@ -384,8 +393,8 @@ pub fn create(
     })
 }
 
-/// Convert one single-member group in either direction, without generating a
-/// new identity or solving any proofs. The source file is always left intact.
+/// Pack a single-member group as V1 or restore a DGXP group of any version.
+/// The source file is always left intact. Plot identities are preserved.
 /// Export requires enough fragments in each standard chunk for Chia's FSE codec.
 pub fn transcode(source: &Path, target: &Path, cancelled: &AtomicBool) -> Result<PlotInfo> {
     convert(source, target, Layout::Packed, cancelled)
@@ -405,6 +414,12 @@ fn convert(
     check_cancelled(cancelled)?;
     let metadata = crate::read_metadata(source)?;
     let info = &metadata.info;
+    if info.is_indexed() {
+        if layout == Layout::Dense {
+            return Err(invalid("restore indexed plots to .gplot before repacking"));
+        }
+        return indexed::restore(source, target, metadata, cancelled);
+    }
     if info.group_id.is_none() || info.group_size != 1 {
         return Err(invalid("conversion requires a single-member PoS2 group"));
     }
@@ -417,7 +432,9 @@ fn convert(
     }
     let unpack = input.is_packed() && layout != Layout::Dense;
     let valid_target = if unpack {
-        target.extension().is_some_and(|ext| ext == "gplot")
+        target
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gplot"))
     } else {
         destination(target)
     };

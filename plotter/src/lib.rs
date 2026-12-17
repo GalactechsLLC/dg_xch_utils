@@ -83,14 +83,22 @@ impl PlotInfo {
             && self.chunks == 1u64 << (self.k - bits)
     }
 
-    /// Both DGXP versions store a single-member group in larger regions.
+    /// All DGXP versions use larger logical regions than standard groups.
     pub fn is_packed(&self) -> bool {
-        self.has_packed_regions(packed::REGION_BITS) || self.is_dense()
+        self.has_packed_regions(packed::REGION_BITS) || self.is_dense() || self.is_indexed()
     }
 
     /// DGXP v2 groups 32 standard regions into each dense region.
     pub fn is_dense(&self) -> bool {
         self.has_packed_regions(packed::DENSE_BITS)
+    }
+
+    /// In DGXP v3 each logical region spans sixteen standard regions of all members.
+    pub fn is_indexed(&self) -> bool {
+        self.group_id.is_some()
+            && self.group_size != 0
+            && (18..=28).contains(&self.k)
+            && self.chunks == 1u64 << (self.k - packed::INDEXED_BITS)
     }
 }
 
@@ -264,6 +272,7 @@ pub fn inspect_reader(file: &mut (impl Read + Seek)) -> Result<PlotInfo, Error> 
     if &header[..4] == b"PoS2"
         || &header[..5] == packed::MAGIC
         || &header[..5] == packed::DENSE_MAGIC
+        || &header[..5] == packed::INDEXED_MAGIC
     {
         return group::inspect(file, file_bytes);
     }
@@ -412,7 +421,7 @@ pub fn create_group_for_profile_with_engine(
     group_size: u16,
     limits: PlotLimits,
     cancelled: &AtomicBool,
-    mut engine: impl FnMut(
+    engine: impl FnMut(
         ProofParams,
         PlotLimits,
         &AtomicBool,
@@ -426,29 +435,14 @@ pub fn create_group_for_profile_with_engine(
     }
     let (first, memo) = identity_for_request(request, profile, true)?;
     publish_with_writer(first, &memo, destination, cancelled, |first, file, memo| {
-        let group = first
-            .group_id()
-            .ok_or_else(|| invalid("missing group ID"))?;
-        let mut plots = Vec::with_capacity(usize::from(group_size));
-        let mut remaining = limits;
-        for index in 0..group_size {
-            let params = ProofParams::for_group(
-                group,
-                index,
-                request.meta_group,
-                request.k,
-                request.strength,
-            )?;
-            let plot = engine(params.clone(), remaining, cancelled)?;
-            if plot.params() != &params {
-                return Err(invalid("plot engine returned different group parameters"));
-            }
-            remaining.memory_bytes = remaining
-                .memory_bytes
-                .checked_sub(plot.fragments().len() as u64 * 8)
-                .ok_or_else(|| invalid("group plots exceed memory budget"))?;
-            plots.push(plot);
-        }
+        let plots = build_group_plots(
+            &first,
+            request.meta_group,
+            group_size,
+            limits,
+            cancelled,
+            engine,
+        )?;
         if packed::destination(destination) {
             return packed::write_compact(file, &plots[0], request.meta_group, memo, cancelled);
         }
@@ -480,6 +474,38 @@ pub fn create_group_for_profile_with_engine(
             },
         )
     })
+}
+
+fn build_group_plots(
+    first: &ProofParams,
+    meta_group: u8,
+    group_size: u16,
+    mut remaining: PlotLimits,
+    cancelled: &AtomicBool,
+    mut engine: impl FnMut(
+        ProofParams,
+        PlotLimits,
+        &AtomicBool,
+    ) -> Result<dg_xch_pos2::compact::CompactPlot, Error>,
+) -> Result<Vec<dg_xch_pos2::compact::CompactPlot>, Error> {
+    let group = first
+        .group_id()
+        .ok_or_else(|| invalid("missing group ID"))?;
+    let mut plots = Vec::with_capacity(usize::from(group_size));
+    for index in 0..group_size {
+        dg_xch_pos2::compute::check_cancelled(cancelled)?;
+        let params = ProofParams::for_group(group, index, meta_group, first.k(), first.strength())?;
+        let plot = engine(params.clone(), remaining, cancelled)?;
+        if plot.params() != &params {
+            return Err(invalid("plot engine returned different group parameters"));
+        }
+        remaining.memory_bytes = remaining
+            .memory_bytes
+            .checked_sub(plot.fragments().len() as u64 * 8)
+            .ok_or_else(|| invalid("group plots exceed memory budget"))?;
+        plots.push(plot);
+    }
+    Ok(plots)
 }
 
 pub fn create_with_engine(
@@ -665,7 +691,10 @@ fn create_identity(
 }
 
 fn grouped_destination(destination: &Path) -> bool {
-    destination.extension().is_some_and(|ext| ext == "gplot") || packed::destination(destination)
+    destination
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gplot"))
+        || packed::destination(destination)
 }
 
 pub fn create_with_writer(

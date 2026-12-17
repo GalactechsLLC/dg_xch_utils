@@ -1,5 +1,5 @@
 use dg_xch_core::plots::PlotHeader;
-use dg_xch_plotter::packed::{DENSE_MAGIC, MAGIC as PACKED_MAGIC};
+use dg_xch_plotter::packed::{DENSE_MAGIC, INDEXED_MAGIC, MAGIC as PACKED_MAGIC};
 use dg_xch_pos::plots::plot_reader::read_plot_file_header_async;
 use log::warn;
 use std::collections::{HashMap, HashSet};
@@ -22,7 +22,8 @@ pub fn detect_plot_format(mut input: impl Read) -> Result<PlotFormat, Error> {
         b"pos2" | b"PoS2" => return Ok(PlotFormat::Pos2),
         magic if magic == &PACKED_MAGIC[..4] => {
             input.read_exact(&mut prefix[4..5])?;
-            if &prefix[..5] != PACKED_MAGIC && &prefix[..5] != DENSE_MAGIC {
+            let magic = &prefix[..5];
+            if magic != PACKED_MAGIC && magic != DENSE_MAGIC && magic != INDEXED_MAGIC {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
                     "Unsupported packed plot version",
@@ -101,10 +102,10 @@ impl PlotInventory {
                         }
                     };
                     let path = entry.path();
-                    let supported = matches!(
-                        path.extension().and_then(|extension| extension.to_str()),
-                        Some("plot" | "gplot")
-                    ) || dg_xch_plotter::packed::destination(&path);
+                    let supported = path
+                        .extension()
+                        .is_some_and(|ext| ext == "plot" || ext.eq_ignore_ascii_case("gplot"))
+                        || dg_xch_plotter::packed::destination(&path);
                     if !supported || !path.is_file() {
                         continue;
                     }
@@ -189,6 +190,7 @@ mod tests {
             (b"PoS2\x02".to_vec(), PlotFormat::Pos2),
             (b"DGXP\x01".to_vec(), PlotFormat::Pos2),
             (b"DGXP\x02".to_vec(), PlotFormat::Pos2),
+            (b"DGXP\x03".to_vec(), PlotFormat::Pos2),
             (b"PLOT".to_vec(), PlotFormat::Bladebit),
             (legacy_header(b"mmx-v3.0"), PlotFormat::Gigahorse),
             (legacy_header(b"mmx-v2.5"), PlotFormat::Gigahorse),
@@ -218,7 +220,9 @@ mod tests {
             ("next.plot", b"pos2".to_vec()),
             ("group.gplot", b"PoS2\x02".to_vec()),
             ("packed.dgplot", PACKED_MAGIC.to_vec()),
+            ("restored.GPLOT", b"PoS2\x02".to_vec()),
             ("dense.DGPLOT", DENSE_MAGIC.to_vec()),
+            ("indexed.dgplot", INDEXED_MAGIC.to_vec()),
             ("bad.dgplot", b"DGXP\xff".to_vec()),
             ("pending.dgplot.partial", PACKED_MAGIC.to_vec()),
             ("unsupported.plot", legacy_header(b"mmx-v2.5")),
@@ -233,16 +237,20 @@ mod tests {
         ])
         .await
         .unwrap();
-        assert_eq!(inventory.entries.len(), 8);
+        assert_eq!(inventory.entries.len(), 10);
         assert_eq!(inventory.classic_paths().len(), 2);
         assert_eq!(inventory.paths(PlotFormat::Gigahorse).len(), 2);
         assert_eq!(
             inventory.paths(PlotFormat::Pos2),
-            ["dense.DGPLOT", "group.gplot", "next.plot", "packed.dgplot"].map(|name| directory
-                .path()
-                .join(name)
-                .canonicalize()
-                .unwrap())
+            [
+                "dense.DGPLOT",
+                "group.gplot",
+                "indexed.dgplot",
+                "next.plot",
+                "packed.dgplot",
+                "restored.GPLOT"
+            ]
+            .map(|name| directory.path().join(name).canonicalize().unwrap())
         );
         std::fs::remove_file(directory.path().join("classic.plot")).unwrap();
         let refreshed = PlotInventory::scan(vec![directory.path().to_owned()])

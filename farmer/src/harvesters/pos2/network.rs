@@ -27,7 +27,7 @@ use dg_xch_pos::pos2::plotting::PlotLimits;
 use dg_xch_pos::pos2::quality::quality_hash;
 use dg_xch_pos::pos2::validator::ProofValidator;
 use log::{info, warn};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 #[cfg(test)]
 use std::fs::File;
 use std::io::{Error, ErrorKind};
@@ -852,29 +852,49 @@ fn discover(
     constants: &ConsensusConstants,
     running: &AtomicBool,
 ) -> Result<HashMap<String, Arc<FarmingPlot>>, Error> {
-    let mut plots = HashMap::new();
-    let mut plot_ids = HashSet::new();
+    let mut by_id = HashMap::<_, Arc<FarmingPlot>>::new();
     for path in paths {
         if !running.load(Ordering::Acquire) {
             return Err(Error::new(ErrorKind::Interrupted, "farmer stopped"));
         }
         match FarmingPlot::open(path.clone(), keys, constants) {
             Ok(plot) => {
-                if !plot_ids.insert((plot.info.group_id.is_some(), plot.info.plot_id)) {
+                let id = (plot.info.group_id.is_some(), plot.info.plot_id);
+                if let Some(kept) = by_id.get_mut(&id) {
+                    if kept.info.group_size == plot.info.group_size {
+                        warn!(
+                            "Skipping duplicate PoS2 plot {}. Only one copy of a plot identity can farm.",
+                            path.display()
+                        );
+                        continue;
+                    }
+                    // Groups start at member zero, so the smaller group is a prefix.
+                    let mut skipped = Arc::new(plot);
+                    if skipped.info.group_size > kept.info.group_size {
+                        std::mem::swap(kept, &mut skipped);
+                    }
                     warn!(
-                        "Skipping duplicate PoS2 plot {}. Only one copy of a plot identity can farm.",
-                        path.display()
+                        "Skipping overlapping PoS2 group {} ({} members). Farming {} ({} members).",
+                        skipped.path.path.display(),
+                        skipped.info.group_size,
+                        kept.path.path.display(),
+                        kept.info.group_size
                     );
                     continue;
                 }
-                if plots.len() == MAX_DISCOVERED_PLOTS {
+                if by_id.len() == MAX_DISCOVERED_PLOTS {
                     return Err(Error::other("PoS2 plot registry limit exceeded"));
                 }
-                plots.try_reserve(1).map_err(Error::other)?;
-                plots.insert(plot.path.identifier().to_owned(), Arc::new(plot));
+                by_id.try_reserve(1).map_err(Error::other)?;
+                by_id.insert(id, Arc::new(plot));
             }
             Err(error) => warn!("Cannot farm PoS2 plot {}: {error}", path.display()),
         }
+    }
+    let mut plots = HashMap::new();
+    plots.try_reserve(by_id.len()).map_err(Error::other)?;
+    for plot in by_id.into_values() {
+        plots.insert(plot.path.identifier().to_owned(), plot);
     }
     Ok(plots)
 }
@@ -1419,25 +1439,99 @@ mod tests {
         assert!(discover(&paths, &keys, &constants(), &AtomicBool::new(false)).is_err());
     }
 
+    #[test]
+    fn discovery_keeps_the_largest_overlapping_group_in_either_order() {
+        use dg_xch_pos::pos2::compact::CompactPlot;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (_, keys, _) = fixture(directory.path(), 2, true);
+        let mut constants = dg_xch_core::consensus::constants::MAINNET;
+        constants.plot_size_v2 = 18;
+        let request = dg_xch_plotter::PlotRequest {
+            farmer_public_key: keys.farmer_public_keys[0].const_bytes(),
+            pool: dg_xch_plotter::PoolBinding::Contract(keys.pool_contract_hashes[0].const_bytes()),
+            k: 18,
+            strength: constants.min_plot_strength,
+            index: 0,
+            meta_group: 0,
+            testnet: false,
+        };
+        let cancelled = AtomicBool::new(false);
+        // Eight evenly spaced values per k18 region suffice for both encoders.
+        let compact = |params| {
+            CompactPlot::from_sorted_fragments(
+                params,
+                (0..1u64 << 15).map(|i| i << 21).collect(),
+                [1 << 18, 0, 0, 1 << 15],
+                &cancelled,
+            )
+        };
+        let single = directory.path().join("single.GPLOT");
+        let info = dg_xch_plotter::create_compact_with_engine(
+            &request,
+            &single,
+            PlotLimits::default(),
+            &cancelled,
+            |params, _, _| compact(params),
+        )
+        .unwrap();
+        let group = info.group_id.unwrap().into();
+        let members = [0, 1].map(|index| {
+            compact(ProofParams::for_group(group, index, 0, 18, info.strength).unwrap()).unwrap()
+        });
+        let larger = directory.path().join("larger.dgplot");
+        dg_xch_plotter::packed::write_indexed_compact(
+            &mut File::create(&larger).unwrap(),
+            &members,
+            0,
+            &dg_xch_plotter::read_metadata(&single).unwrap().memo,
+            &cancelled,
+        )
+        .unwrap();
+        let mut paths = [single, larger.clone()];
+        for _ in 0..2 {
+            let plots = discover(&paths, &keys, &constants, &AtomicBool::new(true)).unwrap();
+            assert_eq!(plots.len(), 1);
+            let kept = plots.values().next().unwrap();
+            assert_eq!(kept.path.path, larger);
+            assert_eq!(kept.info.group_size, 2);
+            paths.reverse();
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum GroupStorage {
+        Standard,
+        Packed,
+        Dense,
+        Indexed,
+    }
+
     #[tokio::test]
     #[ignore = "creates and farms a two-member k18 beta plot group in release mode"]
     async fn farms_public_grouped_signage_point() {
-        farm_public_group(None).await;
+        farm_public_group(GroupStorage::Standard).await;
     }
 
     #[tokio::test]
     #[ignore = "creates and farms an experimental k18 packed group in release mode"]
     async fn farms_packed_signage_point() {
-        farm_public_group(Some(dg_xch_plotter::packed::Layout::Packed)).await;
+        farm_public_group(GroupStorage::Packed).await;
     }
 
     #[tokio::test]
     #[ignore = "creates and farms a dense k18 group in release mode"]
     async fn farms_dense_signage_point() {
-        farm_public_group(Some(dg_xch_plotter::packed::Layout::Dense)).await;
+        farm_public_group(GroupStorage::Dense).await;
     }
 
-    async fn farm_public_group(packed: Option<dg_xch_plotter::packed::Layout>) {
+    #[tokio::test]
+    #[ignore = "creates, indexes and farms a two-member k18 group in release mode"]
+    async fn farms_indexed_signage_point() {
+        farm_public_group(GroupStorage::Indexed).await;
+    }
+
+    async fn farm_public_group(storage: GroupStorage) {
         let farmer = SecretKey::key_gen(&[3; 32], &[]).unwrap();
         let pool = SecretKey::key_gen(&[4; 32], &[]).unwrap();
         let mut constants = dg_xch_core::consensus::constants::MAINNET;
@@ -1456,7 +1550,7 @@ mod tests {
             keys,
             farmer.sk_to_pk().to_bytes(),
             pool.sk_to_pk().to_bytes(),
-            packed,
+            storage,
         )
         .await;
     }
@@ -1480,7 +1574,7 @@ mod tests {
             pool_public_keys: Vec::new(),
             pool_contract_hashes: Vec::new(),
         };
-        farm_grouped_signage_point(constants, keys, farmer, pool, None).await;
+        farm_grouped_signage_point(constants, keys, farmer, pool, GroupStorage::Standard).await;
     }
 
     async fn farm_grouped_signage_point(
@@ -1488,7 +1582,7 @@ mod tests {
         keys: FarmingKeys,
         farmer: [u8; 48],
         pool: [u8; 48],
-        packed: Option<dg_xch_plotter::packed::Layout>,
+        storage: GroupStorage,
     ) {
         let directory = tempfile::tempdir().unwrap();
         let request = dg_xch_plotter::PlotRequest {
@@ -1500,31 +1594,42 @@ mod tests {
             meta_group: 0,
             testnet: constants.is_testnet,
         };
-        let (name, members) = if packed.is_some() {
-            ("fixture.dgplot", 1)
-        } else {
-            ("fixture.gplot", 2)
+        let (name, members) = match storage {
+            GroupStorage::Packed | GroupStorage::Dense => ("fixture.dgplot", 1),
+            GroupStorage::Standard | GroupStorage::Indexed => ("fixture.gplot", 2),
         };
+        let source = directory.path().join(name);
+        let cancelled = AtomicBool::new(false);
         let info = dg_xch_plotter::create_group_for_profile_with_engine(
             &request,
             constants.signature_profile,
-            &directory.path().join(name),
+            &source,
             members,
             PlotLimits::default(),
-            &AtomicBool::new(false),
+            &cancelled,
             dg_xch_pos::pos2::compact::CompactPlot::build,
         )
         .unwrap();
-        assert_eq!(info.is_packed(), packed.is_some());
-        if packed == Some(dg_xch_plotter::packed::Layout::Dense) {
-            let source = directory.path().join(name);
-            let dense = directory.path().join("dense.dgplot");
-            let info =
-                dg_xch_plotter::packed::transcode_dense(&source, &dense, &AtomicBool::new(false))
-                    .unwrap();
-            assert!(info.is_dense());
-            std::fs::remove_file(source).unwrap();
-        }
+        let info = match storage {
+            GroupStorage::Dense | GroupStorage::Indexed => {
+                let target = directory.path().join("converted.dgplot");
+                let convert = if storage == GroupStorage::Indexed {
+                    dg_xch_plotter::packed::transcode_indexed
+                } else {
+                    dg_xch_plotter::packed::transcode_dense
+                };
+                let converted = convert(&source, &target, &cancelled).unwrap();
+                assert_eq!(converted.group_id, info.group_id);
+                // Only the converted plot should be available for discovery and recovery.
+                std::fs::remove_file(source).unwrap();
+                converted
+            }
+            GroupStorage::Standard | GroupStorage::Packed => info,
+        };
+        assert_eq!(info.group_size, members);
+        assert_eq!(info.is_packed(), storage != GroupStorage::Standard);
+        assert_eq!(info.is_dense(), storage == GroupStorage::Dense);
+        assert_eq!(info.is_indexed(), storage == GroupStorage::Indexed);
         let backend = match std::env::var("POS2_TEST_BACKEND").as_deref() {
             Ok("vulkan") => Pos2Backend::Vulkan,
             Ok("cuda") => Pos2Backend::Cuda,
