@@ -2214,9 +2214,14 @@ impl dg_xch_stores::BlockStore for FaultStore {
         self.inner.persist_sub_epoch_segments(ses_hash, bytes).await
     }
     async fn build_indexes(&self) -> Result<(), dg_xch_stores::StoreError> {
-        self.build_calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.build_indexes().await
+    }
+    async fn build_index_step(
+        &self,
+        indexes: crate::config::SqliteIndexes,
+    ) -> Result<bool, dg_xch_stores::StoreError> {
+        self.build_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.build_index_step(indexes).await
     }
     async fn shed_service_indexes(&self) -> Result<(), dg_xch_stores::StoreError> {
         self.shed_calls
@@ -2309,8 +2314,7 @@ async fn ub_store_error_requeues_candidate_never_counts_it_as_prev_unknown() {
     );
 }
 
-#[tokio::test]
-async fn deep_fall_behind_sheds_indexes_once_and_the_tip_edge_rebuilds() {
+async fn confirm_index_test_peak(store: &FaultStore, height: u32, age_secs: u64) {
     use dg_xch_core::blockchain::class_group_element::ClassgroupElement;
 
     // A minimal main-chain record at `height` whose transaction-block timestamp is `ts` —
@@ -2345,87 +2349,122 @@ async fn deep_fall_behind_sheds_indexes_once_and_the_tip_edge_rebuilds() {
         }
     }
 
-    async fn confirm_at<S: dg_xch_stores::BlockStore + dg_xch_stores::CoinStore>(
-        store: &S,
-        height: u32,
-        ts: u64,
-    ) {
-        let rec = rec_at(height, ts);
-        store
-            .add_block_records(std::slice::from_ref(&rec))
-            .await
-            .expect("record");
-        store.set_peak(&rec.header_hash).await.expect("peak");
-    }
-
-    async fn wait_count(counter: &Arc<std::sync::atomic::AtomicUsize>, want: usize) -> bool {
-        for _ in 0..200 {
-            if counter.load(Ordering::Relaxed) == want {
-                return true;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        counter.load(Ordering::Relaxed) == want
-    }
-
-    let nanos = SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
-        .as_nanos();
-    let db =
-        std::env::temp_dir().join(format!("fn_idxphase_{}_{nanos}.sqlite", std::process::id()));
-    let inner = open_backend(&Backend::Sqlite(db)).await.expect("store");
-    let store = Arc::new(FaultStore::new(inner, Arc::new(AtomicBool::new(false))));
-    let node = Arc::new(
-        FullNode::boot_with_store(
-            Config {
-                p2p: P2pSettings::default(),
-                listen: "127.0.0.1:0".parse().unwrap(),
-                rpc: "127.0.0.1:0".parse().unwrap(),
-                introducer: None,
-                manual_peers: Vec::new(),
-                advertise: None,
-                backend: Backend::Sqlite(std::path::PathBuf::from("unused")),
-                network_id: "mainnet".to_string(),
-                capture_dir: None,
-                genesis_sync: false,
-                sync_from: 0,
-                uncompact: false,
-                prefetch_memory_mb: None,
-                prefetch_max_inflight: None,
-                chain_definition: None,
-                performance: Default::default(),
-                trusted_peers: Vec::new(),
-                trusted_cidrs: Vec::new(),
-                rpc_tls: crate::config::RpcTlsMode::Local,
-                debug_endpoints: false,
-            },
-            store.clone(),
-        )
-        .expect("boot node"),
-    );
-    let now = || {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    };
+        .as_secs();
+    let rec = rec_at(height, now - age_secs);
+    store
+        .add_block_records(std::slice::from_ref(&rec))
+        .await
+        .expect("record");
+    store.set_peak(&rec.header_hash).await.expect("peak");
+}
 
-    confirm_at(&*store, 100, now()).await;
-    node.claimed_peak.store(100, Ordering::Relaxed);
+async fn index_test_node() -> (tempfile::TempDir, FullNode<FaultStore>) {
+    let directory = tempfile::tempdir().unwrap();
+    let backend = Backend::Sqlite(directory.path().join("chain.db"));
+    let inner = open_backend(&backend).await.expect("store");
+    let store = Arc::new(FaultStore::new(inner, Arc::new(AtomicBool::new(false))));
+    let node = FullNode::boot_with_store(
+        Config {
+            p2p: P2pSettings::default(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            rpc: "127.0.0.1:0".parse().unwrap(),
+            introducer: None,
+            manual_peers: Vec::new(),
+            advertise: None,
+            backend,
+            network_id: "mainnet".to_string(),
+            capture_dir: None,
+            genesis_sync: false,
+            sync_from: 0,
+            uncompact: false,
+            prefetch_memory_mb: None,
+            prefetch_max_inflight: None,
+            chain_definition: None,
+            performance: Default::default(),
+            trusted_peers: Vec::new(),
+            trusted_cidrs: Vec::new(),
+            rpc_tls: crate::config::RpcTlsMode::Local,
+            debug_endpoints: false,
+        },
+        store,
+    )
+    .expect("boot node");
+    (directory, node)
+}
+
+async fn run_index_pass(node: &FullNode<FaultStore>) {
     node.update_synced().await;
-    assert!(
-        wait_count(&store.build_calls, 1).await,
+    let mut tasks = node.maintenance_tasks.lock().await;
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+}
+
+// Advance only the scheduler delay. Keep real time running for SQLx worker I/O.
+async fn advance_index_delay() {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn sqlite_index_steps_resume_at_tip_and_stop_on_shutdown() {
+    use crate::config::SqliteIndexes;
+    let (_directory, mut node) = index_test_node().await;
+    let store = node.store.clone();
+    let telemetry = store.inner.telemetry().unwrap();
+    confirm_index_test_peak(&store, 100, 0).await;
+    node.claimed_peak.store(100, Ordering::Relaxed);
+    node.config.performance.sqlite_indexes = SqliteIndexes::Off;
+    run_index_pass(&node).await;
+    assert_eq!(store.build_calls.load(Ordering::Relaxed), 0);
+
+    node.config.performance.sqlite_indexes = SqliteIndexes::Reorg;
+    run_index_pass(&node).await;
+    assert_eq!(telemetry.schema_statements.load(Ordering::Relaxed), 1);
+    advance_index_delay().await;
+    node.claimed_peak.store(101, Ordering::Relaxed);
+    run_index_pass(&node).await;
+    assert_eq!(store.build_calls.load(Ordering::Relaxed), 1);
+    confirm_index_test_peak(&store, 101, 0).await;
+    run_index_pass(&node).await;
+    assert_eq!(telemetry.schema_statements.load(Ordering::Relaxed), 2);
+    advance_index_delay().await;
+    run_index_pass(&node).await;
+    assert_eq!(store.build_calls.load(Ordering::Relaxed), 2);
+
+    // A late sync update after shutdown would otherwise start an opted-in drop.
+    node.config.performance.sqlite_shed_indexes = true;
+    confirm_index_test_peak(&store, 102, 3_600).await;
+    node.claimed_peak.store(102 + 50_001, Ordering::Relaxed);
+    node.run.store(false, Ordering::Relaxed);
+    node.stop_maintenance().await;
+    run_index_pass(&node).await;
+    assert_eq!(store.shed_calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn opt_in_deep_fall_behind_sheds_indexes_once_and_the_tip_edge_rebuilds() {
+    let (_directory, mut node) = index_test_node().await;
+    let store = node.store.clone();
+    confirm_index_test_peak(&store, 100, 0).await;
+    node.claimed_peak.store(100, Ordering::Relaxed);
+    run_index_pass(&node).await;
+    assert_eq!(
+        store.build_calls.load(Ordering::Relaxed),
+        1,
         "the sync->tip rising edge fires the deferred index build"
     );
 
     // A shallow fall (stale tip, a few blocks behind) must NOT shed — hysteresis.
-    confirm_at(&*store, 110, now() - 3_600).await;
+    confirm_index_test_peak(&store, 110, 3_600).await;
     node.claimed_peak.store(120, Ordering::Relaxed);
     for _ in 0..3 {
-        node.update_synced().await;
+        run_index_pass(&node).await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(
         store.shed_calls.load(Ordering::Relaxed),
         0,
@@ -2433,27 +2472,41 @@ async fn deep_fall_behind_sheds_indexes_once_and_the_tip_edge_rebuilds() {
     );
 
     node.claimed_peak.store(110 + 50_001, Ordering::Relaxed);
-    node.update_synced().await;
-    assert!(
-        wait_count(&store.shed_calls, 1).await,
+    run_index_pass(&node).await;
+    assert_eq!(
+        store.shed_calls.load(Ordering::Relaxed),
+        0,
+        "SQLite retains indexes during deep catch-up by default"
+    );
+
+    node.config.performance.sqlite_shed_indexes = true;
+    node.claimed_peak.store(110 + 50_000, Ordering::Relaxed);
+    run_index_pass(&node).await;
+    assert_eq!(store.shed_calls.load(Ordering::Relaxed), 0);
+    node.claimed_peak.store(110 + 50_001, Ordering::Relaxed);
+    run_index_pass(&node).await;
+    assert_eq!(
+        store.shed_calls.load(Ordering::Relaxed),
+        1,
         "the deep falling edge sheds the secondary indexes"
     );
     for _ in 0..3 {
-        node.update_synced().await;
+        run_index_pass(&node).await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(
         store.shed_calls.load(Ordering::Relaxed),
         1,
         "the shed is one-shot per falling edge"
     );
 
-    confirm_at(&*store, 200, now()).await;
+    advance_index_delay().await;
+    confirm_index_test_peak(&store, 200, 0).await;
     node.claimed_peak.store(200, Ordering::Relaxed);
-    node.update_synced().await;
-    assert!(
-        wait_count(&store.build_calls, 2).await,
-        "the next tip edge rebuilds what the shed dropped"
+    run_index_pass(&node).await;
+    assert_eq!(
+        store.build_calls.load(Ordering::Relaxed),
+        2,
+        "the next tip edge begins rebuilding the shed indexes"
     );
 }
 

@@ -13,6 +13,17 @@ const STALL_INTERVAL: Duration = Duration::from_secs(30);
 const ESCALATION_INTERVAL: Duration = Duration::from_secs(60);
 const IDLE_WAL_RECLAIM_BYTES: u64 = 128 * 1024 * 1024;
 const IDLE_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+// At 1 GiB of allocated WAL, take a turn between writes even during bulk sync.
+// An open transaction or pinned reader can still keep the file above this threshold.
+const WAL_PRESSURE_BYTES: u64 = 1024 * 1024 * 1024;
+// A busy reader may persist across many commits. Space out attempts to pause the writer.
+const PRESSURE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Truncate {
+    Opportunistic,
+    Queued,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct CheckpointOutcome {
@@ -62,6 +73,7 @@ impl Schedule {
         frame_bytes: u64,
         budget: u64,
         near_tip: bool,
+        allocated: u64,
     ) -> Option<&'static str> {
         let elapsed = now.duration_since(self.last_pass);
         if elapsed < MIN_PASS_INTERVAL {
@@ -76,6 +88,11 @@ impl Schedule {
         }
         if self.retry && elapsed >= RETRY_INTERVAL {
             return Some("backlog");
+        }
+        // Schema statements and external writes can grow the allocation without
+        // changing the writer's sampled page count. Check it before the idle backoff.
+        if self.allocation_reclaim(now, near_tip, allocated).is_some() {
+            return Some("interval");
         }
         // A drained, unchanged WAL needs no per-second fsync/probe. Keep a
         // periodic fallback for writes from maintenance or external connections.
@@ -129,15 +146,53 @@ impl Schedule {
             .map_or(0, |since| now.duration_since(since).as_secs())
     }
 
-    fn may_reclaim_allocation(&self, now: Instant, near_tip: bool, allocated: u64) -> bool {
-        near_tip
+    fn allocation_reclaim(&self, now: Instant, near_tip: bool, allocated: u64) -> Option<Truncate> {
+        if allocated >= WAL_PRESSURE_BYTES
+            && self
+                .last_escalation
+                .is_none_or(|last| now.duration_since(last) >= PRESSURE_RETRY_INTERVAL)
+        {
+            return Some(Truncate::Queued);
+        }
+        (near_tip
             && allocated >= IDLE_WAL_RECLAIM_BYTES
             && self
                 .previous
                 .is_some_and(CheckpointOutcome::fully_checkpointed)
             && self
                 .last_escalation
-                .is_none_or(|last| now.duration_since(last) >= ESCALATION_INTERVAL)
+                .is_none_or(|last| now.duration_since(last) >= ESCALATION_INTERVAL))
+        .then_some(Truncate::Opportunistic)
+    }
+
+    async fn truncate(
+        &mut self,
+        mode: Truncate,
+        conn: &mut SqliteConnection,
+        telemetry: &StoreTelemetry,
+        prev_checkpointed: &mut i64,
+        writer: &Mutex<SqliteConnection>,
+    ) {
+        // Keep the FIFO slot even behind a long batch or CREATE INDEX. Maintenance
+        // releases this mutex between statements. Aborting the worker cancels the wait.
+        let _guard = match mode {
+            Truncate::Queued => writer.lock().await,
+            Truncate::Opportunistic => {
+                let Ok(guard) = writer.try_lock() else {
+                    telemetry
+                        .checkpoint_escalation_deferred
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                guard
+            }
+        };
+        // The dedicated connection has zero busy timeout. A pinned reader can
+        // return SQLITE_BUSY immediately. Copying frames and syncing still take I/O time.
+        let outcome = checkpoint_pass(conn, telemetry, prev_checkpointed, "TRUNCATE").await;
+        let now = Instant::now();
+        self.last_escalation = Some(now);
+        self.observe(now, outcome);
     }
 }
 
@@ -175,21 +230,14 @@ pub(super) fn spawn_checkpointer(
                 .checkpoint_no_progress_seconds
                 .store(schedule.progress_age(now), Ordering::Relaxed);
             let writes = telemetry.cache_writes.load(Ordering::Relaxed);
-            let reclaim = schedule.may_reclaim_allocation(
+            let Some(reason) = schedule.reason(
                 now,
+                writes,
+                frame_bytes,
+                budget,
                 near_tip.load(Ordering::Relaxed),
                 std::fs::metadata(&wal_path).map_or(0, |metadata| metadata.len()),
-            );
-            let Some(reason) = schedule
-                .reason(
-                    now,
-                    writes,
-                    frame_bytes,
-                    budget,
-                    near_tip.load(Ordering::Relaxed),
-                )
-                .or_else(|| reclaim.then_some("interval"))
-            else {
+            ) else {
                 continue;
             };
             match reason {
@@ -205,25 +253,20 @@ pub(super) fn spawn_checkpointer(
             schedule.writes_at_pass = writes;
             schedule.observe(now, passive);
             let allocated = std::fs::metadata(&wal_path).map_or(0, |metadata| metadata.len());
+            // PASSIVE copies what it can before we pause the writer. Recheck the
+            // allocation because a bulk commit may have landed during the pass.
             if passive.is_some()
-                && (schedule.may_escalate(now, frame_bytes, budget)
-                    || schedule.may_reclaim_allocation(
-                        now,
-                        near_tip.load(Ordering::Relaxed),
-                        allocated,
-                    ))
+                && let Some(mode) = schedule
+                    .allocation_reclaim(now, near_tip.load(Ordering::Relaxed), allocated)
+                    .or_else(|| {
+                        schedule
+                            .may_escalate(now, frame_bytes, budget)
+                            .then_some(Truncate::Opportunistic)
+                    })
             {
-                if let Ok(_writer_guard) = writer.try_lock() {
-                    schedule.last_escalation = Some(now);
-                    let outcome =
-                        checkpoint_pass(&mut conn, &telemetry, &mut prev_checkpointed, "TRUNCATE")
-                            .await;
-                    schedule.observe(Instant::now(), outcome);
-                } else {
-                    telemetry
-                        .checkpoint_escalation_deferred
-                        .fetch_add(1, Ordering::Relaxed);
-                }
+                schedule
+                    .truncate(mode, &mut conn, &telemetry, &mut prev_checkpointed, &writer)
+                    .await;
             }
             telemetry
                 .checkpoint_no_progress_seconds

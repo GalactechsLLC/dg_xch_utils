@@ -111,6 +111,17 @@ pub struct FullNodeArgs {
         help = "SQLite bulk writer cache budget in MiB; default 256, near-tip remains 64"
     )]
     sqlite_writer_cache_mb: Option<u64>,
+    /// Automatic SQLite indexes at tip. Basic omits the three paging indexes.
+    /// Reorg builds only rollback indexes. Off leaves rollback indexes to on-demand recovery.
+    #[arg(env = "DGX_FULL_NODE_SQLITE_INDEXES", long, default_value = "full", value_parser = ["full", "basic", "reorg", "off"])]
+    sqlite_indexes: String,
+    /// Allow SQLite to drop deferred indexes when over 50,000 blocks behind.
+    #[arg(
+        env = "DGX_FULL_NODE_SQLITE_SHED_INDEXES",
+        long,
+        default_value_t = false
+    )]
+    sqlite_shed_indexes: bool,
     #[arg(
         env = "DGX_FULL_NODE_COALESCE_COIN_WRITES",
         long,
@@ -329,6 +340,15 @@ impl FullNodeArgs {
         config.performance.confirm_transaction_coin_changes = self.confirm_transaction_coin_changes;
         config.performance.confirm_transaction_coin_mb = self.confirm_transaction_coin_mb;
         config.performance.sqlite_writer_cache_mb = self.sqlite_writer_cache_mb;
+        config.performance.sqlite_indexes = self.sqlite_indexes.parse().map_err(Error::other)?;
+        config.performance.sqlite_shed_indexes = self.sqlite_shed_indexes;
+        if !matches!(config.backend, dg_full_node::Backend::Sqlite(_))
+            && (self.sqlite_shed_indexes || self.sqlite_indexes != "full")
+        {
+            return Err(Error::other(
+                "SQLite index options require a SQLite database",
+            ));
+        }
         config.performance.coalesce_coin_writes = self.coalesce_coin_writes;
         config.performance.validate().map_err(Error::other)?;
         Ok(config)
@@ -442,6 +462,55 @@ mod network_tests {
             RootCommands::FullNode(args) => args.config(),
             _ => Err(Error::other("expected full-node command")),
         }
+    }
+
+    #[test]
+    fn sqlite_index_options_apply_to_flags_and_configuration() {
+        use dg_full_node::config::SqliteIndexes;
+        let defaults = config(&["dgx", "full-node"]).unwrap().performance;
+        assert_eq!(defaults.sqlite_indexes, SqliteIndexes::Full);
+        assert!(!defaults.sqlite_shed_indexes);
+        let basic = config(&[
+            "dgx",
+            "full-node",
+            "--sqlite-indexes",
+            "basic",
+            "--sqlite-shed-indexes",
+        ])
+        .unwrap();
+        assert_eq!(basic.performance.sqlite_indexes, SqliteIndexes::Basic);
+        assert!(basic.performance.sqlite_shed_indexes);
+        for invalid in [
+            &["dgx", "full-node", "--sqlite-indexes", "unknown"][..],
+            &[
+                "dgx",
+                "full-node",
+                "--sqlite-indexes",
+                "off",
+                "--sqlite-shed-indexes",
+            ],
+            &[
+                "dgx",
+                "full-node",
+                "--db",
+                "mmap:///data",
+                "--sqlite-indexes",
+                "basic",
+            ],
+        ] {
+            assert!(config(invalid).is_err());
+        }
+        let cli = Cli::try_parse_from(["dgx", "full-node"]).unwrap();
+        let RootCommands::FullNode(mut args) = cli.action else {
+            panic!("wrong command")
+        };
+        args.apply_document(
+            serde_json::json!({"sqlite_indexes":"reorg","sqlite_shed_indexes":true}),
+        )
+        .unwrap();
+        let parsed = args.config().unwrap().performance;
+        assert_eq!(parsed.sqlite_indexes, SqliteIndexes::Reorg);
+        assert!(parsed.sqlite_shed_indexes);
     }
 
     #[test]

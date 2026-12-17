@@ -1,11 +1,13 @@
 use super::{
-    BOOT_GRACE_SECS, CONFIRM_MAX_SECS, HealthState, MetricsSnapshot, STALL_SECS, StoreSnapshot,
+    BOOT_GRACE_SECS, CHAIN_FRESHNESS_SECS, CONFIRM_MAX_SECS, HealthState, IndexMaintenance,
+    LivenessSnapshot, MAINTENANCE_RECOVERY_SECS, MetricsSnapshot, STALL_SECS, StoreSnapshot,
     render_metrics,
 };
 use dg_xch_stores::HistogramSnapshot;
 
-fn below_tip_with_peers() -> MetricsSnapshot {
-    MetricsSnapshot {
+fn below_tip_with_peers() -> LivenessSnapshot {
+    LivenessSnapshot {
+        has_peak: true,
         peak_height: 50,
         claimed_peak: 100,
         outbound_peers: 5,
@@ -19,39 +21,105 @@ const BOOT: u64 = 1_000_000;
 // progress recorded — a cold start must not be killed while it fetches + verifies its first proof.
 #[test]
 fn boot_grace_is_healthy_even_when_below_tip() {
-    let hs = HealthState::new_at(BOOT);
+    let hs = HealthState::new_at(BOOT, false);
     let v = hs.verdict(&below_tip_with_peers(), BOOT + BOOT_GRACE_SECS - 1, 0);
     assert_eq!(v.status, "200 OK");
     assert!(v.body.contains("boot grace"), "body: {}", v.body);
 }
 
-// A node whose confirmed peak is at or above the best peer-announced tip is caught up: pausing
-// between blocks is not a stall, so it stays healthy however long since the last advance.
+// The forward target becomes zero when no peer is ahead. A recent local transaction
+// establishes freshness even when the last observed height advance predates the stall window.
 #[test]
 fn caught_up_is_healthy() {
-    let hs = HealthState::new_at(BOOT);
-    let snap = MetricsSnapshot {
-        peak_height: 100,
-        claimed_peak: 100,
-        outbound_peers: 5,
-        ..Default::default()
+    let hs = HealthState::new_at(BOOT, false);
+    let now = BOOT + STALL_SECS * 10;
+    for claimed_peak in [0, 90, 100] {
+        let snap = LivenessSnapshot {
+            peak_height: 100,
+            claimed_peak,
+            last_tx_timestamp: Some(now - CHAIN_FRESHNESS_SECS),
+            ..below_tip_with_peers()
+        };
+        let v = hs.verdict(&snap, now, 0);
+        assert_eq!(v.status, "200 OK");
+        assert!(v.body.contains("caught up"), "body: {}", v.body);
+    }
+}
+
+#[test]
+fn private_chain_can_idle_but_must_follow_a_higher_target() {
+    let hs = HealthState::new_at(BOOT, true);
+    let now = BOOT + STALL_SECS * 10;
+    let idle = LivenessSnapshot {
+        claimed_peak: 0,
+        last_tx_timestamp: Some(BOOT),
+        ..below_tip_with_peers()
     };
-    // Far past grace and far past the stall window — caught-up must still win.
-    let v = hs.verdict(&snap, BOOT + BOOT_GRACE_SECS + STALL_SECS * 10, 0);
-    assert_eq!(v.status, "200 OK");
-    assert!(v.body.contains("caught up"), "body: {}", v.body);
+    let verdict = hs.verdict(&idle, now, 0);
+    assert_eq!(verdict.status, "200 OK");
+    assert!(verdict.body.contains("private chain idle"));
+    assert_eq!(
+        hs.verdict(&below_tip_with_peers(), now, 0).status,
+        "503 Service Unavailable"
+    );
+}
+
+#[test]
+fn private_chain_can_idle_at_genesis_but_an_empty_store_is_distinct() {
+    let state = HealthState::new_at(BOOT, true);
+    let now = BOOT + STALL_SECS * 10;
+    let mut snap = LivenessSnapshot {
+        peak_height: 0,
+        claimed_peak: 0,
+        ..below_tip_with_peers()
+    };
+    assert_eq!(state.verdict(&snap, now, 0).status, "200 OK");
+    snap.claimed_peak = 1;
+    assert_eq!(
+        state.verdict(&snap, now, 0).status,
+        "503 Service Unavailable"
+    );
+    snap.claimed_peak = 0;
+    snap.has_peak = false;
+    assert_eq!(
+        state.verdict(&snap, now, 0).status,
+        "503 Service Unavailable"
+    );
+}
+
+#[test]
+fn shorter_equal_or_missing_claim_cannot_mask_a_stale_chain() {
+    let hs = HealthState::new_at(BOOT, false);
+    hs.observe(100, 1, BOOT);
+    let now = BOOT + STALL_SECS + 1;
+    hs.observe(100, 50, now); // Downloads do not establish confirmation progress.
+    for claimed_peak in [0, 90, 100] {
+        for last_tx_timestamp in [None, Some(now - CHAIN_FRESHNESS_SECS - 2)] {
+            let snap = LivenessSnapshot {
+                peak_height: 100,
+                claimed_peak,
+                last_tx_timestamp,
+                ..below_tip_with_peers()
+            };
+            let grace = hs.verdict(&snap, now - 1, 0);
+            assert_eq!(grace.status, "200 OK");
+            assert!(!grace.body.contains("caught up"));
+            let v = hs.verdict(&snap, now, 0);
+            assert_eq!(v.status, "503 Service Unavailable");
+            assert!(v.body.contains("no forward sync target"), "{}", v.body);
+            assert_eq!(hs.verdict(&snap, now, now - 1).status, "200 OK");
+        }
+    }
 }
 
 // No outbound peers = nothing to sync from; a restart cannot fix an empty address book, so the
 // probe must not thrash the pod for a network-side condition.
 #[test]
 fn no_peers_is_healthy() {
-    let hs = HealthState::new_at(BOOT);
-    let snap = MetricsSnapshot {
-        peak_height: 50,
-        claimed_peak: 100,
+    let hs = HealthState::new_at(BOOT, false);
+    let snap = LivenessSnapshot {
         outbound_peers: 0,
-        ..Default::default()
+        ..below_tip_with_peers()
     };
     let v = hs.verdict(&snap, BOOT + BOOT_GRACE_SECS + STALL_SECS + 5, 0);
     assert_eq!(v.status, "200 OK");
@@ -61,7 +129,7 @@ fn no_peers_is_healthy() {
 // Below tip, with peers, past grace, but progress recorded inside the stall window: healthy.
 #[test]
 fn recent_progress_is_healthy() {
-    let hs = HealthState::new_at(BOOT);
+    let hs = HealthState::new_at(BOOT, false);
     let progressed_at = BOOT + BOOT_GRACE_SECS + 10;
     hs.observe(60, 0, progressed_at); // confirmed peak advanced 0 -> 60
     let v = hs.verdict(&below_tip_with_peers(), progressed_at + STALL_SECS - 1, 0);
@@ -73,7 +141,7 @@ fn recent_progress_is_healthy() {
 // This is the exact condition the worker-thread panic produced and the one the orchestrator must restart.
 #[test]
 fn stalled_below_tip_is_unhealthy() {
-    let hs = HealthState::new_at(BOOT);
+    let hs = HealthState::new_at(BOOT, false);
     // last_progress is seeded to BOOT; evaluate well past both grace and the stall window.
     let now = BOOT + STALL_SECS + BOOT_GRACE_SECS + 1;
     let v = hs.verdict(&below_tip_with_peers(), now, 0);
@@ -85,11 +153,12 @@ fn stalled_below_tip_is_unhealthy() {
 // not move until a window lands, but blocks_downloaded climbs — that must count as liveness.
 #[test]
 fn download_progress_alone_is_healthy() {
-    let hs = HealthState::new_at(BOOT);
+    let hs = HealthState::new_at(BOOT, false);
     let t = BOOT + BOOT_GRACE_SECS + 10;
     hs.observe(0, 5000, t); // peak flat, only blocks_downloaded advanced
     let v = hs.verdict(
-        &MetricsSnapshot {
+        &LivenessSnapshot {
+            has_peak: false,
             peak_height: 0,
             ..below_tip_with_peers()
         },
@@ -102,16 +171,14 @@ fn download_progress_alone_is_healthy() {
 
 #[test]
 fn downloads_cannot_hide_stalled_confirmation_near_tip() {
-    let state = HealthState::new_at(BOOT);
+    let state = HealthState::new_at(BOOT, false);
     state.observe(60, 100, BOOT + 10);
     let now = BOOT + 10 + STALL_SECS + 1;
     state.observe(60, 200, now);
     let verdict = state.verdict(
-        &MetricsSnapshot {
+        &LivenessSnapshot {
             peak_height: 60,
-            claimed_peak: 100,
-            outbound_peers: 5,
-            ..Default::default()
+            ..below_tip_with_peers()
         },
         now,
         0,
@@ -120,25 +187,34 @@ fn downloads_cannot_hide_stalled_confirmation_near_tip() {
 }
 
 #[test]
-fn index_maintenance_is_named_instead_of_claiming_confirmation_progress() {
-    let state = HealthState::new_at(BOOT);
-    let snapshot = MetricsSnapshot {
-        store: Some(StoreSnapshot {
-            schema_active: 1,
-            ..Default::default()
+fn maintenance_grace_requires_a_sustained_pause_in_both_confirmations_and_index_progress() {
+    let state = HealthState::new_at(BOOT, false);
+    let start = BOOT + STALL_SECS * 10;
+    let snapshot = LivenessSnapshot {
+        maintenance: Some(IndexMaintenance {
+            started_unix: start,
+            progress_unix: 0,
         }),
         ..below_tip_with_peers()
     };
-    let verdict = state.verdict(&snapshot, BOOT + STALL_SECS * 10, 0);
+    let verdict = state.verdict(&snapshot, start + STALL_SECS, 0);
     assert_eq!(verdict.status, "200 OK");
-    assert!(verdict.body.contains("index maintenance"));
+    assert!(verdict.body.starts_with("ok: index maintenance"));
+    let now = start + STALL_SECS + 1;
+    let stalled = state.verdict(&snapshot, now, 0);
+    assert_eq!(stalled.status, "503 Service Unavailable");
+    assert!(stalled.body.contains("no index maintenance progress"));
+    state.observe(50, 0, now);
+    assert_eq!(state.verdict(&snapshot, now, 0).status, "200 OK");
 }
 
-#[tokio::test]
-async fn liveness_samples_sqlite_maintenance_and_restores_stall_detection() {
+async fn sqlite_sources() -> (
+    tempfile::TempDir,
+    super::MetricsSources<dg_xch_stores::SqliteStore>,
+) {
     use super::MetricsSources;
-    use dg_xch_stores::{BlockStore, SqliteStore};
-    use std::sync::{Arc, atomic::Ordering};
+    use dg_xch_stores::SqliteStore;
+    use std::sync::Arc;
 
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(
@@ -146,7 +222,6 @@ async fn liveness_samples_sqlite_maintenance_and_restores_stall_detection() {
             .await
             .unwrap(),
     );
-    let telemetry = store.telemetry().unwrap();
     let sources = MetricsSources {
         store,
         metrics: Default::default(),
@@ -160,24 +235,115 @@ async fn liveness_samples_sqlite_maintenance_and_restores_stall_detection() {
         ))),
         sp_current_index: Default::default(),
         signage_points_total: Default::default(),
-        health: HealthState::new_at(BOOT),
+        health: HealthState::new_at(BOOT, false),
         producer: Default::default(),
         follow_inflight_since: Default::default(),
     };
+    (dir, sources)
+}
 
-    telemetry.schema_active.store(1, Ordering::Relaxed);
+#[tokio::test]
+async fn liveness_checks_the_latest_confirmed_transaction_for_non_transaction_peaks() {
+    use dg_xch_core::blockchain::block_record::BlockRecord;
+    use dg_xch_stores::BlockStore;
+    use std::sync::atomic::Ordering;
+
+    let (_dir, sources) = sqlite_sources().await;
+    let records: Vec<BlockRecord> =
+        serde_json::from_str(include_str!("../fixtures/block_records.json")).unwrap();
+    let tx_time = records[0].timestamp.unwrap();
+    assert!(records[1].timestamp.is_none());
+    sources
+        .store
+        .add_block_records(&records[..2])
+        .await
+        .unwrap();
+    sources.claimed_peak.store(0, Ordering::Relaxed);
+    for peak in &records[..2] {
+        sources.store.set_peak(&peak.header_hash).await.unwrap();
+        let snap = sources.sample_liveness().await;
+        assert!(snap.has_peak);
+        assert_eq!(snap.last_tx_timestamp, Some(tx_time));
+        assert_eq!(snap.tip_lag, 0);
+    }
+    sources
+        .claimed_peak
+        .store(records[1].height + 5, Ordering::Relaxed);
+    let chasing = sources.sample_liveness().await;
+    assert_eq!(chasing.tip_lag, 5);
+    assert_eq!(chasing.last_tx_timestamp, None);
+}
+
+#[tokio::test]
+async fn liveness_samples_sqlite_maintenance_and_restores_stall_detection() {
+    use dg_xch_stores::BlockStore;
+    use std::sync::atomic::Ordering;
+
+    let (_dir, sources) = sqlite_sources().await;
+    let telemetry = sources.store.telemetry().unwrap();
+
+    let now = super::unix_now();
+    telemetry.schema_started_unix.store(now, Ordering::Relaxed);
+    telemetry.schema_active.store(1, Ordering::Release);
     let (status, body) = sources.health_check().await;
     assert_eq!(status, "200 OK");
-    assert!(body.contains("index maintenance"), "{body}");
+    assert!(body.starts_with("ok: index maintenance"), "{body}");
+
+    // Active work can block confirmations for many minutes. Surface the pause without
+    // prompting a restart that would discard the index build.
+    telemetry
+        .schema_started_unix
+        .store(now - STALL_SECS * 4, Ordering::Relaxed);
+    telemetry.schema_progress_unix.store(now, Ordering::Relaxed);
+    let (status, body) = sources.health_check().await;
+    assert_eq!(status, "200 OK");
+    assert!(body.starts_with("degraded: index maintenance"), "{body}");
+    telemetry
+        .schema_progress_unix
+        .store(now - STALL_SECS - 1, Ordering::Relaxed);
+    let (status, body) = sources.health_check().await;
+    assert_eq!(status, "503 Service Unavailable");
+    assert!(body.contains("no index maintenance progress"), "{body}");
 
     // Exercise the real liveness sampler, with peers supplied to model the stalled node
-    // without opening network connections. Clearing maintenance must restore stall checks.
+    // without opening network connections. A progress update alone grants no recovery time.
+    telemetry.schema_progress_unix.store(now, Ordering::Relaxed);
     for (active, expected) in [(1, "200 OK"), (0, "503 Service Unavailable")] {
-        telemetry.schema_active.store(active, Ordering::Relaxed);
+        telemetry.schema_active.store(active, Ordering::Release);
         let mut snapshot = sources.sample_liveness().await;
         snapshot.outbound_peers = 2;
-        let verdict = sources.health.verdict(&snapshot, BOOT + STALL_SECS * 10, 0);
+        let verdict = sources.health.verdict(&snapshot, now, 0);
         assert_eq!(verdict.status, expected);
+    }
+}
+
+#[tokio::test]
+async fn long_index_recovery_expires_from_completion_even_with_repeated_probes() {
+    use dg_xch_stores::BlockStore;
+    use std::sync::atomic::Ordering;
+
+    let (_dir, sources) = sqlite_sources().await;
+    let telemetry = sources.store.telemetry().unwrap();
+    let finished = BOOT + STALL_SECS * 4;
+    let queued_since = finished - CONFIRM_MAX_SECS - 1;
+    telemetry
+        .schema_long_statement_finished_unix
+        .store(finished, Ordering::Relaxed);
+    telemetry.schema_active.store(0, Ordering::Release);
+    for age in [0, MAINTENANCE_RECOVERY_SECS - 1, MAINTENANCE_RECOVERY_SECS] {
+        let sampled = sources.sample_liveness().await;
+        assert!(!sampled.has_peak);
+        let snap = LivenessSnapshot {
+            long_statement_finished_unix: sampled.long_statement_finished_unix,
+            ..below_tip_with_peers()
+        };
+        let verdict = sources.health.verdict(&snap, finished + age, queued_since);
+        if age < MAINTENANCE_RECOVERY_SECS {
+            assert_eq!(verdict.status, "200 OK");
+            assert!(verdict.body.contains("index maintenance finished"));
+        } else {
+            assert_eq!(verdict.status, "503 Service Unavailable");
+        }
     }
 }
 
@@ -416,7 +582,7 @@ fn render_skips_store_series_when_backend_has_none() {
 
 #[test]
 fn confirm_in_flight_is_healthy_though_peak_is_frozen() {
-    let hs = HealthState::new_at(BOOT);
+    let hs = HealthState::new_at(BOOT, false);
     // Evaluate long past both grace and the stall window with no observed progress.
     let now = BOOT + BOOT_GRACE_SECS + STALL_SECS * 3;
     // A confirm went in flight recently and is still running (well under the ceiling).
@@ -432,7 +598,7 @@ fn confirm_in_flight_is_healthy_though_peak_is_frozen() {
 // alive forever behind a stuck confirm.
 #[test]
 fn confirm_in_flight_past_ceiling_is_unhealthy() {
-    let hs = HealthState::new_at(BOOT);
+    let hs = HealthState::new_at(BOOT, false);
     let now = BOOT + BOOT_GRACE_SECS + STALL_SECS * 3;
     // In flight longer than the ceiling permits — a genuine deadlock, not a legitimate commit.
     let inflight_since = now - (CONFIRM_MAX_SECS + 5);
@@ -443,7 +609,7 @@ fn confirm_in_flight_past_ceiling_is_unhealthy() {
 
 #[test]
 fn stall_dump_debounces_per_episode() {
-    let hs = HealthState::new_at(BOOT);
+    let hs = HealthState::new_at(BOOT, false);
     assert!(hs.should_dump_stall(), "first 503 of the episode dumps");
     assert!(!hs.should_dump_stall(), "second 503 is suppressed");
     assert!(!hs.should_dump_stall(), "third 503 is suppressed");

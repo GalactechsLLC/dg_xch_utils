@@ -108,6 +108,8 @@ pub struct StoreTelemetry {
     pub schema_active: AtomicU64,
     pub schema_started_unix: AtomicU64,
     pub schema_progress_unix: AtomicU64,
+    /// Last completion of a statement that held the writer for at least five minutes.
+    pub schema_long_statement_finished_unix: AtomicU64,
     pub schema_statements: AtomicU64,
     pub schema_errors: AtomicU64,
     pub schema_vm_steps: AtomicU64,

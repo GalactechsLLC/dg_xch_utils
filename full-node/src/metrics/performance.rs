@@ -379,7 +379,7 @@ pub(super) fn render(output: &mut String, store: Option<&StoreTelemetry>, sync: 
             ),
             (
                 "fullnode_database_maintenance_progress_seconds",
-                "Unix time of the last SQLite maintenance VM progress callback; not a completion percentage.",
+                "Unix time of SQLite maintenance startup, last VM progress callback or last statement completion.",
                 "gauge",
                 store.schema_progress_unix.load(Ordering::Relaxed),
             ),
@@ -391,7 +391,7 @@ pub(super) fn render(output: &mut String, store: Option<&StoreTelemetry>, sync: 
             ),
             (
                 "fullnode_database_maintenance_errors_total",
-                "SQLite maintenance statement failures, including cancellation.",
+                "SQLite maintenance preflight or statement failures, including interrupted statements.",
                 "counter",
                 store.schema_errors.load(Ordering::Relaxed),
             ),

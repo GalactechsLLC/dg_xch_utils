@@ -180,9 +180,9 @@ pub trait CoinStore {
     /// sync->tip transition (they are pure write-amplification during forward-only bulk sync, which
     /// never reads them). But a reorg can land BELOW tip — a node stuck on a minority equal-weight
     /// tie-break branch MUST reorg to rejoin the heavier chain, and that reorg happens long before
-    /// `build_indexes` would fire — so the reorg path ensures them here, idempotently. Rollback
-    /// therefore works at any sync depth without paying the write-amp on the forward path. Called
-    /// once at the top of the engine's reorg; a cheap catalog check once the index exists.
+    /// `build_indexes` would fire. The engine requests them here before a rollback. If SQLite
+    /// cannot verify sufficient disk space, it can fall back to scans. The existing-index path
+    /// only needs a catalog check.
     ///
     /// Default: no-op — a backend with its own by-height structures (the mmap store) needs nothing.
     ///
@@ -855,11 +855,25 @@ pub trait BlockStore {
         bytes: &[u8],
     ) -> Result<(), StoreError>;
 
-    /// Deferred bulk secondary-index build, run once after the sync firehose (not per-insert).
+    /// Build the entire deferred index set. The full node uses [`Self::build_index_step`]
+    /// so SQLite can yield between statements and apply an operator's selection.
     ///
     /// # Errors
-    /// Returns [`StoreError::Backend`] if index creation fails.
+    /// Returns a store error if capacity checks or index creation fail.
     async fn build_indexes(&self) -> Result<(), StoreError>;
+
+    /// Give the node a chance to catch up between expensive SQLite index statements.
+    /// Returns true when all selected indexes exist. Other backends keep their usual build.
+    ///
+    /// # Errors
+    /// Returns a store error if an index cannot be built.
+    async fn build_index_step(
+        &self,
+        _indexes: crate::sqlite::SqliteIndexes,
+    ) -> Result<bool, StoreError> {
+        self.build_indexes().await?;
+        Ok(true)
+    }
 
     /// Drop the deferred secondary `coin_record` indexes for a deep re-catch-up — the falling
     /// edge of the [`Self::build_indexes`] rising edge.
@@ -872,9 +886,8 @@ pub trait BlockStore {
     /// the service tier (`puzzle_hash`, `coin_parent`, `unspent_by_ph`, the `coin_hint`
     /// secondary) AND the `spent_index` reorg btree are all safe to shed: shedding
     /// `spent_index` is what re-enables HOT spend-updates. If a reorg is nonetheless requested
-    /// while shed, [`CoinStore::ensure_reorg_indexes`] rebuilds the reorg tier on demand before
-    /// the rollback runs (slower, correct). The rising edge (`build_indexes`) restores
-    /// everything before the node re-enters the reorg-exposed tip zone.
+    /// while shed, [`CoinStore::ensure_reorg_indexes`] requests the reorg tier on demand.
+    /// At tip the node restores the selected indexes. SQLite requires opt-in for shedding.
     ///
     /// Idempotent (`DROP INDEX IF EXISTS`); a shed interrupted mid-way leaves a subset absent,
     /// which the `IF NOT EXISTS` rebuild handles. Consensus indexes (the `coin_record` pkey,

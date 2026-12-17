@@ -3169,11 +3169,8 @@ where
         // spent_index > $1) and its rolled-back-state read (`rolled_back_coin_states`: per-height
         // confirmed_index/spent_index lookups) filter coin_record by columns whose indexes the SQL
         // backends DEFER to the sync->tip build (write-amp on the forward path). But a reorg can land
-        // BELOW tip — a node stuck on a minority equal-weight tie-break branch must reorg to rejoin
-        // the heavier chain, long before that build fires — and without the indexes each query
-        // seq-scans the whole coin table — on a large table each rollback query scans every
-        // row, stalling the reorg indefinitely. Ensure them here, idempotently, before any
-        // rollback query runs.
+        // below tip, so request them here too. If SQLite's disk estimate prevents creation,
+        // it can still load wallet changes in one scan and run the rollback without indexes.
         self.store.ensure_reorg_indexes().await?;
         self.pending.insert(delta.header_hash, delta.clone());
         let branch = self.candidate_branch(delta).await?;
