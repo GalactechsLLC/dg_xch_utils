@@ -252,6 +252,17 @@ impl From<NetSpaceResp> for u64 {
         a.space
     }
 }
+
+/// Network space in bytes. Older peers return only the total, all attributed to PoS1.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NetworkSpaceEstimate {
+    #[serde(deserialize_with = "dg_xch_core::formatting::parse_u128")]
+    pub space: u128,
+    #[serde(default, deserialize_with = "dg_xch_core::formatting::parse_u128")]
+    pub space_v1: u128,
+    #[serde(default, deserialize_with = "dg_xch_core::formatting::parse_u128")]
+    pub space_v2: u128,
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SignagePointOrEOSResp {
     pub signage_point: Option<SignagePoint>,

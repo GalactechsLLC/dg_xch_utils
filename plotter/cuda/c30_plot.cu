@@ -1,7 +1,5 @@
-// Native k32 C30 forward tables. Build with nvcc -O3 -std=c++17 -arch=sm_86
-// -I/opt/cuda/targets/x86_64-linux/include/cccl c30_plot.cu -o dgx-c30-cuda.
-// The Rust front end owns keys, entropy coding, final publication and
-// verification.
+// CUDA forward tables for k32 Gigahorse 3 levels C29–C33.
+// The Rust front end handles keys, entropy coding, verification and publication.
 #include "c30_memory.hpp"
 #include <algorithm>
 #include <array>
@@ -583,9 +581,8 @@ __global__ void match_rows(const uint *rows, uint stride, uint table, uint base,
   }
 }
 
-// C30 stores the selected F1 hash prefixes, not all sixteen x leaves. Exact
-// leaf order is only needed for rare equal-maximum ties. Recompute those small
-// candidate sets on demand rather than carrying 64 bytes through every row.
+// Compact GH3 rows store selected F1 hash prefixes. Reconstruct the exact leaf
+// order on demand for the rare ties between equal maxima.
 KernelParameters plot_config{};
 __global__ void generate_selected(KernelParameters config, const uint *bitmap,
                                   uint *rows, uint capacity, uint *status) {
@@ -1379,7 +1376,7 @@ void forward(const fs::path &root, uint table) {
   remove_table(root, table - 1);
 }
 void final_sort(const fs::path &root) {
-  std::unique_ptr<FILE, decltype(&std::fclose)> output(nullptr, std::fclose);
+  std::unique_ptr<FILE, int (*)(FILE *)> output(nullptr, std::fclose);
   FILE *sink = stdout;
   if (!stream_bitmaps) {
     auto path = auxiliary_path(root, "f7.bin", 0);
@@ -1413,6 +1410,8 @@ void final_sort(const fs::path &root) {
   }
   if (std::fflush(sink))
     throw std::runtime_error("F7 flush failed");
+  if (output && std::fclose(output.release()))
+    throw std::runtime_error("F7 close failed");
   marker(root, 8);
   remove_table(root, 7);
 }
@@ -1852,7 +1851,8 @@ int main(int argc, char **argv) {
       return 0;
     }
     if (argc != 5)
-      throw std::runtime_error("usage: dgx-c30-cuda <tables|bitmaps|vectors> "
+      throw std::runtime_error("usage: dgx-c" + std::to_string(c30::level) +
+                               "-cuda <tables|bitmaps|vectors|compact-check|ram|ram-f1|ram-f2> "
                                "<scratch-directory> <plot-id-hex> <device>");
     std::string mode = argv[1];
     fs::path root = argv[2];
@@ -1875,8 +1875,8 @@ int main(int argc, char **argv) {
     size_t free, total;
     ck(cudaMemGetInfo(&free, &total));
     if (free < (10ull << 30) && mode != "vectors")
-      throw std::runtime_error(
-          "C30 plotting requires at least 10 GiB free CUDA memory");
+      throw std::runtime_error("C" + std::to_string(c30::level) +
+                               " plotting requires at least 10 GiB free CUDA memory");
     if (!fs::is_directory(root))
       throw std::runtime_error("scratch directory does not exist");
     progress("CUDA C" + std::to_string(c30::level) + " k32: " + std::to_string(free >> 20) +
@@ -1970,7 +1970,7 @@ int main(int argc, char **argv) {
       throw std::runtime_error("unknown CUDA plotter operation");
     return 0;
   } catch (const std::exception &error) {
-    std::fprintf(stderr, "C30 CUDA: %s\n", error.what());
+    std::fprintf(stderr, "C%u CUDA: %s\n", c30::level, error.what());
     return 1;
   }
 }

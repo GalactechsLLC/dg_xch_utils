@@ -74,9 +74,9 @@ Open **Plots**, load public keys from an account, and choose an output directory
 
 ![Plotting controls](gui/screenshots/plots-garden-controls.png)
 
-The PoS2 plotter defaults to k28, strength 2, targeting `chia-pos2 0.6.0`. Portable plots require your actual pool-contract puzzle hash; choosing one does not create or join a pool.
+The PoS2 plotter defaults to k28, strength 2. Use grouped `.gplot` files for Chia 3.0. Portable plots require your pool-contract puzzle hash and a separate pool setup.
 
-**Do not replace an existing farm yet.** This checkout's mainnet PoS2 activation constants still need updating and validation. Successful plotting does not establish network eligibility. See [plotter formats and requirements](plotter/README.md).
+**Do not replace an existing farm yet.** Chia has scheduled Hard Fork 2 for testnet11 at height 5,086,000. Its mainnet activation height is still a placeholder. Successful plotting alone does not establish network eligibility. See [plotter formats and requirements](plotter/README.md).
 
 ## Farm and manage pooling
 

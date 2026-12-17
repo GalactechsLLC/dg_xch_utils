@@ -4,7 +4,7 @@ use crate::api::responses::full_node_responses::{
     BlockchainStateResp, CoinHintsResp, CoinRecordAryResp, CoinRecordResp, CoinSpendMapResp,
     CoinSpendResp, FeeEstimateResp, FullBlockAryResp, FullBlockResp,
     HintedAdditionsAndRemovalsResp, MempoolItemAryResp, MempoolItemResp, MempoolItemsResp,
-    MempoolTXResp, NetSpaceResp, NetworkInfoResp, PaginatedCoinRecordAryResp,
+    MempoolTXResp, NetSpaceResp, NetworkInfoResp, NetworkSpaceEstimate, PaginatedCoinRecordAryResp,
     SignagePointOrEOSResp, SingletonByLauncherIdResp, TXResp, UnfinishedBlockAryResp,
 };
 use crate::rpc::{ChiaRpcError, get_client, get_http_client, get_insecure_url, get_url};
@@ -40,6 +40,31 @@ pub struct FullnodeClient {
 }
 
 impl FullnodeClient {
+    /// Read both PoS estimates without the legacy get_network_space method's u64 limit.
+    pub async fn get_network_space_estimate(
+        &self,
+        older_block_header_hash: &Bytes32,
+        newer_block_header_hash: &Bytes32,
+    ) -> Result<NetworkSpaceEstimate, ChiaRpcError> {
+        let mut estimate: NetworkSpaceEstimate = self
+            .explorer_query(
+                "get_network_space",
+                &dg_xch_core::protocols::full_node::NetworkSpaceRequest {
+                    older_block_header_hash: *older_block_header_hash,
+                    newer_block_header_hash: *newer_block_header_hash,
+                },
+            )
+            .await?;
+        if estimate.space_v1 == 0 && estimate.space_v2 == 0 {
+            estimate.space_v1 = estimate.space;
+        } else {
+            // Chia adds the two integer estimates. A JSON total above u64 can
+            // lose the low bits of the smaller estimate when parsed as f64.
+            estimate.space = estimate.space_v1.saturating_add(estimate.space_v2);
+        }
+        Ok(estimate)
+    }
+
     /// Discover versioned optional RPC contracts; only HTTP 404/405 mean discovery is unsupported.
     pub async fn get_rpc_capabilities(
         &self,

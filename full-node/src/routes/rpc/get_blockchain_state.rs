@@ -56,17 +56,16 @@ pub async fn route(
                         .saturating_sub(BLOCKCHAIN_STATE_LOOKBACK)
                         .max(1);
                     let space = match node.store.get_block_record_by_height(older_height).await? {
-                        Some(older) => {
-                            network_space_between(&node.constants, &older, record).unwrap_or(0)
-                        }
-                        None => 0,
+                        Some(older) => network_space_between(&node.constants, &older, record)
+                            .unwrap_or_default(),
+                        None => NetworkSpace::default(),
                     };
                     (
                         space,
                         average_block_time(node, record.height, older_height).await?,
                     )
                 }
-                _ => (0, None),
+                _ => (NetworkSpace::default(), None),
             };
             let (mempool_size, mempool_cost, mempool_fees, mempool_max_total_cost, minimum_fee) = {
                 let mempool = node.mempool.lock().await;
@@ -96,13 +95,14 @@ pub async fn route(
                 },
                 sync_progress_height: if sync_mode { peak_height } else { 0 },
             };
-            let mut state = BlockchainState {
+            let state = BlockchainState {
                 peak,
                 genesis_challenge_initialized: true,
                 sync,
                 difficulty,
                 sub_slot_iters,
-                space,
+                // Insert the three estimates together after serializing the other fields.
+                space: 0,
                 mempool_size,
                 mempool_cost,
                 mempool_min_fees: MinMempoolFees {
@@ -112,13 +112,9 @@ pub async fn route(
                 block_max_cost: node.constants.max_block_cost_clvm,
                 node_id,
             };
-            // serde_json holds no >u64 integers: serialize with space zeroed, then inject
-            // the real value through json_u128 (see that fn's divergence note).
-            let space = state.space;
-            state.space = 0;
             let mut state = to_value(&state)?;
             if let Value::Object(obj) = &mut state {
-                obj.insert("space".to_string(), json_u128(space));
+                obj.extend(network_space_fields(space));
                 obj.insert(
                     "average_block_time".to_string(),
                     average_block_time.map_or(Value::Null, Value::from),

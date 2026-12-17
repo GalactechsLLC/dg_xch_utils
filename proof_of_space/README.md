@@ -6,7 +6,7 @@ Proof versions follow Chia's activation and phase-out rules. Shared entropy code
 
 ## Usage
 
-Existing PoS1 imports remain available through this facade. New version-specific consumers can depend on `dg_xch_pos1` or `dg_xch_pos2` directly. `verify_and_get_quality_string` dispatches by proof version using consensus constants.
+Existing PoS1 imports remain available through this facade. New version-specific consumers can depend on `dg_xch_pos1` or `dg_xch_pos2` directly. Use `verify_at_signage_point` or `verify_and_get_quality_string_with_filter` for grouped PoS2. Both provide the filter challenge, signage point index and previous transaction height required for validation. The simpler `verify_and_get_quality_string` supports PoS1 and legacy PoS2.
 
 From another top-level workspace crate, add a local dependency:
 

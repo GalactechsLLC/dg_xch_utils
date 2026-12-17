@@ -36,7 +36,7 @@ Replace the keys, address, and paths before use. This YAML contains plaintext fa
 
 ## PoS2 and GPUs
 
-PoS1 and PoS2 discovery and proof submission are implemented. Network activation rules still apply; this checkout's mainnet PoS2 activation constants need updating and validation before production use.
+The farmer discovers PoS1 and PoS2 plots and checks proof eligibility against the selected network’s activation schedule. Chia mainnet still uses the reserved hard fork 2 height `0xFFFFFFFA`. Testnet11 activates PoS2 at transaction block height 5,086,000.
 
 For PoS2, add this alongside `druid_garden` under `harvester_configs`:
 
@@ -73,3 +73,5 @@ Private pools can set `pool_ca_certificates`. Experimental v2 accounts use `pool
 Supported GH3 plots in the common plot directories are discovered automatically. The native harvester has no developer fee and does not override the configured farmer payout address. Pool fees still depend on your pool.
 
 The default `gigahorse.backend: auto` initializes CUDA first, then Vulkan, and only then CPU. Explicit `cuda`, `vulkan`, or `cpu` settings remain available. The default CLI build includes native farmer CUDA and Vulkan support; builds without those features can only select their compiled backends. Hardware capacity and proof deadlines still determine whether a farm is viable.
+
+The desktop Farmer pane and the CLI show native Gigahorse results. With `dgx farmer --status-file <path>`, the JSON object at `state.inventory.gigahorse` also lists plots by compression level and cumulative results since startup. Signage duration includes queue time. Block declarations count sends to the full node. Pool acceptance counts successful pool replies.

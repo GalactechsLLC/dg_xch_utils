@@ -46,7 +46,7 @@ impl Default for ChainDefinition {
 }
 
 impl ChainDefinition {
-    /// Testnet11's rules on an independent chain, with PoS2 enabled at genesis.
+    /// Legacy testnet11 rules on an independent chain, with PoS2 enabled at genesis.
     #[must_use]
     pub fn dg_pos2_test() -> Self {
         Self {
@@ -148,6 +148,8 @@ impl ChainDefinition {
                 ..match network {
                     // These constants are part of the persisted v3 chain identity.
                     ChiaNetwork::Mainnet => super::constants::LEGACY_MAINNET,
+                    ChiaNetwork::Testnet0 => super::constants::LEGACY_TESTNET_0,
+                    ChiaNetwork::Testnet7 => super::constants::LEGACY_TESTNET_7,
                     ChiaNetwork::Testnet11 => super::constants::LEGACY_TESTNET_11,
                     _ => ConsensusConstants::from(network),
                 }
@@ -197,21 +199,31 @@ impl ChainDefinition {
         signature_domain.extend_from_slice(constants.genesis_challenge.as_ref());
         constants.agg_sig_me_additional_data = Bytes32::const_new(hash_256(signature_domain));
         if let Some(height) = self.chia_hf2_activation_height {
-            if height < constants.hard_fork2_height
-                || !matches!(constants.plot_size_v2, 18 | 20 | 22 | 24 | 26 | 28)
-                || constants.number_zero_bits_plot_filter_v2 > 13
-            {
-                return Err(
-                    "Chia HF2 requires an eligible PoS2 activation, plot size and filter width"
-                        .into(),
-                );
-            }
             constants.chia_hf2_activation_height = Some(height);
             constants.filter_window_size = super::constants::TESTNET_11.filter_window_size;
             constants.max_effective_plot_filter_bits =
                 super::constants::TESTNET_11.max_effective_plot_filter_bits;
             constants.plot_filter_v2_relative_height =
                 super::constants::TESTNET_11.plot_filter_v2_relative_height;
+            // The initial base filter reduces the maximum eligible strength.
+            // At least one grouped strength must be usable at activation.
+            let rules = constants.proof_rules_at_height(height);
+            if constants.simulated
+                || height < constants.hard_fork2_height
+                || !matches!(constants.plot_size_v2, 18 | 20 | 22 | 24 | 26 | 28)
+                || rules.number_zero_bits_plot_filter_v2 > rules.max_effective_plot_filter_bits
+                || crate::blockchain::proof_of_space::plot_filter_bits_v2(
+                    &rules,
+                    height,
+                    rules.min_plot_strength,
+                )
+                .is_none()
+            {
+                return Err(
+                    "Chia HF2 requires an eligible PoS2 activation, plot size, strength and filter width"
+                        .into(),
+                );
+            }
         }
         Ok(constants)
     }

@@ -107,6 +107,11 @@ pub async fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             }
             _ = diagnostics.tick() => {
                 log::info!("PoS2 farmer status: {}", serde_json::to_string(&service.pos2_status()).map_err(Error::other)?);
+                if let Some(status) = service.gigahorse_status().await
+                    && (status.loaded_plots > 0 || status.results.signage_points > 0)
+                {
+                    log::info!("Gigahorse farmer status: {}", serde_json::to_string(&status).map_err(Error::other)?);
+                }
             }
         }
     };

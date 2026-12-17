@@ -548,11 +548,9 @@ impl Pos2Harvester {
                 continue;
             }
             let challenge_id = if let Some(group_id) = plot.info.group_id {
-                let Some((filter, bits)) = point.filter_challenge.zip(plot_filter_bits_v2(
-                    &self.constants,
-                    point.last_tx_height,
-                    plot.info.strength,
-                )) else {
+                let Some((filter, bits)) =
+                    grouped_filter(&self.constants, &point, plot.info.strength)
+                else {
                     continue;
                 };
                 let group_id = Bytes32::from(group_id);
@@ -763,6 +761,18 @@ impl Pos2Harvester {
         }
         Ok(())
     }
+}
+
+fn grouped_filter(
+    constants: &ConsensusConstants,
+    point: &NewSignagePointHarvester,
+    strength: u8,
+) -> Option<(Bytes32, u8)> {
+    let challenge = point.filter_challenge?;
+    // Scheduled private upgrades can lower the legacy strength cap.
+    let rules = constants.proof_rules_at_height(point.last_tx_height);
+    let bits = plot_filter_bits_v2(&rules, point.last_tx_height, strength)?;
+    Some((challenge, bits))
 }
 
 fn eligible(
@@ -1560,6 +1570,31 @@ mod tests {
             "no proof farmed for the second member: {:?}",
             harvester.status()
         );
+    }
+
+    #[test]
+    fn scheduled_group_filter_uses_the_transaction_height_and_upgraded_strength_cap() {
+        let mut definition = ChainDefinition::dgx();
+        definition.chia_hf2_activation_height = Some(100);
+        let constants = definition.constants().unwrap();
+        let adjustment = 100 + constants.plot_filter_v2_relative_height[8];
+        let filter = Bytes32::from([8; 32]);
+        let mut point = NewSignagePointHarvester {
+            peak_height: adjustment,
+            filter_challenge: Some(filter),
+            challenge_hash: [1; 32].into(),
+            sp_hash: [2; 32].into(),
+            difficulty: 1,
+            sub_slot_iters: constants.sub_slot_iters_starting,
+            signage_point_index: 1,
+            pool_difficulties: Vec::new(),
+            filter_prefix_bits: 0,
+            last_tx_height: adjustment - 1,
+        };
+        assert_eq!(grouped_filter(&constants, &point, 12), Some((filter, 13)));
+        assert_eq!(grouped_filter(&constants, &point, 13), None);
+        point.last_tx_height = adjustment;
+        assert_eq!(grouped_filter(&constants, &point, 13), Some((filter, 13)));
     }
 
     #[test]

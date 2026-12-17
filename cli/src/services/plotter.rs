@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 #[derive(Parser)]
-#[command(about = "Native PoS2 and CUDA Gigahorse C30 plotting")]
+#[command(about = "Native PoS2 and CUDA Gigahorse 3 plotting (C29–C33)")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -208,6 +208,9 @@ enum Command {
     )]
     ProvePlot {
         path: PathBuf,
+        /// Select a member of a .gplot group (defaults to its first member).
+        #[arg(env = "DGX_PLOTTER_INDEX", long)]
+        index: Option<u16>,
         #[arg(env = "DGX_PLOTTER_CHALLENGE", long)]
         challenge: String,
         #[arg(env = "DGX_PLOTTER_TESTNET", long)]
@@ -287,8 +290,23 @@ enum Command {
     },
     #[command(about = "Verify proof validity natively; does not check block eligibility")]
     Verify {
-        #[arg(env = "DGX_PLOTTER_PLOT_ID", long)]
-        plot_id: String,
+        /// Legacy single-plot ID.
+        #[arg(
+            env = "DGX_PLOTTER_PLOT_ID",
+            long,
+            required_unless_present = "group_id",
+            conflicts_with_all = ["group_id", "index", "meta_group"]
+        )]
+        plot_id: Option<String>,
+        /// Chia v2 group ID. The member ID is derived from this ID, index and meta group.
+        #[arg(env = "DGX_PLOTTER_GROUP_ID", long, conflicts_with = "testnet")]
+        group_id: Option<String>,
+        /// Member index within the group (default 0).
+        #[arg(env = "DGX_PLOTTER_INDEX", long, requires = "group_id")]
+        index: Option<u16>,
+        /// Meta group from the plot header (default 0).
+        #[arg(env = "DGX_PLOTTER_META_GROUP", long, requires = "group_id")]
+        meta_group: Option<u8>,
         #[arg(env = "DGX_PLOTTER_K", long, default_value_t = 28)]
         k: u8,
         #[arg(env = "DGX_PLOTTER_STRENGTH", long, default_value_t = 2)]
@@ -377,6 +395,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
         }
         Command::ProvePlot {
             path,
+            index,
             challenge,
             testnet,
             resources,
@@ -387,6 +406,9 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                 testnet,
                 resources.limits()?.memory_bytes,
             )?;
+            if let Some(index) = index {
+                plot.select_group_member(index)?;
+            }
             let mut hasher = engine.hasher(plot.params())?;
             let challenge = bytes::<32>(&challenge)?.into();
             for chain in plot.qualities(
@@ -571,13 +593,33 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
         }
         Command::Verify {
             plot_id,
+            group_id,
+            index,
+            meta_group,
             k,
             strength,
             challenge,
             proof,
             testnet,
         } => {
-            let params = ProofParams::new(bytes::<32>(&plot_id)?.into(), k, strength, testnet)?;
+            let params = match (plot_id, group_id) {
+                (Some(plot_id), None) => {
+                    ProofParams::new(bytes::<32>(&plot_id)?.into(), k, strength, testnet)?
+                }
+                (None, Some(group_id)) => ProofParams::for_group(
+                    bytes::<32>(&group_id)?.into(),
+                    index.unwrap_or(0),
+                    meta_group.unwrap_or(0),
+                    k,
+                    strength,
+                )?,
+                _ => {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "provide exactly one plot or group ID",
+                    ));
+                }
+            };
             if proof.len() != usize::from(k) * 32 {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
@@ -599,6 +641,43 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_accepts_a_chia_group_proof_only_for_its_member() {
+        let proof = hex::encode(include_bytes!(
+            "../../../proof_of_space/tests/fixtures/chia-rs-0.56.1-k18.proof"
+        ));
+        let args = [
+            "plotter",
+            "verify",
+            "--challenge",
+            "2ed9750184c9491249809a1dd612541a0d22e4808418f815b4b1278dd5d9df9f",
+            "--proof",
+            &proof,
+            "--k",
+            "18",
+        ];
+        let group = "537a21fe31f4f3d23c032dddd11d0173819e267c1509e039692ec978d3486166";
+        let parse =
+            |extra: &[&str]| Cli::try_parse_from(args.into_iter().chain(extra.iter().copied()));
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--plot-id", group]).is_ok());
+        assert!(parse(&["--plot-id", group, "--group-id", group]).is_err());
+        assert!(parse(&["--plot-id", group, "--index", "1"]).is_err());
+        assert!(parse(&["--plot-id", group, "--meta-group", "2"]).is_err());
+        assert!(parse(&["--group-id", group, "--testnet"]).is_err());
+        let verify = |index: &str| {
+            let args = args[1..]
+                .iter()
+                .copied()
+                .chain(["--group-id", group, "--index", index, "--meta-group", "3"])
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>();
+            run(&args)
+        };
+        verify("0").unwrap();
+        assert_eq!(verify("1").unwrap_err().kind(), ErrorKind::InvalidData);
+    }
 
     #[test]
     fn falcon_plotting_selects_existing_keys_and_rejects_mixed_signature_arguments() {

@@ -12,7 +12,7 @@ pub enum Capability {
     NoneResponse = 4,
     // The mempool-update push surface — deliberately NOT advertised.
     MempoolUpdates = 5,
-    // Signals Hard Fork 2 support — pre-activation on mainnet (HF2 standing bucket).
+    // Chia full nodes require this signal from inbound peers after Hard Fork 2.
     HardFork2 = 6,
     RateLimitsV3 = 7,
 }
@@ -50,11 +50,11 @@ pub struct ConfigureWindowSizes {
     pub settings: Vec<(u8, u16)>,
 }
 
-pub const CAPABILITIES: [(u16, &str); 3] = [
+pub const CAPABILITIES: [(u16, &str); 4] = [
     (Capability::Base as u16, "1"),
     (Capability::BlockHeaders as u16, "1"),
     (Capability::RateLimitsV2 as u16, "1"),
-    //(Capability::NoneResponse as u16, "1"), //This is not currently supported, Causes the Fullnode to close the connection
+    (Capability::HardFork2 as u16, "1"),
 ];
 
 #[derive(Debug)]

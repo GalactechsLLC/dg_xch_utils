@@ -4,6 +4,7 @@ use dg_xch_core::blockchain::challenge_chain_subslot::ChallengeChainSubSlot;
 use dg_xch_core::blockchain::class_group_element::ClassgroupElement;
 use dg_xch_core::blockchain::end_of_subslot_bundle::EndOfSubSlotBundle;
 use dg_xch_core::blockchain::infused_challenge_chain_subslot::InfusedChallengeChainSubSlot;
+use dg_xch_core::blockchain::proof_of_space::plot_filter_bits_v2;
 use dg_xch_core::blockchain::reward_chain_subslot::RewardChainSubSlot;
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::blockchain::sub_epoch_summary::SubEpochSummary;
@@ -565,20 +566,23 @@ impl Scheduler {
         {
             return Err(invalid("unfinished block signage signature is invalid"));
         }
-        let required = calculate_iterations_quality_for_proof_at_height(
-            &self.constants,
-            &block.proof_of_space,
-            quality,
-            message.difficulty,
-            signage_hash,
-            rule_height,
-        );
-        let offset = calculate_ip_iters(
-            &self.constants,
-            message.sub_slot_iters,
-            block.signage_point_index,
-            required,
-        )?;
+        let offset_at = |height| {
+            let required = calculate_iterations_quality_for_proof_at_height(
+                &self.constants,
+                &block.proof_of_space,
+                quality,
+                message.difficulty,
+                signage_hash,
+                height,
+            );
+            calculate_ip_iters(
+                &self.constants,
+                message.sub_slot_iters,
+                block.signage_point_index,
+                required,
+            )
+        };
+        let offset = offset_at(rule_height)?;
         if block.challenge_chain_sp_vdf.is_some_and(|info| {
             info.challenge != block.pos_ss_cc_challenge_hash
                 || info.number_of_iterations != signage_offset
@@ -622,11 +626,53 @@ impl Scheduler {
         if !authorized {
             return Err(invalid("unfinished reward signage signature is invalid"));
         }
-        let slot_start = block
+        let mut slot_start = block
             .total_iters
             .checked_sub(u128::from(offset))
             .ok_or_else(|| invalid("unfinished block iteration underflow"))?;
         let next_slot = state.end()?;
+        // On reconnect the peak may already be past a filter reduction while the
+        // transaction preceding this SP is still in the previous era. Only retry
+        // within the sub-epoch transition window, using the signed total_iters.
+        let expected_start = if overflow && !is_previous_slot {
+            next_slot
+        } else {
+            state.slot_start
+        };
+        if slot_start != expected_start
+            && previous_tx.is_none()
+            && block.proof_of_space.version == 1
+            && rules.uses_chia_hf2()
+            && rules.signature_profile.is_bls()
+        {
+            let earlier_eras = rules
+                .plot_filter_v2_relative_height
+                .iter()
+                .filter_map(|&delta| rules.chia_hf2_height().checked_add(delta.max(1)))
+                .filter(|&change| {
+                    change <= rule_height && rule_height - change < rules.sub_epoch_blocks
+                })
+                .map(|change| change - 1);
+            for height in earlier_eras {
+                if plot_filter_bits_v2(&rules, height, block.proof_of_space.strength).is_some()
+                    && let Ok(earlier) = offset_at(height)
+                    && block.total_iters.checked_sub(u128::from(earlier)) == Some(expected_start)
+                {
+                    let data = &message.foliage.foliage_block_data;
+                    if data.unfinished_reward_block_hash != hash
+                        || !verify_plot_signature(
+                            &block.proof_of_space.plot_public_key,
+                            data.hash()?,
+                            &message.foliage.foliage_block_data_signature,
+                        )
+                    {
+                        return Err(invalid("unfinished block iteration commitment is invalid"));
+                    }
+                    slot_start = expected_start;
+                    break;
+                }
+            }
+        }
         if block.total_iters <= state.total_iters
             || (slot_start != state.slot_start && !(overflow && slot_start == next_slot))
             || (overflow && state.new_epoch && slot_start == state.slot_start)
@@ -1400,6 +1446,86 @@ mod tests {
             panic!("expected reparented candidate infusion")
         };
         assert_eq!(point.unfinished_reward_hash, regular);
+    }
+
+    #[test]
+    fn reconnect_recovers_signed_v2_infusion_across_a_filter_reduction() {
+        use dg_xch_core::blockchain::full_block::FullBlock;
+        use dg_xch_core::protocols::timelord::TimelordMmrRoot;
+        use dg_xch_servers::transport::decode_exact;
+
+        // Chia's signed k20 strength-3 blocks. A one-bit cap and half the
+        // original difficulty factor preserve their pre-reduction offsets.
+        let blocks: Vec<FullBlock> = decode_exact(include_bytes!(
+            "../../node/tests/fixtures/chia_3_beta_grouped_genesis.bin"
+        ))
+        .unwrap();
+        let rules = ConsensusConstants {
+            num_sps_sub_slot: 16,
+            sub_slot_iters_starting: 1024,
+            difficulty_constant_factor: 16_777_216,
+            difficulty_starting: 1024,
+            number_zero_bits_plot_filter_v2: 1,
+            max_effective_plot_filter_bits: 1,
+            plot_size_v2: 20,
+            hard_fork2_height: 0,
+            plot_filter_v2_relative_height: [9000, 8000, 7000, 6000, 5000, 4000, 3000, 2000, 1000],
+            ..MAINNET
+        };
+        // Exercise both a regular IP and an overflow arriving after its slot boundary.
+        for block in &blocks[1..=2] {
+            let rb = &block.reward_chain_block;
+            let rc_prev = rb.reward_chain_sp_vdf.unwrap().challenge;
+            let message = NewUnfinishedBlockTimelord {
+                reward_chain_block: rb.get_unfinished(),
+                difficulty: rules.difficulty_starting,
+                sub_slot_iters: rules.sub_slot_iters_starting,
+                foliage: block.foliage,
+                sub_epoch_summary: None,
+                rc_prev,
+                header_mmr_root: TimelordMmrRoot::Chia(rb.header_mmr_root),
+                authorization: Default::default(),
+            };
+            let slot_start =
+                rb.total_iters - u128::from(rb.challenge_chain_ip_vdf.number_of_iterations);
+            let mut scheduler = Scheduler::new(rules, true, None).unwrap();
+            scheduler.set_genesis(genesis(&rules)).unwrap();
+            let state = scheduler.state.as_mut().unwrap();
+            state.slot_start = slot_start;
+            state.total_iters = rb.total_iters - 1;
+            state.height = Some(1000);
+            state.challenge.challenge = rb.challenge_chain_ip_vdf.challenge;
+            scheduler.rewards = VecDeque::from([(rc_prev, slot_start - 1024)]);
+            scheduler.transaction_history.clear();
+
+            // An explicit pre-SP height takes precedence over the signed fallback.
+            scheduler
+                .transaction_history
+                .push_back((slot_start - 1024, 1000));
+            assert!(!scheduler.add_unfinished(message.clone()).unwrap());
+            scheduler.transaction_history.clear();
+            let mut tampered = message.clone();
+            tampered.foliage.foliage_block_data_signature = Bytes96::default();
+            assert!(scheduler.add_unfinished(tampered).is_err());
+            let mut tampered = message.clone();
+            tampered.reward_chain_block.total_iters += 1;
+            assert!(!scheduler.add_unfinished(tampered).unwrap());
+            scheduler.state.as_mut().unwrap().height = Some(1000 + rules.sub_epoch_blocks);
+            assert!(!scheduler.add_unfinished(message.clone()).unwrap());
+            scheduler.state.as_mut().unwrap().height = Some(1000);
+            assert!(scheduler.add_unfinished(message).unwrap());
+            let plan = scheduler.next_plan().unwrap().unwrap();
+            assert_eq!(plan.total_iters, rb.total_iters);
+            assert_eq!(
+                plan.event,
+                Event::InfusionPoint(
+                    block
+                        .foliage
+                        .foliage_block_data
+                        .unfinished_reward_block_hash
+                )
+            );
+        }
     }
 
     #[test]

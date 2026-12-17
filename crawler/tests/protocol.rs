@@ -1,6 +1,6 @@
 use dg_xch_core::{
     blockchain::sized_bytes::Bytes32,
-    constants::{CHIA_CA_CRT, CHIA_CA_KEY},
+    constants::{CHIA_CA_CRT, CHIA_CA_KEY, LEGACY_CHIA_CA_CRT},
     protocols::{
         ChiaMessage, NodeType, ProtocolMessageTypes,
         full_node::{NewPeak, RespondPeers},
@@ -88,9 +88,9 @@ async fn mock_with_delayed_peak(
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     let ca = if tls12 {
-        CHIA_CA_CRT
+        LEGACY_CHIA_CA_CRT
     } else {
-        include_str!("../src/chia_ca.crt")
+        CHIA_CA_CRT
     };
     for cert in load_certs_from_bytes(ca.as_bytes()).unwrap() {
         roots.add(cert).unwrap();

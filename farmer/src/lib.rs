@@ -14,6 +14,7 @@ use crate::farmer::protocols::harvester::new_proof_of_space::NewProofOfSpaceHand
 use crate::farmer::protocols::harvester::respond_signatures::RespondSignaturesHandler;
 use crate::harvesters::Harvester;
 use crate::harvesters::UnifiedHarvester;
+use crate::harvesters::gigahorse::GigahorseStatus;
 use dg_xch_clients::api::pool::DefaultPoolClient;
 use dg_xch_core::protocols::farmer::FarmerSharedState;
 use dg_xch_serialize::ChiaProtocolVersion;
@@ -141,23 +142,30 @@ impl FarmerService {
         .await
     }
 
+    pub async fn classic_plot_count(&self) -> usize {
+        self.harvester.plots.lock().await.len()
+    }
+
     pub async fn inventory(&self) -> serde_json::Value {
         let classic = self.harvester.plots.lock().await;
         let classic_count = classic.len();
         let classic_bytes: u64 = classic.values().map(|plot| plot.file_size).sum();
         drop(classic);
-        let gh = match &self.harvester.gigahorse {
-            Some(backend) => backend.inventory().await,
-            None => serde_json::Value::Null,
-        };
+        let gh = self.gigahorse_status().await;
+        let gh_count = gh.as_ref().map_or(0, |status| status.loaded_plots);
+        let gh_bytes = gh.as_ref().map_or(0, |status| status.file_bytes);
         let pos2 = self.pos2.status();
         serde_json::json!({
             "classic": {"loaded_plots": classic_count, "file_bytes": classic_bytes},
             "gigahorse": gh,
             "pos2": pos2,
-            "total_loaded_plots": classic_count as u64 + gh["loaded_plots"].as_u64().unwrap_or(0) + pos2.loaded_plots,
-            "total_file_bytes": classic_bytes + gh["file_bytes"].as_u64().unwrap_or(0) + self.pos2.file_bytes().await,
+            "total_loaded_plots": classic_count as u64 + gh_count + pos2.loaded_plots,
+            "total_file_bytes": classic_bytes + gh_bytes + self.pos2.file_bytes().await,
         })
+    }
+
+    pub async fn gigahorse_status(&self) -> Option<GigahorseStatus> {
+        Some(self.harvester.gigahorse.as_ref()?.status().await)
     }
 
     pub fn pos2_status(&self) -> harvesters::Pos2Status {

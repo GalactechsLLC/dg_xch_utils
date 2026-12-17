@@ -494,6 +494,115 @@ pub struct Plot {
     pub compression_level: Option<u8>,              //Min Version 0.0.35
 }
 
+/// Chia 0.0.39 inventory item. The final seven optional fields describe either
+/// one v1 plot or one group of v2 plots, in that order on the wire.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct Plot2 {
+    pub filename: String,
+    pub pool_public_key: Option<Bytes48>,
+    pub pool_contract_puzzle_hash: Option<Bytes32>,
+    pub plot_public_key: Bytes48,
+    pub file_size: u64,
+    pub time_modified: u64,
+    pub size: Option<u8>,
+    pub plot_id: Option<Bytes32>,
+    pub compression_level: Option<u8>,
+    pub group_plot_id: Option<Bytes32>,
+    pub strength: Option<u8>,
+    pub meta_group: Option<u8>,
+    pub group_size: Option<u16>,
+}
+
+impl Plot2 {
+    pub fn validate(&self) -> Result<(), Error> {
+        let v1 = (self.size, self.plot_id, self.compression_level);
+        let v2 = (
+            self.group_plot_id,
+            self.strength,
+            self.meta_group,
+            self.group_size,
+        );
+        match (v1, v2) {
+            ((Some(_), Some(_), Some(_)), (None, None, None, None))
+            | ((None, None, None), (Some(_), Some(_), Some(_), Some(1..))) => Ok(()),
+            _ => Err(Error::new(
+                std::io::ErrorKind::InvalidData,
+                "expected either one v1 plot or a nonempty v2 plot group",
+            )),
+        }
+    }
+}
+
+impl dg_xch_serialize::ChiaSerialize for Plot2 {
+    fn to_bytes(&self, version: ChiaProtocolVersion) -> Result<Vec<u8>, Error> {
+        let mut bytes = Vec::new();
+        self.append_bytes(&mut bytes, version)?;
+        Ok(bytes)
+    }
+
+    fn append_bytes(&self, bytes: &mut Vec<u8>, version: ChiaProtocolVersion) -> Result<(), Error> {
+        self.validate()?;
+        self.filename.append_bytes(bytes, version)?;
+        self.pool_public_key.append_bytes(bytes, version)?;
+        self.pool_contract_puzzle_hash
+            .append_bytes(bytes, version)?;
+        self.plot_public_key.append_bytes(bytes, version)?;
+        self.file_size.append_bytes(bytes, version)?;
+        self.time_modified.append_bytes(bytes, version)?;
+        self.size.append_bytes(bytes, version)?;
+        self.plot_id.append_bytes(bytes, version)?;
+        self.compression_level.append_bytes(bytes, version)?;
+        self.group_plot_id.append_bytes(bytes, version)?;
+        self.strength.append_bytes(bytes, version)?;
+        self.meta_group.append_bytes(bytes, version)?;
+        self.group_size.append_bytes(bytes, version)
+    }
+
+    fn from_bytes(
+        bytes: &mut std::io::Cursor<&[u8]>,
+        version: ChiaProtocolVersion,
+    ) -> Result<Self, Error> {
+        let plot = Self {
+            filename: String::from_bytes(bytes, version)?,
+            pool_public_key: Option::from_bytes(bytes, version)?,
+            pool_contract_puzzle_hash: Option::from_bytes(bytes, version)?,
+            plot_public_key: Bytes48::from_bytes(bytes, version)?,
+            file_size: u64::from_bytes(bytes, version)?,
+            time_modified: u64::from_bytes(bytes, version)?,
+            size: Option::from_bytes(bytes, version)?,
+            plot_id: Option::from_bytes(bytes, version)?,
+            compression_level: Option::from_bytes(bytes, version)?,
+            group_plot_id: Option::from_bytes(bytes, version)?,
+            strength: Option::from_bytes(bytes, version)?,
+            meta_group: Option::from_bytes(bytes, version)?,
+            group_size: Option::from_bytes(bytes, version)?,
+        };
+        plot.validate()?;
+        Ok(plot)
+    }
+}
+
+impl From<&Plot2> for crate::clvm::sexp::SExp<'static> {
+    fn from(plot: &Plot2) -> Self {
+        vec![
+            Self::from(&plot.filename),
+            Self::from(&plot.pool_public_key),
+            Self::from(&plot.pool_contract_puzzle_hash),
+            Self::from(&plot.plot_public_key),
+            Self::from(plot.file_size),
+            Self::from(plot.time_modified),
+            Self::from(plot.size),
+            Self::from(plot.plot_id),
+            Self::from(plot.compression_level),
+            Self::from(plot.group_plot_id),
+            Self::from(plot.strength),
+            Self::from(plot.meta_group),
+            Self::from(plot.group_size),
+        ]
+        .into()
+    }
+}
+
 #[derive(ChiaSerial, Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct RequestPlots {} //Min Version 0.0.34
 
@@ -502,6 +611,13 @@ pub struct RespondPlots {
     pub plots: Vec<Plot>,                      //Min Version 0.0.34
     pub failed_to_open_filenames: Vec<String>, //Min Version 0.0.34
     pub no_key_filenames: Vec<String>,         //Min Version 0.0.34
+}
+
+#[derive(ChiaSerial, Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct RespondPlots2 {
+    pub plots: Vec<Plot2>,
+    pub failed_to_open_filenames: Vec<String>,
+    pub no_key_filenames: Vec<String>,
 }
 
 #[derive(ChiaSerial, Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -532,6 +648,13 @@ pub struct PlotSyncPlotList {
     pub identifier: PlotSyncIdentifier, //Min Version 0.0.34
     pub data: Vec<Plot>,                //Min Version 0.0.34
     pub r#final: bool,                  //Min Version 0.0.34
+}
+
+#[derive(ChiaSerial, Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct PlotSyncPlotList2 {
+    pub identifier: PlotSyncIdentifier,
+    pub data: Vec<Plot2>,
+    pub r#final: bool,
 }
 
 #[derive(ChiaSerial, Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]

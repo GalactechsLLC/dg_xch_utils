@@ -192,6 +192,9 @@ pub enum ProtocolMessageTypes {
     PartialProofs = 110,
     //Rate-limits-v3 handshake follow-up (configure_window_sizes = 111)
     ConfigureWindowSizes = 111,
+    // Chia retired IDs 112 and 113 with the intermediate 0.0.38 plot protocol.
+    PlotSyncLoaded2 = 114,
+    RespondPlots2 = 115,
     NewGenesisTimelord = 240,
     //The error protocol message (error = 255) — see shared::ErrorMessage
     Error = 255,
@@ -518,6 +521,12 @@ impl From<u8> for ProtocolMessageTypes {
             i if i == ProtocolMessageTypes::ConfigureWindowSizes as u8 => {
                 ProtocolMessageTypes::ConfigureWindowSizes
             }
+            i if i == ProtocolMessageTypes::PlotSyncLoaded2 as u8 => {
+                ProtocolMessageTypes::PlotSyncLoaded2
+            }
+            i if i == ProtocolMessageTypes::RespondPlots2 as u8 => {
+                ProtocolMessageTypes::RespondPlots2
+            }
             i if i == ProtocolMessageTypes::Error as u8 => ProtocolMessageTypes::Error,
             _ => ProtocolMessageTypes::Unknown,
         }
@@ -563,6 +572,12 @@ impl From<u8> for NodeType {
 
 #[async_trait]
 pub trait MessageHandler {
+    /// Finish admission before reading the next frame on this connection.
+    /// An ordered handshake handler must never wait for a subsequent frame.
+    fn ordered_handshake(&self) -> bool {
+        false
+    }
+
     async fn handle(
         &self,
         msg: Arc<ChiaMessage>,
@@ -1521,8 +1536,9 @@ impl ReadStream {
                                                 }
                                                 matched = true;
                                             }
-                                            for v in self.message_handlers.read().await.values()
-                                                .cloned().collect::<Vec<Arc<ChiaMessageHandler>>>() {
+                                            let handlers: Vec<_> = self.message_handlers.read().await
+                                                .values().cloned().collect();
+                                            for v in handlers {
                                                 if v.filter.matches(msg_arc.as_ref()) {
                                                     let msg_arc_c = msg_arc.clone();
                                                     let peer_id = self.peer_id.clone();
@@ -1532,12 +1548,19 @@ impl ReadStream {
                                                     // until every handler task for this message
                                                     // finishes (the guard's last clone drops).
                                                     let guard = recv_guard.clone();
-                                                    tokio::spawn(async move {
+                                                    let handle = async move {
                                                         let _guard = guard;
                                                         if let Err(e) = v_arc_c.handle(msg_arc_c.clone(), peer_id, peers).await {
                                                             error!("Error Handling Message({:#?}): {e:?}", msg_arc_c.msg_type);
                                                         }
-                                                    });
+                                                    };
+                                                    if msg_arc.msg_type == ProtocolMessageTypes::Handshake
+                                                        && v.handle.ordered_handshake()
+                                                    {
+                                                        handle.await;
+                                                    } else {
+                                                        tokio::spawn(handle);
+                                                    }
                                                     matched = true;
                                                 }
                                             }

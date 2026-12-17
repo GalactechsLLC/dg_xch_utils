@@ -1457,167 +1457,78 @@ pub struct ConstantsOverrides {
     pub testnet11: Option<ConsensusOverrides>,
 }
 impl Default for ConstantsOverrides {
-    #[allow(clippy::too_many_lines)]
     fn default() -> Self {
-        ConstantsOverrides {
-            mainnet: Some(ConsensusOverrides {
-                genesis_challenge: Some(Bytes32::const_hex(
-                    "ccd5bb71183532bff220ba46c268991a3ff07eb358e8255a65c30a2dce0e5fbb",
-                )),
-                genesis_pre_farm_farmer_puzzle_hash: Some(Bytes32::const_hex(
-                    "3d8765d3a597ec1d99663f6c9816d915b9f68613ac94009884c4addaefcce6af",
-                )),
-                genesis_pre_farm_pool_puzzle_hash: Some(Bytes32::const_hex(
-                    "d23da14695a188ae5708dd152263c4db883eb27edeb936178d4d988b8f3ce5fc",
-                )),
-                ..Default::default()
-            }),
-            testnet0: Some(ConsensusOverrides {
-                genesis_challenge: Some(Bytes32::const_hex(
-                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-                )),
-                genesis_pre_farm_farmer_puzzle_hash: Some(Bytes32::const_hex(
-                    "3d8765d3a597ec1d99663f6c9816d915b9f68613ac94009884c4addaefcce6af",
-                )),
-                genesis_pre_farm_pool_puzzle_hash: Some(Bytes32::const_hex(
-                    "d23da14695a188ae5708dd152263c4db883eb27edeb936178d4d988b8f3ce5fc",
-                )),
-                min_plot_size: Some(18),
-                ..Default::default()
-            }),
-            testnet2: Some(ConsensusOverrides {
-                difficulty_constant_factor: Some(10_052_721_566_054),
-                genesis_challenge: Some(Bytes32::const_hex(
-                    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-                )),
-                genesis_pre_farm_farmer_puzzle_hash: Some(Bytes32::const_hex(
-                    "3d8765d3a597ec1d99663f6c9816d915b9f68613ac94009884c4addaefcce6af",
-                )),
-                genesis_pre_farm_pool_puzzle_hash: Some(Bytes32::const_hex(
-                    "d23da14695a188ae5708dd152263c4db883eb27edeb936178d4d988b8f3ce5fc",
-                )),
-                min_plot_size: Some(18),
-                ..Default::default()
-            }),
-            testnet3: Some(ConsensusOverrides {
-                difficulty_constant_factor: Some(10_052_721_566_054),
-                genesis_challenge: Some(Bytes32::const_hex(
-                    "ca7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015af",
-                )),
-                genesis_pre_farm_farmer_puzzle_hash: Some(Bytes32::const_hex(
-                    "3d8765d3a597ec1d99663f6c9816d915b9f68613ac94009884c4addaefcce6af",
-                )),
-                genesis_pre_farm_pool_puzzle_hash: Some(Bytes32::const_hex(
-                    "d23da14695a188ae5708dd152263c4db883eb27edeb936178d4d988b8f3ce5fc",
-                )),
-                mempool_block_buffer: Some(BigInt::from(10)),
-                min_plot_size: Some(18),
-                ..Default::default()
-            }),
-            testnet4: Some(ConsensusOverrides {
-                difficulty_constant_factor: Some(10_052_721_566_054),
-                difficulty_starting: Some(30),
-                epoch_blocks: Some(768),
-                genesis_challenge: Some(Bytes32::const_hex(
-                    "dd7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015af",
-                )),
-                genesis_pre_farm_pool_puzzle_hash: Some(Bytes32::const_hex(
-                    "d23da14695a188ae5708dd152263c4db883eb27edeb936178d4d988b8f3ce5fc",
-                )),
-                genesis_pre_farm_farmer_puzzle_hash: Some(Bytes32::const_hex(
-                    "3d8765d3a597ec1d99663f6c9816d915b9f68613ac94009884c4addaefcce6af",
-                )),
-                mempool_block_buffer: Some(BigInt::from(10)),
-                min_plot_size: Some(18),
-                ..Default::default()
-            }),
-            testnet5: Some(ConsensusOverrides {
-                difficulty_constant_factor: Some(10_052_721_566_054),
-                difficulty_starting: Some(30),
-                epoch_blocks: Some(768),
-                genesis_challenge: Some(Bytes32::const_hex(
-                    "ee7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015af",
-                )),
-                genesis_pre_farm_pool_puzzle_hash: Some(Bytes32::const_hex(
-                    "d23da14695a188ae5708dd152263c4db883eb27edeb936178d4d988b8f3ce5fc",
-                )),
-                genesis_pre_farm_farmer_puzzle_hash: Some(Bytes32::const_hex(
-                    "3d8765d3a597ec1d99663f6c9816d915b9f68613ac94009884c4addaefcce6af",
-                )),
-                mempool_block_buffer: Some(BigInt::from(10)),
-                min_plot_size: Some(18),
-                ..Default::default()
-            }),
-            testnet7: Some(ConsensusOverrides {
-                difficulty_constant_factor: Some(10_052_721_566_054),
-                difficulty_starting: Some(30),
-                epoch_blocks: Some(768),
-                genesis_challenge: Some(Bytes32::const_hex(
-                    "117816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015af",
-                )),
-                genesis_pre_farm_pool_puzzle_hash: Some(Bytes32::const_hex(
-                    "d23da14695a188ae5708dd152263c4db883eb27edeb936178d4d988b8f3ce5fc",
-                )),
-                genesis_pre_farm_farmer_puzzle_hash: Some(Bytes32::const_hex(
-                    "3d8765d3a597ec1d99663f6c9816d915b9f68613ac94009884c4addaefcce6af",
-                )),
-                mempool_block_buffer: Some(BigInt::from(10)),
-                min_plot_size: Some(18),
-                ..Default::default()
-            }),
-            testnet10: Some(ConsensusOverrides {
-                agg_sig_me_additional_data: Some(Bytes32::const_hex(
-                    "ae83525ba8d1dd3f09b277de18ca3e43fc0af20d20c4b3e92ef2a48bd291ccb2",
-                )),
-                difficulty_constant_factor: Some(10_052_721_566_054),
-                difficulty_starting: Some(30),
-                epoch_blocks: Some(768),
-                genesis_challenge: Some(Bytes32::const_hex(
-                    "ccd5bb71183532bff220ba46c268991a3ff07eb358e8255a65c30a2dce0e5fbb",
-                )),
-                genesis_pre_farm_pool_puzzle_hash: Some(Bytes32::const_hex(
-                    "d23da14695a188ae5708dd152263c4db883eb27edeb936178d4d988b8f3ce5fc",
-                )),
-                genesis_pre_farm_farmer_puzzle_hash: Some(Bytes32::const_hex(
-                    "3d8765d3a597ec1d99663f6c9816d915b9f68613ac94009884c4addaefcce6af",
-                )),
-                mempool_block_buffer: Some(BigInt::from(10)),
-                min_plot_size: Some(18),
-                soft_fork2_height: Some(3_000_000),
-                hard_fork_height: Some(2_997_292),
-                hard_fork_fix_height: Some(3_426_000),
-                plot_filter_128_height: Some(3_061_804),
-                plot_filter_64_height: Some(8_010_796),
-                plot_filter_32_height: Some(13_056_556),
-                ..Default::default()
-            }),
-            testnet11: Some(ConsensusOverrides {
-                agg_sig_me_additional_data: Some(Bytes32::const_hex(
-                    "37a90eb5185a9c4439a91ddc98bbadce7b4feba060d50116a067de66bf236615",
-                )),
-                difficulty_constant_factor: Some(10_052_721_566_054),
-                difficulty_starting: Some(30),
-                epoch_blocks: Some(768),
-                genesis_challenge: Some(Bytes32::const_hex(
-                    "ccd5bb71183532bff220ba46c268991a3ff07eb358e8255a65c30a2dce0e5fbb",
-                )),
-                genesis_pre_farm_pool_puzzle_hash: Some(Bytes32::const_hex(
-                    "d23da14695a188ae5708dd152263c4db883eb27edeb936178d4d988b8f3ce5fc",
-                )),
-                genesis_pre_farm_farmer_puzzle_hash: Some(Bytes32::const_hex(
-                    "3d8765d3a597ec1d99663f6c9816d915b9f68613ac94009884c4addaefcce6af",
-                )),
-                mempool_block_buffer: Some(BigInt::from(10)),
-                min_plot_size: Some(18),
-                hard_fork_height: Some(0),
-                hard_fork_fix_height: Some(0),
-                plot_filter_128_height: Some(6_029_568),
-                plot_filter_64_height: Some(11_075_328),
-                plot_filter_32_height: Some(16_121_088),
-                ..Default::default()
-            }),
+        use crate::consensus::constants::{
+            MAINNET, TESTNET_0, TESTNET_2, TESTNET_3, TESTNET_4, TESTNET_5, TESTNET_7, TESTNET_10,
+            TESTNET_11,
+        };
+
+        Self {
+            mainnet: Some(network_constants(&MAINNET)),
+            testnet0: Some(network_constants(&TESTNET_0)),
+            testnet2: Some(network_constants(&TESTNET_2)),
+            testnet3: Some(network_constants(&TESTNET_3)),
+            testnet4: Some(network_constants(&TESTNET_4)),
+            testnet5: Some(network_constants(&TESTNET_5)),
+            testnet7: Some(network_constants(&TESTNET_7)),
+            testnet10: Some(network_constants(&TESTNET_10)),
+            testnet11: Some(network_constants(&TESTNET_11)),
         }
     }
+}
+
+// Build the configuration from the same presets used for validation. Every
+// generated override is applied on top of Chia's mainnet defaults.
+fn network_constants(c: &crate::consensus::constants::ConsensusConstants) -> ConsensusOverrides {
+    use crate::consensus::constants::MAINNET;
+
+    // Keep explicit identity fields even when shared with mainnet. Other
+    // fields only need an override when they differ from the base network.
+    let mut overrides = ConsensusOverrides {
+        genesis_challenge: Some(c.genesis_challenge),
+        genesis_pre_farm_pool_puzzle_hash: Some(c.genesis_pre_farm_pool_puzzle_hash),
+        genesis_pre_farm_farmer_puzzle_hash: Some(c.genesis_pre_farm_farmer_puzzle_hash),
+        ..Default::default()
+    };
+    macro_rules! copy_differences {
+        ($($field:ident),+ $(,)?) => {
+            $(
+                if c.$field != MAINNET.$field {
+                    overrides.$field = Some(c.$field);
+                }
+            )+
+        };
+    }
+    copy_differences!(
+        is_testnet,
+        agg_sig_me_additional_data,
+        difficulty_constant_factor,
+        difficulty_starting,
+        epoch_blocks,
+        sub_slot_iters_starting,
+        min_plot_size,
+        soft_fork2_height,
+        soft_fork3_height,
+        soft_fork8_height,
+        soft_fork9_height,
+        hard_fork_height,
+        hard_fork_fix_height,
+        hard_fork2_height,
+        plot_filter_128_height,
+        plot_filter_64_height,
+        plot_filter_32_height,
+        plot_size_v2,
+        number_zero_bits_plot_filter_v2,
+        max_plot_strength,
+        plot_v1_phase_out_epoch_bits,
+        plot_filter_v2_relative_height,
+        filter_window_size,
+        max_effective_plot_filter_bits,
+    );
+    if c.mempool_block_buffer != MAINNET.mempool_block_buffer {
+        overrides.mempool_block_buffer = Some(BigInt::from(c.mempool_block_buffer));
+    }
+    overrides
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
