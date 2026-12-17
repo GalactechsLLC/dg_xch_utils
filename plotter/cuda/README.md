@@ -45,6 +45,14 @@ The helper is separate so ordinary CPU/ARM builds do not need CUDA or nightly Ru
 
 ## Validation
 
+On an idle Linux GPU host, run the RAM-backed comparison from this directory with Python 3 and `findmnt`. Supply the paths to the two CUDA executables. Each tool runs twice, with one warmup per run. The script retains the files until each run ends and removes its temporary directory afterward.
+
+```sh
+python3 bench_ram.py /path/to/dg_xch_plotter_cuda /path/to/xchplot2 --plots 60
+```
+
+This uses GPU 0, disposable BLS identities, k28 strength 2 and `/dev/shm`. Allow 62 GiB of free tmpfs space for 60 measured plots and enough additional RAM for the plotters. The script reports elapsed time between completed plots and total process time separately. It rejects comparisons when either process incurs physical block I/O or the host swaps pages.
+
 Sequential RTX A4000 k28 strength-2 runs had a 9.23-second median including durable writes. All three files matched the pinned Chia reference byte-for-byte. This does not compare with Chia's GPU plotter or establish every strength/device combination.
 
 The ignored hardware tests cover hashing, table generation, radix sorting, packing, and proof recovery. Run them individually on an idle GPU and monitor temperatures. See the [parent package](../README.md#validation-and-benchmarks) for the shared validation scope.
