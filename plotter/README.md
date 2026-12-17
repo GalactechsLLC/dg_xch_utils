@@ -9,33 +9,33 @@ From the repository root:
 ```sh
 cargo install --path cli --locked
 dgx init
-dgx plotter -- --help
+dgx plotter --help
 ```
 
 Supply your farmer public key and portable plot's pool-contract puzzle hash as hex. Neither value is a private key.
 
 ```sh
 dgx plotter create \
-  --output /home/user/.dgx/data/plots/k28.plot \
+  --output /home/user/.dgx/data/plots/k28.gplot \
   --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH" \
   --k 28 --strength 2 \
   --memory-mib 12288 --max-entries 310000000 --max-work 10000000000
 
-dgx plotter inspect /home/user/.dgx/data/plots/k28.plot
+dgx plotter inspect /home/user/.dgx/data/plots/k28.gplot
 ```
 
 The output directory must exist; existing files are never overwritten. Use `--pool-key "$POOL_PUBLIC_KEY"` instead of `--contract` for a pool-public-key memo. A portable plot still needs an on-chain PlotNFT and pool setup.
 
-These commands use the mainnet hash domain. **That does not make a plot eligible for mainnet farming:** this checkout's mainnet PoS2 activation constants still need updating and validation. Keep existing farms until network compatibility is established.
+The example creates a single-member group. Chia testnet11 activates PoS2 at height 5,086,000. Chia mainnet still reserves `0xFFFFFFFA` as a placeholder. Keep existing farms until mainnet activation and proof eligibility are confirmed.
 
 ## Formats and resources
 
-The compatibility target is `chia-pos2 0.6.0`, format-1 fat plots:
+The output extension selects the PoS2 format.
 
-- Even k18–k32, with strength 2 through `k - section_bits - 1`.
-- `section_bits` is 2 below k28 and `k - 26` otherwise.
-- Pool-public-key and portable-contract memos, indices, and meta groups.
-- CPU, native NVIDIA CUDA, and hardware Vulkan (including AMD).
+- `.gplot` uses the grouped format in `chia-pos2 1.0.1`. Members start at index zero. Set `--group-size` to write multiple members. The writer retains fragments from earlier members, so larger groups require more RAM.
+- Chia mainnet and testnet11 specify k28. Their maximum eligible strength is 17 minus the current base filter width. At activation, that permits strengths 2–8 on mainnet and 2–9 on testnet11 under the current schedule.
+- `.plot` uses the legacy DGX PoS2 format. Its even k18–k32 range and separate `--testnet` hash domain apply to legacy plots. Grouped plots use the same hashing rules across networks.
+- Pass `--experimental-size` for sizes other than k28. Grouped plots support even k18–k28.
 
 CPU table budgets are roughly 9.04 GiB for k28, 36.04 GiB for k30, and 144.04 GiB for k32, **plus** process overhead. Higher strengths increase work sharply. The default 512 MiB limit is intentionally too small for large plots.
 
@@ -56,11 +56,11 @@ GPU errors do not silently select CPU. Vulkan software adapters are rejected. CU
 To recover proofs for a challenge:
 
 ```sh
-dgx plotter prove-plot /home/user/.dgx/data/plots/k28.plot \
+dgx plotter prove-plot /home/user/.dgx/data/plots/k28.gplot \
   --challenge "$CHALLENGE_HEX"
 ```
 
-An arbitrary challenge may have no proofs. Inspection checks structure; proving reads relevant chunks and verifies recovered proofs, not the entire file.
+Use `--index` to select a group member. An arbitrary challenge may have no proofs. Inspection checks file structure. Proving reads the relevant chunks and verifies each recovered proof. To verify a grouped proof separately, supply `dgx plotter verify` with `--group-id`, `--index`, `--meta-group`, `--challenge`, `--proof`, and the matching size and strength.
 
 ## Library use
 
@@ -70,7 +70,9 @@ Set explicit memory, entry, work, and cancellation limits. Managed budgets exclu
 
 ## Validation and benchmarks
 
-CPU, CUDA, and Vulkan k28 strength-2 output has matched the pinned Chia reference byte-for-byte. AMD k30 creation and reference-reader checks also passed; bounded k32 kernel tests are not a full k32 plot.
+The historical benchmarks below cover legacy single plots. CPU, CUDA, and Vulkan k28 strength-2 output matched the legacy reference byte-for-byte. AMD k30 creation and reference-reader checks also passed. The k32 checks covered individual kernels only.
+
+Use the `chia-pos2 0.6.0` reference writer for legacy `.plot` tests. For a grouped `.gplot`, use a group-aware verifier such as `chia_rs 0.56.1` and supply the member index and meta group.
 
 Recorded sequential k28 medians, including durable writes, were **6.38 s** on an RX 6800 XT (RADV) and **9.23 s** on an RTX A4000, using a Ryzen 9 5950X. These are different GPUs, not a controlled backend ranking or a comparison with Chia's GPU plotter.
 

@@ -113,6 +113,13 @@ fn ensure_directory(path: &Path) -> Result<(), Error> {
 fn ensure_public_file(path: &Path, data: &[u8]) -> Result<(), Error> {
     match read_existing(path, false, 1024 * 1024)? {
         Some(existing) if existing.as_slice() == data => Ok(()),
+        // Keep an existing stack's public anchor across the Chia CA renewal.
+        Some(existing)
+            if data == CHIA_CA_CRT.as_bytes()
+                && existing.as_slice() == dg_xch_core::constants::LEGACY_CHIA_CA_CRT.as_bytes() =>
+        {
+            Ok(())
+        }
         Some(_) => Err(Error::other(format!(
             "existing identity material does not match: {}",
             path.display()
@@ -229,7 +236,7 @@ fn node_ca(root: &Path) -> Result<(Vec<u8>, Vec<u8>), Error> {
     ) {
         (Some(_), Some(_)) => {
             let pair = load_ssl_cert_and_key(&certificate, &key)?;
-            if load_certs_from_bytes(&pair.0)? == load_certs_from_bytes(CHIA_CA_CRT.as_bytes())? {
+            if dg_xch_core::ssl::contains_chia_ca(&pair.0)? {
                 return Err(Error::new(
                     ErrorKind::PermissionDenied,
                     "the public Chia CA cannot protect a node's private RPC interface",
@@ -823,6 +830,21 @@ mod tests {
         write_new(&node_key, CHIA_CA_KEY.as_bytes()).unwrap();
         assert!(node_ca(directory.path()).is_err());
         assert_eq!(std::fs::read(node_key).unwrap(), CHIA_CA_KEY.as_bytes());
+    }
+
+    #[test]
+    fn legacy_peer_ca_is_retained_only_as_a_public_anchor() {
+        let directory = tempfile::tempdir().unwrap();
+        let certificate = directory.path().join("ssl/ca/private_ca.crt");
+        let key = directory.path().join("ssl/ca/private_ca.key");
+        let legacy = dg_xch_core::constants::LEGACY_CHIA_CA_CRT.as_bytes();
+        write_new(&certificate, legacy).unwrap();
+        write_new(&key, CHIA_CA_KEY.as_bytes()).unwrap();
+        assert!(node_ca(directory.path()).is_err());
+        let public = directory.path().join("ssl/ca/chia_ca.crt");
+        write_new(&public, legacy).unwrap();
+        ensure_public_file(&public, CHIA_CA_CRT.as_bytes()).unwrap();
+        assert_eq!(std::fs::read(public).unwrap(), legacy);
     }
 
     #[test]

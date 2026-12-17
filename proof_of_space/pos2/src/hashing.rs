@@ -58,8 +58,8 @@ impl ProofHashing {
         }
     }
 
-    /// `g(x)`: an x value's `match_info`. Testnet plots fold in a constant so they cannot be farmed
-    /// on mainnet.
+    /// Computes the `match_info` for x. Only legacy testnet plots apply the XOR mask.
+    /// Grouped plots use the same hash on every network.
     #[must_use]
     pub fn g(&self, x: u32) -> u32 {
         let x = if self.params.is_testnet() {

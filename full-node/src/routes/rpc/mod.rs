@@ -1,8 +1,8 @@
 //! Authenticated Chia RPC routes.
 
 use crate::rpc::{
-    MAX_BLOCK_RECORDS_PER_REQUEST, MAX_BLOCKS_PER_REQUEST, MAX_RPC_BODY_BYTES, Node, RpcError,
-    apply_coin_query_window, check_id_cap, eos_not_in_cache, generator_input_for_block,
+    MAX_BLOCK_RECORDS_PER_REQUEST, MAX_BLOCKS_PER_REQUEST, MAX_RPC_BODY_BYTES, NetworkSpace, Node,
+    RpcError, apply_coin_query_window, check_id_cap, eos_not_in_cache, generator_input_for_block,
     mempool_item_json, network_space_between, puzzle_and_solution_coin_spend, sp_not_in_cache,
 };
 use async_trait::async_trait;
@@ -337,6 +337,13 @@ pub(super) fn obj_with(key: &str, value: Value) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert(key.to_string(), value);
     m
+}
+
+fn network_space_fields(space: NetworkSpace) -> Map<String, Value> {
+    let mut fields = obj_with("space", json_u128(space.v1.saturating_add(space.v2)));
+    fields.insert("space_v1".into(), json_u128(space.v1));
+    fields.insert("space_v2".into(), json_u128(space.v2));
+    fields
 }
 
 // A u128 as JSON: an exact integer while it fits u64, else an f64 (serde_json cannot carry

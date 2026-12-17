@@ -158,9 +158,12 @@ pub const POOL_STATE_IDENTIFIER: char = 'p';
 pub const DELAY_TIME_IDENTIFIER: char = 't';
 pub const DELAY_PUZZLEHASH_IDENTIFIER: char = 'h';
 
-//SSL Info
+/// Chia's renewed public CA. Its subject key identifier must match the
+/// authority key identifier on newly generated peer certificates.
+pub const CHIA_CA_CRT: &str = include_str!("chia_ca.crt");
 
-pub const CHIA_CA_CRT: &str = r"-----BEGIN CERTIFICATE-----
+/// The original public CA remains a trust anchor for older peers.
+pub const LEGACY_CHIA_CA_CRT: &str = r"-----BEGIN CERTIFICATE-----
 MIIDKTCCAhGgAwIBAgIUXIpxI5MoZQ65/vhc7DK/d5ymoMUwDQYJKoZIhvcNAQEL
 BQAwRDENMAsGA1UECgwEQ2hpYTEQMA4GA1UEAwwHQ2hpYSBDQTEhMB8GA1UECwwY
 T3JnYW5pYyBGYXJtaW5nIERpdmlzaW9uMB4XDTIxMDEyMzA4NTEwNloXDTMxMDEy

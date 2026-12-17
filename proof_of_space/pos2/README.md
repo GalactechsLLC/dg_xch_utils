@@ -26,7 +26,7 @@ fn main() -> Result<(), std::io::Error> {
 }
 ```
 
-This small mainnet-domain example is for development, not a farmable mainnet plot.
+This example uses a legacy k18 plot for development. Use `ProofParams::for_group(group_id, index, meta_group, k, strength)` for a Chia 3.0 plot group.
 
 ## Main interfaces
 
@@ -36,7 +36,7 @@ This small mainnet-domain example is for development, not a farmable mainnet plo
 - `compact::resident` shares backend orchestration and budget accounting.
 - `vulkan_full::build_device` keeps k28 strength-2 tables on the GPU; its packed-chunk reader feeds the plotter's shared writer.
 
-The pinned format supports even k18–k32 and strengths 2 through `k - section_bits - 1`, with separate mainnet/testnet hash domains. Vulkan uses WGSL kernels; the separate CUDA helper uses Rust kernels.
+Grouped plots support even k18–k28 and cap strength at the smaller of 17 and `k - 3`. Network rules further restrict size and strength. Legacy plots support even k18–k32 and strengths 2 through `k - section_bits - 1`, with separate mainnet and testnet hash domains. Vulkan uses WGSL kernels. The CUDA helper uses Rust kernels.
 
 Always supply cancellation and realistic work/memory limits. `CompactPlot::memory_required` reports managed CPU buffers, not total process memory. Unsupported resident configurations can use GPU hashing with host matching; execution errors do not silently fall back to CPU.
 

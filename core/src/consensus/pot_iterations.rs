@@ -105,8 +105,8 @@ pub fn calculate_iterations_quality(
     )
 }
 
-/// The quality lottery routed through the size model the proof's version uses: a v1 proof carries
-/// its own k, a v2 proof plays at the network's fixed v2 plot size.
+/// Required iterations for v1 and legacy v2 proofs. Use
+/// [`calculate_iterations_quality_for_proof_at_height`] for chains with grouped PoS2.
 #[must_use]
 pub fn calculate_iterations_quality_for_proof(
     constants: &ConsensusConstants,
@@ -189,7 +189,7 @@ pub fn calculate_iterations_quality_v2_at_height(
     let effective = base
         .saturating_add(delta)
         .min(constants.max_effective_plot_filter_bits);
-    // Reference sizes for groups of 256 v2 plots (Chia 3.0.0-b1 pos_quality.py).
+    // Expected bytes per plot in a 256-member group (Chia's pos_quality.py).
     let expected: u64 = match constants.plot_size_v2 {
         18 => 637_173,
         20 => 2_810_836,
@@ -217,8 +217,7 @@ pub fn calculate_iterations_quality_v2_at_height(
     )
 }
 
-/// The expected size of a v2 plot: `(2^k) * (k + 1.46) / 8`, computed in f64 and truncated. All v2
-/// plots share one k, the network's `plot_size_v2`.
+/// Legacy v2 plot size, computed as `(2^k) * (k + 1.46) / 8` in f64 and truncated.
 #[allow(clippy::cast_possible_truncation)]
 #[allow(clippy::cast_sign_loss)]
 #[must_use]
@@ -226,8 +225,8 @@ pub fn expected_plot_size_v2(k: u8) -> u64 {
     ((1u64 << k) as f64 * (f64::from(k) + 1.46) / 8.0) as u64
 }
 
-/// [`calculate_iterations_quality`] for a v2 proof: the same quality lottery over the v2 plot
-/// size model.
+/// Legacy v2 quality calculation. Grouped PoS2 needs the strength and filter schedule
+/// used by [`calculate_iterations_quality_v2_at_height`].
 #[must_use]
 pub fn calculate_iterations_quality_v2(
     difficulty_constant_factor: u128,

@@ -63,46 +63,51 @@ pub struct ConsensusConstants {
     pub falcon_aggregation: Option<crate::signatures::labrador::LabradorProfile>,
     #[serde(default)]
     pub rewards: crate::consensus::block_rewards::RewardSchedule,
-    pub slot_blocks_target: u32, //How many blocks to target per sub-slot
-    pub min_blocks_per_challenge_block: u8, //How many blocks must be created per slot (to make challenge sb)
-    //Max number of blocks that can be infused into a sub-slot.
-    //Note: this must be less than sub_epoch_blocks/2, and > slot_blocks_target
+    pub slot_blocks_target: u32,
+    pub min_blocks_per_challenge_block: u8,
+    /// Must exceed the target and stay below half a sub-epoch.
     pub max_sub_slot_blocks: u32,
-    pub num_sps_sub_slot: u32, //The number of signage points per sub-slot (including the 0th sp at the sub-slot start)
+    /// Includes signage point 0 at the start of the sub-slot.
+    pub num_sps_sub_slot: u32,
 
-    pub sub_slot_iters_starting: u64, //The sub_slot_iters for the first epoch
-    pub difficulty_constant_factor: u128, //Multiplied by the difficulty to get iterations
-    pub difficulty_starting: u64,     //The difficulty for the first epoch
-    //The maximum factor by which difficulty and sub_slot_iters can change per epoch
+    pub sub_slot_iters_starting: u64,
+    /// Multiplier used with difficulty to calculate required iterations.
+    pub difficulty_constant_factor: u128,
+    pub difficulty_starting: u64,
+    /// Maximum factor by which difficulty and sub-slot iterations can change per epoch.
     pub difficulty_change_max_factor: u32,
-    pub sub_epoch_blocks: u32, //The number of blocks per sub-epoch
-    pub epoch_blocks: u32, //The number of blocks per sub-epoch, must be a multiple of sub_epoch_blocks
+    pub sub_epoch_blocks: u32,
+    /// Target blocks per epoch, a multiple of `sub_epoch_blocks`.
+    pub epoch_blocks: u32,
 
-    pub significant_bits: u64, //The number of bits to look at in difficulty and min iters. The rest are zeroed
-    pub discriminant_size_bits: u64, //Max is 1024 (based on ClassGroupElement int size)
-    pub number_zero_bits_plot_filter: u8, //H(plot id + challenge hash + signage point) must start with these many zeroes
+    /// Precision retained during difficulty and iteration adjustments.
+    pub significant_bits: u64,
+    pub discriminant_size_bits: u64,
+    /// Initial leading zero bits required by the v1 plot filter.
+    pub number_zero_bits_plot_filter: u8,
     pub min_plot_size: u8,
     pub max_plot_size: u8,
-    pub sub_slot_time_target: u64, //The target number of seconds per sub-slot
-    pub num_sp_intervals_extra: u64, //The difference between signage point and infusion point (plus required_iters)
-    pub max_future_time: u64, //The next block can have a timestamp of at most these many seconds more
-    pub max_future_time2: u64, //After soft-fork2, this is the new max_future_time
-    pub number_of_timestamps: u64, //Than the average of the last number_of_timestamps blocks
-    //Used as the initial cc rc challenges, as well as first block back pointers, and first SES back pointer
-    //We override this value based on the chain being run (testnet0, testnet1, mainnet, etc)
+    /// Target duration in seconds.
+    pub sub_slot_time_target: u64,
+    /// Whole signage intervals added to required iterations before infusion.
+    pub num_sp_intervals_extra: u64,
+    pub max_future_time: u64,
+    /// Maximum timestamp lead in seconds after soft fork 2.
+    pub max_future_time2: u64,
+    /// Legacy timestamp averaging window retained for chain compatibility.
+    pub number_of_timestamps: u64,
+    /// Initial challenge and back pointer for the selected chain.
     pub genesis_challenge: Bytes32,
-    //Forks of chia should change this value to provide replay attack protection
+    /// Signature domain for replay protection between chains.
     pub agg_sig_me_additional_data: Bytes32,
-    pub genesis_pre_farm_pool_puzzle_hash: Bytes32, //The block at height must pay out to this pool puzzle hash
-    pub genesis_pre_farm_farmer_puzzle_hash: Bytes32, //The block at height must pay out to this farmer puzzle hash
-    pub max_vdf_witness_size: u64, //The maximum number of class group elements within an n-wesolowski proof
-    //Size of mempool = 10x the size of block
+    pub genesis_pre_farm_pool_puzzle_hash: Bytes32,
+    pub genesis_pre_farm_farmer_puzzle_hash: Bytes32,
+    pub max_vdf_witness_size: u64,
+    /// Mempool capacity in units of maximum block cost.
     pub mempool_block_buffer: u64,
-    //Max coin amount u(1 << 64). This allows coin amounts to fit in 64 bits. This is around 18M chia.
     pub max_coin_amount: u64,
-    //Max block cost in clvm cost units
     pub max_block_cost_clvm: u64,
-    //Cost per byte of generator program
+    /// Cost per byte of generator program.
     pub cost_per_byte: u64,
 
     pub weight_proof_threshold: u8,
@@ -113,36 +118,30 @@ pub struct ConsensusConstants {
     pub max_generator_ref_list_size: u32,
     pub pool_sub_slot_iters: u64,
 
-    // soft fork initiated in 1.8.0 release
     pub soft_fork2_height: u32,
-
-    // soft fork initiated in 2.0 release
     pub soft_fork3_height: u32,
-
-    // the hard fork planned with the 2.0 release
-    // this is the block with the first plot filter adjustment
+    /// First v1 plot filter reduction.
     pub hard_fork_height: u32,
     pub hard_fork_fix_height: u32,
 
-    // The soft fork staged by the 2.6/2.7 releases:
-    // DISABLE_OP (modpow disabled until hard fork 2) + LIMITS (division-family operand-size caps).
+    /// Disables modpow until hard fork 2.
     pub soft_fork8_height: u32,
-    // Same release train: SIMPLE_GENERATOR + CANONICAL_INTS + LIMIT_SPENDS.
+    /// Activates canonical integers and pre-HF2 operand limits.
     pub soft_fork9_height: u32,
+    /// PoS2 activation. Chia mainnet still uses the upstream placeholder.
     pub hard_fork2_height: u32,
 
-    // the plot filter adjustment heights
     pub plot_filter_128_height: u32,
     pub plot_filter_64_height: u32,
     pub plot_filter_32_height: u32,
 
-    // proof of space 2 (activates with hard fork 2): the fixed v2 plot size, the strength range a
-    // plot may choose, the v1 phase out window, and the v2 plot filter with its own schedule
+    /// Initial width before any scheduled reductions or strength adjustment.
     pub number_zero_bits_plot_filter_v2: u8,
     pub plot_size_v2: u8,
     pub min_plot_strength: u8,
     pub max_plot_strength: u8,
     pub plot_v1_phase_out_epoch_bits: u8,
+    /// Reduction heights relative to Chia HF2, in descending order.
     #[serde(default, skip_serializing_if = "empty_filter_schedule")]
     pub plot_filter_v2_relative_height: [u32; 9],
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,11 +150,11 @@ pub struct ConsensusConstants {
     pub filter_window_size: u8,
     #[serde(default, skip_serializing_if = "zero_bits")]
     pub max_effective_plot_filter_bits: u8,
+    // Legacy DGX and simulator schedules use absolute heights.
     pub plot_filter_v2_first_adjustment_height: u32,
     pub plot_filter_v2_second_adjustment_height: u32,
     pub plot_filter_v2_third_adjustment_height: u32,
 
-    //This is NOT standard, but makes some things easier
     pub bech32_prefix: &'static str,
     pub is_testnet: bool,
     pub simulated: bool,
@@ -208,7 +207,7 @@ impl ConsensusConstants {
                 rules.filter_window_size = 0;
             } else {
                 rules.hard_fork2_height = at;
-                rules.max_plot_strength = rules.max_plot_strength.min(17);
+                rules.max_plot_strength = rules.max_plot_strength.min(TESTNET_11.max_plot_strength);
             }
         }
         rules
@@ -323,6 +322,8 @@ pub(super) const LEGACY_MAINNET: ConsensusConstants = ConsensusConstants {
     simulated: false,
 };
 
+// Public Chia defaults and network overrides follow chia-blockchain 3.0.0-b2.
+// Custom v3 chain identities hash the original LEGACY_* values.
 pub const MAINNET: ConsensusConstants = ConsensusConstants {
     number_zero_bits_plot_filter_v2: 9,
     max_plot_strength: 17,
@@ -355,21 +356,26 @@ pub const SIMULATOR: ConsensusConstants = ConsensusConstants {
     ..LEGACY_MAINNET
 };
 
-pub const TESTNET_0: ConsensusConstants = ConsensusConstants {
+pub(super) const LEGACY_TESTNET_0: ConsensusConstants = ConsensusConstants {
     genesis_challenge: Bytes32::const_hex(
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    ),
-    genesis_pre_farm_farmer_puzzle_hash: Bytes32::const_hex(
-        "3d8765d3a597ec1d99663f6c9816d915b9f68613ac94009884c4addaefcce6af",
-    ),
-    genesis_pre_farm_pool_puzzle_hash: Bytes32::const_hex(
-        "d23da14695a188ae5708dd152263c4db883eb27edeb936178d4d988b8f3ce5fc",
     ),
     min_plot_size: 18,
     bech32_prefix: "txch",
     is_testnet: true,
     ..LEGACY_MAINNET
 };
+
+pub const TESTNET_0: ConsensusConstants = ConsensusConstants {
+    genesis_challenge: LEGACY_TESTNET_0.genesis_challenge,
+    min_plot_size: 18,
+    plot_size_v2: 20,
+    bech32_prefix: "txch",
+    is_testnet: true,
+    ..MAINNET
+};
+
+// Retired network presets use Chia 2.3.1 values for the fields still modeled here.
 pub const TESTNET_2: ConsensusConstants = ConsensusConstants {
     difficulty_constant_factor: 10_052_721_566_054,
     genesis_challenge: Bytes32::const_hex(
@@ -441,7 +447,7 @@ pub const TESTNET_5: ConsensusConstants = ConsensusConstants {
     is_testnet: true,
     ..LEGACY_MAINNET
 };
-pub const TESTNET_7: ConsensusConstants = ConsensusConstants {
+pub(super) const LEGACY_TESTNET_7: ConsensusConstants = ConsensusConstants {
     difficulty_constant_factor: 10_052_721_566_054,
     difficulty_starting: 30,
     epoch_blocks: 768,
@@ -459,6 +465,10 @@ pub const TESTNET_7: ConsensusConstants = ConsensusConstants {
     bech32_prefix: "txch",
     is_testnet: true,
     ..LEGACY_MAINNET
+};
+pub const TESTNET_7: ConsensusConstants = ConsensusConstants {
+    mempool_block_buffer: 50,
+    ..LEGACY_TESTNET_7
 };
 pub const TESTNET_10: ConsensusConstants = ConsensusConstants {
     agg_sig_me_additional_data: Bytes32::const_hex(
@@ -480,16 +490,10 @@ pub const TESTNET_10: ConsensusConstants = ConsensusConstants {
     min_plot_size: 18,
     soft_fork2_height: 3_000_000,
     soft_fork3_height: 2_997_292,
-    // planned 2.0 release is July 26, height 2965036 on testnet
-    //1 week later
     hard_fork_height: 2_997_292,
-    // November 2023
     hard_fork_fix_height: 3_426_000,
-    // another 2 weeks later
     plot_filter_128_height: 3_061_804,
-    // 3 years later
     plot_filter_64_height: 8_010_796,
-    // 3 years later
     plot_filter_32_height: 13_056_556,
     bech32_prefix: "txch",
     is_testnet: true,
@@ -514,7 +518,7 @@ pub(super) const LEGACY_TESTNET_11: ConsensusConstants = ConsensusConstants {
     mempool_block_buffer: 10,
     min_plot_size: 18,
     sub_slot_iters_starting: 67_108_864,
-    //Forks activated from the beginning on this network
+    // The first hard fork was active at genesis on testnet11.
     hard_fork_height: 0,
     hard_fork_fix_height: 0,
     soft_fork8_height: 3_755_000,

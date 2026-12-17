@@ -141,6 +141,9 @@ async fn envelope_blockchain_state_named_key_and_success() {
         Some(u64::from(common::PEAK_HEIGHT))
     );
     assert_eq!(state["sync"]["synced"], Value::from(true));
+    assert_eq!(state["space"], 0);
+    assert_eq!(state["space_v1"], 0);
+    assert_eq!(state["space_v2"], 0);
     assert!(state["mempool_size"].is_u64());
     assert!(state["block_max_cost"].is_u64());
     assert!(
@@ -151,6 +154,36 @@ async fn envelope_blockchain_state_named_key_and_success() {
         "the average_block_time key is present"
     );
     assert!(state.as_object().expect("obj").contains_key("node_id"));
+    run.shutdown();
+}
+
+#[tokio::test]
+async fn network_space_includes_the_pre_fork_breakdown() {
+    let (port, run, _, rpc) = spawn_tls_server_mode(dg_full_node::RpcTlsMode::Local).await;
+    let newer = common::peak_record();
+    let mut older = newer.clone();
+    older.height -= 1;
+    older.header_hash = newer.prev_hash;
+    older.weight -= 1;
+    older.total_iters -= 1;
+    rpc.store
+        .add_block_records(std::slice::from_ref(&older))
+        .await
+        .unwrap();
+    let (status, value) = call(
+        port,
+        "/get_network_space",
+        json!({
+            "newer_block_header_hash": newer.header_hash,
+            "older_block_header_hash": older.header_hash
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["success"], true);
+    assert_eq!(value["space_v2"], 0);
+    assert_eq!(value["space"], value["space_v1"]);
+    assert!(value["space"].as_f64().unwrap() > u64::MAX as f64);
     run.shutdown();
 }
 

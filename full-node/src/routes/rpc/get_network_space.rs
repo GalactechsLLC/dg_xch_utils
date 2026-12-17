@@ -45,7 +45,7 @@ pub async fn route(
                 network_space_between(&node.constants, &older, &newer).ok_or_else(|| {
                     RpcError::BadRequest("blocks carry no iteration delta".to_string())
                 })?;
-            obj_with("space", json_u128(space))
+            network_space_fields(space)
         };
         Ok(Some(out))
     })

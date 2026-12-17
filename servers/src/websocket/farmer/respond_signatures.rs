@@ -326,6 +326,12 @@ impl<T: Sync + Send + 'static> MessageHandler for RespondSignaturesHandle<T> {
                                         &local_pk,
                                         &pk,
                                     )?;
+                                    if agg_pk.to_bytes() != pospace.plot_public_key.bytes() {
+                                        return Err(Error::new(
+                                            ErrorKind::InvalidData,
+                                            "Foliage signing key does not match the plot public key",
+                                        ));
+                                    }
                                     let (
                                         foliage_sig_taproot,
                                         foliage_transaction_block_sig_taproot,

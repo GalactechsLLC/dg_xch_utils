@@ -80,6 +80,10 @@ pub trait FullNodeApi: Send + Sync {
     fn max_block_count_per_requests(&self) -> u32 {
         32
     }
+    /// Require the HF2 capability once the local Chia peak reaches activation.
+    async fn requires_hard_fork_2(&self) -> bool {
+        false
+    }
     // The per-peer combined subscription cap. The store-blind default is the UNTRUSTED
     // config default (200,000); the server overrides it with the trusted-tier policy (200,000
     // untrusted / 2,000,000 trusted). The cap is applied DURING decode of the two register arms,
@@ -829,7 +833,14 @@ impl FullNodeHandler {
                 let hs = decode::<Handshake>(msg, version)?;
                 let peer_type = NodeType::from(hs.node_type);
                 if hs.network_id != self.network_id
+                    || peer_type == NodeType::Unknown
                     || (!self.respond_handshake && peer_type != NodeType::FullNode)
+                    || (self.respond_handshake
+                        && !hs
+                            .capabilities
+                            .iter()
+                            .any(|(id, state)| *id == Capability::HardFork2 as u16 && state == "1")
+                        && self.api.requires_hard_fork_2().await)
                     || (peer_type == NodeType::Timelord
                         && !self
                             .api
@@ -1987,6 +1998,10 @@ impl FullNodeHandler {
 
 #[async_trait]
 impl MessageHandler for FullNodeHandler {
+    fn ordered_handshake(&self) -> bool {
+        self.respond_handshake
+    }
+
     async fn handle(
         &self,
         msg: Arc<ChiaMessage>,
@@ -1995,6 +2010,12 @@ impl MessageHandler for FullNodeHandler {
     ) -> Result<(), Error> {
         let size = msg.data.as_slice().len();
         self.counters.count_in(msg.msg_type, size);
+        if self.respond_handshake
+            && msg.msg_type != ProtocolMessageTypes::Handshake
+            && peer_node_type(&peers, &peer_id).await == NodeType::Unknown
+        {
+            return close_peer(&peers, &peer_id, None).await;
+        }
         let version = peer_version(&peers, &peer_id).await;
         self.dispatch(&msg, &peer_id, &peers, version).await
     }

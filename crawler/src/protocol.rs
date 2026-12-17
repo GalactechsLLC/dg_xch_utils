@@ -1,5 +1,5 @@
 use dg_xch_core::{
-    constants::CHIA_CA_CRT,
+    constants::{CHIA_CA_CRT, LEGACY_CHIA_CA_CRT},
     protocols::shared::{Capability, Handshake, NoCertificateVerification},
     ssl::{load_certs_from_bytes, peer_signature_algorithms},
 };
@@ -11,8 +11,7 @@ use rustls::{
 };
 use std::io::Error;
 
-// Public CA renewed by CNI in November 2025; keep the legacy anchor for older peers.
-pub const CURRENT_CA: &str = include_str!("chia_ca.crt");
+pub const CURRENT_CA: &str = CHIA_CA_CRT;
 
 // CNI advertises this for FULL_NODE and INTRODUCER, independently of other roles.
 pub const VERSION: ChiaProtocolVersion = ChiaProtocolVersion::Chia0_0_36;
@@ -67,7 +66,7 @@ pub struct ChiaCertificateVerifier {
 impl ChiaCertificateVerifier {
     pub fn new() -> Result<Self, Error> {
         let mut roots = RootCertStore::empty();
-        for pem in [CURRENT_CA, CHIA_CA_CRT] {
+        for pem in [CURRENT_CA, LEGACY_CHIA_CA_CRT] {
             for cert in load_certs_from_bytes(pem.as_bytes())? {
                 roots.add(cert).map_err(Error::other)?;
             }

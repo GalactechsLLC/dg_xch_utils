@@ -4,6 +4,7 @@ use dg_xch_core::blockchain::blockchain_state::BlockchainState;
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_farmer::FarmerService;
 use dg_xch_farmer::farmer::config::{Config, GigahorseBackend};
+use dg_xch_farmer::harvesters::gigahorse::GigahorseStatus;
 use dg_xch_plotter::PlotRequest;
 use dg_xch_plotter::backend::{
     GpuBackend as SelectedGpuBackend, GpuDevice, GpuPreference, GpuSelection, parse_cuda_probe,
@@ -470,6 +471,59 @@ async fn wallet_worker(
     }
 }
 
+fn plot_summary(classic: usize, pos2: u64, gigahorse: Option<&GigahorseStatus>) -> String {
+    let mut summary = format!("Plots loaded: {classic} classic PoS1, {pos2} PoS2");
+    if let Some(gh) = gigahorse
+        && (gh.loaded_plots > 0 || gh.results.signage_points > 0)
+    {
+        let results = &gh.results;
+        let backend = match gh.backend {
+            GigahorseBackend::Auto => "Auto",
+            GigahorseBackend::Cpu => "CPU",
+            GigahorseBackend::Cuda => "CUDA",
+            GigahorseBackend::Vulkan => "Vulkan",
+        };
+        let _ = write!(
+            summary,
+            "\nGigahorse ({backend}) · {} plots loaded",
+            gh.loaded_plots
+        );
+        if !gh.plots_by_compression.is_empty() {
+            let levels = gh
+                .plots_by_compression
+                .iter()
+                .map(|(level, count)| format!("C{level}: {count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = write!(summary, " ({levels})");
+        }
+        if results.signage_points > 0 {
+            let _ = write!(
+                summary,
+                "\n{} of {} plots passed the filter across {} signage points (last {} ms)\
+                 \nProofs: {} found, {} forwarded, {} phased out\
+                 \nBlock proofs declared: {}\
+                 \nPool partials: {} submitted, {} accepted, {} failed\
+                 \n{} plot errors, {} signage timeouts",
+                results.plots_passing_filter,
+                results.plots_checked,
+                results.signage_points,
+                results.last_signage_ms,
+                results.proofs_found,
+                results.proofs_forwarded,
+                results.proofs_phased_out,
+                results.block_proofs_declared,
+                results.pool_partials_submitted,
+                results.pool_partials_accepted,
+                results.pool_partials_failed,
+                results.plot_errors,
+                results.signage_timeouts,
+            );
+        }
+    }
+    summary
+}
+
 async fn command_worker(
     paths: AppPaths,
     configuration: watch::Sender<Settings>,
@@ -524,60 +578,27 @@ async fn command_worker(
                 _ = tick.tick() => {
                     if let Some(error) = farmer.as_mut().and_then(FarmerService::failure) {
                         if let Some(service) = farmer.take() { service.stop().await; }
-                        update(&state, |state| { state.farmer_running = false; state.notice = error; state.notice_error = true; });
+                        update(&state, |state| {
+                            state.farmer_running = false;
+                            state.farmer_stats.clear();
+                            state.pool_settings.clear();
+                            state.notice = error;
+                            state.notice_error = true;
+                        });
                     }
                     if let Some(service) = &farmer {
                         let (index, challenge, age) = {
                             let recent = service.state.most_recent_sp.read().await;
                             (recent.index, recent.hash, recent.timestamp.elapsed().as_secs())
                         };
-                        let counts = dg_xch_core::protocols::farmer::SerialPlotCounts::from(service.state.plot_counts.as_ref());
-                        let counts = serde_json::to_string_pretty(&counts).unwrap_or_default();
-                        let mut summary = format!(
-                            "Signage point: {index}\nChallenge: {challenge}\nLast point: {age} seconds ago\nPlots: {counts}"
+                        let plots = plot_summary(
+                            service.classic_plot_count().await,
+                            service.pos2_status().loaded_plots,
+                            service.gigahorse_status().await.as_ref(),
                         );
-                        if let Some(gh) = service.gigahorse_status().await
-                            && (gh.loaded_plots > 0 || gh.results.signage_points > 0)
-                        {
-                            let results = &gh.results;
-                            let backend = match gh.backend {
-                                GigahorseBackend::Auto => "Auto",
-                                GigahorseBackend::Cpu => "CPU",
-                                GigahorseBackend::Cuda => "CUDA",
-                                GigahorseBackend::Vulkan => "Vulkan",
-                            };
-                            let _ = write!(summary, "\nGigahorse ({backend}) · {} plots loaded", gh.loaded_plots);
-                            if !gh.plots_by_compression.is_empty() {
-                                let levels = gh.plots_by_compression.iter()
-                                    .map(|(level, count)| format!("C{level}: {count}"))
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                let _ = write!(summary, " ({levels})");
-                            }
-                            if results.signage_points > 0 {
-                                let _ = write!(
-                                    summary,
-                                    "\n{} of {} plots passed the filter across {} signage points (last {} ms)\
-                                     \nProofs: {} found, {} forwarded, {} phased out\
-                                     \nBlock proofs declared: {}\
-                                     \nPool partials: {} submitted, {} accepted, {} failed\
-                                     \n{} plot errors, {} signage timeouts",
-                                    results.plots_passing_filter,
-                                    results.plots_checked,
-                                    results.signage_points,
-                                    results.last_signage_ms,
-                                    results.proofs_found,
-                                    results.proofs_forwarded,
-                                    results.proofs_phased_out,
-                                    results.block_proofs_declared,
-                                    results.pool_partials_submitted,
-                                    results.pool_partials_accepted,
-                                    results.pool_partials_failed,
-                                    results.plot_errors,
-                                    results.signage_timeouts,
-                                );
-                            }
-                        }
+                        let summary = format!(
+                            "Signage point: {index}\nChallenge: {challenge}\nLast point: {age} seconds ago\n{plots}"
+                        );
                         update(&state, |state| state.farmer_stats = summary);
                     }
                     continue;
@@ -1195,6 +1216,35 @@ fn publish_plot(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plot_summary_distinguishes_live_counts_from_cumulative_results() {
+        let mut gh = GigahorseStatus {
+            backend: GigahorseBackend::Cuda,
+            device: 0,
+            loaded_plots: 0,
+            file_bytes: 0,
+            developer_fee: 0,
+            plots_by_compression: Default::default(),
+            results: Default::default(),
+        };
+        assert_eq!(plot_summary(2, 3, None), plot_summary(2, 3, Some(&gh)));
+        gh.loaded_plots = 5;
+        gh.plots_by_compression = [(33, 4), (29, 1)].into();
+        let loaded = plot_summary(2, 3, Some(&gh));
+        assert!(loaded.contains("2 classic PoS1, 3 PoS2"));
+        assert!(loaded.contains("Gigahorse (CUDA) · 5 plots loaded (C29: 1, C33: 4)"));
+        assert!(!loaded.contains("Proofs:"));
+        gh.loaded_plots = 0;
+        gh.plots_by_compression.clear();
+        gh.results.signage_points = 1;
+        gh.results.proofs_found = 2;
+        gh.results.proofs_forwarded = 1;
+        gh.results.proofs_phased_out = 3;
+        let results = plot_summary(2, 3, Some(&gh));
+        assert!(results.contains("Gigahorse (CUDA) · 0 plots loaded"));
+        assert!(results.contains("Proofs: 2 found, 1 forwarded, 3 phased out"));
+    }
+
     #[test]
     fn ui_snapshots_share_large_payloads_and_refresh_after_commands_or_expiry() {
         let directory = tempfile::tempdir().unwrap();

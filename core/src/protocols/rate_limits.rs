@@ -131,9 +131,7 @@ fn v2_override(t: ProtocolMessageTypes) -> Option<Limit> {
     })
 }
 
-/// The v1 table. Types our enum does not model (configure_window_sizes, error, solve,
-/// solution_response, partial_proofs) fall to a conservative aggregate-limited default so an
-/// unknown/unhandled type can never be used to bypass the limits.
+/// The v1 table includes an aggregate-limited default for unknown message types.
 #[allow(clippy::too_many_lines)]
 fn v1_limit(t: ProtocolMessageTypes) -> Limit {
     use ProtocolMessageTypes as P;
@@ -211,9 +209,10 @@ fn v1_limit(t: ProtocolMessageTypes) -> Limit {
         P::RespondPeersIntroducer => rl(true, 100, MIB),
         P::FarmNewBlock => rl(true, 200, 200),
         P::RequestPlots => rl(true, 10, 10 * MIB),
-        P::RespondPlots => rl(true, 10, 100 * MIB),
+        P::RespondPlots | P::RespondPlots2 => rl(true, 10, 100 * MIB),
         P::PlotSyncStart
         | P::PlotSyncLoaded
+        | P::PlotSyncLoaded2
         | P::PlotSyncRemoved
         | P::PlotSyncInvalid
         | P::PlotSyncKeysMissing

@@ -15,13 +15,14 @@ use dg_xch_core::consensus::pot_iterations::{
     calculate_iterations_quality_for_proof_at_height, calculate_sp_interval_iters,
 };
 use dg_xch_core::constants::AUG_SCHEME_DST;
-use dg_xch_core::protocols::farmer::{FarmerIdentifier, NewSignagePoint};
+use dg_xch_core::protocols::farmer::{FarmerIdentifier, FarmerPoolState, NewSignagePoint};
 use dg_xch_core::protocols::harvester::{
     NewProofOfSpace, RequestSignatures, RespondSignatures, SignatureRequestSourceData,
     SigningDataKind,
 };
 use dg_xch_core::protocols::pool::{
-    PoolErrorCode, PostPartialPayload, PostPartialRequest, get_current_authentication_token,
+    PoolError, PoolErrorCode, PostPartialPayload, PostPartialRequest, PostPartialResponse,
+    get_current_authentication_token,
 };
 use dg_xch_core::traits::SizedBytes;
 use dg_xch_core::utils::hash_256;
@@ -782,7 +783,8 @@ where
                     .await
                     .get_mut(&self.p2_singleton_puzzle_hash)
                 {
-                    v.points_found_since_start += self.pool_dif;
+                    v.points_found_since_start =
+                        v.points_found_since_start.saturating_add(self.pool_dif);
                     v.points_found_24h.push((Instant::now(), self.pool_dif));
                 }
                 if let Some(r) = self.shared_state.metrics.read().await.as_ref() {
@@ -804,7 +806,7 @@ where
                                         now.duration_since(v.0) < Duration::from_secs(60 * 60 * 24)
                                     })
                                     .map(|v| v.1)
-                                    .sum(),
+                                    .fold(0, u64::saturating_add),
                             )
                     }
                 }
@@ -822,55 +824,27 @@ where
                 if let Some(counters) = counters {
                     counters.record_pool_partial_submitted();
                 }
-                match self
+                let response = self
                     .pool_client
                     .post_partial(&pool_url, post_request, &Some(headers))
-                    .await
+                    .await;
+                let mut pools = self.shared_state.pool_states.write().await;
+                let mut pool = pools.get_mut(&self.p2_singleton_puzzle_hash);
+                if let Err(e) =
+                    record_partial_response(pool.as_deref_mut(), self.pool_dif, response, counters)
                 {
-                    Ok(resp) => {
-                        if let Some(counters) = counters {
-                            counters.record_pool_partial_accepted();
-                        }
-                        if let Some(v) = self
-                            .shared_state
-                            .pool_states
-                            .write()
-                            .await
-                            .get_mut(&self.p2_singleton_puzzle_hash)
-                        {
-                            v.current_points += resp.new_difficulty;
-                            if v.current_difficulty != Some(resp.new_difficulty) {
-                                info!("New Pool Difficulty: {:?} ", v.current_difficulty);
-                                v.current_difficulty = Some(resp.new_difficulty);
-                            }
-                            debug!("Current Points: {:?} ", v.current_points);
-                        }
+                    error!("Error in pooling: {e:?}");
+                    if e.error_code == PoolErrorCode::ProofNotGoodEnough as u8
+                        || e.error_code == PoolErrorCode::InvalidDifficulty as u8
+                    {
+                        self.shared_state
+                            .force_pool_update
+                            .store(true, Ordering::Relaxed);
                     }
-                    Err(e) => {
-                        if let Some(counters) = counters {
-                            counters.record_pool_partial_failed();
-                        }
-                        error!("Error in pooling: {e:?}");
-                        if e.error_code == PoolErrorCode::ProofNotGoodEnough as u8 {
-                            error!(
-                                "Partial not good enough, forcing pool farmer update to get our current difficulty."
-                            );
-                            self.shared_state
-                                .force_pool_update
-                                .store(true, Ordering::Relaxed);
-                        }
-                        if e.error_code == PoolErrorCode::InvalidSignature as u8 {
-                            error!("Invalid Signature, Forcing Pool Update");
-                            if let Some(v) = self
-                                .shared_state
-                                .pool_states
-                                .write()
-                                .await
-                                .get_mut(&self.p2_singleton_puzzle_hash)
-                            {
-                                v.next_farmer_update = Instant::now();
-                            }
-                        }
+                    if e.error_code == PoolErrorCode::InvalidSignature as u8
+                        && let Some(pool) = pool
+                    {
+                        pool.next_farmer_update = Instant::now();
                     }
                 }
             } else {
@@ -883,9 +857,66 @@ where
     }
 }
 
+fn record_partial_response(
+    pool: Option<&mut FarmerPoolState>,
+    submitted_difficulty: u64,
+    response: Result<PostPartialResponse, PoolError>,
+    counters: Option<&GigahorseCounters>,
+) -> Result<(), PoolError> {
+    let response = match response {
+        Ok(PostPartialResponse { new_difficulty: 0 }) => Err(PoolError {
+            error_code: PoolErrorCode::InvalidDifficulty as u8,
+            error_message: "Pool returned zero difficulty".into(),
+        }),
+        other => other,
+    };
+    if let Some(counters) = counters {
+        if response.is_ok() {
+            counters.record_pool_partial_accepted();
+        } else {
+            counters.record_pool_partial_failed();
+        }
+    }
+    let response = response?;
+    if let Some(pool) = pool {
+        // The pool's new difficulty applies to future partials.
+        pool.current_points = pool.current_points.saturating_add(submitted_difficulty);
+        if pool.current_difficulty != Some(response.new_difficulty) {
+            info!("New pool difficulty: {}", response.new_difficulty);
+            pool.current_difficulty = Some(response.new_difficulty);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod proof_binding_tests {
-    use super::{NewSignagePoint, proof_matches_signage_point};
+    use super::*;
+
+    #[test]
+    fn only_valid_partial_replies_credit_the_submitted_difficulty() {
+        let counters = GigahorseCounters::default();
+        let mut pool = FarmerPoolState {
+            current_points: 20,
+            current_difficulty: Some(5),
+            ..Default::default()
+        };
+        let mut record =
+            |response| record_partial_response(Some(&mut pool), 5, response, Some(&counters));
+        record(Ok(PostPartialResponse { new_difficulty: 9 })).unwrap();
+        assert_eq!(
+            record(Ok(PostPartialResponse { new_difficulty: 0 }))
+                .unwrap_err()
+                .error_code,
+            PoolErrorCode::InvalidDifficulty as u8
+        );
+        assert!(record(Err(Error::other("pool offline").into())).is_err());
+        assert_eq!(pool.current_points, 25);
+        assert_eq!(pool.current_difficulty, Some(9));
+        let results = counters.snapshot();
+        assert_eq!(results.pool_partials_accepted, 1);
+        assert_eq!(results.pool_partials_failed, 2);
+    }
 
     #[test]
     fn proofs_match_challenge_hash_signage_hash_and_index() {

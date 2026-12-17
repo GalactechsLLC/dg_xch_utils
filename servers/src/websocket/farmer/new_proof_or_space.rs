@@ -22,7 +22,8 @@ use dg_xch_core::protocols::harvester::{
     SigningDataKind,
 };
 use dg_xch_core::protocols::pool::{
-    PoolErrorCode, PostPartialPayload, PostPartialRequest, get_current_authentication_token,
+    PoolError, PoolErrorCode, PostPartialPayload, PostPartialRequest, PostPartialResponse,
+    get_current_authentication_token,
 };
 use dg_xch_core::protocols::{ChiaMessage, MessageHandler, PeerMap, ProtocolMessageTypes};
 use dg_xch_core::traits::SizedBytes;
@@ -466,30 +467,31 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> NewProofOfSpaceHandle<T> {
                         .await
                         .get_mut(p2_singleton_puzzle_hash)
                     {
-                        v.points_found_since_start += pool_dif;
+                        v.points_found_since_start =
+                            v.points_found_since_start.saturating_add(pool_dif);
                         v.points_found_24h.push((Instant::now(), pool_dif));
                     }
                     debug!("POST /partial request {:?}", post_request);
-                    match self
+                    let response = self
                         .pool_client
                         .post_partial(
                             pool_url.as_str(),
                             post_request,
                             &Some(self.headers.as_ref().clone()),
                         )
-                        .await
-                    {
+                        .await;
+                    let result = {
+                        let mut pools = self.pool_state.write().await;
+                        response.and_then(|resp| {
+                            acknowledge_partial(
+                                pools.get_mut(p2_singleton_puzzle_hash),
+                                pool_dif,
+                                resp,
+                            )
+                        })
+                    };
+                    match result {
                         Ok(resp) => {
-                            if let Some(v) = self
-                                .pool_state
-                                .write()
-                                .await
-                                .get_mut(p2_singleton_puzzle_hash)
-                            {
-                                v.points_acknowledged_since_start += resp.new_difficulty;
-                                v.current_points += resp.new_difficulty;
-                                v.points_acknowledged_24h.push((Instant::now(), pool_dif));
-                            }
                             #[cfg(feature = "metrics")]
                             if let Some(r) = self.metrics.write().await.as_mut() {
                                 use std::time::Duration;
@@ -513,21 +515,13 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> NewProofOfSpaceHandle<T> {
                                                         < Duration::from_secs(60 * 60 * 24)
                                                 })
                                                 .map(|v| v.1)
-                                                .sum(),
+                                                .fold(0, u64::saturating_add),
                                         )
                                     }
                                 }
                             }
                             if pool_dif != resp.new_difficulty {
                                 info!("New Pool Difficulty: {:?} ", resp.new_difficulty);
-                                if let Some(v) = self
-                                    .pool_state
-                                    .write()
-                                    .await
-                                    .get_mut(p2_singleton_puzzle_hash)
-                                {
-                                    v.current_difficulty = Some(resp.new_difficulty);
-                                }
                             }
                             #[cfg(feature = "metrics")]
                             if let Some(r) = self.metrics.write().await.as_mut() {
@@ -556,10 +550,10 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> NewProofOfSpaceHandle<T> {
                             {
                                 v.pool_errors_24h.push((Instant::now(), format!("{e:?}")));
                             }
-                            if e.error_code == PoolErrorCode::ProofNotGoodEnough as u8 {
-                                error!(
-                                    "Partial not good enough, forcing pool farmer update to get our current difficulty."
-                                );
+                            if e.error_code == PoolErrorCode::ProofNotGoodEnough as u8
+                                || e.error_code == PoolErrorCode::InvalidDifficulty as u8
+                            {
+                                error!("Refreshing the current pool difficulty.");
                                 let _ = update_pool_farmer_info(
                                     self.pool_state.clone(),
                                     p2_singleton_puzzle_hash,
@@ -593,5 +587,56 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> NewProofOfSpaceHandle<T> {
             warn!("No peer to sign partial");
         }
         Ok(())
+    }
+}
+
+fn acknowledge_partial(
+    pool: Option<&mut FarmerPoolState>,
+    submitted_difficulty: u64,
+    response: PostPartialResponse,
+) -> Result<PostPartialResponse, PoolError> {
+    if response.new_difficulty == 0 {
+        return Err(PoolError {
+            error_code: PoolErrorCode::InvalidDifficulty as u8,
+            error_message: "Pool returned zero difficulty".into(),
+        });
+    }
+    if let Some(pool) = pool {
+        pool.points_acknowledged_since_start = pool
+            .points_acknowledged_since_start
+            .saturating_add(submitted_difficulty);
+        pool.current_points = pool.current_points.saturating_add(submitted_difficulty);
+        pool.points_acknowledged_24h
+            .push((Instant::now(), submitted_difficulty));
+        pool.current_difficulty = Some(response.new_difficulty);
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_credits_submitted_difficulty_and_rejects_zero_without_changing_state() {
+        let mut pool = FarmerPoolState::default();
+        acknowledge_partial(
+            Some(&mut pool),
+            5,
+            PostPartialResponse { new_difficulty: 9 },
+        )
+        .unwrap();
+        let error = acknowledge_partial(
+            Some(&mut pool),
+            9,
+            PostPartialResponse { new_difficulty: 0 },
+        )
+        .unwrap_err();
+        assert_eq!(error.error_code, PoolErrorCode::InvalidDifficulty as u8);
+        assert_eq!(pool.current_difficulty, Some(9));
+        assert_eq!(pool.current_points, 5);
+        assert_eq!(pool.points_acknowledged_since_start, 5);
+        assert_eq!(pool.points_acknowledged_24h.len(), 1);
+        assert_eq!(pool.points_acknowledged_24h[0].1, 5);
     }
 }

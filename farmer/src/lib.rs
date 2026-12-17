@@ -142,6 +142,10 @@ impl FarmerService {
         .await
     }
 
+    pub async fn classic_plot_count(&self) -> usize {
+        self.harvester.plots.lock().await.len()
+    }
+
     pub async fn inventory(&self) -> serde_json::Value {
         let classic = self.harvester.plots.lock().await;
         let classic_count = classic.len();

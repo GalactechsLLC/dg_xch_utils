@@ -427,8 +427,9 @@ pub async fn run_cli_with(mut cli: Cli) -> Result<(), Error> {
         } => {
             let client = FullnodeClient::new(&host, port, timeout, ssl, &None)?;
             let results = client
-                .get_network_space(&older_block_header_hash, &newer_block_header_hash)
-                .await?;
+                .get_network_space_estimate(&older_block_header_hash, &newer_block_header_hash)
+                .await?
+                .space;
             match serde_json::to_string_pretty(&results) {
                 Ok(json) => {
                     info!("{json}");
@@ -440,7 +441,12 @@ pub async fn run_cli_with(mut cli: Cli) -> Result<(), Error> {
         }
         RootCommands::GetNetworkSpaceaByHeight { start, end } => {
             let client = FullnodeClient::new(&host, port, timeout, ssl, &None)?;
-            let results = client.get_network_space_by_height(start, end).await?;
+            let older = client.get_block_record_by_height(start).await?;
+            let newer = client.get_block_record_by_height(end).await?;
+            let results = client
+                .get_network_space_estimate(&older.header_hash, &newer.header_hash)
+                .await?
+                .space;
             match serde_json::to_string_pretty(&results) {
                 Ok(json) => {
                     info!("{json}");

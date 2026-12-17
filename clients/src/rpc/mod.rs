@@ -297,6 +297,38 @@ mod rpc_error_tests {
     }
 
     #[tokio::test]
+    async fn network_space_includes_large_split_estimates_and_legacy_totals() {
+        use super::full_node::FullnodeClient;
+        use dg_xch_core::blockchain::sized_bytes::Bytes32;
+
+        for (body, v1, v2) in [
+            (r#"{"success":true,"space":123}"#, 123, 0),
+            (
+                r#"{"success":true,"space":18446744073709551619,"space_v1":18446744073709551616,"space_v2":3}"#,
+                1u128 << 64,
+                3,
+            ),
+            (
+                r#"{"success":true,"space":36893488147419103232,"space_v1":18446744073709551616,"space_v2":18446744073709551616}"#,
+                1u128 << 64,
+                1u128 << 64,
+            ),
+        ] {
+            let (address, server) = mock_rpc_response(StatusCode::OK, body);
+            let client = FullnodeClient::new_simulator("127.0.0.1", address.port(), 5).unwrap();
+            let estimate = client
+                .get_network_space_estimate(&Bytes32::default(), &[1; 32].into())
+                .await
+                .unwrap();
+            assert_eq!(
+                (estimate.space, estimate.space_v1, estimate.space_v2),
+                (v1 + v2, v1, v2)
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn rejected_rpc_reports_method_status_and_server_error_without_request_secrets() {
         let (address, server) = mock_rpc_response(
             StatusCode::BAD_REQUEST,

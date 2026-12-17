@@ -94,6 +94,26 @@ pub fn load_certs_from_bytes(bytes: &[u8]) -> Result<Vec<CertificateDer<'static>
         .collect()
 }
 
+/// Check each certificate in a proposed private trust store. The public
+/// network CA retained its signing key when its certificate was renewed.
+pub fn contains_chia_ca(pem: &[u8]) -> Result<bool, Error> {
+    use rustls::server::ParsedCertificate;
+    let root = CertificateDer::from_pem_slice(CHIA_CA_CRT.as_bytes()).map_err(Error::other)?;
+    let key = ParsedCertificate::try_from(&root)
+        .map_err(Error::other)?
+        .subject_public_key_info();
+    for cert in load_certs_from_bytes(pem)? {
+        if ParsedCertificate::try_from(&cert)
+            .map_err(Error::other)?
+            .subject_public_key_info()
+            == key
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn load_private_key(filename: &str) -> Result<PrivateKeyDer<'static>, Error> {
     let key_data = read_ssl_file(Path::new(filename), true)?;
     load_private_key_from_bytes(&key_data)
@@ -818,6 +838,16 @@ mod certificate_tests {
             generate_ca_signed_cert_data(CHIA_CA_CRT.as_bytes(), CHIA_CA_KEY.as_bytes()).unwrap();
         validate_ssl_cert_and_key(&leaf, &key).unwrap();
         verify_leaf(CHIA_CA_CRT.as_bytes(), &leaf, &["chia.net"]);
+        // DER AuthorityKeyIdentifier with the keyIdentifier of the renewed Chia CA.
+        let aki = hex::decode("301680143e0a4efb9c7b8e587eeeaa5804a57a44b050165a").unwrap();
+        let der = load_certs_from_bytes(&leaf).unwrap().remove(0);
+        assert!(
+            der.windows(aki.len())
+                .any(|window| window == aki.as_slice())
+        );
+        assert!(contains_chia_ca(CHIA_CA_CRT.as_bytes()).unwrap());
+        assert!(contains_chia_ca(crate::constants::LEGACY_CHIA_CA_CRT.as_bytes()).unwrap());
+        assert!(!contains_chia_ca(&leaf).unwrap());
         let (ca, ca_key) = make_ca_cert_data().unwrap();
         let original = load_private_key_from_bytes(&ca_key).unwrap();
         let PrivateKeyDer::Pkcs8(pkcs8) = original else {

@@ -212,6 +212,58 @@ fn published_dgx_definition_matches_the_versioned_preset() {
 }
 
 #[test]
+fn network_preset_updates_preserve_existing_v3_genesis_hashes() {
+    for (base_network, expected) in [
+        (
+            ChiaNetwork::Testnet0,
+            "1b9f4672b175049a5e8337b3a1676f5438fe2f3dccf329db898c562573df2358",
+        ),
+        (
+            ChiaNetwork::Testnet7,
+            "14f801486e3d1d6c63d2d23a75537fda4fb70c5f96bb6e8ea0c104cc7287bace",
+        ),
+    ] {
+        let definition = ChainDefinition {
+            base_network: Some(base_network),
+            ..Default::default()
+        };
+        let constants = definition.constants().unwrap();
+        assert_eq!(constants.genesis_challenge, Bytes32::const_hex(expected));
+        assert_eq!(constants.plot_size_v2, 28);
+        assert_eq!(constants.mempool_block_buffer, 10);
+        assert!(!constants.uses_chia_hf2());
+    }
+}
+
+#[test]
+fn scheduled_hf2_rejects_unreachable_upgrades() {
+    let mut definition = ChainDefinition::development("strength test".into());
+    definition.consensus.as_mut().unwrap().min_plot_strength = 18;
+    // Legacy proofs permit this strength, but grouped plots are capped at 17.
+    assert!(definition.constants().is_ok());
+    definition.chia_hf2_activation_height = Some(1_000);
+    assert!(definition.constants().is_err());
+    definition.consensus.as_mut().unwrap().min_plot_strength = 17;
+    let rules = definition.constants().unwrap().proof_rules_at_height(1_000);
+    assert_eq!((rules.min_plot_strength, rules.max_plot_strength), (17, 17));
+    definition.consensus.as_mut().unwrap().plot_filter_v2_bits = 5;
+    definition.consensus.as_mut().unwrap().min_plot_strength = 13;
+    assert!(definition.constants().is_err());
+    definition.consensus.as_mut().unwrap().min_plot_strength = 12;
+    assert!(definition.constants().is_ok());
+    definition.consensus.as_mut().unwrap().max_plot_strength = 16;
+    assert!(definition.constants().is_err());
+
+    let simulated = ChainDefinition {
+        base_network: Some(ChiaNetwork::Simulator),
+        pos2_activation_height: Some(0),
+        chia_hf2_activation_height: Some(1_000),
+        ..Default::default()
+    };
+    assert!(simulated.constants().is_err());
+}
+
+#[test]
 fn chain_selections_round_trip_and_preserve_legacy_definitions() {
     for selection in [
         ChainSelection::default(),
@@ -281,7 +333,7 @@ fn launch_parameters_require_at_least_one_valid_plot_strength() {
 }
 
 #[test]
-fn pos2_test_preserves_every_testnet11_rule_except_chain_identity_and_activation() {
+fn pos2_test_preserves_legacy_testnet11_rules_except_chain_identity_and_activation() {
     let definition = ChainDefinition::dg_pos2_test();
     let mut constants = definition.constants().unwrap();
     let baseline = crate::consensus::constants::LEGACY_TESTNET_11;

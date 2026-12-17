@@ -508,6 +508,7 @@ mod handshake_tests {
         assert_eq!(handshake.server_port, 58444);
         assert_ne!(handshake.server_port, config.port);
         assert_eq!(handshake.software_version, "test-client");
+        assert!(handshake.capabilities.contains(&(6, "1".to_owned())));
     }
 }
 

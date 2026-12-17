@@ -6,6 +6,7 @@ use blst::min_pk::{PublicKey, SecretKey};
 use dg_xch_core::blockchain::proof_of_space::{
     ProofBytes, ProofOfSpace, calculate_plot_id_public_key, calculate_plot_id_puzzle_hash,
     calculate_pos_challenge, generate_plot_public_key, is_proof_eligible, passes_plot_filter,
+    v1_cut_off_height,
 };
 use dg_xch_core::blockchain::sized_bytes::{Bytes32, Bytes48};
 use dg_xch_core::clvm::bls_bindings::sign_prepend;
@@ -284,7 +285,7 @@ pub struct GigahorseStatus {
 }
 
 /// Cumulative results since harvester startup and the duration of the last signage attempt.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct GigahorseResults {
     pub signage_points: u64,
     pub plots_checked: u64,
@@ -319,7 +320,7 @@ pub struct GigahorseCounters {
 }
 
 impl GigahorseCounters {
-    fn snapshot(&self) -> GigahorseResults {
+    pub(crate) fn snapshot(&self) -> GigahorseResults {
         GigahorseResults {
             signage_points: self.signage_points.load(Ordering::Relaxed),
             plots_checked: self.plots_checked.load(Ordering::Relaxed),
@@ -444,10 +445,10 @@ impl GigahorseHarvester {
 
     pub async fn status(&self) -> GigahorseStatus {
         let plots = self.plots.read().await;
-        let backend = match self.reconstruction.as_ref() {
-            ReconstructionBackend::Cpu { .. } => GigahorseBackend::Cpu,
+        let (backend, device) = match self.reconstruction.as_ref() {
+            ReconstructionBackend::Cpu { .. } => (GigahorseBackend::Cpu, 0),
             #[cfg(any(feature = "cuda", feature = "vulkan"))]
-            ReconstructionBackend::Gpu { backend, .. } => *backend,
+            ReconstructionBackend::Gpu { backend, .. } => (*backend, self.config.device),
         };
         let mut plots_by_compression = BTreeMap::new();
         let mut file_bytes = 0;
@@ -459,7 +460,7 @@ impl GigahorseHarvester {
         }
         GigahorseStatus {
             backend,
-            device: self.config.device,
+            device,
             loaded_plots: plots.len() as u64,
             file_bytes,
             developer_fee: 0,
@@ -564,7 +565,12 @@ impl GigahorseHarvester {
         height: u32,
         proofs: mpsc::Sender<NewProofOfSpace>,
     ) -> Result<(), Error> {
-        if self.plots.try_read().is_ok_and(|plots| plots.is_empty()) {
+        // GH3 produces only v1 proofs. During the transition each candidate has
+        // its own retirement epoch. At the cutoff even the last one has expired.
+        let rules = self.constants.proof_rules_at_height(point.last_tx_height);
+        if u64::from(point.last_tx_height) >= v1_cut_off_height(&rules)
+            || self.plots.try_read().is_ok_and(|plots| plots.is_empty())
+        {
             return Ok(());
         }
         self.counters.signage_points.fetch_add(1, Ordering::Relaxed);
@@ -599,6 +605,11 @@ impl GigahorseHarvester {
                         Err(Error::new(
                             ErrorKind::TimedOut,
                             "GigaHorse signage deadline exceeded",
+                        ))
+                    } else if proofs.is_closed() {
+                        Err(Error::new(
+                            ErrorKind::BrokenPipe,
+                            "GigaHorse proof receiver closed",
                         ))
                     } else {
                         Ok(())
@@ -1278,14 +1289,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_work_expires_without_releasing_an_active_workers_slot() {
+    #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
+    async fn auto_fallback_reports_the_cpu_instead_of_the_requested_gpu_device() {
         let directory = tempfile::tempdir().unwrap();
         let (_, keys, _) = header_fixture(directory.path(), 30, false, false);
         let backend = GigahorseHarvester::new(
             GigahorseHarvesterConfig {
                 threads: 1,
-                backend: GigahorseBackend::Cpu,
-                deadline_ms: 5,
+                device: 2,
                 ..Default::default()
             },
             &[directory.path().to_path_buf()],
@@ -1295,8 +1306,36 @@ mod tests {
         )
         .await
         .unwrap();
-        let permit = backend.slot.clone().acquire_owned().await.unwrap();
-        let point = Arc::new(NewSignagePointHarvester {
+        let status = backend.status().await;
+        assert_eq!(status.backend, GigahorseBackend::Cpu);
+        assert_eq!(status.device, 0);
+    }
+
+    async fn signage_fixture(
+        constants: ConsensusConstants,
+        deadline_ms: u64,
+    ) -> (
+        tempfile::TempDir,
+        Arc<GigahorseHarvester>,
+        NewSignagePointHarvester,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, keys, _) = header_fixture(directory.path(), 30, false, false);
+        let backend = GigahorseHarvester::new(
+            GigahorseHarvesterConfig {
+                threads: 1,
+                backend: GigahorseBackend::Cpu,
+                deadline_ms,
+                ..Default::default()
+            },
+            &[directory.path().to_path_buf()],
+            Arc::new(keys),
+            constants,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await
+        .unwrap();
+        let point = NewSignagePointHarvester {
             peak_height: 0,
             filter_challenge: None,
             challenge_hash: [1; 32].into(),
@@ -1307,7 +1346,55 @@ mod tests {
             pool_difficulties: Vec::new(),
             filter_prefix_bits: 9,
             last_tx_height: 0,
-        });
+        };
+        (directory, backend, point)
+    }
+
+    #[tokio::test]
+    async fn v1_cutoff_skips_recovery_at_the_scheduled_transaction_height() {
+        let constants = ConsensusConstants {
+            hard_fork2_height: u32::MAX,
+            chia_hf2_activation_height: Some(100),
+            plot_v1_phase_out_epoch_bits: 1,
+            epoch_blocks: 10,
+            ..Default::default()
+        };
+        let (_directory, backend, mut point) = signage_fixture(constants, 5).await;
+        let _permit = backend.slot.clone().acquire_owned().await.unwrap();
+        point.peak_height = 121;
+        point.last_tx_height = 119;
+        let (sender, _receiver) = mpsc::channel(1);
+        let error = backend
+            .farm(Arc::new(point.clone()), 121, sender.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        point.last_tx_height = 120;
+        backend.farm(Arc::new(point), 121, sender).await.unwrap();
+        let status = backend.status().await;
+        assert_eq!(status.results.signage_points, 1);
+        assert_eq!(status.results.signage_timeouts, 1);
+    }
+
+    #[tokio::test]
+    async fn a_closed_proof_receiver_stops_recovery_without_a_plot_error() {
+        let (_directory, backend, point) =
+            signage_fixture(ConsensusConstants::default(), 5_000).await;
+        let (sender, receiver) = mpsc::channel(1);
+        drop(receiver);
+        let error = backend.farm(Arc::new(point), 0, sender).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+        let status = backend.status().await;
+        assert_eq!(status.results.plot_errors, 0);
+        assert_eq!(status.results.plots_checked, 0);
+        assert_eq!(status.results.signage_timeouts, 0);
+    }
+
+    #[tokio::test]
+    async fn queued_work_expires_without_releasing_an_active_workers_slot() {
+        let (_directory, backend, point) = signage_fixture(ConsensusConstants::default(), 5).await;
+        let permit = backend.slot.clone().acquire_owned().await.unwrap();
+        let point = Arc::new(point);
         let (sender, _receiver) = mpsc::channel(1);
         assert_eq!(
             backend
@@ -1320,6 +1407,7 @@ mod tests {
         let status = backend.status().await;
         assert_eq!(status.results.signage_points, 1);
         assert_eq!(status.results.signage_timeouts, 1);
+        assert!(status.results.last_signage_ms >= 5);
         assert_eq!(status.results.plots_checked, 0);
         assert_eq!(status.results.plot_errors, 0);
         assert_eq!(backend.slot.available_permits(), 0);
@@ -1394,7 +1482,7 @@ mod tests {
             .unwrap_or(120)
             .checked_mul(1000)
             .expect("GH3_DEADLINE_SECONDS overflows milliseconds");
-        let backend = GigahorseHarvester::new(
+        let backend = GigahorseHarvester::new_from_paths(
             GigahorseHarvesterConfig {
                 threads: 16,
                 backend: selected_backend,
@@ -1402,10 +1490,11 @@ mod tests {
                 deadline_ms,
                 ..Default::default()
             },
-            &[path.parent().unwrap().to_path_buf()],
+            &[],
             keys,
             constants,
             Arc::new(AtomicBool::new(true)),
+            vec![path.clone()],
         )
         .await
         .unwrap();
