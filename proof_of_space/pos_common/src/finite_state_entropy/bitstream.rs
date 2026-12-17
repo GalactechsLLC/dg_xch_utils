@@ -258,6 +258,13 @@ impl BitCStream {
         Self::default()
     }
 
+    pub(super) fn with_buffer(out: Vec<u8>) -> Self {
+        Self {
+            out,
+            ..Self::default()
+        }
+    }
+
     #[inline]
     pub fn add_bits(&mut self, value: usize, nb_bits: u32) {
         self.bit_container |= (value & BIT_MASK[nb_bits as usize] as usize) << self.bit_pos;

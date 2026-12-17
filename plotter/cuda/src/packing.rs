@@ -64,7 +64,11 @@ impl Drop for Packer<'_> {
     }
 }
 
-fn wait(context: &CudaContext, stream: &CudaStream, cancelled: &AtomicBool) -> Result<(), Error> {
+pub(super) fn wait(
+    context: &CudaContext,
+    stream: &CudaStream,
+    cancelled: &AtomicBool,
+) -> Result<(), Error> {
     let started = Instant::now();
     let result = (|| {
         loop {
@@ -368,6 +372,14 @@ impl<'entries> Packer<'entries> {
     }
 }
 
+pub(super) fn group_pack_enabled() -> bool {
+    group_pack_setting(std::env::var_os("DGX_CUDA_GROUP_PACK").as_deref())
+}
+
+fn group_pack_setting(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|value| value != "0")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write(
     output: &mut (impl Write + Seek),
@@ -394,6 +406,53 @@ pub(super) fn write(
             "plot memo must contain 112 or 128 bytes",
         ));
     }
+    if params.group_id().is_some()
+        && group_pack_enabled()
+        && crate::group_packing::try_write(
+            output,
+            &context,
+            &stream,
+            entries,
+            count,
+            params,
+            meta_group,
+            memo,
+            memory_bytes,
+            cancelled,
+        )?
+    {
+        return context.check_err().map_err(gpu_error);
+    }
+    write_streaming(
+        output,
+        context,
+        stream,
+        entries,
+        count,
+        params,
+        index,
+        meta_group,
+        memo,
+        memory_bytes,
+        cancelled,
+    )
+}
+
+/// Stream packed blocks to the host writer without retrying group encoding.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_streaming(
+    output: &mut (impl Write + Seek),
+    context: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
+    entries: &DeviceBuffer<[u32; 4]>,
+    count: usize,
+    params: &ProofParams,
+    index: u16,
+    meta_group: u8,
+    memo: &[u8],
+    memory_bytes: u64,
+    cancelled: &AtomicBool,
+) -> Result<(), Error> {
     let started = Instant::now();
     let mut packer = Packer::new(
         context.clone(),
@@ -439,6 +498,15 @@ mod tests {
     use super::*;
     use dg_xch_pos2::compact::CompactPlot;
     use std::io::Cursor;
+
+    #[test]
+    fn group_packing_defaults_on_and_honors_opt_out() {
+        use std::ffi::OsStr;
+
+        assert!(group_pack_setting(None));
+        assert!(group_pack_setting(Some(OsStr::new("1"))));
+        assert!(!group_pack_setting(Some(OsStr::new("0"))));
+    }
 
     struct FailingWriter {
         output: Cursor<Vec<u8>>,

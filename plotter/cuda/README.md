@@ -25,7 +25,17 @@ For the farmer, set `backend: cuda`, the CUDA device ordinal, and the same absol
 
 ## Pipeline and limits
 
-At k28 strength 2, the full-resident path performs generation, radix sorting, matching, filtering, and output packing on the GPU. Only packed output and small control buffers return to the host; FSE compression and durable file writing remain on the CPU.
+At k28 strength 2, the full-resident path performs generation, radix sorting, matching, filtering, and output packing on the GPU. For single-member `.gplot` files, CUDA also compresses the regions and compacts them in order. The CPU writes the Rice directory and publishes the file. If the encoding buffers exceed the memory budget or a region outgrows its slot, the streaming writer compresses the sorted fragments on the CPU.
+
+Use `--count` above one with the CUDA helper to create independent BLS plots in an existing directory. Each file gets a fresh identity and member index zero. A reusable 1 GiB pinned host buffer lets the next plot start while the previous file is written and synced. The example assumes the farmer public key and pool contract hash are available as hex strings.
+
+```sh
+dg_xch_plotter_cuda --k 28 --strength 2 --count 11 --output "$PLOT_DIRECTORY" \
+  --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH" \
+  --memory-mib 12288 --max-entries 310000000 --max-work 10000000000
+```
+
+For comparisons, `DGX_CUDA_WARP_MATCH=0` selects the previous matcher and `DGX_CUDA_GROUP_PACK=0` selects the streaming writer without the pinned batch buffer. Batch elapsed times are cumulative and include file publication.
 
 The standard path needs roughly 10.2 GiB of managed VRAM plus driver overhead; allow a 12 GiB managed budget. Smaller budgets or other parameters use resident matching or GPU hashing with host work. Errors after execution starts do not retry on CPU.
 

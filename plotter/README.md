@@ -49,7 +49,7 @@ dgx plotter devices
 
 For AMD or another hardware Vulkan adapter, add `--backend vulkan --device 0` to the creation command, using the ordinal from the device list. NVIDIA can use the [CUDA helper](cuda/README.md), selected in the GUI by absolute path.
 
-Both full-resident k28 strength-2 pipelines keep intermediate tables, sorting, matching, and output packing on the GPU. A 12 GiB managed budget covers the standard pipeline; available VRAM and device limits still matter. Other settings use lower-memory or GPU-hashing/CPU-matching paths. FSE compression and file writing stay on the CPU.
+Both full-resident k28 strength-2 pipelines keep intermediate tables, sorting, matching, and output packing on the GPU. A 12 GiB managed budget covers the standard pipeline. Available VRAM and device limits still matter. Other settings use lower-memory or GPU-hashing/CPU-matching paths. CUDA can also compress single-member `.gplot` regions on the GPU. The CPU writes the directory and publishes each file.
 
 GPU errors do not silently select CPU. Vulkan software adapters are rejected. CUDA and Vulkan ordinals are independent; macOS UI rendering is separate from compute support.
 

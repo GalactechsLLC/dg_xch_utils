@@ -11,7 +11,10 @@ use std::io::{Error, ErrorKind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod batch;
 mod full_resident;
+mod group_kernels;
+mod group_packing;
 mod packing;
 mod packing_kernels;
 mod radix;
@@ -511,6 +514,9 @@ struct Arguments {
         conflicts_with = "prove_plot"
     )]
     output: Option<PathBuf>,
+    /// Produce multiple independent BLS k28 strength-2 .gplot files in an existing directory.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..), conflicts_with_all = ["probe_device", "prove_plot"])]
+    count: u32,
     #[arg(env = "DGX_PLOTTER_FARMER_KEY", long, required_unless_present_any = ["prove_plot", "probe_device"])]
     farmer_key: Option<String>,
     #[arg(env = "DGX_PLOTTER_PROBE_DEVICE", long, conflicts_with_all = ["output", "prove_plot", "farmer_key", "pool_key", "contract", "challenge"])]
@@ -552,6 +558,32 @@ struct Arguments {
     max_work: u64,
 }
 
+impl Arguments {
+    fn validate_batch(&self) -> Result<(), Error> {
+        if self.count == 1 {
+            return Ok(());
+        }
+        if self.falcon {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "--falcon uses a fixed plot identity and requires --count 1",
+            ));
+        }
+        if self.full_gpu_tables
+            || self.k != 28
+            || self.strength != 2
+            || self.index != 0
+            || !self.output.as_deref().is_some_and(|path| path.is_dir())
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "--count above one requires an existing output directory, k28, strength 2, index 0 and resident CUDA tables",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn decode<const SIZE: usize>(value: &str) -> Result<[u8; SIZE], Error> {
     hex::decode(value)
         .map_err(gpu_error)?
@@ -561,6 +593,7 @@ fn decode<const SIZE: usize>(value: &str) -> Result<[u8; SIZE], Error> {
 
 fn main() -> Result<(), Error> {
     let args = Arguments::parse();
+    args.validate_batch()?;
     if args.probe_device {
         let params = ProofParams::new([0; 32].into(), 18, 2, false)?;
         let mut engine = CudaHasher::new(&params, args.device)?;
@@ -668,6 +701,16 @@ fn main() -> Result<(), Error> {
         .as_deref()
         .ok_or_else(|| Error::other("output required"))?;
     let cancelled = AtomicBool::new(false);
+    if args.count > 1 {
+        return batch::create(
+            &request,
+            output,
+            args.count,
+            args.device,
+            limits,
+            &cancelled,
+        );
+    }
     let profile = if args.falcon {
         dg_xch_plotter::SignatureProfile::FnDsa512V2
     } else {
@@ -765,8 +808,8 @@ mod tests {
     #[ignore = "full k28 CUDA plotting benchmark; requires explicit paths, device and release mode"]
     fn k28_plotting() -> Result<(), Error> {
         use dg_xch_pos2::compact::CompactPlot;
+        #[cfg(unix)]
         use std::fs::File;
-        use std::io::Read;
         use std::path::Path;
         use std::time::{Duration, Instant};
 
@@ -791,19 +834,21 @@ mod tests {
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let fixture = dg_xch_plotter::inspect(&source)?;
-        if fixture.k != 28 || fixture.strength != 2 {
+        let seed = dg_xch_plotter::read_metadata(&source)?;
+        let fixture = seed.info;
+        if fixture.k != 28 || fixture.strength != 2 || fixture.group_size != 1 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "benchmark input must be a mainnet k28 strength-2 plot",
+                "benchmark input must be a k28 strength-2 legacy plot or single-member group",
             ));
         }
-        let mut source = File::open(source)?;
-        let mut header = [0; 43];
-        source.read_exact(&mut header)?;
-        let mut memo = vec![0; usize::from(header[42])];
-        source.read_exact(&mut memo)?;
-        let params = ProofParams::new(fixture.plot_id.into(), 28, 2, false)?;
+        // Group parameters select both the group-specific Feistel keys and the .gplot writer.
+        let params = match fixture.group_id {
+            Some(id) => {
+                ProofParams::for_group(id.into(), fixture.index, fixture.meta_group, 28, 2)?
+            }
+            None => ProofParams::new(fixture.plot_id.into(), 28, 2, false)?,
+        };
         let ordinal = std::env::var("DGX_POS2_BENCHMARK_DEVICE")
             .map_err(|_| Error::other("set DGX_POS2_BENCHMARK_DEVICE explicitly for CUDA"))?
             .parse::<usize>()
@@ -836,6 +881,12 @@ mod tests {
             &cancelled,
         )? {
             Some(plot) => PlotOutput::Device(plot),
+            // A host fallback would silently skip the resident kernels under comparison.
+            None if fixture.group_id.is_some() => {
+                return Err(Error::other(
+                    "group benchmark requires resident CUDA tables",
+                ));
+            }
             None => PlotOutput::Host(CompactPlot::build_with_engine(
                 params,
                 limits,
@@ -853,7 +904,7 @@ mod tests {
             temporary.as_file_mut(),
             fixture.index,
             fixture.meta_group,
-            &memo,
+            &seed.memo,
             limits.memory_bytes,
             &cancelled,
         )?;
@@ -865,12 +916,21 @@ mod tests {
         File::open(parent)?.sync_all()?;
         let write_sync_seconds = write_started.elapsed().as_secs_f64();
         let total_seconds = total_started.elapsed().as_secs_f64();
-        let info = dg_xch_plotter::inspect(&destination)?;
+        let replay = dg_xch_plotter::read_metadata(&destination)?;
+        let info = replay.info;
+        // Keep secret memo bytes out of panic output. The caller compares the full files.
+        assert!(
+            replay.memo.as_slice() == seed.memo.as_slice(),
+            "memo changed"
+        );
         assert_eq!(info.plot_id, fixture.plot_id);
+        assert_eq!(info.group_id, fixture.group_id);
+        assert_eq!(info.group_size, fixture.group_size);
         assert_eq!(info.k, 28);
         assert_eq!(info.strength, 2);
         println!(
-            "benchmark backend=cuda k=28 strength=2 testnet=false plot_id={} bytes={} chunks={} table_counts={:?} memory_budget_bytes={} max_entries={} max_work={} rayon_threads={}",
+            "benchmark backend=cuda k=28 strength=2 testnet=false grouped={} plot_id={} bytes={} chunks={} table_counts={:?} memory_budget_bytes={} max_entries={} max_work={} rayon_threads={}",
+            info.group_id.is_some(),
             hex::encode(info.plot_id),
             info.file_bytes,
             info.chunks,
@@ -978,6 +1038,35 @@ mod tests {
         assert!(
             Arguments::try_parse_from(["plotter", "--probe-device", "--output", "plot"]).is_err()
         );
+    }
+
+    #[test]
+    fn batch_requires_independent_bls_groups() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Arguments::try_parse_from([
+            "plotter",
+            "--output",
+            directory.path().to_str().unwrap(),
+            "--count",
+            "2",
+            "--k",
+            "28",
+            "--farmer-key",
+            "unused",
+            "--contract",
+            "unused",
+        ])
+        .unwrap();
+        args.validate_batch().unwrap();
+        args.index = 1;
+        assert!(args.validate_batch().is_err());
+        args.index = 0;
+        args.falcon = true;
+        let error = args.validate_batch().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("--falcon"));
+        args.count = 1;
+        args.validate_batch().unwrap();
     }
 
     #[test]

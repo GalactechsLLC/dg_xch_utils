@@ -151,13 +151,21 @@ fn encode_symbol(bit_c: &mut BitCStream, state: &mut usize, ct: &CTable, symbol:
 /// Returns an empty stream for inputs of two symbols or fewer, matching the reference: such an
 /// input cannot pay for its own two state flushes, and the caller stores it uncompressed instead.
 pub fn compress_using_ctable(src: &[u8], ct: &CTable) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    compress_using_ctable_into(src, ct, &mut out)?;
+    Ok(out)
+}
+
+/// Replace `out` with the same stream as `compress_using_ctable`, reusing its allocation.
+pub fn compress_using_ctable_into(src: &[u8], ct: &CTable, out: &mut Vec<u8>) -> Result<(), Error> {
     if ct.state_table.is_empty() {
         return Err(Error::new(ErrorKind::InvalidInput, "ctable is empty"));
     }
+    out.clear();
     if src.len() <= 2 {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let mut bit_c = BitCStream::new();
+    let mut bit_c = BitCStream::with_buffer(std::mem::take(out));
     let mut ip = src.len();
 
     let (mut state1, mut state2);
@@ -208,5 +216,25 @@ pub fn compress_using_ctable(src: &[u8], ct: &CTable) -> Result<Vec<u8>, Error> 
     bit_c.flush_bits();
     bit_c.add_bits(state1, ct.table_log);
     bit_c.flush_bits();
-    Ok(bit_c.close())
+    *out = bit_c.close();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compression_reuses_buffer_and_replaces_previous_stream() {
+        let table = build_ctable(&[8, 8, 8, 8], 3, 5).unwrap();
+        let mut out = Vec::with_capacity(128);
+        let buffer = out.as_ptr();
+        let symbols = [0, 1, 2, 3].repeat(64);
+        for len in [256, 15, 2, 1, 0, 3, 127] {
+            let input = &symbols[..len];
+            compress_using_ctable_into(input, &table, &mut out).unwrap();
+            assert_eq!(out.as_ptr(), buffer);
+            assert_eq!(out, compress_using_ctable(input, &table).unwrap());
+        }
+    }
 }

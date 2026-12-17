@@ -660,6 +660,33 @@ pub fn create_with_writer_for_profile(
     publish_with_writer(params, &memo, destination, cancelled, writer)
 }
 
+/// A plot identity awaiting grouped output. Keep the memo private
+/// while a device produces the payload, then use the normal atomic publisher.
+pub struct PreparedGroup {
+    params: ProofParams,
+    memo: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl PreparedGroup {
+    pub fn new(request: &PlotRequest, profile: SignatureProfile) -> Result<Self, Error> {
+        let (params, memo) = identity_for_request(request, profile, true)?;
+        Ok(Self { params, memo })
+    }
+
+    pub fn params(&self) -> &ProofParams {
+        &self.params
+    }
+
+    pub fn publish(
+        self,
+        destination: &Path,
+        cancelled: &AtomicBool,
+        writer: impl FnOnce(ProofParams, &mut File, &[u8]) -> Result<(), Error>,
+    ) -> Result<PlotInfo, Error> {
+        publish_with_writer(self.params, &self.memo, destination, cancelled, writer)
+    }
+}
+
 fn identity_for_request(
     request: &PlotRequest,
     profile: SignatureProfile,

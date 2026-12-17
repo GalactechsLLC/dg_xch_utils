@@ -16,6 +16,20 @@ const DEVICE_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 const INITIAL_ENTRIES: usize = 1 << 28;
 const GENERATION_BATCH: usize = 1 << 24;
 const MATCHING_BATCH: usize = 1 << 23;
+const WARP_MATCH_THREADS: u32 = 416;
+
+fn matching_launch(count: u32, warp_match: bool) -> LaunchConfig {
+    if !warp_match {
+        return LaunchConfig::for_num_elems(count);
+    }
+    // Round up to whole blocks. Tail lanes contribute zero pairs but still
+    // participate in the full-mask shuffles and process redistributed work.
+    LaunchConfig {
+        grid_dim: (count.div_ceil(WARP_MATCH_THREADS), 1, 1),
+        block_dim: (WARP_MATCH_THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
 
 struct MemoryPlan {
     capacity: usize,
@@ -381,6 +395,18 @@ pub(super) fn build_device(
     let mut table_counts = [count, 0, 0, 0];
     let replicated_aes =
         std::env::var_os("DGX_CUDA_REPLICATED_AES").is_none_or(|value| value != "0");
+    let warp_match =
+        replicated_aes && std::env::var_os("DGX_CUDA_WARP_MATCH").is_none_or(|value| value != "0");
+    let launch_match = if warp_match {
+        kernels::LoadedModule::resident_match_table_warp
+    } else if replicated_aes {
+        kernels::LoadedModule::resident_match_table_replicated
+    } else {
+        kernels::LoadedModule::resident_match_table
+    };
+    if profile {
+        eprintln!("pos2_cuda_resident replicated_aes={replicated_aes} warp_match={warp_match}");
+    }
     for table in 1..=3u32 {
         let started = Instant::now();
         gpu.sorter
@@ -429,15 +455,10 @@ pub(super) fn build_device(
                 cancelled,
             )?;
             unsafe {
-                let launch = if replicated_aes {
-                    kernels::LoadedModule::resident_match_table_replicated
-                } else {
-                    kernels::LoadedModule::resident_match_table
-                };
-                launch(
+                launch_match(
                     &gpu.module,
                     &gpu.stream,
-                    LaunchConfig::for_num_elems(length as u32),
+                    matching_launch(length as u32, warp_match),
                     gpu.parameters,
                     &gpu.input,
                     &gpu.index,
@@ -517,6 +538,145 @@ pub(super) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_matching_always_launches_whole_warps() {
+        for count in [
+            1,
+            31,
+            32,
+            33,
+            WARP_MATCH_THREADS - 1,
+            WARP_MATCH_THREADS,
+            WARP_MATCH_THREADS + 1,
+            MATCHING_BATCH as u32,
+        ] {
+            let launch = matching_launch(count, true);
+            let threads = launch.block_dim.0;
+            assert_eq!(threads % 32, 0);
+            let launched = launch.grid_dim.0 * threads;
+            assert!(launched >= count && launched - count < threads);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected CUDA device"]
+    fn warp_matching_handles_sparse_lanes_partial_blocks_and_pair_budget() -> Result<(), Error> {
+        use cuda_core::simt::memory;
+        use dg_xch_pos2::device::{self, Record};
+
+        let ordinal = std::env::var("DGX_CUDA_TEST_DEVICE")
+            .map_err(|_| Error::other("set DGX_CUDA_TEST_DEVICE explicitly for CUDA"))?
+            .parse::<usize>()
+            .map_err(|_| Error::other("invalid CUDA device ordinal"))?;
+        let context = CudaContext::new(ordinal).map_err(gpu_error)?;
+        let params = ProofParams::new([37; 32].into(), 28, 2, false)?;
+        let config = dg_xch_pos2::compute::config(&params);
+        let cancelled = AtomicBool::new(false);
+        let left = Record {
+            meta: 0x007a_bcde_f012_3456,
+            valid: 1,
+            ..Record::default()
+        };
+        // Only these lanes target the populated partner section. The final
+        // block has one active lane and must redistribute its pairs to 31 others.
+        let length = WARP_MATCH_THREADS as usize + 1;
+        let active = [0, 31, 32, length - 2, length - 1];
+        let mut entries = vec![[0, 0, 1 << 26, 0]; length];
+        for lane in active {
+            entries[lane] = [left.meta as u32, (left.meta >> 32) as u32, 0, lane as u32];
+        }
+        let mut expected = Vec::new();
+        let mut bounds = Vec::new();
+        for (key, width) in [64, 0, 3, 1].into_iter().enumerate() {
+            let info = device::target(config, 3, left, key as u32);
+            let first = entries.len() as u32;
+            for offset in 0..width {
+                let meta = first + offset;
+                let right = Record {
+                    meta: u64::from(meta),
+                    info,
+                    x_bits: meta,
+                    valid: 1,
+                    ..Record::default()
+                };
+                entries.push([meta, 0, info, meta]);
+                for lane in active {
+                    let source = Record {
+                        x_bits: lane as u32,
+                        ..left
+                    };
+                    let pair = device::pair(config, 3, source, right);
+                    if pair.valid != 0 {
+                        expected.push([
+                            pair.fragment as u32,
+                            (pair.fragment >> 32) as u32,
+                            pair.info,
+                            pair.x_bits,
+                        ]);
+                    }
+                }
+            }
+            bounds.push((info, [first, entries.len() as u32]));
+        }
+        assert!(!expected.is_empty());
+        let pairs = ((entries.len() - length) * active.len()) as u32;
+        let mut gpu = Resident::new(context, &params, entries.len())?;
+        gpu.input
+            .copy_from_host(&gpu.stream, &entries)
+            .map_err(gpu_error)?;
+        for (info, range) in bounds {
+            let offset = u64::from(info) * size_of::<u32>() as u64;
+            let bytes = size_of_val(&range);
+            assert!(offset + bytes as u64 <= gpu.index.num_bytes() as u64);
+            let destination = gpu.index.cu_deviceptr().checked_add(offset).unwrap();
+            unsafe { memory::memcpy_htod_sync(destination, range.as_ptr(), bytes) }
+                .map_err(gpu_error)?;
+        }
+        for budget in [pairs - 1, pairs] {
+            gpu.configure(
+                3,
+                0..length,
+                entries.len(),
+                entries.len(),
+                u64::from(budget),
+                &cancelled,
+            )?;
+            unsafe {
+                gpu.module.resident_match_table_warp(
+                    &gpu.stream,
+                    matching_launch(length as u32, true),
+                    gpu.parameters,
+                    &gpu.input,
+                    &gpu.index,
+                    gpu.scratch.cu_deviceptr() as *mut [u32; 4],
+                    gpu.counters.cu_deviceptr() as *mut u32,
+                )
+            }
+            .map_err(gpu_error)?;
+            let status = gpu.status(&cancelled);
+            if budget < pairs {
+                assert!(status.is_err());
+                let mut counters = [0; 4];
+                gpu.counters
+                    .copy_to_host(&gpu.stream, &mut counters)
+                    .map_err(gpu_error)?;
+                assert_eq!(counters[2], 2);
+                assert!(counters[1] <= budget);
+            } else {
+                assert_eq!(status?, [expected.len() as u32, pairs, 0, 0]);
+                let mut actual = vec![[0; 4]; entries.len()];
+                gpu.scratch
+                    .copy_to_host(&gpu.stream, &mut actual)
+                    .map_err(gpu_error)?;
+                actual.truncate(expected.len());
+                actual.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(actual, expected);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn full_resident_memory_preflight_accounts_for_all_device_storage() {
