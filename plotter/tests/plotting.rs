@@ -47,6 +47,30 @@ fn reconstructed_plot_rejects_payload_corruption_and_cancellation() {
 }
 
 #[test]
+fn reconstructed_group_reads_every_list_in_pages_and_runs() {
+    use dg_xch_plotter::{PlotInfo, create_group, packed, proving::ReconstructedPlot};
+    use std::path::Path;
+    type Transcode = fn(&Path, &Path, &AtomicBool) -> std::io::Result<PlotInfo>;
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("original.gplot");
+    let limits = PlotLimits::default();
+    let cancelled = AtomicBool::new(false);
+    let mut request = request(true, false);
+    request.index = 0;
+    create_group(&request, &source, 1, limits, &cancelled).unwrap();
+    for (name, transcode) in [
+        ("pages", packed::transcode_indexed as Transcode),
+        ("lists", packed::transcode_ranked),
+        ("runs", packed::transcode_rectangles),
+    ] {
+        let path = directory.path().join(format!("{name}.dgplot"));
+        let info = transcode(&source, &path, &cancelled).unwrap();
+        let plot = ReconstructedPlot::open(&path, false, limits, &cancelled).unwrap();
+        assert_eq!(plot.info, info);
+    }
+}
+
+#[test]
 fn malformed_headers_fail_without_panics() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("bad.plot");

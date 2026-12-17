@@ -1,9 +1,10 @@
-//! Opt-in DGXP v4. Each member has its own lossless dictionary and independently
+//! Opt-in DGXP v4 and v5. Each member has its own lossless dictionary and independently
 //! addressable regions. Retaining only the active member during plotting keeps
 //! multi-member output bounded. Every fragment is recovered before chaining.
 mod codec;
 mod convert;
 mod directory;
+mod rectangles;
 mod restore;
 #[cfg(test)]
 mod tests;
@@ -11,17 +12,19 @@ mod tests;
 use super::{RANKED_BITS, RANKED_MAGIC, destination};
 use crate::{PlotInfo, PlotRequest, PreparedGroup, SignatureProfile, group, invalid};
 use codec::{Alphabet, MapBuilder, Region};
-pub use convert::transcode_ranked;
+pub use convert::{transcode_ranked, transcode_rectangles};
 use dg_xch_pos2::{
     ProofParams,
     compact::CompactPlot,
     compute::{allocate, check_cancelled},
     plotting::PlotLimits,
 };
-pub use directory::ranked_reader_bytes;
 pub(crate) use directory::{Directory, valid_index};
+pub use directory::{ranked_reader_bytes, rectangle_reader_bytes};
 use rayon::prelude::*;
+pub use rectangles::RectangleTable;
 pub(super) use restore::restore;
+pub use restore::restore_ranked;
 use std::io::{BufWriter, Result, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -115,7 +118,7 @@ impl Batch {
     }
 }
 
-fn write_group<W: Write + Seek>(
+fn write_group<const RECTANGLES: bool, W: Write + Seek>(
     output: &mut W,
     first: &ProofParams,
     meta_group: u8,
@@ -128,7 +131,12 @@ fn write_group<W: Write + Seek>(
     let group_id = first
         .group_id()
         .ok_or_else(|| invalid("missing ranked group ID"))?;
-    group::write_header(output, RANKED_MAGIC, first, meta_group, group_size, memo, 0)?;
+    let magic = if RECTANGLES {
+        super::RECTANGLE_MAGIC
+    } else {
+        RANKED_MAGIC
+    };
+    group::write_header(output, magic, first, meta_group, group_size, memo, 0)?;
     let mut output = BufWriter::with_capacity(256 << 10, output);
     let mut ends = allocate(usize::from(group_size))?;
     for i in 0..group_size {
@@ -160,7 +168,7 @@ pub fn write_ranked_group(
     cancelled: &AtomicBool,
     mut build: impl FnMut(ProofParams) -> Result<RankedMember>,
 ) -> Result<()> {
-    write_group(
+    write_group::<false, _>(
         output,
         first,
         meta_group,
@@ -168,78 +176,151 @@ pub fn write_ranked_group(
         memo,
         cancelled,
         |out, _, params| {
-            let k = params.k();
-            let mut batch = Batch::new(k);
-            let count = 1usize << (k - RANKED_BITS);
-            match build(params.clone())? {
-                RankedMember::Regions {
-                    params: actual,
-                    bitmap,
-                    tokens,
-                    payload,
-                } => {
-                    if actual != params
-                        || bitmap.len() != codec::bitmap_len(k)
-                        || tokens.len() != count
-                    {
-                        return Err(invalid("incorrect ranked member dimensions"));
-                    }
-                    let mut size = 0u64;
-                    for (i, &word) in tokens.iter().enumerate() {
-                        if i.is_multiple_of(4096) {
-                            check_cancelled(cancelled)?;
-                        }
-                        let len = (word & 65535) as usize;
-                        batch.directory.push(k, (word >> 16) as usize, len)?;
-                        size += len as u64;
-                    }
-                    if size != payload.len() as u64 {
-                        return Err(invalid("ranked payload length mismatch"));
-                    }
-                    out.write_all(&bitmap)?;
-                    for part in payload.chunks(8 << 20) {
-                        check_cancelled(cancelled)?;
-                        out.write_all(part)?;
-                    }
-                    batch.directory.finish(out, k, &bitmap, cancelled)
-                }
-                RankedMember::Encoded {
-                    params: actual,
-                    bitmap,
-                    words,
-                } => {
-                    if params != actual || bitmap.len() != codec::bitmap_len(k) {
-                        return Err(invalid("incorrect ranked member or bitmap size"));
-                    }
-                    check_cancelled(cancelled)?;
-                    out.write_all(&bitmap)?;
-                    batch.append(out, &words, count, None, cancelled)?;
-                    batch.directory.finish(out, k, &bitmap, cancelled)
-                }
-                RankedMember::Compact(plot) => {
-                    if plot.params() != &params {
-                        return Err(invalid("incorrect ranked plot member"));
-                    }
-                    let codec = codec::Fields::new(params)?;
-                    let builder = MapBuilder::new(k)?;
-                    builder.mark(&codec, plot.fragments(), cancelled)?;
-                    let map = builder.finish(cancelled)?;
-                    out.write_all(&map)?;
-                    batch.append(
-                        out,
-                        plot.fragments(),
-                        count,
-                        Some(Alphabet {
-                            codec: &codec,
-                            map: &map,
-                        }),
-                        cancelled,
-                    )?;
-                    batch.directory.finish(out, k, &map, cancelled)
-                }
-            }
+            let member = build(params.clone())?;
+            write_member(out, params, member, None, cancelled)
         },
     )
+}
+
+fn write_member<W: Write>(
+    out: &mut W,
+    params: ProofParams,
+    member: RankedMember,
+    table: Option<RectangleTable>,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    let write_map = move |out: &mut W, params: &ProofParams, map: &[u8]| {
+        if let Some(table) = table {
+            table.write(out, params, map, cancelled)
+        } else {
+            out.write_all(map)
+        }
+    };
+    let k = params.k();
+    let mut batch = Batch::new(k);
+    let count = 1usize << (k - RANKED_BITS);
+    match member {
+        RankedMember::Regions {
+            params: actual,
+            bitmap,
+            tokens,
+            payload,
+        } => {
+            if actual != params || bitmap.len() != codec::bitmap_len(k) || tokens.len() != count {
+                return Err(invalid("incorrect ranked member dimensions"));
+            }
+            let mut size = 0u64;
+            for (i, &word) in tokens.iter().enumerate() {
+                if i.is_multiple_of(4096) {
+                    check_cancelled(cancelled)?;
+                }
+                let len = (word & 65535) as usize;
+                batch.directory.push(k, (word >> 16) as usize, len)?;
+                size += len as u64;
+            }
+            if size != payload.len() as u64 {
+                return Err(invalid("ranked payload length mismatch"));
+            }
+            write_map(out, &params, &bitmap)?;
+            for part in payload.chunks(8 << 20) {
+                check_cancelled(cancelled)?;
+                out.write_all(part)?;
+            }
+            batch.directory.finish(out, k, &bitmap, cancelled)
+        }
+        RankedMember::Encoded {
+            params: actual,
+            bitmap,
+            words,
+        } => {
+            if params != actual || bitmap.len() != codec::bitmap_len(k) {
+                return Err(invalid("incorrect ranked member or bitmap size"));
+            }
+            check_cancelled(cancelled)?;
+            write_map(out, &params, &bitmap)?;
+            batch.append(out, &words, count, None, cancelled)?;
+            batch.directory.finish(out, k, &bitmap, cancelled)
+        }
+        RankedMember::Compact(plot) => {
+            if plot.params() != &params {
+                return Err(invalid("incorrect ranked plot member"));
+            }
+            let codec = codec::Fields::new(params)?;
+            let builder = MapBuilder::new(k)?;
+            builder.mark(&codec, plot.fragments(), cancelled)?;
+            let map = builder.finish(cancelled)?;
+            write_map(out, plot.params(), &map)?;
+            batch.append(
+                out,
+                plot.fragments(),
+                count,
+                Some(Alphabet {
+                    codec: &codec,
+                    map: &map,
+                }),
+                cancelled,
+            )?;
+            batch.directory.finish(out, k, &map, cancelled)
+        }
+    }
+}
+
+/// Write the inline endpoint tables followed by the ranked residual data.
+/// The producer must remove exactly the covered values from each residual.
+pub fn write_rectangle_group(
+    output: &mut (impl Write + Seek),
+    first: &ProofParams,
+    meta_group: u8,
+    group_size: u16,
+    memo: &[u8],
+    cancelled: &AtomicBool,
+    mut build: impl FnMut(ProofParams) -> Result<(RectangleTable, RankedMember)>,
+) -> Result<()> {
+    write_group::<true, _>(
+        output,
+        first,
+        meta_group,
+        group_size,
+        memo,
+        cancelled,
+        |out, _, params| {
+            let (table, member) = build(params.clone())?;
+            write_member(out, params, member, Some(table), cancelled)
+        },
+    )
+}
+
+/// Build a complete group with endpoint tables and ranked residual regions.
+/// CPU detection keeps at most one member's two adjacency tables at a time.
+pub fn create_rectangles_with_engine(
+    request: &PlotRequest,
+    profile: SignatureProfile,
+    target: &Path,
+    group_size: u16,
+    limits: PlotLimits,
+    cancelled: &AtomicBool,
+    mut engine: impl FnMut(ProofParams, PlotLimits, &AtomicBool) -> Result<CompactPlot>,
+) -> Result<PlotInfo> {
+    check_cancelled(cancelled)?;
+    if !destination(target) || group_size == 0 || request.index != 0 {
+        return Err(invalid(
+            "rectangular output requires .dgplot, member zero and a nonempty group",
+        ));
+    }
+    PreparedGroup::new(request, profile)?.publish(target, cancelled, |first, file, memo| {
+        write_rectangle_group(
+            file,
+            &first,
+            request.meta_group,
+            group_size,
+            memo,
+            cancelled,
+            |params| {
+                let plot = engine(params, limits, cancelled)?;
+                RectangleTable::separate(plot, limits.memory_bytes, cancelled)
+            },
+        )
+    })
 }
 
 /// Plot ranked members sequentially. A completed member is released before

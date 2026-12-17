@@ -1,0 +1,674 @@
+//! Seven little-endian u32 counts, followed by one Elias–Fano section for
+//! each nonempty row class. The upper bit vector and the fixed-width fields
+//! are separately byte-aligned, LSB first. All lengths follow from the counts.
+use super::codec::Fields;
+use crate::invalid;
+use dg_xch_pos2::compute::{allocate, check_cancelled};
+use rayon::prelude::*;
+use std::io::Result;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+const HEADER: usize = 7 * 4;
+const BATCH: usize = 8192;
+const _: () = assert!(BATCH > 0 && BATCH.is_multiple_of(8));
+
+#[derive(Clone, Copy, Default)]
+struct Section {
+    low: u32,
+    high_bytes: usize,
+    body_bits: usize,
+}
+
+struct Plan {
+    sections: [Section; 7],
+    bytes: usize,
+    fragments: usize,
+}
+
+impl Plan {
+    fn new(k: u32, counts: [usize; 7]) -> Result<Self> {
+        if !(18..=28).contains(&k) || !k.is_multiple_of(2) {
+            return Err(invalid("invalid rectangle k"));
+        }
+        let mut sections = [Section::default(); 7];
+        let mut fragments = 0;
+        let mut bytes = HEADER;
+        let pair_bits = 2 * k - 1;
+        for (i, count) in counts.into_iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let n = i + 2;
+            // Bound untrusted counts before multiplying, including on 32-bit hosts.
+            if count > ((1usize << (k - 4)) - fragments) / (2 * n) {
+                return Err(invalid("too many rectangle fragments"));
+            }
+            fragments += count * 2 * n;
+            let high = count.ilog2();
+            let low = pair_bits - high;
+            // A one at i + high(key_i) represents the i-th sorted key.
+            let high_bytes = (count + (1usize << high) - 1).div_ceil(8);
+            let body_bits = count * ((low + pair_bits) as usize + i * k as usize);
+            bytes += high_bytes + body_bits.div_ceil(8);
+            sections[i] = Section {
+                low,
+                high_bytes,
+                body_bits,
+            };
+        }
+        if bytes > 1usize << (k - 2) {
+            return Err(invalid("rectangle data exceeds size bound"));
+        }
+        Ok(Self {
+            sections,
+            bytes,
+            fragments,
+        })
+    }
+}
+
+// Walk the shorter forward arc on the k-bit circle. Diametrically opposite
+// pairs start at their smaller endpoint, leaving the other orientation unused.
+fn pair(k: u32, a: u32, b: u32) -> u64 {
+    let span = 1u32 << k;
+    let gap = b - a;
+    let (start, distance) = if gap <= span / 2 {
+        (a, gap)
+    } else {
+        (b, span - gap)
+    };
+    (u64::from(start) << (k - 1)) | u64::from(distance - 1)
+}
+
+fn unpair(k: u32, code: u64) -> Result<[u32; 2]> {
+    let half = 1u32 << (k - 1);
+    let start = (code >> (k - 1)) as u32;
+    let distance = (code as u32 & (half - 1)) + 1;
+    if code >> (2 * k - 1) != 0 || (distance == half && start >= half) {
+        return Err(invalid("noncanonical rectangle pair"));
+    }
+    let end = (start + distance) & (2 * half - 1);
+    Ok([start.min(end), start.max(end)])
+}
+
+// A field uses at most 55 bits, so it fits in one word at any byte offset.
+fn put(body: &mut [u8], pos: &mut usize, value: u64, width: u32) {
+    let offset = *pos % 8;
+    let bytes = &mut body[*pos / 8..];
+    let mut word = (value << offset).to_le_bytes();
+    // Fields advance in order. Only the first byte can already contain bits.
+    word[0] |= bytes[0];
+    if let Some(out) = bytes.first_chunk_mut::<8>() {
+        *out = word;
+    } else {
+        bytes.copy_from_slice(&word[..bytes.len()]);
+    }
+    *pos += width as usize;
+}
+
+fn pack_section(
+    k: u32,
+    end: usize,
+    rows: &[[u32; 10]],
+    section: Section,
+    upper: &mut [u8],
+    body: &mut [u8],
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    // A multiple of eight rows ends on a byte boundary in the fixed-width
+    // body. In the upper vector, give the byte containing the next batch's
+    // first one to that batch. At most seven bits spill into that byte.
+    let width = section.body_bits / rows.len();
+    let mut parts = allocate(rows.len().div_ceil(BATCH))?;
+    let mut remaining = upper;
+    let mut base = 0;
+    for next in (BATCH..rows.len()).step_by(BATCH) {
+        let key = pair(k, rows[next][0], rows[next][1]);
+        let cut = (next + (key >> section.low) as usize) / 8;
+        let (here, tail) = remaining.split_at_mut(cut - base);
+        parts.push((base, here, 0u8));
+        remaining = tail;
+        base = cut;
+    }
+    parts.push((base, remaining, 0));
+    parts
+        .par_iter_mut()
+        .zip(body.par_chunks_mut(BATCH / 8 * width))
+        .enumerate()
+        .try_for_each(|(i, ((base, high, spill), body))| -> Result<()> {
+            check_cancelled(cancelled)?;
+            let first = i * BATCH;
+            let mut pos = 0;
+            for j in first..(first + BATCH).min(rows.len()) {
+                let row = &rows[j];
+                if j > 0 && rows[j - 1] == *row {
+                    return Err(invalid("duplicate rectangle row"));
+                }
+                let code = pair(k, row[0], row[1]);
+                let bit = j + (code >> section.low) as usize;
+                let byte = high.get_mut(bit / 8 - *base).unwrap_or(&mut *spill);
+                *byte |= 1 << (bit % 8);
+                put(body, &mut pos, code & ((1 << section.low) - 1), section.low);
+                put(body, &mut pos, pair(k, row[2], row[3]), 2 * k - 1);
+                for &a in &row[4..end] {
+                    put(body, &mut pos, u64::from(a), k);
+                }
+            }
+            Ok(())
+        })?;
+    let mut carry = 0;
+    for (_, high, spill) in parts {
+        high[0] |= carry;
+        carry = spill;
+    }
+    debug_assert_eq!(carry, 0);
+    Ok(())
+}
+
+pub(super) fn encode(
+    k: u8,
+    entries: &mut [Vec<[u32; 10]>; 7],
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>> {
+    check_cancelled(cancelled)?;
+    let k = u32::from(k);
+    let counts = entries.each_ref().map(Vec::len);
+    let plan = Plan::new(k, counts)?;
+    let mut bytes = allocate(plan.bytes)?;
+    rayon::iter::repeat_n(0u8, plan.bytes)
+        .with_min_len(1 << 20)
+        .collect_into_vec(&mut bytes);
+    for (slot, count) in bytes[..HEADER]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(counts)
+    {
+        *slot = (count as u32).to_le_bytes();
+    }
+    let mut rest = &mut bytes[HEADER..];
+    for (i, rows) in entries.iter_mut().enumerate() {
+        if rows.is_empty() {
+            continue;
+        }
+        let end = i + 4;
+        rows.par_chunks(BATCH).try_for_each(|batch| -> Result<()> {
+            check_cancelled(cancelled)?;
+            for row in batch {
+                if row[0] >= row[1]
+                    || row[1] >= 1 << k
+                    || row[end - 1] >= 1 << k
+                    || row[2..end].windows(2).any(|p| p[0] >= p[1])
+                    || row[end..].iter().any(|&v| v != 0)
+                {
+                    return Err(invalid("invalid rectangle endpoints or padding"));
+                }
+            }
+            Ok(())
+        })?;
+        check_cancelled(cancelled)?;
+        let key = |r: &[u32; 10]| pair(k, r[0], r[1]);
+        rows.par_sort_unstable_by(|a, b| {
+            key(a).cmp(&key(b)).then_with(|| a[2..end].cmp(&b[2..end]))
+        });
+        let section = plan.sections[i];
+        let (upper, tail) = rest.split_at_mut(section.high_bytes);
+        let (body, tail) = tail.split_at_mut(section.body_bits.div_ceil(8));
+        rest = tail;
+        pack_section(k, end, rows, section, upper, body, cancelled)?;
+    }
+    check_cancelled(cancelled)?;
+    Ok(bytes)
+}
+
+// The section plan and the number of ones in each block are checked before
+// reading the body. No individual field spans more than eight bytes.
+#[inline]
+fn get(body: &[u8], pos: &mut usize, width: u32) -> u64 {
+    let offset = *pos & 7;
+    let rest = &body[*pos >> 3..];
+    let word = if let Some(bytes) = rest.first_chunk::<8>() {
+        u64::from_le_bytes(*bytes)
+    } else {
+        let mut last = [0; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        u64::from_le_bytes(last)
+    };
+    *pos += width as usize;
+    (word >> offset) & ((1u64 << width) - 1)
+}
+
+type Key = (u64, [u32; 8]);
+
+struct Block<'a> {
+    first_row: usize,
+    first_bit: usize,
+    upper: &'a [u8],
+    output: &'a mut [u64],
+}
+
+impl Block<'_> {
+    fn expand(
+        &mut self,
+        codec: &Fields,
+        n: usize,
+        low: u32,
+        body: &[u8],
+        marks: &[AtomicU8],
+        cancelled: &AtomicBool,
+    ) -> Result<(Key, Key)> {
+        check_cancelled(cancelled)?;
+        let k = codec.k();
+        let width = low + 2 * k - 1 + (n as u32 - 2) * k;
+        let mut pos = self.first_row * width as usize;
+        let mut first = None;
+        let mut previous = None;
+        let mut rows = self.output.chunks_exact_mut(n * 2);
+        let mut row = self.first_row;
+        for (byte, &mask) in self.upper.iter().enumerate() {
+            let mut ones = mask;
+            while ones != 0 {
+                let bit = self.first_bit + byte * 8 + ones.trailing_zeros() as usize;
+                ones &= ones - 1;
+                let high = bit - row;
+                let key = ((high as u64) << low) | get(body, &mut pos, low);
+                let [b, d] = unpair(k, key)?;
+                let mut left = [0u32; 8];
+                left[..2].copy_from_slice(&unpair(k, get(body, &mut pos, 2 * k - 1))?);
+                for j in 2..n {
+                    left[j] = get(body, &mut pos, k) as u32;
+                    if left[j - 1] >= left[j] {
+                        return Err(invalid("unordered rectangle endpoints"));
+                    }
+                }
+                if previous.is_some_and(|prev| prev >= (key, left)) {
+                    return Err(invalid("unordered rectangle rows"));
+                }
+                if first.is_none() {
+                    first = Some((key, left));
+                }
+                previous = Some((key, left));
+                if !marks.is_empty() {
+                    let mark = |x: u32| {
+                        marks[(x >> 3) as usize].fetch_or(1 << (x & 7), Ordering::Relaxed);
+                    };
+                    mark(b);
+                    mark(d);
+                    for &a in &left[..n] {
+                        mark(a);
+                    }
+                }
+                let out = rows
+                    .next()
+                    .ok_or_else(|| invalid("invalid rectangle block"))?;
+                for (pair, &a) in out.as_chunks_mut::<2>().0.iter_mut().zip(&left[..n]) {
+                    let base = u64::from(a) << k;
+                    *pair = [base | u64::from(b), base | u64::from(d)];
+                }
+                row += 1;
+            }
+        }
+        codec.encode_batch(self.output);
+        first
+            .zip(previous)
+            .ok_or_else(|| invalid("empty rectangle block"))
+    }
+}
+
+#[cfg(test)]
+pub(super) fn decode(codec: &Fields, bytes: &[u8], cancelled: &AtomicBool) -> Result<Vec<u64>> {
+    scan(codec, bytes, None, &[], cancelled)
+}
+
+// A farmer handling one challenge can discard unrelated regions immediately.
+// The whole table still passes the length, order, padding and CRC checks.
+// Like the ranked residual, duplicate checks apply to the requested regions.
+// Full reads and both conversion directions check all reconstructed edges.
+pub(super) fn scan(
+    codec: &Fields,
+    bytes: &[u8],
+    focus: Option<super::Regions>,
+    marks: &[AtomicU8],
+    cancelled: &AtomicBool,
+) -> Result<Vec<u64>> {
+    check_cancelled(cancelled)?;
+    let header = bytes
+        .get(..HEADER)
+        .ok_or_else(|| invalid("short rectangle header"))?;
+    let words = header.as_chunks::<4>().0;
+    let counts = std::array::from_fn(|i| u32::from_le_bytes(words[i]) as usize);
+    let plan = Plan::new(codec.k(), counts)?;
+    if bytes.len() != plan.bytes {
+        return Err(invalid("incorrect rectangle data length"));
+    }
+    let limit = focus.map_or(0, |f| super::codec::MAX_COUNT * f.len());
+    let mut selected = allocate(limit.min(plan.fragments))?;
+    let words = if focus.is_some() {
+        plan.fragments.min(1 << 21)
+    } else {
+        plan.fragments
+    };
+    let mut scratch = allocate(words)?;
+    rayon::iter::repeat_n(0u64, words)
+        .with_min_len(1 << 16)
+        .collect_into_vec(&mut scratch);
+    let mut written = 0;
+    let mut rest = &bytes[HEADER..];
+    for (i, count) in counts.into_iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let n = i + 2;
+        let section = plan.sections[i];
+        let (upper, tail) = rest.split_at(section.high_bytes);
+        let (body, tail) = tail.split_at(section.body_bits.div_ceil(8));
+        rest = tail;
+        if !section.body_bits.is_multiple_of(8)
+            && body[body.len() - 1] >> (section.body_bits % 8) != 0
+        {
+            return Err(invalid("invalid rectangle body padding"));
+        }
+        // A full read assigns disjoint slices in the result. For a single
+        // challenge reuse a bounded scratch buffer across waves, keeping
+        // only matches for the four requested ranges. Even an all-ones
+        // upper block cannot emit more than 8 * BLOCK * 2 * n fragments.
+        const BLOCK: usize = 256;
+        let wave_bytes = if focus.is_some() {
+            (scratch.len() / (BLOCK * 8 * 2 * n)).max(1) * BLOCK
+        } else {
+            upper.len()
+        };
+        let mut first_row = 0usize;
+        let mut previous = None;
+        for (part, wave) in upper.chunks(wave_bytes).enumerate() {
+            check_cancelled(cancelled)?;
+            let start = if focus.is_some() { 0 } else { written };
+            let mut remaining = &mut scratch[start..];
+            let mut blocks = allocate(wave.len().div_ceil(BLOCK))?;
+            for (j, mask) in wave.chunks(BLOCK).enumerate() {
+                let ones = mask.iter().map(|x| x.count_ones() as usize).sum::<usize>();
+                if ones == 0 {
+                    continue;
+                }
+                if first_row + ones > count {
+                    return Err(invalid("too many rectangle rows"));
+                }
+                let len = ones * 2 * n;
+                let (output, next) = remaining.split_at_mut(len);
+                remaining = next;
+                blocks.push(Block {
+                    first_row,
+                    first_bit: (part * wave_bytes + j * BLOCK) * 8,
+                    upper: mask,
+                    output,
+                });
+                first_row += ones;
+                written += len;
+            }
+            let results: Vec<_> = blocks
+                .par_iter_mut()
+                .map(|block| {
+                    let (first, last) =
+                        block.expand(codec, n, section.low, body, marks, cancelled)?;
+                    let mut kept = 0;
+                    if let Some(indexes) = focus {
+                        let shift = codec.k() + 7;
+                        for i in 0..block.output.len() {
+                            let v = block.output[i];
+                            if indexes.contains(&((v >> shift) as u32)) {
+                                block.output[kept] = v;
+                                kept += 1;
+                            }
+                        }
+                    }
+                    Ok((first, last, kept))
+                })
+                .collect::<Result<_>>()?;
+            for (block, (first, last, len)) in blocks.into_iter().zip(results) {
+                if previous.is_some_and(|end| end >= first) {
+                    return Err(invalid("unordered rectangle blocks"));
+                }
+                previous = Some(last);
+                if len > 0 {
+                    if selected.len() + len > limit {
+                        return Err(invalid("oversized rectangle challenge"));
+                    }
+                    selected.extend_from_slice(&block.output[..len]);
+                }
+            }
+        }
+        if first_row != count {
+            return Err(invalid("incorrect rectangle row count"));
+        }
+    }
+    check_cancelled(cancelled)?;
+    let mut fragments = if focus.is_some() { selected } else { scratch };
+    fragments.par_sort_unstable();
+    check_cancelled(cancelled)?;
+    if fragments
+        .par_windows(2)
+        .with_min_len(8192)
+        .any(|w| w[0] == w[1])
+    {
+        return Err(invalid("duplicate rectangle edge"));
+    }
+    Ok(fragments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static RUN: AtomicBool = AtomicBool::new(false);
+    type Rows = [Vec<[u32; 10]>; 7];
+
+    #[test]
+    fn circular_pairs_include_wrap_and_only_one_tie_orientation() {
+        for k in (18..=28).step_by(2) {
+            let half = 1u32 << (k - 1);
+            let last = 2 * half - 1;
+            for [a, b] in [
+                [0, 1],
+                [0, last],
+                [last - 1, last],
+                [0, half - 1],
+                [0, half],
+                [0, half + 1],
+                [half - 1, last],
+            ] {
+                let code = pair(k, a, b);
+                assert!(code < 1 << (2 * k - 1));
+                assert_eq!(unpair(k, code).unwrap(), [a, b]);
+            }
+            let alternate = (u64::from(half) << (k - 1)) | u64::from(half - 1);
+            assert!(unpair(k, alternate).is_err());
+            assert!(unpair(k, 1 << (2 * k - 1)).is_err());
+        }
+    }
+
+    #[test]
+    fn all_classes_and_equal_right_pairs_roundtrip_in_canonical_order() {
+        for k in (18u8..=28).step_by(2) {
+            let codec = Fields::new(
+                dg_xch_pos2::ProofParams::for_group([9; 32].into(), 1, 0, k, 2).unwrap(),
+            )
+            .unwrap();
+            let mut entries: Rows = Default::default();
+            let empty = encode(k, &mut entries, &RUN).unwrap();
+            assert!(decode(&codec, &empty, &RUN).unwrap().is_empty());
+            let last = (1 << k) - 1;
+            let half = 1 << (k - 1);
+            entries[0].push([0, half, 1, 2, 0, 0, 0, 0, 0, 0]);
+            entries[0].push([0, half, 0, last, 0, 0, 0, 0, 0, 0]);
+            entries[0].push([3, last, 0, half, 0, 0, 0, 0, 0, 0]);
+            for (i, rows) in entries.iter_mut().enumerate() {
+                for j in (0..(1 << i)).rev() {
+                    let mut row = [0; 10];
+                    row[0] = 1000 * (i as u32 + 1) + j * 2;
+                    row[1] = row[0] + 1;
+                    for (a, v) in row[2..i + 4].iter_mut().enumerate() {
+                        *v = (a as u32 + 1) * 29;
+                    }
+                    rows.push(row);
+                }
+            }
+            let mut expected = Vec::new();
+            for (i, rows) in entries.iter().enumerate() {
+                for row in rows {
+                    for &a in &row[2..i + 4] {
+                        for &b in &row[..2] {
+                            expected.push(
+                                codec
+                                    .reference
+                                    .encode_bits((u64::from(a) << k) | u64::from(b)),
+                            );
+                        }
+                    }
+                }
+            }
+            expected.sort_unstable();
+            let bytes = encode(k, &mut entries, &RUN).unwrap();
+            assert_eq!(decode(&codec, &bytes, &RUN).unwrap(), expected);
+            for rows in &mut entries {
+                rows.reverse();
+            }
+            assert_eq!(encode(k, &mut entries, &RUN).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn parallel_sections_match_scalar_bits_and_reject_boundary_duplicates() {
+        let k = 22u32;
+        let count = 2 * BATCH + 3;
+        let mut entries: Rows = Default::default();
+        for j in (0..count).rev() {
+            // Each split shares an upper byte, with three and seven bits
+            // respectively belonging to the preceding batch.
+            let high = if j <= BATCH { 3u32 } else { 7 };
+            let b = (high << (k - count.ilog2())) + 17;
+            let a = j as u32 * 3;
+            entries[1].push([b, b + 7, a, a + 1, a + 2, 0, 0, 0, 0, 0]);
+        }
+        let plan = Plan::new(k, entries.each_ref().map(Vec::len)).unwrap();
+        let section = plan.sections[1];
+        let mut expected = vec![0u8; plan.bytes];
+        expected[4..8].copy_from_slice(&(count as u32).to_le_bytes());
+        let mut pos = (HEADER + section.high_bytes) * 8;
+        for (j, row) in entries[1].iter().rev().enumerate() {
+            let key = pair(k, row[0], row[1]);
+            let bit = j + (key >> section.low) as usize;
+            expected[HEADER + bit / 8] |= 1 << (bit % 8);
+            for (word, width) in [
+                (key, section.low),
+                (pair(k, row[2], row[3]), 2 * k - 1),
+                (u64::from(row[4]), k),
+            ] {
+                for shift in 0..width {
+                    expected[pos / 8] |= (((word >> shift) & 1) as u8) << (pos % 8);
+                    pos += 1;
+                }
+            }
+        }
+        assert!(encode(k as u8, &mut entries, &RUN).unwrap() == expected);
+        // Encoding sorted the rows, so this duplicate straddles the split.
+        entries[1][BATCH] = entries[1][BATCH - 1];
+        assert!(encode(k as u8, &mut entries, &RUN).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_lengths_order_padding_and_cross_class_duplicates() {
+        let codec =
+            Fields::new(dg_xch_pos2::ProofParams::for_group([4; 32].into(), 1, 0, 18, 2).unwrap())
+                .unwrap();
+        let mut entries: Rows = Default::default();
+        let row = [1, 2, 3, 4, 0, 0, 0, 0, 0, 0];
+        for (index, value) in [(0, 2), (1, 1 << 18), (3, 3), (4, 1)] {
+            let mut bad = row;
+            bad[index] = value;
+            entries[0] = vec![bad];
+            assert!(encode(18, &mut entries, &RUN).is_err());
+        }
+        entries[0] = vec![row];
+        let bytes = encode(18, &mut entries, &RUN).unwrap();
+        for end in 0..bytes.len() {
+            assert!(decode(&codec, &bytes[..end], &RUN).is_err());
+        }
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(decode(&codec, &extra, &RUN).is_err());
+        assert!(decode(&codec, &[255; HEADER], &RUN).is_err());
+        for mask in [0, 2, 3] {
+            let mut bad = bytes.clone();
+            bad[HEADER] = mask;
+            assert!(decode(&codec, &bad, &RUN).is_err());
+        }
+        let mut bad = bytes.clone();
+        *bad.last_mut().unwrap() |= 0x80;
+        assert!(decode(&codec, &bad, &RUN).is_err());
+        entries[1].push([1, 5, 3, 6, 9, 0, 0, 0, 0, 0]);
+        let overlapping = encode(18, &mut entries, &RUN).unwrap();
+        assert!(decode(&codec, &overlapping, &RUN).is_err());
+        let stop = AtomicBool::new(true);
+        assert!(encode(18, &mut entries, &stop).is_err());
+        assert!(decode(&codec, &bytes, &stop).is_err());
+    }
+
+    #[test]
+    fn focused_scan_matches_full_across_scratch_and_order_boundaries() {
+        // All right pairs have the same upper key. The first 2^19 rows
+        // fill exactly 16 MiB of expansion scratch, then start a new wave.
+        let k = 26;
+        let codec =
+            Fields::new(dg_xch_pos2::ProofParams::for_group([73; 32].into(), 0, 0, k, 2).unwrap())
+                .unwrap();
+        let mut entries: Rows = Default::default();
+        let split = 1usize << 19;
+        for i in 0..split + 1 {
+            let a = 2 * i as u32;
+            entries[0].push([0, 1, a, a + 1, 0, 0, 0, 0, 0, 0]);
+        }
+        let mut bytes = encode(k, &mut entries, &RUN).unwrap();
+        let all = decode(&codec, &bytes, &RUN).unwrap();
+        assert_eq!(all.len(), 4 * (split + 1));
+        let shift = k + 7;
+        let indexes = [0, 1, 2, 3].map(|i| {
+            (codec
+                .reference
+                .encode_bits(((2 * split) as u64 + i / 2) << k | (i & 1))
+                >> shift) as u32
+        });
+        let selected = scan(&codec, &bytes, Some(indexes), &[], &RUN).unwrap();
+        assert!(selected.len() >= 4);
+        assert!(
+            selected.iter().copied().eq(all
+                .into_iter()
+                .filter(|v| indexes.contains(&((*v >> shift) as u32))))
+        );
+        assert!(selected.capacity() <= super::super::codec::MAX_COUNT * indexes.len());
+        let section = Plan::new(u32::from(k), entries.each_ref().map(Vec::len))
+            .unwrap()
+            .sections[0];
+        let width = section.low as usize + 2 * k as usize - 1;
+        assert!((split * width).is_multiple_of(8));
+        let start = HEADER + section.high_bytes + split * width / 8;
+        // Repeat the first row at the start of the second wave. The
+        // disorder must be detected even on a disjoint challenge.
+        bytes[start..].fill(0);
+        assert!(scan(&codec, &bytes, Some([0; 4]), &[], &RUN).is_err());
+        assert!(decode(&codec, &bytes, &RUN).is_err());
+    }
+
+    #[test]
+    fn count_bounds_precede_allocation() {
+        for k in [0, 16, 19, 30, 32, u32::MAX] {
+            assert!(Plan::new(k, [0; 7]).is_err());
+        }
+        let mut counts = [0; 7];
+        counts[0] = 1 << 22;
+        let plan = Plan::new(28, counts).unwrap();
+        assert_eq!(plan.fragments, 1 << 24);
+        assert!(plan.bytes <= 1 << 26);
+        counts[6] = 1;
+        assert!(Plan::new(28, counts).is_err());
+    }
+}

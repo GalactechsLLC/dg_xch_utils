@@ -1,5 +1,5 @@
 use clap::Parser;
-use dg_xch_plotter::{packed, reader::PlotReader};
+use dg_xch_plotter::{PlotInfo, packed, reader::PlotReader};
 use dg_xch_pos2::{chainer::SearchLimits, params::Range};
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use std::fmt::Debug;
@@ -17,6 +17,10 @@ static CANCELLED: AtomicBool = AtomicBool::new(false);
 #[command(name = "packed")]
 enum Command {
     /// Convert a single-member .gplot to DGXP v1 by default, or restore any DGXP version.
+    ///
+    /// For v4 and v5 group conversions, allow temporary space beside the output roughly
+    /// equal to the multi-member input size, in addition to the output. Restoring large
+    /// groups may also require temporary space for members that do not fit in memory.
     Convert {
         input: PathBuf,
         output: PathBuf,
@@ -27,9 +31,14 @@ enum Command {
         #[arg(long, conflicts_with = "dense")]
         indexed: bool,
         /// Encode a .gplot as experimental ranked DGXP v4 to save space at extra CPU cost.
-        /// Each loaded k28 member map needs about 32 MiB of RAM.
+        /// Cold scans read a 32 MiB map per k28 member. Use fast storage for large groups.
         #[arg(long, conflicts_with_all = ["dense", "indexed"])]
         ranked: bool,
+        /// Encode a .gplot as experimental DGXP v5 using up to 12 GiB of managed memory.
+        /// At k28, allow 225 MiB per reader. Cold scans read a 32 MiB map and up to
+        /// 64 MiB of rectangle data per member. Use fast storage for large groups.
+        #[arg(long, conflicts_with_all = ["dense", "indexed", "ranked"])]
+        rectangles: bool,
     },
     /// Compare two encodings of the same group using identical member and range queries.
     Compare {
@@ -55,8 +64,19 @@ fn main() -> Result<(), Error> {
             dense,
             indexed,
             ranked,
+            rectangles,
         } => {
-            let convert = if ranked {
+            if ranked || rectangles {
+                eprintln!(
+                    "For multi-member groups allow temporary space beside the output roughly equal to the input size, in addition to the output."
+                );
+            }
+            let convert = if rectangles {
+                eprintln!(
+                    "DGXP v5 conversion uses up to 12 GiB of managed memory. Use fast storage for large groups."
+                );
+                packed::transcode_rectangles
+            } else if ranked {
                 packed::transcode_ranked
             } else if indexed {
                 packed::transcode_indexed
@@ -68,13 +88,14 @@ fn main() -> Result<(), Error> {
             let start = Instant::now();
             let info = convert(&input, &output, &CANCELLED)?;
             println!(
-                "convert plot_id={} output_bytes={} elapsed_ms={} dense={} indexed={} ranked={} members={}",
+                "convert plot_id={} output_bytes={} elapsed_ms={} dense={} indexed={} ranked={} rectangles={} members={}",
                 hex::encode(info.plot_id),
                 info.file_bytes,
                 start.elapsed().as_millis(),
                 info.is_dense(),
                 info.is_indexed(),
                 info.is_ranked(),
+                info.is_rectangular(),
                 info.group_size
             );
             Ok(())
@@ -133,6 +154,29 @@ fn report(label: &str, unit: &str, times: [Duration; 2], count: u64) {
     );
 }
 
+fn packed_ranges(info: &PlotInfo) -> Result<(u64, u64), Error> {
+    let bits = if info.is_ranked() {
+        packed::RANKED_BITS
+    } else if info.is_indexed() {
+        packed::INDEXED_BITS
+    } else if info.is_dense() {
+        packed::DENSE_BITS
+    } else {
+        packed::REGION_BITS
+    };
+    // V5 counts runs of 256 ranked regions in the header. The reader still
+    // addresses the same 2^(k+7) regions as V4.
+    let directory_bits = if info.is_rectangular() {
+        packed::RECTANGLE_BITS
+    } else {
+        bits
+    };
+    if !info.is_packed() || info.chunks != 1u64 << (info.k - directory_bits) {
+        return Err(Error::other("unexpected packed plot chunk count"));
+    }
+    Ok((1u64 << (info.k - bits), 1u64 << (info.k + bits)))
+}
+
 fn compare(
     standard: &Path,
     packed: &Path,
@@ -170,18 +214,11 @@ fn compare(
     let dense = packed.info.is_dense();
     let indexed = packed.info.is_indexed();
     let ranked = packed.info.is_ranked();
-    let packed_bits = if ranked {
-        packed::RANKED_BITS
-    } else if indexed {
-        packed::INDEXED_BITS
-    } else if dense {
-        packed::DENSE_BITS
-    } else {
-        packed::REGION_BITS
-    };
+    let rectangles = packed.info.is_rectangular();
+    let (packed_regions, packed_span) = packed_ranges(&packed.info)?;
     let regions = 1u64 << (info.k - 6);
     let span = 1u64 << (info.k + 6);
-    if info.chunks != regions || packed.info.chunks != 1u64 << (info.k - packed_bits) {
+    if info.chunks != regions {
         return Err(Error::other("unexpected plot chunk counts"));
     }
     let standard_bytes = info.file_bytes;
@@ -197,7 +234,7 @@ fn compare(
     );
 
     println!(
-        "layout standard_chunks={} packed_chunks={} lookup_span={span} dense={dense} indexed={indexed} ranked={ranked} members={members} memory_bytes_per_reader={MEMORY_BYTES}",
+        "layout standard_chunks={} packed_chunks={} packed_regions={packed_regions} lookup_span={span} dense={dense} indexed={indexed} ranked={ranked} rectangles={rectangles} members={members} memory_bytes_per_reader={MEMORY_BYTES}",
         info.chunks, packed.info.chunks
     );
     let mut readers = [standard, packed];
@@ -296,9 +333,9 @@ fn compare(
         let mut times = [Duration::ZERO; 2];
         let mut fragments = 0;
         // Give both readers the same full packed region on each lookup.
-        let regions = readers[1].info.chunks;
+        let regions = packed_regions;
         let region_span = span;
-        let span = 1u64 << (readers[1].info.k + packed_bits);
+        let span = packed_span;
         let read_block = |reader: &mut PlotReader, index: u64| {
             let start = index * span;
             let result = reader.fragments_in_range(
@@ -335,4 +372,36 @@ fn compare(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rectangle_runs_cover_all_ranked_regions() {
+        for k in [18, 28] {
+            let mut info = PlotInfo {
+                signature_profile: dg_xch_plotter::SignatureProfile::Bls12381Aug,
+                group_id: Some([7; 32]),
+                plot_id: [0; 32],
+                group_size: 1,
+                k,
+                strength: 2,
+                index: 0,
+                meta_group: 0,
+                portable: true,
+                chunks: 1 << (k - 15),
+                file_bytes: 0,
+            };
+            assert!(info.is_rectangular());
+            let (regions, span) = packed_ranges(&info).unwrap();
+            assert_eq!(regions, info.chunks * 256);
+            assert_eq!(span, 1 << (k + 7));
+            assert_eq!(regions * span, 1 << (2 * k));
+            info.chunks = regions;
+            assert!(!info.is_rectangular());
+            assert_eq!(packed_ranges(&info).unwrap(), (regions, span));
+        }
+    }
 }

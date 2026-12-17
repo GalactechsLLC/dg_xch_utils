@@ -179,13 +179,16 @@ pub(crate) fn inspect(input: &mut (impl Read + Seek), file_bytes: u64) -> Result
     let memo_len = header[50] as usize;
     let dense = &header[..5] == crate::packed::DENSE_MAGIC;
     let indexed = &header[..5] == crate::packed::INDEXED_MAGIC;
-    let ranked = &header[..5] == crate::packed::RANKED_MAGIC;
+    let rectangular = &header[..5] == crate::packed::RECTANGLE_MAGIC;
+    let ranked = rectangular || &header[..5] == crate::packed::RANKED_MAGIC;
     let packed = ranked || indexed || dense || &header[..5] == crate::packed::MAGIC;
     if (!packed && &header[..5] != MAGIC) || group_size == 0 || ![112, 128].contains(&memo_len) {
         return Err(invalid("invalid PoS2 group header or farming memo length"));
     }
     let params = ProofParams::for_group(group_id.into(), 0, meta_group, k, strength)?;
-    let region_bits = if ranked {
+    let region_bits = if rectangular {
+        crate::packed::RECTANGLE_BITS
+    } else if ranked {
         crate::packed::RANKED_BITS
     } else if indexed {
         crate::packed::INDEXED_BITS
@@ -203,7 +206,13 @@ pub(crate) fn inspect(input: &mut (impl Read + Seek), file_bytes: u64) -> Result
     }
     let index_bytes = file_bytes - index_offset;
     let valid = if ranked {
-        crate::packed::ranked::valid_index(k, group_size, index_offset - payload_start, index_bytes)
+        crate::packed::ranked::valid_index(
+            k,
+            group_size,
+            index_offset - payload_start,
+            index_bytes,
+            rectangular,
+        )
     } else if indexed {
         crate::packed::indexed::valid_index(chunks * u64::from(group_size), index_bytes)
     } else if packed {

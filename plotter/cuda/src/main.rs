@@ -18,11 +18,14 @@ mod group_packing;
 mod indexed_group;
 mod packing;
 mod packing_kernels;
+mod quality_scan;
 mod radix;
 mod radix_kernels;
 mod ranked_group;
 mod ranked_kernels;
 mod ranked_transform;
+mod rectangle_detect;
+mod rectangle_kernels;
 mod resident;
 mod resident_kernels;
 
@@ -38,6 +41,7 @@ unsafe impl cuda_core::DeviceCopy for Config {}
 #[cuda_module]
 mod kernels {
     use super::*;
+    use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
 
     #[kernel]
     pub fn hash_batch(
@@ -63,6 +67,39 @@ mod kernels {
         let position = index.get();
         if let Some(slot) = output.get_mut(index) {
             *slot = device::hash_with_keys(keys, input[position], rounds, table);
+        }
+    }
+
+    #[kernel]
+    pub fn generation_inputs(start: u32, xor: u32, mut inputs: DisjointSlice<[u32; 4]>) {
+        let index = thread::index_1d();
+        let right = start + index.get() as u32;
+        if let Some(slot) = inputs.get_mut(index) {
+            *slot = [right ^ xor, 0, 0, 0];
+        }
+    }
+
+    #[kernel]
+    pub fn generation_hits(
+        start: u32,
+        hashes: &[[u32; 4]],
+        bitmap: &[u8],
+        hits: *mut [u32; 2],
+        count: *mut u32,
+    ) {
+        let i = thread::index_1d().get();
+        if i >= hashes.len() {
+            return;
+        }
+        let info = hashes[i][0] & 0x0fff_ffff;
+        if bitmap[(info >> 3) as usize] & (1 << (info & 7)) != 0 {
+            // Each input can reserve at most one slot. The output can hold
+            // the entire batch, including an all-ones solver bitmap.
+            let slot = unsafe { DeviceAtomicU32::from_ptr(count) }
+                .fetch_add(1, AtomicOrdering::Relaxed) as usize;
+            if slot < hashes.len() {
+                unsafe { hits.add(slot).write([start + i as u32, info]) };
+            }
         }
     }
 
@@ -212,6 +249,17 @@ impl CudaHasher {
 impl dg_xch_pos2::compute::HashEngine for CudaHasher {
     fn is_accelerated(&self) -> bool {
         true
+    }
+
+    fn scan_generation(
+        &mut self,
+        params: &ProofParams,
+        bitmap: &[u8],
+        memory_bytes: u64,
+        cancelled: &AtomicBool,
+        emit: &mut dg_xch_pos2::compute::GenerationSink<'_, Self>,
+    ) -> Result<bool, Error> {
+        quality_scan::scan(self, params, bitmap, memory_bytes, cancelled, emit)
     }
 
     fn build_compact(
@@ -594,7 +642,15 @@ struct Arguments {
         conflicts_with_all = ["probe_device", "prove_plot", "packed", "dense", "indexed", "full_gpu_tables", "index"]
     )]
     ranked: bool,
-    /// Members in an indexed or ranked group. More than one member requires --count 1.
+    /// Write experimental DGXP v5 with inline rectangle records. Allow 225 MiB per active k28 reader.
+    /// A 20480 MiB budget enables overlapping CPU packing and GPU plotting when device memory permits.
+    #[arg(
+        long,
+        group = "member_layout",
+        conflicts_with_all = ["probe_device", "prove_plot", "packed", "dense", "indexed", "ranked", "full_gpu_tables", "index"]
+    )]
+    rectangles: bool,
+    /// Members per indexed, ranked or rectangle group. Multiple members require --count 1.
     #[arg(
         long,
         value_name = "N",
@@ -670,7 +726,9 @@ impl Arguments {
                 .output
                 .as_deref()
                 .is_some_and(dg_xch_plotter::packed::destination);
-            if (self.packed || self.dense || self.indexed || self.ranked) && !packed_name {
+            if (self.packed || self.dense || self.indexed || self.ranked || self.rectangles)
+                && !packed_name
+            {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
                     "single packed output requires a .dgplot path",
@@ -831,7 +889,7 @@ fn main() -> Result<(), Error> {
         .as_deref()
         .ok_or_else(|| Error::other("output required"))?;
     let cancelled = AtomicBool::new(false);
-    if args.ranked {
+    if args.ranked || args.rectangles {
         return ranked_group::create(&args, &request, output, limits, &cancelled);
     }
     let layout = args.layout();
@@ -1253,6 +1311,9 @@ mod tests {
         assert!(ranked.ranked);
         assert_eq!(ranked.group_members, 3);
         ranked.validate_batch().unwrap();
+        let rectangles = parse(&["--rectangles", "--group-members", "2"]).unwrap();
+        assert!(rectangles.rectangles);
+        rectangles.validate_batch().unwrap();
         let mut group = parse(&["--indexed", "--group-members", "3", "--count", "1"]).unwrap();
         assert_eq!(group.group_members, 3);
         group.validate_batch().unwrap();
@@ -1276,6 +1337,12 @@ mod tests {
             &["--ranked", "--indexed"],
             &["--ranked", "--full-gpu-tables"],
             &["--ranked", "--index", "1"],
+            &["--rectangles", "--indexed"],
+            &["--rectangles", "--ranked"],
+            &["--rectangles", "--dense"],
+            &["--rectangles", "--packed"],
+            &["--rectangles", "--full-gpu-tables"],
+            &["--rectangles", "--index", "0"],
             &["--indexed", "--index", "0"],
             &["--indexed", "--index", "1"],
             &["--indexed", "--full-gpu-tables"],
@@ -1317,6 +1384,7 @@ mod tests {
     fn indexed_output_is_unavailable_for_probes_and_proofs() {
         assert!(Arguments::try_parse_from(["plotter", "--probe-device", "--indexed"]).is_err());
         assert!(Arguments::try_parse_from(["plotter", "--probe-device", "--ranked"]).is_err());
+        assert!(Arguments::try_parse_from(["plotter", "--probe-device", "--rectangles"]).is_err());
         let prove = [
             "plotter",
             "--prove-plot",
@@ -1327,6 +1395,7 @@ mod tests {
         assert!(Arguments::try_parse_from(prove).is_ok());
         assert!(Arguments::try_parse_from(prove.into_iter().chain(["--indexed"])).is_err());
         assert!(Arguments::try_parse_from(prove.into_iter().chain(["--ranked"])).is_err());
+        assert!(Arguments::try_parse_from(prove.into_iter().chain(["--rectangles"])).is_err());
     }
 
     #[test]

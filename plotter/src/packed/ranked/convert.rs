@@ -227,6 +227,24 @@ impl Block {
 /// groups use one pass and one temporary file beside the target, roughly the
 /// size of the input. No temporary file contains the farming memo.
 pub fn transcode_ranked(source: &Path, target: &Path, cancelled: &AtomicBool) -> Result<PlotInfo> {
+    convert::<false>(source, target, cancelled)
+}
+
+/// Convert standard groups using per-member rectangle detection. This path
+/// uses up to 12 GiB of managed memory and the same group scratch as v4.
+pub fn transcode_rectangles(
+    source: &Path,
+    target: &Path,
+    cancelled: &AtomicBool,
+) -> Result<PlotInfo> {
+    convert::<true>(source, target, cancelled)
+}
+
+fn convert<const RECTANGLES: bool>(
+    source: &Path,
+    target: &Path,
+    cancelled: &AtomicBool,
+) -> Result<PlotInfo> {
     check_cancelled(cancelled)?;
     let meta = crate::read_metadata(source)?;
     let info = meta.info;
@@ -252,7 +270,7 @@ pub fn transcode_ranked(source: &Path, target: &Path, cancelled: &AtomicBool) ->
         } else {
             None
         };
-        write_group(
+        write_group::<RECTANGLES, _>(
             file,
             &first,
             info.meta_group,
@@ -260,31 +278,70 @@ pub fn transcode_ranked(source: &Path, target: &Path, cancelled: &AtomicBool) ->
             memo,
             cancelled,
             |out, i, params| {
-                let codec = codec::Fields::new(params)?;
-                let builder = MapBuilder::new(info.k)?;
+                let codec = codec::Fields::new(params.clone())?;
+                let builder = (!RECTANGLES).then(|| MapBuilder::new(info.k)).transpose()?;
+                let capacity = (1usize << info.k) + (1usize << (info.k - 2));
+                let mut full = if RECTANGLES {
+                    allocate(capacity)?
+                } else {
+                    Vec::new()
+                };
+                let mut add = |values: &[u64]| -> Result<()> {
+                    if let Some(builder) = &builder {
+                        return builder.mark(&codec, values, cancelled);
+                    }
+                    if full.len() + values.len() > capacity {
+                        return Err(invalid("rectangle conversion exceeds member limit"));
+                    }
+                    full.extend_from_slice(values);
+                    Ok(())
+                };
                 let mut order = Vec::new();
                 let mut block = Block::default();
                 if let Some((file, tails)) = &mut scratch {
                     let mut offset = tails[usize::from(i)];
                     let mut end = info.chunks as usize;
                     while offset != NONE {
-                        order.try_reserve(1).map_err(Error::other)?;
-                        order.push(offset);
+                        if !RECTANGLES {
+                            order.try_reserve(1).map_err(Error::other)?;
+                            order.push(offset);
+                        }
                         offset = block.read(file, offset, info.k, cancelled)?;
                         if block.end != end {
                             return Err(invalid("discontinuous ranked staging blocks"));
                         }
-                        builder.mark(&codec, &block.values, cancelled)?;
+                        if RECTANGLES {
+                            block.values.reverse();
+                        }
+                        add(&block.values)?;
                         end = block.first;
                     }
                     if end != 0 {
                         return Err(invalid("incomplete ranked staging blocks"));
                     }
                 } else {
-                    visit_single(&mut input, &dir, &info, cancelled, |values, _| {
-                        builder.mark(&codec, values, cancelled)
-                    })?;
+                    visit_single(&mut input, &dir, &info, cancelled, |values, _| add(values))?;
                 }
+                let Some(builder) = builder else {
+                    // A linked column was traversed tail first. Reversing
+                    // the assembled stream restores all original boundaries.
+                    if scratch.is_some() {
+                        full.reverse();
+                    }
+                    let counts = [1usize << info.k, 0, 0, full.len()];
+                    let plot = dg_xch_pos2::compact::CompactPlot::from_sorted_fragments(
+                        params.clone(),
+                        full,
+                        counts,
+                        cancelled,
+                    )?;
+                    let (table, member) = super::RectangleTable::separate(
+                        plot,
+                        (12 << 30) - CONVERSION_MEMORY,
+                        cancelled,
+                    )?;
+                    return super::write_member(out, params, member, Some(table), cancelled);
+                };
                 let map = builder.finish(cancelled)?;
                 let dict = Alphabet {
                     codec: &codec,

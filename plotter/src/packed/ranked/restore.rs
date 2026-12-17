@@ -172,7 +172,7 @@ fn spill<'a>(
     for first in (0..count).step_by(usize::from(width)) {
         let members = first..first.saturating_add(width).min(count);
         let mut crc = crc32fast::Hasher::new();
-        for chunk in 0..source.info.chunks * 2 {
+        for chunk in 0..source.info.ranked_regions() * 2 {
             source.visit(members.clone(), chunk, |_, list| {
                 bytes.clear();
                 bytes.extend_from_slice(&[0; 2]);
@@ -224,6 +224,24 @@ pub(in crate::packed) fn restore(
     restore_with_budget(source, target, metadata, cancelled, READER_BYTES)
 }
 
+/// Restore a V4 or V5 group with a chosen reader cache budget in bytes.
+/// Allow at least [super::ranked_reader_bytes] or [super::rectangle_reader_bytes]
+/// for one member. Multiplying by the group size avoids spill files. Output
+/// encoding, buffers and the decoded batch use additional working memory.
+pub fn restore_ranked(
+    source: &Path,
+    target: &Path,
+    reader_bytes: u64,
+    cancelled: &AtomicBool,
+) -> Result<PlotInfo> {
+    check_cancelled(cancelled)?;
+    let metadata = crate::read_metadata(source)?;
+    if !metadata.info.is_ranked() {
+        return Err(invalid("reader cache budget requires a V4 or V5 source"));
+    }
+    restore_with_budget(source, target, metadata, cancelled, reader_bytes)
+}
+
 fn restore_with_budget(
     source: &Path,
     target: &Path,
@@ -240,7 +258,11 @@ fn restore_with_budget(
     }
     let info = metadata.info;
     // Charging the fixed directory overhead per member is conservative.
-    let per_member = ranked_reader_bytes(info.k, info.group_size);
+    let per_member = if info.is_rectangular() {
+        super::rectangle_reader_bytes(info.k, info.group_size)
+    } else {
+        ranked_reader_bytes(info.k, info.group_size)
+    };
     let width = (budget / per_member).min(u64::from(info.group_size)) as u16;
     if width == 0 {
         return Err(invalid("ranked restore needs at least one member map"));
@@ -317,7 +339,7 @@ fn restore_with_budget(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PlotRequest, PoolBinding, create_group_with_engine, packed, read_metadata};
+    use crate::{PlotRequest, PoolBinding, create_group_with_engine, packed};
     use blst::min_pk::SecretKey;
     use dg_xch_pos2::{compact::CompactPlot, plotting::PlotLimits};
     use std::fs;
@@ -365,15 +387,12 @@ mod tests {
         .unwrap();
         packed::transcode_ranked(&standard, &ranked, &cancelled).unwrap();
         packed::transcode(&ranked, &direct, &cancelled).unwrap();
-        let one_at_a_time = |target: &Path| {
-            restore_with_budget(
-                &ranked,
-                target,
-                read_metadata(&ranked).unwrap(),
-                &cancelled,
-                ranked_reader_bytes(18, 3),
-            )
-        };
+        let budget = ranked_reader_bytes(18, 3);
+        assert!(packed::restore_ranked(&standard, &failed, budget, &cancelled).is_err());
+        assert!(packed::restore_ranked(&ranked, &failed, budget - 1, &cancelled).is_err());
+        assert!(!failed.exists());
+        let one_at_a_time =
+            |target: &Path| packed::restore_ranked(&ranked, target, budget, &cancelled);
         one_at_a_time(&spilled).unwrap();
         let expected = fs::read(&standard).unwrap();
         assert!(fs::read(&direct).unwrap() == expected);

@@ -8,6 +8,8 @@
 //! decodable lists in region-major, member-minor order, including multi-member groups.
 //! V4 ranks the last six bits of each fragment using the group's public
 //! fragment codec and one occupancy bitmap per member.
+//! V5 groups repeated field pairs into complete rectangles. Their endpoint
+//! streams expand to exact fragments alongside the remaining ranked lists.
 mod codec;
 mod dense;
 pub(crate) mod indexed;
@@ -17,8 +19,11 @@ pub use indexed::accelerator::{
     write_indexed_members,
 };
 pub use indexed::{create_indexed_with_engine, transcode_indexed, write_indexed_compact};
-pub use ranked::ranked_reader_bytes;
-pub use ranked::{RankedMember, create_ranked_with_engine, transcode_ranked, write_ranked_group};
+pub use ranked::{
+    RankedMember, RectangleTable, create_ranked_with_engine, create_rectangles_with_engine,
+    ranked_reader_bytes, rectangle_reader_bytes, restore_ranked, transcode_ranked,
+    transcode_rectangles, write_ranked_group, write_rectangle_group,
+};
 
 use crate::{
     PlotInfo, PlotRequest, PreparedGroup, SignatureProfile, group, invalid, reader::PlotReader,
@@ -41,6 +46,9 @@ pub const INDEXED_MAGIC: &[u8; 5] = b"DGXP\x03";
 pub const INDEXED_BITS: u8 = 10;
 pub const RANKED_MAGIC: &[u8; 5] = b"DGXP\x04";
 pub const RANKED_BITS: u8 = 7;
+pub const RECTANGLE_MAGIC: &[u8; 5] = b"DGXP\x05";
+/// A v5 logical directory entry indexes a run of 256 ranked regions.
+pub const RECTANGLE_BITS: u8 = RANKED_BITS + 8;
 const ESCAPE: u8 = 255;
 
 /// Select the V1 or V2 wire format for a single-member group.

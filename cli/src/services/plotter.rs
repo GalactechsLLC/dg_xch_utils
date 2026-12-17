@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 const RANKED_NOTICE: &str = "Experimental DGXP v4 can save space at extra CPU cost. Each loaded k28 member map uses 32 MiB of RAM plus reader overhead. A cold group scan reads 32 MiB of maps per k28 member. Use fast storage for large groups.";
+const RECTANGLES_NOTICE: &str = "Experimental DGXP v5 readers can require 225 MiB at k28. A cold scan reads a 32 MiB map and up to 64 MiB of rectangle data per k28 member. Use fast storage for large groups.";
 
 #[derive(Parser)]
 #[command(about = "Native PoS2 and CUDA Gigahorse 3 plotting (C29–C33)")]
@@ -208,6 +209,10 @@ enum Command {
     #[command(about = "List hardware Vulkan devices; software adapters are excluded")]
     Devices,
     /// Convert a single-member .gplot to DGXP v1 .dgplot by default, or restore any DGXP version.
+    ///
+    /// Converting multi-member groups to v4 or v5 needs temporary space beside the output
+    /// roughly equal to the input size, in addition to the output. Restoring large v4 or v5
+    /// groups may also need temporary space for members whose maps do not fit in memory.
     Transcode {
         /// Write denser, slower experimental DGXP v2 from a single-member .gplot or DGXP v1 .dgplot.
         #[arg(long)]
@@ -219,6 +224,16 @@ enum Command {
         /// Cold scans read a 32 MiB map per k28 member. Use fast storage for large groups.
         #[arg(long, conflicts_with_all = ["dense", "indexed"])]
         ranked: bool,
+        /// Encode a .gplot as experimental DGXP v5 using up to 12 GiB of managed memory.
+        /// At k28, allow 225 MiB per reader and up to 96 MiB of cold metadata reads per member.
+        /// Use fast storage for large groups.
+        #[arg(long, conflicts_with_all = ["dense", "indexed", "ranked"])]
+        rectangles: bool,
+        /// Set the V4/V5 restore reader cache in MiB (default 1072). At k28,
+        /// 33 MiB per V4 member or 225 MiB per V5 member typically avoids temporary files.
+        /// The output encoder needs additional working memory.
+        #[arg(long, value_parser=clap::value_parser!(u64).range(1..), conflicts_with_all=["dense","indexed","ranked","rectangles"])]
+        restore_memory_mib: Option<u64>,
         source: PathBuf,
         destination: PathBuf,
     },
@@ -240,7 +255,7 @@ enum Command {
         engine: Engine,
     },
     Create {
-        /// Number of plots in a .gplot or an indexed or ranked .dgplot group.
+        /// Number of plots in a .gplot or a DGXP v3, v4 or v5 .dgplot group.
         #[arg(long, default_value_t = 1)]
         group_size: u16,
         /// Write DGXP v3 directly to .dgplot, retaining each member's full sorted set.
@@ -250,6 +265,11 @@ enum Command {
         /// Cold scans read a 32 MiB map per k28 member. Use fast storage for large groups.
         #[arg(long, conflicts_with = "indexed")]
         ranked: bool,
+        /// Write experimental DGXP v5 directly to .dgplot.
+        /// At k28, allow 225 MiB per reader and up to 96 MiB of cold metadata reads per member.
+        /// Use fast storage for large groups.
+        #[arg(long, conflicts_with_all = ["indexed", "ranked"])]
+        rectangles: bool,
         /// Write a Chia group (.gplot), experimental packed group (.dgplot), or legacy file (.plot).
         #[arg(env = "DGX_PLOTTER_OUTPUT", long)]
         output: PathBuf,
@@ -405,10 +425,36 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             dense,
             indexed,
             ranked,
+            rectangles,
+            restore_memory_mib,
             source,
             destination,
         } => {
-            let convert = if ranked {
+            if let Some(mib) = restore_memory_mib {
+                let bytes = mib.checked_mul(1 << 20).ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InvalidInput,
+                        "restore reader budget overflows bytes",
+                    )
+                })?;
+                let info = dg_xch_plotter::packed::restore_ranked(
+                    &source,
+                    &destination,
+                    bytes,
+                    &cancelled,
+                )?;
+                println!("{info:?}");
+                return Ok(());
+            }
+            if ranked || rectangles {
+                eprintln!(
+                    "For multi-member groups allow temporary space beside the output roughly equal to the input size, in addition to the output."
+                );
+            }
+            let convert = if rectangles {
+                eprintln!("{RECTANGLES_NOTICE} Conversion uses up to 12 GiB of managed memory.");
+                dg_xch_plotter::packed::transcode_rectangles
+            } else if ranked {
                 eprintln!("{RANKED_NOTICE}");
                 dg_xch_plotter::packed::transcode_ranked
             } else if indexed {
@@ -482,6 +528,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             group_size,
             indexed,
             ranked,
+            rectangles,
             output,
             farmer_key,
             falcon_key_file,
@@ -497,10 +544,10 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             resources,
             engine,
         } => {
-            let packed_group = indexed || ranked;
+            let packed_group = indexed || ranked || rectangles;
             if packed_group && (!dg_xch_plotter::packed::destination(&output) || index != 0) {
                 return Err(Error::other(
-                    "indexed or ranked output requires a .dgplot path and member zero",
+                    "indexed, ranked or rectangle output requires a .dgplot path and member zero",
                 ));
             }
             if group_size == 0
@@ -511,7 +558,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("gplot")))
             {
                 return Err(Error::other(
-                    "specify a positive group size and use .gplot, --indexed or --ranked for multiple members",
+                    "specify a positive group size and use .gplot, --indexed, --ranked or --rectangles for multiple members",
                 ));
             }
             if k != 28 && !experimental_size {
@@ -521,7 +568,10 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                 ));
             }
             let build_group = |request: &PlotRequest, profile| {
-                let build = if ranked {
+                let build = if rectangles {
+                    eprintln!("{RECTANGLES_NOTICE}");
+                    dg_xch_plotter::packed::create_rectangles_with_engine
+                } else if ranked {
                     eprintln!("{RANKED_NOTICE}");
                     dg_xch_plotter::packed::create_ranked_with_engine
                 } else if indexed {
@@ -629,7 +679,9 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
         Command::Inspect { path } => {
             let info = dg_xch_plotter::inspect(&path)?;
             if info.is_packed() {
-                let layout = if info.is_ranked() {
+                let layout = if info.is_rectangular() {
+                    "rectangles-v5"
+                } else if info.is_ranked() {
                     "ranked-v4"
                 } else if info.is_indexed() {
                     "indexed-v3"
@@ -732,7 +784,7 @@ mod tests {
             args.extend(["input.gplot", "output.dgplot"]);
             assert!(matches!(
                 Cli::try_parse_from(args).unwrap().command,
-                Command::Transcode { dense: enabled, indexed: false, ranked: false, .. } if enabled == dense
+                Command::Transcode { dense: enabled, indexed: false, ranked: false, rectangles: false, .. } if enabled == dense
             ));
         }
     }
@@ -752,6 +804,7 @@ mod tests {
                 indexed: true,
                 dense: false,
                 ranked: false,
+                rectangles: false,
                 ..
             }
         ));
@@ -767,12 +820,62 @@ mod tests {
                 ranked: true,
                 indexed: false,
                 dense: false,
+                rectangles: false,
                 ..
             }
         ));
         for conflicting in ["--dense", "--indexed"] {
             assert!(Cli::try_parse_from(args.into_iter().chain([conflicting])).is_err());
         }
+    }
+
+    #[test]
+    fn rectangles_transcoding_excludes_other_layouts() {
+        let args = [
+            "plotter",
+            "transcode",
+            "--rectangles",
+            "in.gplot",
+            "out.dgplot",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Command::Transcode {
+                rectangles: true,
+                ranked: false,
+                indexed: false,
+                dense: false,
+                ..
+            }
+        ));
+        for conflicting in ["--dense", "--indexed", "--ranked"] {
+            assert!(Cli::try_parse_from(args.into_iter().chain([conflicting])).is_err());
+        }
+    }
+
+    #[test]
+    fn restore_memory_is_opt_in_and_excludes_encoding() {
+        let args = [
+            "plotter",
+            "transcode",
+            "in.dgplot",
+            "out.gplot",
+            "--restore-memory-mib",
+            "8192",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Command::Transcode {
+                restore_memory_mib: Some(8192),
+                ..
+            }
+        ));
+        for flag in ["--dense", "--indexed", "--ranked", "--rectangles"] {
+            assert!(Cli::try_parse_from(args.into_iter().chain([flag])).is_err());
+        }
+        let mut zero = args;
+        zero[5] = "0";
+        assert!(Cli::try_parse_from(zero).is_err());
     }
 
     #[test]
@@ -810,7 +913,6 @@ mod tests {
             "ff",
         ];
         let parse = |args: Vec<&str>| Cli::try_parse_from(std::iter::once("plotter").chain(args));
-        assert!(parse(args.into_iter().chain(["--ranked"]).collect()).is_err());
         assert!(matches!(
             parse(args.into_iter().filter(|&arg| arg != "--indexed").collect())
                 .unwrap()
@@ -818,6 +920,7 @@ mod tests {
             Command::Create {
                 indexed: false,
                 ranked: false,
+                rectangles: false,
                 ..
             }
         ));
@@ -827,14 +930,19 @@ mod tests {
                 .map(std::ffi::OsString::from)
                 .collect::<Vec<_>>())
         };
-        for flag in ["--indexed", "--ranked"] {
+        let layouts = ["--indexed", "--ranked", "--rectangles"];
+        for flag in layouts {
             let mut args = args;
             args[3] = flag;
             assert!(matches!(
                 parse(args.to_vec()).unwrap().command,
-                Command::Create { indexed, ranked, group_size: 3, .. }
+                Command::Create { indexed, ranked, rectangles, group_size: 3, .. }
                     if indexed == (flag == "--indexed") && ranked == (flag == "--ranked")
+                        && rectangles == (flag == "--rectangles")
             ));
+            for other in layouts.into_iter().filter(|&other| other != flag) {
+                assert!(parse(args.into_iter().chain([other]).collect()).is_err());
+            }
             let mut wrong = args;
             wrong[2] = "group.gplot";
             assert!(

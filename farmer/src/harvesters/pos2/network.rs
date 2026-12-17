@@ -656,6 +656,8 @@ impl Pos2Harvester {
                         .eligible_qualities
                         .fetch_add(1, Ordering::Relaxed);
                     let recovered = if self.config.backend == Pos2Backend::Cuda {
+                        // The helper opens and checks the selected plot itself.
+                        disk.plot.release_challenge_buffers();
                         recover_cuda(
                             &self.config,
                             &plot.path.path,
@@ -867,10 +869,12 @@ fn discover(
             Ok(plot) => {
                 // A ranked copy that cannot be opened must not hide a usable duplicate.
                 if plot.info.is_ranked() {
-                    let required = dg_xch_plotter::packed::ranked_reader_bytes(
-                        plot.info.k,
-                        plot.info.group_size,
-                    );
+                    let required = if plot.info.is_rectangular() {
+                        dg_xch_plotter::packed::rectangle_reader_bytes
+                    } else {
+                        dg_xch_plotter::packed::ranked_reader_bytes
+                    };
+                    let required = required(plot.info.k, plot.info.group_size);
                     if memory_bytes < required {
                         warn!(
                             "Skipping ranked PoS2 group {}. Set PoS2 memory_mib to at least {} (configured {}).",
@@ -879,6 +883,24 @@ fn discover(
                             memory_bytes >> 20
                         );
                         continue;
+                    }
+                    // Header inspection alone cannot catch a corrupt member
+                    // trailer. Opening the reader checks all offsets and
+                    // leaves the individual bitmaps and rectangles on disk.
+                    match dg_xch_plotter::reader::PlotReader::open_for_challenge(
+                        path,
+                        constants.is_testnet,
+                        memory_bytes,
+                    ) {
+                        Ok(reader) if reader.info == plot.info => {}
+                        Ok(_) => {
+                            warn!("PoS2 plot {} changed during discovery", path.display());
+                            continue;
+                        }
+                        Err(error) => {
+                            warn!("Cannot open ranked PoS2 group {}: {error}", path.display());
+                            continue;
+                        }
                     }
                 }
                 let id = (plot.info.group_id.is_some(), plot.info.plot_id);
@@ -1513,13 +1535,60 @@ mod tests {
 
     #[test]
     fn discovery_checks_ranked_memory_before_deduplicating() {
+        check_ranked_discovery(false);
+    }
+
+    #[test]
+    fn discovery_checks_rectangle_memory_before_deduplicating() {
+        check_ranked_discovery(true);
+    }
+
+    #[test]
+    fn damaged_ranked_trailer_cannot_hide_a_healthy_duplicate() {
+        let directory = tempfile::tempdir().unwrap();
+        let (standard, keys, constants) = single_group(directory.path());
+        let running = AtomicBool::new(true);
+        for rectangles in [false, true] {
+            let convert = if rectangles {
+                dg_xch_plotter::packed::transcode_rectangles
+            } else {
+                dg_xch_plotter::packed::transcode_ranked
+            };
+            let corrupt = directory
+                .path()
+                .join(format!("corrupt-{rectangles}.dgplot"));
+            convert(&standard, &corrupt, &AtomicBool::new(false)).unwrap();
+            let mut bytes = std::fs::read(&corrupt).unwrap();
+            let trailer = bytes.len() - 8;
+            bytes[trailer..].fill(0);
+            std::fs::write(&corrupt, bytes).unwrap();
+            let mut paths = [corrupt, standard.clone()];
+            for _ in 0..2 {
+                let plots = discover(&paths, &keys, &constants, 256 << 20, &running).unwrap();
+                assert_eq!(plots.len(), 1);
+                assert_eq!(plots.values().next().unwrap().path.path, standard);
+                paths.reverse();
+            }
+        }
+    }
+
+    fn check_ranked_discovery(rectangles: bool) {
         let directory = tempfile::tempdir().unwrap();
         let (single, keys, constants) = single_group(directory.path());
         let ranked = directory.path().join("ranked.dgplot");
-        let info =
-            dg_xch_plotter::packed::transcode_ranked(&single, &ranked, &AtomicBool::new(false))
-                .unwrap();
-        let required = dg_xch_plotter::packed::ranked_reader_bytes(info.k, info.group_size);
+        let convert = if rectangles {
+            dg_xch_plotter::packed::transcode_rectangles
+        } else {
+            dg_xch_plotter::packed::transcode_ranked
+        };
+        let info = convert(&single, &ranked, &AtomicBool::new(false)).unwrap();
+        assert!(info.is_ranked() && info.is_packed());
+        assert_eq!(info.is_rectangular(), rectangles);
+        let required = if rectangles {
+            dg_xch_plotter::packed::rectangle_reader_bytes(info.k, info.group_size)
+        } else {
+            dg_xch_plotter::packed::ranked_reader_bytes(info.k, info.group_size)
+        };
         let paths = [ranked, single];
         let running = AtomicBool::new(true);
         let scan = |paths: &[PathBuf], budget| {
@@ -1573,6 +1642,7 @@ mod tests {
         Dense,
         Indexed,
         Ranked,
+        Rectangles,
     }
 
     #[tokio::test]
@@ -1603,6 +1673,12 @@ mod tests {
     #[ignore = "creates, ranks and farms a two-member k18 group in release mode"]
     async fn farms_ranked_signage_point() {
         farm_public_group(GroupStorage::Ranked).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "creates, converts and farms a two-member k18 DGXP v5 group in release mode"]
+    async fn farms_rectangles_signage_point() {
+        farm_public_group(GroupStorage::Rectangles).await;
     }
 
     async fn farm_public_group(storage: GroupStorage) {
@@ -1670,9 +1746,10 @@ mod tests {
         };
         let (name, members) = match storage {
             GroupStorage::Packed | GroupStorage::Dense => ("fixture.dgplot", 1),
-            GroupStorage::Standard | GroupStorage::Indexed | GroupStorage::Ranked => {
-                ("fixture.gplot", 2)
-            }
+            GroupStorage::Standard
+            | GroupStorage::Indexed
+            | GroupStorage::Ranked
+            | GroupStorage::Rectangles => ("fixture.gplot", 2),
         };
         let source = directory.path().join(name);
         let cancelled = AtomicBool::new(false);
@@ -1687,9 +1764,14 @@ mod tests {
         )
         .unwrap();
         let info = match storage {
-            GroupStorage::Dense | GroupStorage::Indexed | GroupStorage::Ranked => {
+            GroupStorage::Dense
+            | GroupStorage::Indexed
+            | GroupStorage::Ranked
+            | GroupStorage::Rectangles => {
                 let target = directory.path().join("converted.dgplot");
-                let convert = if storage == GroupStorage::Ranked {
+                let convert = if storage == GroupStorage::Rectangles {
+                    dg_xch_plotter::packed::transcode_rectangles
+                } else if storage == GroupStorage::Ranked {
                     dg_xch_plotter::packed::transcode_ranked
                 } else if storage == GroupStorage::Indexed {
                     dg_xch_plotter::packed::transcode_indexed
@@ -1708,7 +1790,11 @@ mod tests {
         assert_eq!(info.is_packed(), storage != GroupStorage::Standard);
         assert_eq!(info.is_dense(), storage == GroupStorage::Dense);
         assert_eq!(info.is_indexed(), storage == GroupStorage::Indexed);
-        assert_eq!(info.is_ranked(), storage == GroupStorage::Ranked);
+        assert_eq!(
+            info.is_ranked(),
+            matches!(storage, GroupStorage::Ranked | GroupStorage::Rectangles)
+        );
+        assert_eq!(info.is_rectangular(), storage == GroupStorage::Rectangles);
         let backend = match std::env::var("POS2_TEST_BACKEND").as_deref() {
             Ok("vulkan") => Pos2Backend::Vulkan,
             Ok("cuda") => Pos2Backend::Cuda,

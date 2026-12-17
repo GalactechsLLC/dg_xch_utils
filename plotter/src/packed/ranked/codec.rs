@@ -25,7 +25,7 @@ pub(super) fn bitmap_len(k: u8) -> usize {
 }
 
 pub(super) struct Fields {
-    reference: ProofFragmentCodec,
+    pub(super) reference: ProofFragmentCodec,
     keys: [[u32; 4]; 4],
 }
 impl Fields {
@@ -36,6 +36,26 @@ impl Fields {
     }
     pub fn k(&self) -> u32 {
         self.reference.k()
+    }
+
+    /// Apply the public codec to a whole batch. Specializing k28 as in the
+    /// inverse below lets the compiler vectorize independent adjacent lanes.
+    pub(super) fn encode_batch(&self, labels: &mut [u64]) {
+        if self.k() == 28 {
+            for value in labels {
+                let a = (*value >> 28) as u32;
+                let b = *value as u32 & 0x0fff_ffff;
+                let (a, b) = fragment_round_halves(28, a, b, self.keys[0]);
+                let (a, b) = fragment_round_halves(28, a, b, self.keys[1]);
+                let (a, b) = fragment_round_halves(28, a, b, self.keys[2]);
+                let (a, b) = fragment_round_halves(28, a, b, self.keys[3]);
+                *value = (u64::from(a) << 28) | u64::from(b);
+            }
+        } else {
+            for value in labels {
+                *value = self.reference.encode_bits(*value);
+            }
+        }
     }
     // Grouped k28 uses fixed-width arithmetic. Keeping the lanes separate
     // from the bitmap lookups lets LLVM vectorize the standard inverse rounds.

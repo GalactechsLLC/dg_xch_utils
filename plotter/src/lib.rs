@@ -101,9 +101,18 @@ impl PlotInfo {
         self.has_packed_regions(packed::INDEXED_BITS)
     }
 
-    /// DGXP v4 uses two standard regions per ranked region for each member.
+    /// Both ranked layouts code two standard regions per body.
     pub fn is_ranked(&self) -> bool {
-        self.has_packed_regions(packed::RANKED_BITS)
+        self.has_packed_regions(packed::RANKED_BITS) || self.is_rectangular()
+    }
+
+    /// DGXP v5 stores complete rectangles and indexes the residual lists by run.
+    pub fn is_rectangular(&self) -> bool {
+        self.has_packed_regions(packed::RECTANGLE_BITS)
+    }
+
+    pub(crate) fn ranked_regions(&self) -> u64 {
+        1u64 << (self.k - packed::RANKED_BITS)
     }
 }
 
@@ -279,6 +288,7 @@ pub fn inspect_reader(file: &mut (impl Read + Seek)) -> Result<PlotInfo, Error> 
         || &header[..5] == packed::DENSE_MAGIC
         || &header[..5] == packed::INDEXED_MAGIC
         || &header[..5] == packed::RANKED_MAGIC
+        || &header[..5] == packed::RECTANGLE_MAGIC
     {
         return group::inspect(file, file_bytes);
     }

@@ -1,9 +1,11 @@
 //! Rank and encode complete k28 regions on-device when resources allow. Each member is published in order without a group-sized buffer.
-use crate::{Arguments, CudaHasher, full_resident, gpu_error, packing, ranked_transform};
+use crate::{
+    Arguments, CudaHasher, full_resident, gpu_error, packing, ranked_transform, rectangle_detect,
+};
 use cuda_core::CudaContext;
 use dg_xch_plotter::{
     PlotRequest, PreparedGroup, SignatureProfile,
-    packed::{RankedMember, write_ranked_group},
+    packed::{RankedMember, RectangleTable, write_ranked_group, write_rectangle_group},
 };
 use dg_xch_pos2::{
     ProofParams, compact::CompactPlot, compute::check_cancelled, plotting::PlotLimits,
@@ -19,35 +21,154 @@ struct Encoder<'a> {
     limits: PlotLimits,
     cancelled: &'a AtomicBool,
     accelerated: bool,
+    rectangles: bool,
+}
+
+struct Work {
+    member: RankedMember,
+    table: Option<RectangleTable>,
     backend: &'static str,
+    prepared: Option<full_resident::DevicePlot>,
 }
 
 impl Encoder<'_> {
-    fn build(&mut self, params: ProofParams) -> Result<RankedMember> {
+    fn separate(
+        &self,
+        plot: &mut full_resident::DevicePlot,
+        params: &ProofParams,
+        following: Option<ProofParams>,
+        prepared: &mut Option<full_resident::DevicePlot>,
+    ) -> Result<Option<RectangleTable>> {
+        if !self.rectangles {
+            return Ok(None);
+        }
+        let start = Instant::now();
+        let candidates = rectangle_detect::detect(
+            &self.context,
+            &plot.stream,
+            &plot.entries,
+            plot.count,
+            params,
+            self.limits.memory_bytes,
+            self.cancelled,
+        )?
+        .ok_or_else(|| {
+            Error::other("CUDA rectangle detector exceeded its degree, memory or candidate limit")
+        })?;
+        let detected = start.elapsed();
+        let found = candidates.len();
+        // Building a second member while the CPU selects and packs the
+        // first is optional. Reserve the first member's device allocation
+        // and a conservative allowance for host candidates, sets, rows,
+        // endpoint encoding and expansion before offering the GPU any space.
+        let available = self
+            .limits
+            .memory_bytes
+            .saturating_sub(plot.entries.num_bytes() as u64)
+            .saturating_sub(2 << 30);
+        let pack = || RectangleTable::from_candidates(params, candidates, self.cancelled);
+        let table = if let Some(next) = following
+            && available >= full_resident::managed_bytes(self.limits.max_entries)?
+        {
+            std::thread::scope(|scope| -> Result<_> {
+                let task = std::thread::Builder::new().spawn_scoped(scope, pack)?;
+                let next = full_resident::build_device(
+                    self.context.clone(),
+                    &next,
+                    PlotLimits {
+                        memory_bytes: available,
+                        ..self.limits
+                    },
+                    self.cancelled,
+                );
+                let table = task
+                    .join()
+                    .map_err(|_| Error::other("rectangle packing thread panicked"))??;
+                *prepared = next?;
+                Ok(table)
+            })?
+        } else {
+            pack()?
+        };
+        let packed = start.elapsed();
+        // The residual pass charges both the input slice and its GPU copy.
+        let rest = table.memory_bytes() - size_of_val(table.fragments()) as u64;
+        let memory = self
+            .limits
+            .memory_bytes
+            .saturating_sub(rest)
+            .saturating_sub(retained(prepared));
+        let (entries, count, has_all_halves) = rectangle_detect::residual(
+            &self.context,
+            &plot.stream,
+            &plot.entries,
+            plot.count,
+            table.fragments(),
+            memory,
+            self.cancelled,
+        )?;
+        if !has_all_halves {
+            // Keep the original, as in the CPU encoder. The ranked writer
+            // requires a nonempty list for each standard challenge set.
+            return RectangleTable::from_candidates(params, Vec::new(), self.cancelled).map(Some);
+        }
+        plot.entries = entries;
+        plot.count = count;
+        if cfg!(test) || std::env::var_os("DGX_POS2_PROFILE").is_some() {
+            eprintln!(
+                "pos2_rectangles found={found} selected={} residual={count} detect_s={:.6} pack_s={:.6} compact_s={:.6} overlap={}",
+                table.fragments().len(),
+                detected.as_secs_f64(),
+                (packed - detected).as_secs_f64(),
+                (start.elapsed() - packed).as_secs_f64(),
+                prepared.is_some()
+            );
+        }
+        Ok(Some(table))
+    }
+
+    fn run(
+        self,
+        params: ProofParams,
+        current: Option<full_resident::DevicePlot>,
+        following: Option<ProofParams>,
+    ) -> Result<Work> {
         check_cancelled(self.cancelled)?;
         let start = Instant::now();
-        if self.accelerated
-            && params.k() == 28
-            && params.strength() == 2
-            && let Some(plot) = full_resident::build_device(
-                self.context.clone(),
-                &params,
-                self.limits,
-                self.cancelled,
-            )?
-        {
+        let device = if let Some(plot) = current {
+            if plot.params != params || !Arc::ptr_eq(&plot.context, &self.context) {
+                return Err(Error::other("prefetched a different ranked plot"));
+            }
+            self.context.bind_to_thread().map_err(gpu_error)?;
+            self.context.check_err().map_err(gpu_error)?;
+            Some(plot)
+        } else if self.accelerated && params.k() == 28 && params.strength() == 2 {
+            full_resident::build_device(self.context.clone(), &params, self.limits, self.cancelled)?
+        } else {
+            None
+        };
+        if let Some(mut plot) = device {
             let build = start.elapsed();
+            let mut prepared = None;
+            let table = self.separate(&mut plot, &params, following, &mut prepared)?;
+            let memory_bytes = self
+                .limits
+                .memory_bytes
+                .saturating_sub(table.as_ref().map_or(0, RectangleTable::memory_bytes))
+                .saturating_sub(retained(&prepared));
+            let transfer = Instant::now();
             let count = plot.count;
-            let result = if let Some(encoded) = ranked_transform::encode_regions(
+            let backend;
+            let member = if let Some(encoded) = ranked_transform::encode_regions(
                 &self.context,
                 &plot.stream,
                 &plot.entries,
                 count,
                 &params,
-                self.limits.memory_bytes,
+                memory_bytes,
                 self.cancelled,
             )? {
-                self.backend = "cuda";
+                backend = "cuda";
                 RankedMember::Regions {
                     params,
                     bitmap: encoded.bitmap,
@@ -55,14 +176,14 @@ impl Encoder<'_> {
                     payload: encoded.payload,
                 }
             } else {
-                self.backend = "cuda_rank";
+                backend = "cuda_rank";
                 let (bitmap, words) = ranked_transform::encode(
                     &self.context,
                     &plot.stream,
                     &plot.entries,
                     plot.count,
                     &params,
-                    self.limits.memory_bytes,
+                    memory_bytes,
                     self.cancelled,
                 )?;
                 RankedMember::Encoded {
@@ -76,40 +197,54 @@ impl Encoder<'_> {
             if cfg!(test) || std::env::var_os("DGX_POS2_PROFILE").is_some() {
                 eprintln!(
                     "pos2_ranked backend={} records={} build_s={:.6} rank_and_transfer_s={:.6}",
-                    self.backend,
+                    backend,
                     count,
                     build.as_secs_f64(),
-                    (start.elapsed() - build).as_secs_f64()
+                    transfer.elapsed().as_secs_f64()
                 );
             }
-            return Ok(result);
+            return Ok(Work {
+                member,
+                table,
+                backend,
+                prepared,
+            });
         }
-        self.accelerated = false;
-        self.backend = "fallback";
         let mut engine = CudaHasher::with_context(&params, self.context.clone())?;
         let plot =
             CompactPlot::build_with_engine(params, self.limits, self.cancelled, &mut engine)?;
-        Ok(RankedMember::Compact(plot))
+        let (table, member) = if self.rectangles {
+            let (table, member) =
+                RectangleTable::separate(plot, self.limits.memory_bytes, self.cancelled)?;
+            (Some(table), member)
+        } else {
+            (None, RankedMember::Compact(plot))
+        };
+        Ok(Work {
+            member,
+            table,
+            backend: "fallback",
+            prepared: None,
+        })
     }
 }
 
-// Keep at most one completed member and one active job. The group writer
+fn retained(plot: &Option<full_resident::DevicePlot>) -> u64 {
+    plot.as_ref().map_or(0, |p| p.entries.num_bytes() as u64)
+}
+
+// Keep one completed output, one active job and at most one extra resident
+// table when the caller supplied additional memory. The group writer
 // consumes members in order, with no channel or long-lived worker on errors.
-type Work = (RankedMember, &'static str);
 type Pending<'a, T> = (T, std::thread::ScopedJoinHandle<'a, Result<Work>>);
 impl Encoder<'_> {
-    fn run(mut self, params: ProofParams) -> Result<Work> {
-        let member = self.build(params)?;
-        Ok((member, self.backend))
-    }
-
-    fn next(&self, current: &RankedMember) -> Result<Option<Self>> {
+    fn next(&self, current: &Work) -> Result<Option<Self>> {
         let RankedMember::Regions {
             bitmap,
             tokens,
             payload,
             ..
-        } = current
+        } = &current.member
         else {
             return Ok(None);
         };
@@ -118,6 +253,10 @@ impl Encoder<'_> {
         let live = bitmap.capacity() as u64
             + tokens.capacity() as u64 * 4
             + payload.capacity() as u64
+            + current
+                .table
+                .as_ref()
+                .map_or(0, RectangleTable::memory_bytes)
             + (64 << 20);
         let available = self.limits.memory_bytes.saturating_sub(live);
         if available < full_resident::managed_bytes(self.limits.max_entries)? {
@@ -136,32 +275,56 @@ impl Encoder<'_> {
     ) -> Result<R> {
         std::thread::scope(|threads| {
             let mut pending: Option<Pending<'_, T>> = None;
+            let overlap =
+                self.accelerated && self.rectangles && self.limits.memory_bytes >= 20 << 30;
+            let mut queued = None;
+            let mut schedule = |index| -> Result<_> {
+                let (tag, params) = match queued.take() {
+                    Some(job) => job,
+                    None => prepare(index)?,
+                };
+                // Keep identities on the publishing thread. Only the public
+                // parameters for the following member cross into the worker.
+                let following =
+                    if overlap && index + 1 < count && params.k() == 28 && params.strength() == 2 {
+                        let job = prepare(index + 1)?;
+                        let next = job.1.clone();
+                        queued = Some(job);
+                        Some(next)
+                    } else {
+                        None
+                    };
+                Ok((tag, params, following))
+            };
+            let mut current = None;
             let mut index = 0;
             let mut take = || {
                 check_cancelled(self.cancelled)?;
                 if index >= count {
                     return Err(Error::other("unexpected extra ranked member"));
                 }
-                let (tag, work) = if let Some((tag, task)) = pending.take() {
+                let (tag, mut work) = if let Some((tag, task)) = pending.take() {
                     (
                         tag,
                         task.join()
                             .map_err(|_| Error::other("ranked encoder thread panicked"))??,
                     )
                 } else {
-                    let (tag, p) = prepare(index)?;
-                    (tag, self.clone().run(p)?)
+                    let (tag, p, next) = schedule(index)?;
+                    (tag, self.clone().run(p, current.take(), next)?)
                 };
+                current = work.prepared.take();
                 index += 1;
                 if index < count
-                    && let Some(next) = self.next(&work.0)?
+                    && let Some(next) = self.next(&work)?
                 {
                     check_cancelled(self.cancelled)?;
-                    let (tag, params) = prepare(index)?;
+                    let (tag, params, following) = schedule(index)?;
+                    let built = current.take();
                     pending = Some((
                         tag,
                         std::thread::Builder::new()
-                            .spawn_scoped(threads, move || next.run(params))?,
+                            .spawn_scoped(threads, move || next.run(params, built, following))?,
                     ));
                 }
                 Ok((tag, work))
@@ -178,6 +341,30 @@ impl Encoder<'_> {
             }
             Ok(value)
         })
+    }
+
+    fn publish_members(
+        &self,
+        file: &mut std::fs::File,
+        first: &ProofParams,
+        meta_group: u8,
+        size: u16,
+        memo: &[u8],
+        mut take: impl FnMut() -> Result<Work>,
+    ) -> Result<()> {
+        if self.rectangles {
+            write_rectangle_group(file, first, meta_group, size, memo, self.cancelled, |_| {
+                let work = take()?;
+                let table = work
+                    .table
+                    .ok_or_else(|| Error::other("missing rectangle table"))?;
+                Ok((table, work.member))
+            })
+        } else {
+            write_ranked_group(file, first, meta_group, size, memo, self.cancelled, |_| {
+                Ok(take()?.member)
+            })
+        }
     }
 
     fn write(
@@ -200,12 +387,12 @@ impl Encoder<'_> {
                 ))
             },
             |take| {
-                write_ranked_group(file, first, meta_group, size, memo, self.cancelled, |_| {
-                    let (_, (member, backend)) = take()?;
-                    if cfg!(test) && backend != "cuda" {
+                self.publish_members(file, first, meta_group, size, memo, || {
+                    let (_, work) = take()?;
+                    if cfg!(test) && work.backend != "cuda" {
                         return Err(Error::other("ranked replay requires CUDA entropy coding"));
                     }
-                    Ok(member)
+                    Ok(work)
                 })
             },
         )
@@ -231,7 +418,7 @@ pub(super) fn create(
         limits,
         cancelled,
         accelerated: packing::group_pack_enabled(),
-        backend: "fallback",
+        rectangles: args.rectangles,
     };
     if args.count == 1 {
         let job = PreparedGroup::new(request, profile)?;
@@ -251,14 +438,15 @@ pub(super) fn create(
         },
         |take| {
             for i in 1..=args.count {
-                let (job, (member, backend)) = take()?;
+                let (job, work) = take()?;
+                let backend = work.backend;
                 let path = output.join(format!(
                     "{}.dgplot",
                     hex::encode(job.params().plot_id().const_bytes())
                 ));
-                let mut ready = Some(member);
+                let mut ready = Some(work);
                 let info = job.publish(&path, cancelled, |first, file, memo| {
-                    write_ranked_group(file, &first, request.meta_group, 1, memo, cancelled, |_| {
+                    encoder.publish_members(file, &first, request.meta_group, 1, memo, || {
                         ready
                             .take()
                             .ok_or_else(|| Error::other("missing ranked batch member"))
@@ -330,13 +518,17 @@ mod tests {
         let encoder = Encoder {
             context: CudaContext::new(device).map_err(gpu_error)?,
             limits: PlotLimits {
-                memory_bytes: 12 << 30,
+                memory_bytes: if std::env::var_os("DGX_POS2_BENCHMARK_OVERLAP").is_some() {
+                    20 << 30
+                } else {
+                    12 << 30
+                },
                 max_entries: 310_000_000,
                 max_work: 10_000_000_000,
             },
             cancelled: &cancelled,
             accelerated: true,
-            backend: "fallback",
+            rectangles: std::env::var_os("DGX_POS2_BENCHMARK_RECTANGLES").is_some(),
         };
         encoder.write(
             tmp.as_file_mut(),
@@ -350,7 +542,13 @@ mod tests {
         assert!(meta.info.is_ranked());
         assert!(meta.memo.as_slice() == seed.memo.as_slice());
         let mut expected = info;
-        expected.chunks = 1 << (28 - dg_xch_plotter::packed::RANKED_BITS);
+        assert_eq!(meta.info.is_rectangular(), encoder.rectangles);
+        let size_bits = if encoder.rectangles {
+            dg_xch_plotter::packed::RECTANGLE_BITS
+        } else {
+            dg_xch_plotter::packed::RANKED_BITS
+        };
+        expected.chunks = 1 << (28 - size_bits);
         expected.file_bytes = tmp.as_file().metadata()?.len();
         assert_eq!(meta.info, expected);
         tmp.persist_noclobber(&output).map_err(|err| err.error)?;

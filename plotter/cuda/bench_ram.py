@@ -46,10 +46,10 @@ def run(args, tool, work):
         cmd = [
             args.dgx, "--device", "0", "--k", "28", "--strength", "2",
             "--farmer-key", FARMER, "--contract", "44" * 32,
-            "--memory-mib", "12288", "--max-entries", "310000000",
+            "--memory-mib", str(args.dgx_memory_mib), "--max-entries", "310000000",
             "--max-work", "10000000000", "--count", str(count), "--output", output,
         ]
-        if tool in ("packed", "dense", "indexed", "ranked"):
+        if tool in ("packed", "dense", "indexed", "ranked", "rectangles"):
             cmd.append(f"--{tool}")
     else:
         cmd = [
@@ -65,11 +65,11 @@ def run(args, tool, work):
     io = [end - begin for end, begin in zip(counters(), before)]
     if proc.returncode:
         raise SystemExit(f"{tool} failed with exit code {proc.returncode}\n{proc.stderr}")
-    packed = tool in ("packed", "dense", "indexed", "ranked")
+    packed = tool in ("packed", "dense", "indexed", "ranked", "rectangles")
     magic = {"packed": b"DGXP\x01", "dense": b"DGXP\x02", "indexed": b"DGXP\x03",
-             "ranked": b"DGXP\x04"}.get(tool, b"PoS2\x02")
+             "ranked": b"DGXP\x04", "rectangles": b"DGXP\x05"}.get(tool, b"PoS2\x02")
     files = list(output.glob("*.dgplot" if packed else "*.gplot"))
-    minimum = 960_000_000 if tool == "ranked" else 980_000_000
+    minimum = {"ranked": 960_000_000, "rectangles": 950_000_000}.get(tool, 980_000_000)
     if len(files) != count or any(not minimum < f.stat().st_size < 1_020_000_000 for f in files):
         raise SystemExit(f"{tool} did not retain {count} complete k28 files")
     for path in files:
@@ -114,19 +114,25 @@ def main():
     parser.add_argument("xchplot2", type=Path, help="path to the native CUDA reference binary")
     parser.add_argument("--plots", type=int, default=10, help="measured plots per run, plus one warmup")
     parser.add_argument("--ram", type=Path, default=Path("/dev/shm"))
+    parser.add_argument("--dgx-memory-mib", type=int, default=12288,
+                        help="DGX managed memory budget, use 20480 to allow overlapped V5 batches")
     parser.add_argument("--packed", action="store_true", help="also time experimental DGX .dgplot batches")
     parser.add_argument("--dense", action="store_true", help="also time denser DGXP v2 batches")
     parser.add_argument("--indexed", action="store_true", help="also time indexed DGXP v3 batches")
     parser.add_argument("--ranked", action="store_true", help="also time ranked DGXP v4 batches")
+    parser.add_argument("--rectangles", action="store_true", help="also time experimental DGXP v5 batches with GPU detection and CPU rectangle selection")
     args = parser.parse_args()
     if args.plots < 1:
         parser.error("--plots must be positive")
+    if args.dgx_memory_mib < 1:
+        parser.error("--dgx-memory-mib must be positive")
     args.dgx = args.dgx.resolve(strict=True)
     args.xchplot2 = args.xchplot2.resolve(strict=True)
     ram = args.ram.resolve(strict=True)
     mount = subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE", "-T", ram], text=True)
     if mount.strip() != "tmpfs":
         parser.error("--ram must reside on a tmpfs mount")
+    print(f"DGX managed memory budget {args.dgx_memory_mib} MiB", flush=True)
 
     order = ["xchplot2", "dgx"]
     if args.packed:
@@ -137,6 +143,8 @@ def main():
         order.append("indexed")
     if args.ranked:
         order.append("ranked")
+    if args.rectangles:
+        order.append("rectangles")
     times = {tool: [] for tool in order}
     for tool in order + order[::-1]:
         # A plot is about 1 GB. Keep an extra GiB for temporary data and caches.

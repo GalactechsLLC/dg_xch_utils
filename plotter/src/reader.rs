@@ -48,8 +48,8 @@ impl PlotReader<File> {
 
     /// Open a short-lived farming reader. For indexed files only the run
     /// table is loaded up front. Each requested run is validated on demand.
-    /// Ranked readers load the selected member's map on demand (about
-    /// 32 MiB at k28). Use [Self::open] to amortize setup over many challenges.
+    /// Ranked readers load one member's map and any rectangle endpoints on
+    /// demand. Use [Self::open] to amortize setup over many challenges.
     pub fn open_for_challenge(
         path: &Path,
         testnet: bool,
@@ -184,6 +184,16 @@ impl<R: Read + Seek> PlotReader<R> {
                 Some(GroupDirectory::Standard(_) | GroupDirectory::Indexed(_)) => 6,
                 None => 16,
             }
+    }
+
+    /// Number of logical reads consumed by `chunk`. One physical directory
+    /// entry can describe several independently readable lists.
+    pub(crate) fn region_count(&self) -> u64 {
+        match self.group {
+            Some(GroupDirectory::Ranked(_)) => self.info.ranked_regions(),
+            Some(GroupDirectory::Indexed(_)) => self.info.chunks * 16,
+            _ => self.info.chunks,
+        }
     }
 
     pub fn is_packed(&self) -> bool {
@@ -379,11 +389,7 @@ impl<R: Read + Seek> PlotReader<R> {
         }
         let span_bits = self.span_bits();
         let first = range.start >> span_bits;
-        let regions = if self.info.is_indexed() {
-            self.info.chunks * 16
-        } else {
-            self.info.chunks
-        };
+        let regions = self.region_count();
         let last = (range.end >> span_bits).min(regions.saturating_sub(1));
         let mut selected = Vec::new();
         let mut index = first;
@@ -516,6 +522,15 @@ impl<R: Read + Seek> PlotReader<R> {
         search(sets.each_ref().map(Vec::as_slice))
     }
 
+    /// Release member-local ranked data in a short-lived challenge reader
+    /// before an external solver uses the memory budget. The next read
+    /// reloads the member. Long-lived readers retain their configured cache.
+    pub fn release_challenge_buffers(&mut self) {
+        if let Some(GroupDirectory::Ranked(dir)) = &mut self.group {
+            dir.release_challenge_buffers();
+        }
+    }
+
     pub fn prove(
         &mut self,
         chain: &Chain,
@@ -558,6 +573,7 @@ impl<R: Read + Seek> PlotReader<R> {
             }
             remaining = &remaining[end..];
         }
+        self.release_challenge_buffers();
         solver::solve_with_engine(&self.params, chain, challenge, limits, cancelled, engine)
     }
 }
