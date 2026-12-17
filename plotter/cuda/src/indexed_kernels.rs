@@ -12,20 +12,50 @@ const SHAPES: usize = LIST_LIMIT + 2 + LIMIT;
 const NORMAL: u32 = 1 << 24;
 const LOG: u32 = 22;
 
-struct Code {
+pub(crate) struct Code {
     slot: *mut u8,
     low: u64,
     range: u32,
     front: usize,
+    front_word: u32,
     back: usize,
     word: u64,
     pending: u32,
 }
 
 impl Code {
+    /// Start a ranked region without the indexed page's external prefix.
+    ///
+    /// # Safety
+    /// The caller owns `capacity` writable bytes at `slot` until completion.
+    #[inline(always)]
+    pub(crate) unsafe fn short(slot: *mut u8, capacity: usize) -> Self {
+        Self {
+            slot,
+            low: 0,
+            range: u32::MAX,
+            front: 0,
+            front_word: 0,
+            back: capacity,
+            word: 0,
+            pending: 0,
+        }
+    }
+
     #[inline(always)]
     fn carry(&mut self) {
-        let mut j = self.front;
+        if self.front == 0 {
+            return;
+        }
+        // Even a complete four-byte word stays in the register until the
+        // next shift has applied its carry. Only an all-FF word spills over.
+        let held = (self.front - 1) % 4 + 1;
+        let mask = u32::MAX >> (8 * (4 - held));
+        self.front_word = self.front_word.wrapping_add(1) & mask;
+        if self.front_word != 0 {
+            return;
+        }
+        let mut j = self.front - held;
         while j != 0 {
             j -= 1;
             let v = unsafe { self.slot.add(j).read() }.wrapping_add(1);
@@ -39,7 +69,40 @@ impl Code {
     }
 
     #[inline(always)]
-    fn split(&mut self, cuts: &[u32], n: usize, left: usize) -> bool {
+    fn store_front_word(&self) {
+        // Full words end at a multiple of four. Device slots are aligned,
+        // but the codec also accepts arbitrary byte slices.
+        let dst = unsafe { self.slot.add(self.front - 4).cast::<u32>() };
+        let word = self.front_word.to_be();
+        if dst.is_aligned() {
+            unsafe { dst.write(word) };
+        } else {
+            unsafe { dst.write_unaligned(word) };
+        }
+    }
+
+    #[inline(always)]
+    fn flush_front(&self) {
+        if self.front == 0 {
+            return;
+        }
+        let held = self.front % 4;
+        if held == 0 {
+            self.store_front_word();
+            return;
+        }
+        // Never write padding into the list suffix or the next slot.
+        for i in 0..held {
+            unsafe {
+                self.slot
+                    .add(self.front - 1 - i)
+                    .write((self.front_word >> (8 * i)) as u8);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn split(&mut self, cuts: &[u32], n: usize, left: usize) -> bool {
         let pos = n * (n + 3) / 2 + left;
         let a = (u64::from(self.range) * u64::from(cuts[pos])) >> LOG;
         let b = (u64::from(self.range) * u64::from(cuts[pos + 1])) >> LOG;
@@ -47,10 +110,47 @@ impl Code {
     }
 
     #[inline(always)]
-    fn uniform(&mut self, value: u32, radix: u32) -> bool {
+    pub(crate) fn uniform(&mut self, value: u32, radix: u32) -> bool {
         let a = (u64::from(self.range) * u64::from(value)) / u64::from(radix);
         let b = (u64::from(self.range) * u64::from(value + 1)) / u64::from(radix);
         self.advance(a, b)
+    }
+
+    /// Exact uniform subdivision for a field of one to sixteen low bits.
+    #[inline(always)]
+    pub(crate) fn fixed(&mut self, value: u32, width: u32) -> bool {
+        let range = u64::from(self.range);
+        let lower = range * u64::from(value & ((1 << width) - 1));
+        self.advance(lower >> width, (lower + range) >> width)
+    }
+
+    #[inline(always)]
+    fn shift(&mut self) -> bool {
+        if self.front >= self.back {
+            return false;
+        }
+        if self.low >> 32 != 0 {
+            self.carry();
+        }
+        if self.front != 0 && self.front & 3 == 0 {
+            self.store_front_word();
+            self.front_word = 0;
+        }
+        self.front_word = (self.front_word << 8) | u32::from((self.low >> 24) as u8);
+        self.front += 1;
+        self.low = u64::from((self.low as u32) << 8);
+        true
+    }
+
+    /// Select the first byte-aligned point in the last normalized interval.
+    #[inline(always)]
+    pub(crate) fn finish_short(mut self) -> usize {
+        self.low = self.low.next_multiple_of(u64::from(NORMAL));
+        if !self.shift() {
+            return 0;
+        }
+        self.flush_front();
+        self.front
     }
 
     #[inline(always)]
@@ -61,17 +161,9 @@ impl Code {
         self.low += a;
         self.range = (b - a) as u32;
         while self.range < NORMAL {
-            if self.front >= self.back {
+            if !self.shift() {
                 return false;
             }
-            if self.low >> 32 != 0 {
-                self.carry();
-            }
-            unsafe {
-                self.slot.add(self.front).write((self.low >> 24) as u8);
-            }
-            self.front += 1;
-            self.low = u64::from((self.low as u32) << 8);
             self.range <<= 8;
         }
         true
@@ -138,6 +230,7 @@ impl Code {
         if point >> 32 != 0 {
             self.carry();
         }
+        self.flush_front();
         let mut i = 0;
         while i < 4 && self.front + i < bytes {
             let p = unsafe { self.slot.add(self.front + i) };
@@ -272,6 +365,7 @@ pub(super) unsafe fn encode(
         low: 0,
         range: radix << 16,
         front: 0,
+        front_word: 0,
         back: bytes + padding,
         word: 0,
         pending: padding as u32 * 8,
@@ -338,6 +432,7 @@ pub(super) unsafe fn plan(
         low: 0,
         range: radix << 16,
         front: 0,
+        front_word: 0,
         back: len + 2,
         word: 0,
         pending: 0,
@@ -479,6 +574,57 @@ mod tests {
                 [v as u32, (v >> 32) as u32, 0, 0]
             })
             .collect()
+    }
+
+    #[test]
+    fn indexed_front_word_carries_match_bytewise_output_at_all_alignments() {
+        for start in 1..=4 {
+            for len in 0..=16 {
+                for trailing in 0..=len {
+                    let mut slot = [0xa5; 24];
+                    let mut code = unsafe { Code::short(slot[start..].as_mut_ptr(), len + 1) };
+                    let mut expected = vec![0x5f_u8; len];
+                    expected[len - trailing..].fill(0xff);
+                    for &byte in &expected {
+                        code.low = u64::from(byte) << 24;
+                        assert!(code.shift());
+                    }
+                    // Rounding the endpoint carries through every trailing FF,
+                    // including complete words already stored in the slot.
+                    code.low = u64::from(u32::MAX);
+                    assert_eq!(code.finish_short(), len + 1);
+                    for byte in expected.iter_mut().rev() {
+                        *byte = byte.wrapping_add(1);
+                        if *byte != 0 {
+                            break;
+                        }
+                    }
+                    expected.push(0);
+                    assert_eq!(&slot[start..start + expected.len()], expected);
+                    assert!(slot[..start].iter().all(|&v| v == 0xa5));
+                    assert!(slot[start + expected.len()..].iter().all(|&v| v == 0xa5));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_final_carry_preserves_suffix_and_short_slot_bounds() {
+        for len in 1..=12 {
+            let mut slot = [0; 16];
+            slot[len + 3] = 0xa5;
+            let mut code = unsafe { Code::short(slot.as_mut_ptr(), len + 3) };
+            for i in 0..len {
+                code.low = if i == 0 { 0x5f00_0000 } else { 0xff00_0000 };
+                assert!(code.shift());
+            }
+            assert!(code.literal(0xabcd, 16));
+            code.low = 0x1_1200_0000;
+            assert!(code.finish(len + 3));
+            assert_eq!(slot[0], 0x60);
+            assert!(slot[1..len].iter().all(|&v| v == 0));
+            assert_eq!(&slot[len..len + 4], &[0x12, 0xab, 0xcd, 0xa5]);
+        }
     }
 
     #[test]

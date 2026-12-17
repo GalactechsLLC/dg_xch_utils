@@ -13,20 +13,20 @@ fn scale(range: u32, probability: u32) -> u32 {
 }
 
 #[derive(Default)]
-pub(super) struct Encoder {
+pub(in crate::packed) struct Encoder {
     low: u64,
     range: u32,
     bytes: Vec<u8>,
 }
 
 impl Encoder {
-    pub(super) fn start(&mut self, radix: u32) {
+    pub(in crate::packed) fn start(&mut self, radix: u32) {
         self.bytes.clear();
         self.range = radix << 16;
         self.low = 0;
     }
 
-    pub(super) fn start_directory(&mut self) {
+    pub(in crate::packed) fn start_directory(&mut self) {
         self.start(0);
         self.range = u32::MAX;
     }
@@ -55,19 +55,27 @@ impl Encoder {
     }
 
     #[inline]
-    pub(super) fn put(&mut self, row: &Row, v: usize) {
+    pub(in crate::packed) fn put(&mut self, row: &Row, v: usize) {
         self.advance(
             scale(self.range, row.cut(v)),
             scale(self.range, row.cut(v + 1)),
         );
     }
 
-    pub(super) fn uniform(&mut self, value: u16, radix: u32) {
+    pub(in crate::packed) fn uniform(&mut self, value: u16, radix: u32) {
         let bound = |x: u32| (u64::from(self.range) * u64::from(x) / u64::from(radix)) as u32;
         self.advance(bound(u32::from(value)), bound(u32::from(value) + 1));
     }
 
-    pub(super) fn finish_directory(&mut self) -> &[u8] {
+    /// A ranked region ends on the first byte grid point in its last
+    /// interval. Normalization guarantees at least one such point.
+    pub(in crate::packed) fn finish_short(&mut self) -> &[u8] {
+        self.low = self.low.next_multiple_of(u64::from(NORMAL));
+        self.shift();
+        &self.bytes
+    }
+
+    pub(in crate::packed) fn finish_directory(&mut self) -> &[u8] {
         for _ in 0..4 {
             self.shift();
         }
@@ -75,7 +83,7 @@ impl Encoder {
     }
 
     /// Prefix space in dst must be zeroed. The suffix is already in place.
-    pub(super) fn finish(&mut self, dst: &mut [u8], suffix_bits: usize) -> Result<u16> {
+    pub(in crate::packed) fn finish(&mut self, dst: &mut [u8], suffix_bits: usize) -> Result<u16> {
         let prefix_bits = (dst.len() * 8)
             .checked_sub(suffix_bits)
             .ok_or_else(|| invalid("indexed suffix exceeds block"))?;
@@ -110,7 +118,7 @@ impl Encoder {
     }
 }
 
-pub(super) struct Decoder<'a> {
+pub(in crate::packed) struct Decoder<'a> {
     body: &'a [u8],
     code: u32,
     range: u32,
@@ -118,7 +126,7 @@ pub(super) struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
-    pub(super) fn block(body: &'a [u8], prefix: u16, radix: u32) -> Result<Self> {
+    pub(in crate::packed) fn block(body: &'a [u8], prefix: u16, radix: u32) -> Result<Self> {
         if u32::from(prefix) >= radix {
             return Err(invalid("invalid indexed prefix"));
         }
@@ -133,7 +141,7 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    pub(super) fn directory(body: &'a [u8]) -> Result<Self> {
+    pub(in crate::packed) fn directory(body: &'a [u8]) -> Result<Self> {
         let code = u32::from_be_bytes(
             *body
                 .first_chunk()
@@ -150,14 +158,38 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    pub(super) fn finish_directory(self) -> Result<()> {
+    pub(in crate::packed) fn short(body: &'a [u8]) -> Result<Self> {
+        let mut head = [0; 4];
+        let n = body.len().min(4);
+        head[..n].copy_from_slice(&body[..n]);
+        let code = u32::from_be_bytes(head);
+        if n == 0 || code == u32::MAX {
+            return Err(invalid("invalid ranked region prefix"));
+        }
+        Ok(Self {
+            body,
+            code,
+            range: u32::MAX,
+            pos: 4,
+        })
+    }
+
+    pub(in crate::packed) fn finish_short(self) -> Result<()> {
+        // Exactly three zero lookahead bytes follow the final byte.
+        if self.pos != self.body.len() + 3 || self.code >= NORMAL {
+            return Err(invalid("unexpected ranked region termination"));
+        }
+        Ok(())
+    }
+
+    pub(in crate::packed) fn finish_directory(self) -> Result<()> {
         if self.pos != self.body.len() || self.code != 0 {
             return Err(invalid("unexpected indexed directory termination"));
         }
         Ok(())
     }
 
-    pub(super) fn finish(self, suffix_bits: usize) -> Result<()> {
+    pub(in crate::packed) fn finish(self, suffix_bits: usize) -> Result<()> {
         let left = ((self.body.len() + 4) * 8)
             .checked_sub(self.pos * 8 + suffix_bits)
             .ok_or_else(|| invalid("indexed code overlaps suffix"))?;
@@ -191,7 +223,7 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline]
-    pub(super) fn get(&mut self, row: &Row) -> usize {
+    pub(in crate::packed) fn get(&mut self, row: &Row) -> usize {
         if row.symbols >= 5 {
             let key = (u64::from(self.code) << 8) / u64::from(self.range);
             let guess = usize::from(row.hints[key as usize]);
@@ -225,7 +257,7 @@ impl<'a> Decoder<'a> {
     /// A 12-bit lower bound usually identifies the page count directly.
     /// Test the exact subdivision before accepting the approximate lookup.
     #[inline]
-    pub(super) fn page_count(&mut self, model: &Model) -> usize {
+    pub(in crate::packed) fn page_count(&mut self, model: &Model) -> usize {
         let key = (u64::from(self.code) << LOOKUP_BITS) / u64::from(self.range);
         let guess = usize::from(model.guess[key as usize]);
         let upper = scale(self.range, model.counts.cut(guess + 1));
@@ -239,7 +271,7 @@ impl<'a> Decoder<'a> {
 
     /// A two-value subtree only has three possible splits.
     #[inline(always)]
-    pub(super) fn pair(&mut self, row: &Row) -> usize {
+    pub(in crate::packed) fn pair(&mut self, row: &Row) -> usize {
         let a = scale(self.range, row.cut(1));
         let b = scale(self.range, row.cut(2));
         let left = usize::from(self.code >= a) + usize::from(self.code >= b);
@@ -261,7 +293,7 @@ impl<'a> Decoder<'a> {
         left
     }
 
-    pub(super) fn uniform(&mut self, radix: u32) -> u16 {
+    pub(in crate::packed) fn uniform(&mut self, radix: u32) -> u16 {
         let v =
             (((u64::from(self.code) + 1) * u64::from(radix) - 1) / u64::from(self.range)) as u32;
         let bound = |x: u32| (u64::from(self.range) * u64::from(x) / u64::from(radix)) as u32;

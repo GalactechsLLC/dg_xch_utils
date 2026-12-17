@@ -1,0 +1,349 @@
+//! A fragment's high bits stay in challenge order. For its six low bits
+//! the file stores a rank in an ordered alphabet. Both ends derive that
+//! alphabet from the public fragment codec and the same member-local map.
+//! This is a lossless code, including when many values share a high prefix.
+use crate::invalid;
+use crate::packed::indexed::{
+    model::{MAX, MODEL},
+    range::{Decoder, Encoder},
+};
+use dg_xch_pos2::{
+    ProofCore, ProofFragmentCodec, ProofParams,
+    compute::{allocate, check_cancelled},
+    device::fragment_round_halves,
+};
+use rayon::prelude::*;
+use std::io::Result;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+pub(super) const MAX_COUNT: usize = 8192;
+const LOW: u32 = 6;
+const MASK: u64 = (1 << LOW) - 1;
+
+pub(super) fn bitmap_len(k: u8) -> usize {
+    1usize << (k - 3)
+}
+
+pub(super) struct Fields {
+    reference: ProofFragmentCodec,
+    keys: [[u32; 4]; 4],
+}
+impl Fields {
+    pub fn new(params: ProofParams) -> Result<Self> {
+        let keys = dg_xch_pos2::compute::config(&params).fragment_keys;
+        let reference = ProofCore::new(params)?.fragment_codec;
+        Ok(Self { reference, keys })
+    }
+    pub fn k(&self) -> u32 {
+        self.reference.k()
+    }
+    // Grouped k28 uses fixed-width arithmetic. Keeping the lanes separate
+    // from the bitmap lookups lets LLVM vectorize the standard inverse rounds.
+    #[inline(always)]
+    fn k28(&self, value: u64) -> (u32, u32) {
+        let left = (value >> 28) as u32;
+        let right = value as u32 & 0x0fff_ffff;
+        let (right, left) = fragment_round_halves(28, right, left, self.keys[3]);
+        let (right, left) = fragment_round_halves(28, right, left, self.keys[2]);
+        let (right, left) = fragment_round_halves(28, right, left, self.keys[1]);
+        let (right, left) = fragment_round_halves(28, right, left, self.keys[0]);
+        (left, right)
+    }
+}
+
+fn fields(codec: &Fields, fragment: u64) -> [usize; 2] {
+    let v = codec.reference.decode(fragment);
+    let k = codec.k();
+    [(v >> k) as usize, (v & ((1 << k) - 1)) as usize]
+}
+
+pub(super) struct MapBuilder(Vec<AtomicU64>);
+impl MapBuilder {
+    pub fn new(k: u8) -> Result<Self> {
+        let bytes = bitmap_len(k);
+        let mut words = allocate(bytes / 8)?;
+        words.resize_with(bytes / 8, AtomicU64::default);
+        Ok(Self(words))
+    }
+    pub fn mark(&self, codec: &Fields, fragments: &[u64], cancelled: &AtomicBool) -> Result<()> {
+        check_cancelled(cancelled)?;
+        let words = &self.0;
+        fragments
+            .par_chunks(8192)
+            .try_for_each(|part| -> Result<()> {
+                check_cancelled(cancelled)?;
+                for &v in part {
+                    for j in fields(codec, v) {
+                        words[j >> 6].fetch_or(1 << (j & 63), Ordering::Relaxed);
+                    }
+                }
+                Ok(())
+            })?;
+        Ok(())
+    }
+    pub fn finish(self, cancelled: &AtomicBool) -> Result<Vec<u8>> {
+        let mut map = allocate(self.0.len() * 8)?;
+        for word in self.0 {
+            map.extend_from_slice(&word.into_inner().to_le_bytes());
+        }
+        check_cancelled(cancelled)?;
+        Ok(map)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Alphabet<'a> {
+    pub codec: &'a Fields,
+    pub map: &'a [u8],
+}
+
+impl Alphabet<'_> {
+    pub(super) fn symbols(self, prefix: u64) -> u64 {
+        if self.codec.k() == 28 {
+            let mut fields = [(0u32, 0u32); 64];
+            for (i, f) in fields.iter_mut().enumerate() {
+                *f = self.codec.k28(prefix | i as u64);
+            }
+            let test = |field: u32| self.map[(field >> 3) as usize] >> (field & 7);
+            let mut mask = 0u64;
+            for (j, &(a, b)) in fields.iter().enumerate() {
+                mask |= u64::from(test(a) & test(b) & 1) << j;
+            }
+            return mask;
+        }
+        let test = |index: usize| (self.map[index >> 3] >> (index & 7)) & 1;
+        let mut mask = 0;
+        for j in 0..64 {
+            let [a, b] = fields(self.codec, prefix | j);
+            mask |= u64::from(test(a) & test(b)) << j;
+        }
+        mask
+    }
+
+    // Same intermediate word as the accelerator. The suffix and cardinality
+    // each fit in six bits, including a completely occupied alphabet.
+    pub(super) fn rank(self, value: u64) -> Result<u64> {
+        let symbols = self.symbols(value & !MASK);
+        let bit = 1u64 << (value & MASK);
+        if symbols & bit == 0 {
+            return Err(invalid("ranked bitmap omits a stored symbol"));
+        }
+        Ok((value >> LOW << 12)
+            | (u64::from(symbols.count_ones() - 1) << LOW)
+            | u64::from((symbols & (bit - 1)).count_ones()))
+    }
+}
+
+fn select(mut symbols: u64, rank: u16) -> Result<u64> {
+    for _ in 0..rank {
+        symbols &= symbols.wrapping_sub(1);
+    }
+    if symbols == 0 {
+        return Err(invalid("rank outside ranked alphabet"));
+    }
+    Ok(u64::from(symbols.trailing_zeros()))
+}
+
+// Each high coordinate has k+1 bits within a two-region block. Keep
+// repeated high coordinates at the same leaf, including exact boundaries.
+fn encode_high(code: &mut Encoder, words: &[u64], bits: u32) {
+    if words.is_empty() || bits == 0 {
+        return;
+    }
+    if let [word] = words {
+        let v = word >> 12;
+        if bits > 16 {
+            code.uniform(
+                ((v >> 16) & ((1 << (bits - 16)) - 1)) as u16,
+                1 << (bits - 16),
+            );
+        }
+        let width = bits.min(16);
+        code.uniform((v & ((1 << width) - 1)) as u16, 1 << width);
+        return;
+    }
+    let mask = 1u64 << (bits + 11);
+    let left = words.partition_point(|&v| v & mask == 0);
+    code.put(&MODEL.splits[words.len()], left);
+    encode_high(code, &words[..left], bits - 1);
+    encode_high(code, &words[left..], bits - 1);
+}
+
+fn decode_high(code: &mut Decoder<'_>, high: &mut [u64], base: u64, bits: u32) {
+    if high.is_empty() {
+        return;
+    }
+    if bits == 0 {
+        high.fill(base);
+        return;
+    }
+    if let [v] = high {
+        let hi = if bits > 16 {
+            u64::from(code.uniform(1 << (bits - 16))) << 16
+        } else {
+            0
+        };
+        *v = base | hi | u64::from(code.uniform(1 << bits.min(16)));
+        return;
+    }
+    let left = code.get(&MODEL.splits[high.len()]);
+    let (a, b) = high.split_at_mut(left);
+    decode_high(code, a, base, bits - 1);
+    decode_high(code, b, base | (1 << (bits - 1)), bits - 1);
+}
+
+pub(super) fn valid_region(n: usize, bytes: usize) -> bool {
+    (1..=MAX_COUNT).contains(&n)
+        && if n > MAX {
+            bytes == 8 * n
+        } else {
+            (1..=n * 8).contains(&bytes)
+        }
+}
+
+#[derive(Default)]
+pub(super) struct Region {
+    code: Encoder,
+    words: Vec<u64>,
+    pub count: usize,
+    pub bytes: Vec<u8>,
+}
+
+impl Region {
+    pub fn validate_halves(&self, k: u8) -> Result<()> {
+        // A device word has six more low bits than a fragment.
+        validate_halves(&self.words, k + 12)
+    }
+
+    pub fn encode(
+        &mut self,
+        k: u8,
+        index: u64,
+        values: &[u64],
+        alphabet: Option<Alphabet<'_>>,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        check_cancelled(cancelled)?;
+        self.words.clear();
+        self.bytes.clear();
+        let mut prev = None;
+        for (i, &v) in values.iter().enumerate() {
+            if i.is_multiple_of(1024) {
+                check_cancelled(cancelled)?;
+            }
+            if prev == Some(v) {
+                continue;
+            }
+            if self.words.len() >= MAX_COUNT || prev.is_some_and(|last| last > v) {
+                return Err(invalid("invalid ranked fragment sequence"));
+            }
+            prev = Some(v);
+            let word = if let Some(dict) = alphabet {
+                if v >> (k + 7) != index {
+                    return Err(invalid("fragment outside ranked region"));
+                }
+                dict.rank(v)?
+            } else {
+                v
+            };
+            if word >> (k + 13) != index
+                || (word & MASK) > ((word >> LOW) & MASK)
+                || self
+                    .words
+                    .last()
+                    .is_some_and(|&last| last >> 12 == word >> 12 && last >> LOW != word >> LOW)
+            {
+                return Err(invalid("invalid or inconsistent ranked symbol"));
+            }
+            self.words.push(word);
+        }
+        self.count = self.words.len();
+        if self.count > MAX {
+            for &word in &self.words {
+                self.bytes.extend_from_slice(&word.to_le_bytes());
+            }
+        } else {
+            self.code.start_directory();
+            encode_high(&mut self.code, &self.words, u32::from(k) + 1);
+            for &word in &self.words {
+                self.code
+                    .uniform((word & MASK) as u16, ((word >> LOW) & MASK) as u32 + 1);
+            }
+            self.bytes.extend_from_slice(self.code.finish_short());
+        }
+        if !valid_region(self.count, self.bytes.len()) {
+            return Err(invalid("invalid ranked region dimensions"));
+        }
+        Ok(())
+    }
+}
+
+// A ranked region contains two challenge sets. Each must be independently
+// farmable and usable by the standard grouped writer.
+pub(super) fn validate_halves(sorted: &[u64], bit: u8) -> Result<()> {
+    let mid = sorted.partition_point(|&x| (x >> bit) & 1 == 0);
+    if !(1..=4096).contains(&mid) || !(1..=4096).contains(&(sorted.len() - mid)) {
+        return Err(invalid("invalid ranked challenge set size"));
+    }
+    Ok(())
+}
+
+pub(super) fn decode(
+    dict: Alphabet<'_>,
+    index: u64,
+    n: usize,
+    bytes: &[u8],
+    cancelled: &AtomicBool,
+) -> Result<Vec<u64>> {
+    check_cancelled(cancelled)?;
+    if !valid_region(n, bytes.len()) {
+        return Err(invalid("invalid ranked region length"));
+    }
+    let bits = dict.codec.k() + 1;
+    let mut out = allocate(n)?;
+    out.resize(n, 0);
+    let mut reader = if n > MAX {
+        for (v, word) in out.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            let w = u64::from_le_bytes(*word);
+            *v = w >> 12;
+            if *v >> bits != index {
+                return Err(invalid("raw ranked coordinate out of range"));
+            }
+        }
+        None
+    } else {
+        let mut code = Decoder::short(bytes)?;
+        decode_high(&mut code, &mut out, index << bits, bits);
+        Some(code)
+    };
+    let mut previous = None;
+    for (i, v) in out.iter_mut().enumerate() {
+        if i.is_multiple_of(128) {
+            check_cancelled(cancelled)?;
+        }
+        let prefix = *v << LOW;
+        let symbols = dict.symbols(prefix);
+        let radix = symbols.count_ones();
+        if radix == 0 {
+            return Err(invalid("empty ranked alphabet"));
+        }
+        let rank = if let Some(code) = reader.as_mut() {
+            code.uniform(radix)
+        } else {
+            let word = u64::from_le_bytes(bytes.as_chunks::<8>().0[i]);
+            if (word >> LOW) & MASK != u64::from(radix - 1) {
+                return Err(invalid("raw ranked cardinality mismatch"));
+            }
+            (word & MASK) as u16
+        };
+        *v = prefix | select(symbols, rank)?;
+        if previous.is_some_and(|x| x >= *v) {
+            return Err(invalid("unordered ranked fragments"));
+        }
+        previous = Some(*v);
+    }
+    if let Some(reader) = reader {
+        reader.finish_short()?;
+    }
+    Ok(out)
+}

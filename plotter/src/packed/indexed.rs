@@ -4,9 +4,9 @@
 //! Each list retains all its sorted fragments and can be decoded on its own.
 pub(super) mod accelerator;
 mod directory;
-mod model;
+pub(super) mod model;
 mod page;
-mod range;
+pub(super) mod range;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -137,7 +137,9 @@ fn convert(
             }
             writer.finish()
         }
-        GroupDirectory::Packed(_) => Err(invalid("expected a standard or indexed input")),
+        GroupDirectory::Packed(_) | GroupDirectory::Ranked(_) => {
+            Err(invalid("expected a standard or indexed input"))
+        }
     })
 }
 

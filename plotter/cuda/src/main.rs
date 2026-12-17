@@ -20,6 +20,9 @@ mod packing;
 mod packing_kernels;
 mod radix;
 mod radix_kernels;
+mod ranked_group;
+mod ranked_kernels;
+mod ranked_transform;
 mod resident;
 mod resident_kernels;
 
@@ -580,14 +583,22 @@ struct Arguments {
     /// Write experimental DGXP v3 storage. Use a .dgplot path for one file.
     #[arg(
         long,
+        group = "member_layout",
         conflicts_with_all = ["probe_device", "prove_plot", "packed", "dense", "full_gpu_tables", "index"]
     )]
     indexed: bool,
-    /// Number of plots in the indexed group. More than one member requires --count 1.
+    /// Write experimental DGXP v4 storage. K28 needs a 32 MiB map per active member and extra decoding work.
+    #[arg(
+        long,
+        group = "member_layout",
+        conflicts_with_all = ["probe_device", "prove_plot", "packed", "dense", "indexed", "full_gpu_tables", "index"]
+    )]
+    ranked: bool,
+    /// Members in an indexed or ranked group. More than one member requires --count 1.
     #[arg(
         long,
         value_name = "N",
-        requires = "indexed",
+        requires = "member_layout",
         default_value_t = 1,
         value_parser = clap::value_parser!(u16).range(1..)
     )]
@@ -659,7 +670,7 @@ impl Arguments {
                 .output
                 .as_deref()
                 .is_some_and(dg_xch_plotter::packed::destination);
-            if (self.packed || self.dense || self.indexed) && !packed_name {
+            if (self.packed || self.dense || self.indexed || self.ranked) && !packed_name {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
                     "single packed output requires a .dgplot path",
@@ -792,10 +803,9 @@ fn main() -> Result<(), Error> {
         }
         return Ok(());
     }
-    let layout = args.layout();
-    let pool = match (args.pool_key, args.contract) {
-        (Some(key), None) => dg_xch_plotter::PoolBinding::PublicKey(decode(&key)?),
-        (None, Some(hash)) => dg_xch_plotter::PoolBinding::Contract(decode(&hash)?),
+    let pool = match (args.pool_key.as_deref(), args.contract.as_deref()) {
+        (Some(key), None) => dg_xch_plotter::PoolBinding::PublicKey(decode(key)?),
+        (None, Some(hash)) => dg_xch_plotter::PoolBinding::Contract(decode(hash)?),
         _ => {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -821,6 +831,10 @@ fn main() -> Result<(), Error> {
         .as_deref()
         .ok_or_else(|| Error::other("output required"))?;
     let cancelled = AtomicBool::new(false);
+    if args.ranked {
+        return ranked_group::create(&args, &request, output, limits, &cancelled);
+    }
+    let layout = args.layout();
     if args.count > 1 {
         return batch::create(
             layout,
@@ -1235,6 +1249,10 @@ mod tests {
         assert_eq!(single.layout(), group_packing::Layout::Indexed);
         assert_eq!(single.group_members, 1);
         single.validate_batch().unwrap();
+        let ranked = parse(&["--ranked", "--group-members", "3"]).unwrap();
+        assert!(ranked.ranked);
+        assert_eq!(ranked.group_members, 3);
+        ranked.validate_batch().unwrap();
         let mut group = parse(&["--indexed", "--group-members", "3", "--count", "1"]).unwrap();
         assert_eq!(group.group_members, 3);
         group.validate_batch().unwrap();
@@ -1253,6 +1271,11 @@ mod tests {
             &["--indexed", "--group-members", "65536"],
             &["--indexed", "--packed"],
             &["--indexed", "--dense"],
+            &["--ranked", "--dense"],
+            &["--ranked", "--packed"],
+            &["--ranked", "--indexed"],
+            &["--ranked", "--full-gpu-tables"],
+            &["--ranked", "--index", "1"],
             &["--indexed", "--index", "0"],
             &["--indexed", "--index", "1"],
             &["--indexed", "--full-gpu-tables"],
@@ -1293,6 +1316,7 @@ mod tests {
     #[test]
     fn indexed_output_is_unavailable_for_probes_and_proofs() {
         assert!(Arguments::try_parse_from(["plotter", "--probe-device", "--indexed"]).is_err());
+        assert!(Arguments::try_parse_from(["plotter", "--probe-device", "--ranked"]).is_err());
         let prove = [
             "plotter",
             "--prove-plot",
@@ -1302,6 +1326,7 @@ mod tests {
         ];
         assert!(Arguments::try_parse_from(prove).is_ok());
         assert!(Arguments::try_parse_from(prove.into_iter().chain(["--indexed"])).is_err());
+        assert!(Arguments::try_parse_from(prove.into_iter().chain(["--ranked"])).is_err());
     }
 
     #[test]

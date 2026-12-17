@@ -23,6 +23,7 @@ dg_xch_pos2 = { path = "../proof_of_space/pos2" }
 dg_xch_pos_common = { path = "../proof_of_space/pos_common" }
 dg_xch_pos1 = { path = "../proof_of_space/pos1" }
 clap = { version = "4.5.60", features = ["derive"] }
+crc32fast = "1.5"
 rayon = "1.11.0"
 hex = "0.4.3"
 rand = "0.10.3"

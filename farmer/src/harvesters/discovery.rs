@@ -1,5 +1,5 @@
 use dg_xch_core::plots::PlotHeader;
-use dg_xch_plotter::packed::{DENSE_MAGIC, INDEXED_MAGIC, MAGIC as PACKED_MAGIC};
+use dg_xch_plotter::packed::{DENSE_MAGIC, INDEXED_MAGIC, MAGIC as PACKED_MAGIC, RANKED_MAGIC};
 use dg_xch_pos::plots::plot_reader::read_plot_file_header_async;
 use log::warn;
 use std::collections::{HashMap, HashSet};
@@ -23,7 +23,11 @@ pub fn detect_plot_format(mut input: impl Read) -> Result<PlotFormat, Error> {
         magic if magic == &PACKED_MAGIC[..4] => {
             input.read_exact(&mut prefix[4..5])?;
             let magic = &prefix[..5];
-            if magic != PACKED_MAGIC && magic != DENSE_MAGIC && magic != INDEXED_MAGIC {
+            if magic != PACKED_MAGIC
+                && magic != DENSE_MAGIC
+                && magic != INDEXED_MAGIC
+                && magic != RANKED_MAGIC
+            {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
                     "Unsupported packed plot version",
@@ -191,6 +195,7 @@ mod tests {
             (b"DGXP\x01".to_vec(), PlotFormat::Pos2),
             (b"DGXP\x02".to_vec(), PlotFormat::Pos2),
             (b"DGXP\x03".to_vec(), PlotFormat::Pos2),
+            (b"DGXP\x04".to_vec(), PlotFormat::Pos2),
             (b"PLOT".to_vec(), PlotFormat::Bladebit),
             (legacy_header(b"mmx-v3.0"), PlotFormat::Gigahorse),
             (legacy_header(b"mmx-v2.5"), PlotFormat::Gigahorse),
@@ -223,6 +228,7 @@ mod tests {
             ("restored.GPLOT", b"PoS2\x02".to_vec()),
             ("dense.DGPLOT", DENSE_MAGIC.to_vec()),
             ("indexed.dgplot", INDEXED_MAGIC.to_vec()),
+            ("ranked.dgplot", RANKED_MAGIC.to_vec()),
             ("bad.dgplot", b"DGXP\xff".to_vec()),
             ("pending.dgplot.partial", PACKED_MAGIC.to_vec()),
             ("unsupported.plot", legacy_header(b"mmx-v2.5")),
@@ -237,7 +243,7 @@ mod tests {
         ])
         .await
         .unwrap();
-        assert_eq!(inventory.entries.len(), 10);
+        assert_eq!(inventory.entries.len(), 11);
         assert_eq!(inventory.classic_paths().len(), 2);
         assert_eq!(inventory.paths(PlotFormat::Gigahorse).len(), 2);
         assert_eq!(
@@ -248,6 +254,7 @@ mod tests {
                 "indexed.dgplot",
                 "next.plot",
                 "packed.dgplot",
+                "ranked.dgplot",
                 "restored.GPLOT"
             ]
             .map(|name| directory.path().join(name).canonicalize().unwrap())

@@ -453,14 +453,23 @@ impl Pos2Harvester {
         self.refresh_paths(inventory.paths(PlotFormat::Pos2)).await
     }
 
+    fn memory_bytes(&self) -> Result<u64, Error> {
+        self.config
+            .memory_mib
+            .checked_mul(1 << 20)
+            .ok_or_else(|| Error::other("PoS2 memory budget overflow"))
+    }
+
     pub(crate) async fn refresh_paths(&self, paths: Vec<PathBuf>) -> Result<(), Error> {
         let keys = self.keys.clone();
         let constants = self.constants;
         let running = self.running.clone();
-        let plots =
-            tokio::task::spawn_blocking(move || discover(&paths, &keys, &constants, &running))
-                .await
-                .map_err(Error::other)??;
+        let memory_bytes = self.memory_bytes()?;
+        let plots = tokio::task::spawn_blocking(move || {
+            discover(&paths, &keys, &constants, memory_bytes, &running)
+        })
+        .await
+        .map_err(Error::other)??;
         let count = plots.len();
         *self.plots.write().await = plots;
         self.counters
@@ -527,11 +536,7 @@ impl Pos2Harvester {
         let plots: Vec<_> = self.plots.read().await.values().cloned().collect();
         let prefix_bits = calculate_prefix_bits_v2(&self.constants, height);
         let limits = PlotLimits {
-            memory_bytes: self
-                .config
-                .memory_mib
-                .checked_mul(1024 * 1024)
-                .ok_or_else(|| Error::other("PoS2 memory budget overflow"))?,
+            memory_bytes: self.memory_bytes()?,
             max_entries: self.config.max_entries,
             max_work: self.config.max_work,
         };
@@ -850,6 +855,7 @@ fn discover(
     paths: &[PathBuf],
     keys: &FarmingKeys,
     constants: &ConsensusConstants,
+    memory_bytes: u64,
     running: &AtomicBool,
 ) -> Result<HashMap<String, Arc<FarmingPlot>>, Error> {
     let mut by_id = HashMap::<_, Arc<FarmingPlot>>::new();
@@ -859,6 +865,22 @@ fn discover(
         }
         match FarmingPlot::open(path.clone(), keys, constants) {
             Ok(plot) => {
+                // A ranked copy that cannot be opened must not hide a usable duplicate.
+                if plot.info.is_ranked() {
+                    let required = dg_xch_plotter::packed::ranked_reader_bytes(
+                        plot.info.k,
+                        plot.info.group_size,
+                    );
+                    if memory_bytes < required {
+                        warn!(
+                            "Skipping ranked PoS2 group {}. Set PoS2 memory_mib to at least {} (configured {}).",
+                            path.display(),
+                            required.div_ceil(1 << 20),
+                            memory_bytes >> 20
+                        );
+                        continue;
+                    }
+                }
                 let id = (plot.info.group_id.is_some(), plot.info.plot_id);
                 if let Some(kept) = by_id.get_mut(&id) {
                     if kept.info.group_size == plot.info.group_size {
@@ -1158,7 +1180,7 @@ mod tests {
     use dg_xch_core::consensus::chain_definition::ChainDefinition;
     use dg_xch_core::constants::AUG_SCHEME_DST;
     use dg_xch_core::protocols::harvester::PoolDifficulty;
-    use dg_xch_pos::pos2::compact::PackedChunk;
+    use dg_xch_pos::pos2::compact::{CompactPlot, PackedChunk};
     use zeroize::Zeroizing;
 
     fn constants() -> ConsensusConstants {
@@ -1431,20 +1453,41 @@ mod tests {
         let inventory = PlotInventory::scan(directories).await.unwrap();
         let paths = inventory.paths(PlotFormat::Pos2);
         assert_eq!(
-            discover(&paths, &keys, &constants(), &AtomicBool::new(true))
-                .unwrap()
-                .len(),
+            discover(
+                &paths,
+                &keys,
+                &constants(),
+                256 << 20,
+                &AtomicBool::new(true)
+            )
+            .unwrap()
+            .len(),
             1
         );
-        assert!(discover(&paths, &keys, &constants(), &AtomicBool::new(false)).is_err());
+        assert!(
+            discover(
+                &paths,
+                &keys,
+                &constants(),
+                256 << 20,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
     }
 
-    #[test]
-    fn discovery_keeps_the_largest_overlapping_group_in_either_order() {
-        use dg_xch_pos::pos2::compact::CompactPlot;
+    fn synthetic_member(params: ProofParams) -> Result<CompactPlot, Error> {
+        // Eight evenly spaced values per k18 region suffice for these encoders.
+        CompactPlot::from_sorted_fragments(
+            params,
+            (0..1u64 << 15).map(|i| i << 21).collect(),
+            [1 << 18, 0, 0, 1 << 15],
+            &AtomicBool::new(false),
+        )
+    }
 
-        let directory = tempfile::tempdir().unwrap();
-        let (_, keys, _) = fixture(directory.path(), 2, true);
+    fn single_group(directory: &Path) -> (PathBuf, FarmingKeys, ConsensusConstants) {
+        let (_, keys, _) = fixture(directory, 2, true);
         let mut constants = dg_xch_core::consensus::constants::MAINNET;
         constants.plot_size_v2 = 18;
         let request = dg_xch_plotter::PlotRequest {
@@ -1456,41 +1499,65 @@ mod tests {
             meta_group: 0,
             testnet: false,
         };
-        let cancelled = AtomicBool::new(false);
-        // Eight evenly spaced values per k18 region suffice for both encoders.
-        let compact = |params| {
-            CompactPlot::from_sorted_fragments(
-                params,
-                (0..1u64 << 15).map(|i| i << 21).collect(),
-                [1 << 18, 0, 0, 1 << 15],
-                &cancelled,
-            )
-        };
-        let single = directory.path().join("single.GPLOT");
-        let info = dg_xch_plotter::create_compact_with_engine(
+        let single = directory.join("single.GPLOT");
+        dg_xch_plotter::create_compact_with_engine(
             &request,
             &single,
             PlotLimits::default(),
-            &cancelled,
-            |params, _, _| compact(params),
+            &AtomicBool::new(false),
+            |params, _, _| synthetic_member(params),
         )
         .unwrap();
-        let group = info.group_id.unwrap().into();
+        (single, keys, constants)
+    }
+
+    #[test]
+    fn discovery_checks_ranked_memory_before_deduplicating() {
+        let directory = tempfile::tempdir().unwrap();
+        let (single, keys, constants) = single_group(directory.path());
+        let ranked = directory.path().join("ranked.dgplot");
+        let info =
+            dg_xch_plotter::packed::transcode_ranked(&single, &ranked, &AtomicBool::new(false))
+                .unwrap();
+        let required = dg_xch_plotter::packed::ranked_reader_bytes(info.k, info.group_size);
+        let paths = [ranked, single];
+        let running = AtomicBool::new(true);
+        let scan = |paths: &[PathBuf], budget| {
+            discover(paths, &keys, &constants, budget, &running).unwrap()
+        };
+        assert!(scan(&paths[..1], required - 1).is_empty());
+        for (budget, expected) in [(required - 1, &paths[1]), (required, &paths[0])] {
+            let plots = scan(&paths, budget);
+            assert_eq!(plots.len(), 1);
+            assert_eq!(&plots.values().next().unwrap().path.path, expected);
+        }
+    }
+
+    #[test]
+    fn discovery_keeps_the_largest_overlapping_group_in_either_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let (single, keys, constants) = single_group(directory.path());
+        let metadata = dg_xch_plotter::read_metadata(&single).unwrap();
+        let group = metadata.info.group_id.unwrap().into();
         let members = [0, 1].map(|index| {
-            compact(ProofParams::for_group(group, index, 0, 18, info.strength).unwrap()).unwrap()
+            synthetic_member(
+                ProofParams::for_group(group, index, 0, 18, metadata.info.strength).unwrap(),
+            )
+            .unwrap()
         });
         let larger = directory.path().join("larger.dgplot");
         dg_xch_plotter::packed::write_indexed_compact(
             &mut File::create(&larger).unwrap(),
             &members,
             0,
-            &dg_xch_plotter::read_metadata(&single).unwrap().memo,
-            &cancelled,
+            &metadata.memo,
+            &AtomicBool::new(false),
         )
         .unwrap();
         let mut paths = [single, larger.clone()];
         for _ in 0..2 {
-            let plots = discover(&paths, &keys, &constants, &AtomicBool::new(true)).unwrap();
+            let plots =
+                discover(&paths, &keys, &constants, 256 << 20, &AtomicBool::new(true)).unwrap();
             assert_eq!(plots.len(), 1);
             let kept = plots.values().next().unwrap();
             assert_eq!(kept.path.path, larger);
@@ -1505,6 +1572,7 @@ mod tests {
         Packed,
         Dense,
         Indexed,
+        Ranked,
     }
 
     #[tokio::test]
@@ -1529,6 +1597,12 @@ mod tests {
     #[ignore = "creates, indexes and farms a two-member k18 group in release mode"]
     async fn farms_indexed_signage_point() {
         farm_public_group(GroupStorage::Indexed).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "creates, ranks and farms a two-member k18 group in release mode"]
+    async fn farms_ranked_signage_point() {
+        farm_public_group(GroupStorage::Ranked).await;
     }
 
     async fn farm_public_group(storage: GroupStorage) {
@@ -1596,7 +1670,9 @@ mod tests {
         };
         let (name, members) = match storage {
             GroupStorage::Packed | GroupStorage::Dense => ("fixture.dgplot", 1),
-            GroupStorage::Standard | GroupStorage::Indexed => ("fixture.gplot", 2),
+            GroupStorage::Standard | GroupStorage::Indexed | GroupStorage::Ranked => {
+                ("fixture.gplot", 2)
+            }
         };
         let source = directory.path().join(name);
         let cancelled = AtomicBool::new(false);
@@ -1611,9 +1687,11 @@ mod tests {
         )
         .unwrap();
         let info = match storage {
-            GroupStorage::Dense | GroupStorage::Indexed => {
+            GroupStorage::Dense | GroupStorage::Indexed | GroupStorage::Ranked => {
                 let target = directory.path().join("converted.dgplot");
-                let convert = if storage == GroupStorage::Indexed {
+                let convert = if storage == GroupStorage::Ranked {
+                    dg_xch_plotter::packed::transcode_ranked
+                } else if storage == GroupStorage::Indexed {
                     dg_xch_plotter::packed::transcode_indexed
                 } else {
                     dg_xch_plotter::packed::transcode_dense
@@ -1630,6 +1708,7 @@ mod tests {
         assert_eq!(info.is_packed(), storage != GroupStorage::Standard);
         assert_eq!(info.is_dense(), storage == GroupStorage::Dense);
         assert_eq!(info.is_indexed(), storage == GroupStorage::Indexed);
+        assert_eq!(info.is_ranked(), storage == GroupStorage::Ranked);
         let backend = match std::env::var("POS2_TEST_BACKEND").as_deref() {
             Ok("vulkan") => Pos2Backend::Vulkan,
             Ok("cuda") => Pos2Backend::Cuda,

@@ -26,6 +26,10 @@ enum Command {
         /// Encode a .gplot with one or more members using experimental indexed DGXP v3.
         #[arg(long, conflicts_with = "dense")]
         indexed: bool,
+        /// Encode a .gplot as experimental ranked DGXP v4 to save space at extra CPU cost.
+        /// Each loaded k28 member map needs about 32 MiB of RAM.
+        #[arg(long, conflicts_with_all = ["dense", "indexed"])]
+        ranked: bool,
     },
     /// Compare two encodings of the same group using identical member and range queries.
     Compare {
@@ -50,22 +54,27 @@ fn main() -> Result<(), Error> {
             output,
             dense,
             indexed,
+            ranked,
         } => {
-            let start = Instant::now();
-            let info = if indexed {
-                packed::transcode_indexed(&input, &output, &CANCELLED)?
+            let convert = if ranked {
+                packed::transcode_ranked
+            } else if indexed {
+                packed::transcode_indexed
             } else if dense {
-                packed::transcode_dense(&input, &output, &CANCELLED)?
+                packed::transcode_dense
             } else {
-                packed::transcode(&input, &output, &CANCELLED)?
+                packed::transcode
             };
+            let start = Instant::now();
+            let info = convert(&input, &output, &CANCELLED)?;
             println!(
-                "convert plot_id={} output_bytes={} elapsed_ms={} dense={} indexed={} members={}",
+                "convert plot_id={} output_bytes={} elapsed_ms={} dense={} indexed={} ranked={} members={}",
                 hex::encode(info.plot_id),
                 info.file_bytes,
                 start.elapsed().as_millis(),
                 info.is_dense(),
                 info.is_indexed(),
+                info.is_ranked(),
                 info.group_size
             );
             Ok(())
@@ -160,7 +169,10 @@ fn compare(
     // Keep random queries aligned to the standard 2^(k+6) span.
     let dense = packed.info.is_dense();
     let indexed = packed.info.is_indexed();
-    let packed_bits = if indexed {
+    let ranked = packed.info.is_ranked();
+    let packed_bits = if ranked {
+        packed::RANKED_BITS
+    } else if indexed {
         packed::INDEXED_BITS
     } else if dense {
         packed::DENSE_BITS
@@ -185,7 +197,7 @@ fn compare(
     );
 
     println!(
-        "layout standard_chunks={} packed_chunks={} lookup_span={span} dense={dense} indexed={indexed} members={members} memory_bytes_per_reader={MEMORY_BYTES}",
+        "layout standard_chunks={} packed_chunks={} lookup_span={span} dense={dense} indexed={indexed} ranked={ranked} members={members} memory_bytes_per_reader={MEMORY_BYTES}",
         info.chunks, packed.info.chunks
     );
     let mut readers = [standard, packed];
@@ -296,9 +308,9 @@ fn compare(
                 },
                 &CANCELLED,
             );
-            // A legal indexed page may exceed the 4096-value challenge
-            // limit. Verify its smaller lists individually in that case.
-            if indexed
+            // A packed region may exceed the 4096-value challenge limit.
+            // Verify the standard regions individually in that case.
+            if (indexed || ranked)
                 && result
                     .as_ref()
                     .is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData)

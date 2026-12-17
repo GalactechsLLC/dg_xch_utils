@@ -49,7 +49,7 @@ def run(args, tool, work):
             "--memory-mib", "12288", "--max-entries", "310000000",
             "--max-work", "10000000000", "--count", str(count), "--output", output,
         ]
-        if tool in ("packed", "dense", "indexed"):
+        if tool in ("packed", "dense", "indexed", "ranked"):
             cmd.append(f"--{tool}")
     else:
         cmd = [
@@ -65,10 +65,12 @@ def run(args, tool, work):
     io = [end - begin for end, begin in zip(counters(), before)]
     if proc.returncode:
         raise SystemExit(f"{tool} failed with exit code {proc.returncode}\n{proc.stderr}")
-    packed = tool in ("packed", "dense", "indexed")
-    magic = {"packed": b"DGXP\x01", "dense": b"DGXP\x02", "indexed": b"DGXP\x03"}.get(tool, b"PoS2\x02")
+    packed = tool in ("packed", "dense", "indexed", "ranked")
+    magic = {"packed": b"DGXP\x01", "dense": b"DGXP\x02", "indexed": b"DGXP\x03",
+             "ranked": b"DGXP\x04"}.get(tool, b"PoS2\x02")
     files = list(output.glob("*.dgplot" if packed else "*.gplot"))
-    if len(files) != count or any(not 980_000_000 < f.stat().st_size < 1_020_000_000 for f in files):
+    minimum = 960_000_000 if tool == "ranked" else 980_000_000
+    if len(files) != count or any(not minimum < f.stat().st_size < 1_020_000_000 for f in files):
         raise SystemExit(f"{tool} did not retain {count} complete k28 files")
     for path in files:
         with path.open("rb") as plot:
@@ -115,6 +117,7 @@ def main():
     parser.add_argument("--packed", action="store_true", help="also time experimental DGX .dgplot batches")
     parser.add_argument("--dense", action="store_true", help="also time denser DGXP v2 batches")
     parser.add_argument("--indexed", action="store_true", help="also time indexed DGXP v3 batches")
+    parser.add_argument("--ranked", action="store_true", help="also time ranked DGXP v4 batches")
     args = parser.parse_args()
     if args.plots < 1:
         parser.error("--plots must be positive")
@@ -132,6 +135,8 @@ def main():
         order.append("dense")
     if args.indexed:
         order.append("indexed")
+    if args.ranked:
+        order.append("ranked")
     times = {tool: [] for tool in order}
     for tool in order + order[::-1]:
         # A plot is about 1 GB. Keep an extra GiB for temporary data and caches.

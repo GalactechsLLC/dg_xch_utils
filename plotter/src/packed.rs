@@ -6,14 +6,19 @@
 //! with a u16 escape. V2 uses 2^(k+11) addresses and fixed u16 byte lengths.
 //! Both are single-member formats. V3 indexes pages of sixteen independently
 //! decodable lists in region-major, member-minor order, including multi-member groups.
+//! V4 ranks the last six bits of each fragment using the group's public
+//! fragment codec and one occupancy bitmap per member.
 mod codec;
 mod dense;
 pub(crate) mod indexed;
+pub(crate) mod ranked;
 pub use indexed::accelerator::{
     INDEXED_LIST_LIMIT, IndexedMember, indexed_encoding_tables, write_indexed_encoded,
     write_indexed_members,
 };
 pub use indexed::{create_indexed_with_engine, transcode_indexed, write_indexed_compact};
+pub use ranked::ranked_reader_bytes;
+pub use ranked::{RankedMember, create_ranked_with_engine, transcode_ranked, write_ranked_group};
 
 use crate::{
     PlotInfo, PlotRequest, PreparedGroup, SignatureProfile, group, invalid, reader::PlotReader,
@@ -34,6 +39,8 @@ pub const DENSE_MAGIC: &[u8; 5] = b"DGXP\x02";
 pub const DENSE_BITS: u8 = 11;
 pub const INDEXED_MAGIC: &[u8; 5] = b"DGXP\x03";
 pub const INDEXED_BITS: u8 = 10;
+pub const RANKED_MAGIC: &[u8; 5] = b"DGXP\x04";
+pub const RANKED_BITS: u8 = 7;
 const ESCAPE: u8 = 255;
 
 /// Select the V1 or V2 wire format for a single-member group.
@@ -414,6 +421,12 @@ fn convert(
     check_cancelled(cancelled)?;
     let metadata = crate::read_metadata(source)?;
     let info = &metadata.info;
+    if info.is_ranked() {
+        if layout == Layout::Dense {
+            return Err(invalid("restore ranked plots to .gplot before repacking"));
+        }
+        return ranked::restore(source, target, metadata, cancelled);
+    }
     if info.is_indexed() {
         if layout == Layout::Dense {
             return Err(invalid("restore indexed plots to .gplot before repacking"));

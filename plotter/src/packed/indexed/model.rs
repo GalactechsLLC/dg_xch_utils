@@ -3,24 +3,36 @@
 //! outer code stores their counts. Each list can then be read independently.
 use std::sync::LazyLock;
 
-pub(super) const LISTS: usize = 16;
-pub(super) const MEAN: usize = 64 * LISTS;
-pub(super) const MAX: usize = 2 * MEAN;
-pub(super) const LOG: u32 = 22;
-pub(super) const SCALE: u32 = 1 << LOG;
-pub(super) const LOOKUP_BITS: u32 = 12;
-pub(super) static MODEL: LazyLock<Model> = LazyLock::new(Model::new);
+pub(in crate::packed) const LISTS: usize = 16;
+pub(in crate::packed) const MEAN: usize = 64 * LISTS;
+pub(in crate::packed) const MAX: usize = 2 * MEAN;
+pub(in crate::packed) const LOG: u32 = 22;
+pub(in crate::packed) const SCALE: u32 = 1 << LOG;
+pub(in crate::packed) const LOOKUP_BITS: u32 = 12;
+pub(in crate::packed) static MODEL: LazyLock<Model> = LazyLock::new(Model::new);
 
 /// Cumulative counts. Far tails have frequency two and need no table entries.
-pub(super) struct Row {
+pub(in crate::packed) struct Row {
     first: usize,
     cuts: Box<[u32]>,
-    pub(super) symbols: usize,
-    pub(super) hints: Box<[u16]>,
+    pub(in crate::packed) symbols: usize,
+    pub(in crate::packed) hints: Box<[u16]>,
 }
 
 impl Row {
-    fn new(weights: &[u64]) -> Self {
+    pub(in crate::packed) fn poisson(mean: usize) -> Self {
+        let mut weights = vec![0; MAX + 2];
+        weights[mean] = 1u64 << 52;
+        for i in (1..=mean).rev() {
+            weights[i - 1] = weights[i] * i as u64 / mean as u64;
+        }
+        for i in mean + 1..=MAX {
+            weights[i] = weights[i - 1] * mean as u64 / i as u64;
+        }
+        Self::new(&weights)
+    }
+
+    pub(in crate::packed) fn new(weights: &[u64]) -> Self {
         let symbols = weights.len();
         let first = weights.iter().position(|&w| w != 0).unwrap_or(0);
         let last = weights.iter().rposition(|&w| w != 0).unwrap_or(0);
@@ -56,7 +68,7 @@ impl Row {
     }
 
     #[inline]
-    pub(super) fn cut(&self, j: usize) -> u32 {
+    pub(in crate::packed) fn cut(&self, j: usize) -> u32 {
         if let Some(c) = self.cuts.get(j.wrapping_sub(self.first)) {
             *c
         } else if j < self.first {
@@ -70,9 +82,9 @@ impl Row {
 /// A block has an integral number of body bytes and a small integer in
 /// [0, radix) stored one level up. Both sizes follow solely from its count.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Shape {
-    pub(super) bytes: usize,
-    pub(super) radix: u32,
+pub(in crate::packed) struct Shape {
+    pub(in crate::packed) bytes: usize,
+    pub(in crate::packed) radix: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -101,10 +113,10 @@ impl Factorial {
     }
 }
 
-pub(super) struct Model {
-    pub(super) splits: Vec<Row>,
-    pub(super) counts: Row,
-    pub(super) guess: Vec<u16>,
+pub(in crate::packed) struct Model {
+    pub(in crate::packed) splits: Vec<Row>,
+    pub(in crate::packed) counts: Row,
+    pub(in crate::packed) guess: Vec<u16>,
     shapes: [Vec<[Shape; 2]>; 11],
 }
 
@@ -136,15 +148,7 @@ impl Model {
             factorials.push(factorial);
         }
         // Poisson(MEAN), followed by an escape for counts above MAX.
-        let mut weights = vec![0; MAX + 2];
-        weights[MEAN] = 1u64 << 52;
-        for i in (1..=MEAN).rev() {
-            weights[i - 1] = weights[i] * i as u64 / MEAN as u64;
-        }
-        for i in MEAN + 1..=MAX {
-            weights[i] = weights[i - 1] * MEAN as u64 / i as u64;
-        }
-        let counts = Row::new(&weights);
+        let counts = Row::poisson(MEAN);
         let mut symbol = 0;
         let guess = (0..1u32 << LOOKUP_BITS)
             .map(|x| {
@@ -186,11 +190,11 @@ impl Model {
         }
     }
 
-    pub(super) fn list(&self, k: u8, n: usize) -> Shape {
+    pub(in crate::packed) fn list(&self, k: u8, n: usize) -> Shape {
         self.shapes[usize::from(k - 18)][n][0]
     }
 
-    pub(super) fn page(&self, k: u8, n: usize) -> Shape {
+    pub(in crate::packed) fn page(&self, k: u8, n: usize) -> Shape {
         if n > MAX {
             // Oversized pages have explicit u16 list counts and u64 values.
             return Shape {

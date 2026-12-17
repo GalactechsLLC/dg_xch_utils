@@ -819,6 +819,7 @@ version = "3.0.0"
 dependencies = [
  "blst",
  "clap",
+ "crc32fast",
  "dg_xch_core",
  "dg_xch_keys",
  "dg_xch_pos1",

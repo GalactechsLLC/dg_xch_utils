@@ -1,0 +1,284 @@
+//! Opt-in DGXP v4. Each member has its own lossless dictionary and independently
+//! addressable regions. Retaining only the active member during plotting keeps
+//! multi-member output bounded. Every fragment is recovered before chaining.
+mod codec;
+mod convert;
+mod directory;
+mod restore;
+#[cfg(test)]
+mod tests;
+
+use super::{RANKED_BITS, RANKED_MAGIC, destination};
+use crate::{PlotInfo, PlotRequest, PreparedGroup, SignatureProfile, group, invalid};
+use codec::{Alphabet, MapBuilder, Region};
+pub use convert::transcode_ranked;
+use dg_xch_pos2::{
+    ProofParams,
+    compact::CompactPlot,
+    compute::{allocate, check_cancelled},
+    plotting::PlotLimits,
+};
+pub use directory::ranked_reader_bytes;
+pub(crate) use directory::{Directory, valid_index};
+use rayon::prelude::*;
+pub(super) use restore::restore;
+use std::io::{BufWriter, Result, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+const BATCH: usize = 2048;
+const CONVERSION_MEMORY: u64 = 256 << 20;
+
+/// Input for a complete ranked member. With an accelerator, each word has
+/// the fragment's high bits, then a six-bit alphabet size minus one and a
+/// six-bit rank. The accelerator is trusted to compute the map and ranks
+/// from the original values. Region bodies from a device are trusted.
+/// The writer checks member identity, descriptor bounds and coverage.
+pub enum RankedMember {
+    Compact(CompactPlot),
+    Encoded {
+        params: ProofParams,
+        bitmap: Vec<u8>,
+        words: Vec<u64>,
+    },
+    /// One (count << 16) | length token per region, then the complete,
+    /// concatenated body bytes in increasing region order.
+    Regions {
+        params: ProofParams,
+        bitmap: Vec<u8>,
+        tokens: Vec<u32>,
+        payload: Vec<u8>,
+    },
+}
+
+struct Batch {
+    k: u8,
+    next: usize,
+    regions: Vec<Region>,
+    directory: directory::Writer,
+}
+impl Batch {
+    fn new(k: u8) -> Self {
+        Self {
+            k,
+            next: 0,
+            regions: Vec::new(),
+            directory: directory::Writer::default(),
+        }
+    }
+    fn append(
+        &mut self,
+        output: &mut impl Write,
+        mut values: &[u64],
+        amount: usize,
+        dict: Option<Alphabet<'_>>,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        let shift = self.k + RANKED_BITS + if dict.is_some() { 0 } else { 6 };
+        // Chunks are consecutive in both the full-value and device-word forms.
+        let mut spans = allocate(BATCH)?;
+        for start in (0..amount).step_by(BATCH) {
+            check_cancelled(cancelled)?;
+            let count = (amount - start).min(BATCH);
+            spans.clear();
+            for i in self.next..self.next + count {
+                let n = values.partition_point(|&v| v >> shift <= i as u64);
+                let (here, rest) = values.split_at(n);
+                spans.push(here);
+                values = rest;
+            }
+            if self.regions.len() < count {
+                self.regions.resize_with(count, Region::default);
+            }
+            let batch = &mut self.regions[..count];
+            batch
+                .par_iter_mut()
+                .enumerate()
+                .try_for_each(|(i, region)| {
+                    region.encode(self.k, (self.next + i) as u64, spans[i], dict, cancelled)?;
+                    region.validate_halves(self.k)
+                })?;
+            for region in batch {
+                self.directory
+                    .push(self.k, region.count, region.bytes.len())?;
+                output.write_all(&region.bytes)?;
+                if region.count > 512 {
+                    *region = Region::default();
+                }
+            }
+            self.next += count;
+        }
+        if !values.is_empty() {
+            return Err(invalid("fragments outside ranked batch"));
+        }
+        Ok(())
+    }
+}
+
+fn write_group<W: Write + Seek>(
+    output: &mut W,
+    first: &ProofParams,
+    meta_group: u8,
+    group_size: u16,
+    memo: &[u8],
+    cancelled: &AtomicBool,
+    mut encode: impl FnMut(&mut BufWriter<&mut W>, u16, ProofParams) -> Result<()>,
+) -> Result<()> {
+    check_cancelled(cancelled)?;
+    let group_id = first
+        .group_id()
+        .ok_or_else(|| invalid("missing ranked group ID"))?;
+    group::write_header(output, RANKED_MAGIC, first, meta_group, group_size, memo, 0)?;
+    let mut output = BufWriter::with_capacity(256 << 10, output);
+    let mut ends = allocate(usize::from(group_size))?;
+    for i in 0..group_size {
+        check_cancelled(cancelled)?;
+        let params = ProofParams::for_group(group_id, i, meta_group, first.k(), first.strength())?;
+        encode(&mut output, i, params)?;
+        ends.push(output.stream_position()?);
+    }
+    check_cancelled(cancelled)?;
+    let trailer = output.stream_position()?;
+    for end in ends {
+        output.write_all(&end.to_le_bytes())?;
+    }
+    let end = output.stream_position()?;
+    output.seek(SeekFrom::Start(42))?;
+    output.write_all(&trailer.to_le_bytes())?;
+    output.seek(SeekFrom::Start(end))?;
+    output.flush()
+}
+
+/// Write a complete ranked group from an engine that supplies one member at
+/// a time. Publication of the finished file is the caller's responsibility.
+pub fn write_ranked_group(
+    output: &mut (impl Write + Seek),
+    first: &ProofParams,
+    meta_group: u8,
+    group_size: u16,
+    memo: &[u8],
+    cancelled: &AtomicBool,
+    mut build: impl FnMut(ProofParams) -> Result<RankedMember>,
+) -> Result<()> {
+    write_group(
+        output,
+        first,
+        meta_group,
+        group_size,
+        memo,
+        cancelled,
+        |out, _, params| {
+            let k = params.k();
+            let mut batch = Batch::new(k);
+            let count = 1usize << (k - RANKED_BITS);
+            match build(params.clone())? {
+                RankedMember::Regions {
+                    params: actual,
+                    bitmap,
+                    tokens,
+                    payload,
+                } => {
+                    if actual != params
+                        || bitmap.len() != codec::bitmap_len(k)
+                        || tokens.len() != count
+                    {
+                        return Err(invalid("incorrect ranked member dimensions"));
+                    }
+                    let mut size = 0u64;
+                    for (i, &word) in tokens.iter().enumerate() {
+                        if i.is_multiple_of(4096) {
+                            check_cancelled(cancelled)?;
+                        }
+                        let len = (word & 65535) as usize;
+                        batch.directory.push(k, (word >> 16) as usize, len)?;
+                        size += len as u64;
+                    }
+                    if size != payload.len() as u64 {
+                        return Err(invalid("ranked payload length mismatch"));
+                    }
+                    out.write_all(&bitmap)?;
+                    for part in payload.chunks(8 << 20) {
+                        check_cancelled(cancelled)?;
+                        out.write_all(part)?;
+                    }
+                    batch.directory.finish(out, k, &bitmap, cancelled)
+                }
+                RankedMember::Encoded {
+                    params: actual,
+                    bitmap,
+                    words,
+                } => {
+                    if params != actual || bitmap.len() != codec::bitmap_len(k) {
+                        return Err(invalid("incorrect ranked member or bitmap size"));
+                    }
+                    check_cancelled(cancelled)?;
+                    out.write_all(&bitmap)?;
+                    batch.append(out, &words, count, None, cancelled)?;
+                    batch.directory.finish(out, k, &bitmap, cancelled)
+                }
+                RankedMember::Compact(plot) => {
+                    if plot.params() != &params {
+                        return Err(invalid("incorrect ranked plot member"));
+                    }
+                    let codec = codec::Fields::new(params)?;
+                    let builder = MapBuilder::new(k)?;
+                    builder.mark(&codec, plot.fragments(), cancelled)?;
+                    let map = builder.finish(cancelled)?;
+                    out.write_all(&map)?;
+                    batch.append(
+                        out,
+                        plot.fragments(),
+                        count,
+                        Some(Alphabet {
+                            codec: &codec,
+                            map: &map,
+                        }),
+                        cancelled,
+                    )?;
+                    batch.directory.finish(out, k, &map, cancelled)
+                }
+            }
+        },
+    )
+}
+
+/// Plot ranked members sequentially. A completed member is released before
+/// the next invocation, so the engine can reuse its full workspace.
+pub fn create_ranked_with_engine(
+    request: &PlotRequest,
+    profile: SignatureProfile,
+    target: &Path,
+    group_size: u16,
+    limits: PlotLimits,
+    cancelled: &AtomicBool,
+    mut engine: impl FnMut(ProofParams, PlotLimits, &AtomicBool) -> Result<CompactPlot>,
+) -> Result<PlotInfo> {
+    check_cancelled(cancelled)?;
+    if !destination(target) || group_size == 0 || request.index != 0 {
+        return Err(invalid(
+            "ranked output requires .dgplot, member zero and a nonempty group",
+        ));
+    }
+    PreparedGroup::new(request, profile)?.publish(target, cancelled, |params, file, memo| {
+        write_ranked_group(
+            file,
+            &params,
+            request.meta_group,
+            group_size,
+            memo,
+            cancelled,
+            |params| {
+                let plot = engine(params, limits, cancelled)?;
+                let overhead = 2 * codec::bitmap_len(plot.params().k()) as u64 + (32 << 20);
+                if (size_of_val(plot.fragments()) as u64).saturating_add(overhead)
+                    > limits.memory_bytes
+                {
+                    return Err(invalid(
+                        "insufficient memory for ranked map and encoding buffers",
+                    ));
+                }
+                Ok(RankedMember::Compact(plot))
+            },
+        )
+    })
+}

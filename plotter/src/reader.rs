@@ -22,6 +22,7 @@ pub(crate) enum GroupDirectory {
     Standard(crate::group::Directory),
     Packed(crate::packed::Directory),
     Indexed(crate::packed::indexed::Directory),
+    Ranked(crate::packed::ranked::Directory),
 }
 
 struct GroupChallenge {
@@ -42,18 +43,37 @@ pub struct PlotReader<R = File> {
 
 impl PlotReader<File> {
     pub fn open(path: &Path, testnet: bool, memory_bytes: u64) -> Result<Self, Error> {
-        Self::from_reader(File::open(path)?, testnet, memory_bytes)
+        Self::open_file(path, testnet, memory_bytes, false)
     }
 
     /// Open a short-lived farming reader. For indexed files only the run
     /// table is loaded up front. Each requested run is validated on demand.
-    /// Use [Self::open] to amortize index expansion over many challenges.
+    /// Ranked readers load the selected member's map on demand (about
+    /// 32 MiB at k28). Use [Self::open] to amortize setup over many challenges.
     pub fn open_for_challenge(
         path: &Path,
         testnet: bool,
         memory_bytes: u64,
     ) -> Result<Self, Error> {
-        Self::open_reader(File::open(path)?, testnet, memory_bytes, true)
+        Self::open_file(path, testnet, memory_bytes, true)
+    }
+
+    fn open_file(
+        path: &Path,
+        testnet: bool,
+        memory_bytes: u64,
+        single_challenge: bool,
+    ) -> Result<Self, Error> {
+        let reader = Self::open_reader(File::open(path)?, testnet, memory_bytes, single_challenge)?;
+        #[cfg(unix)]
+        let reader = {
+            let mut reader = reader;
+            if let Some(GroupDirectory::Ranked(dir)) = &mut reader.group {
+                dir.use_file(&reader.input);
+            }
+            reader
+        };
+        Ok(reader)
     }
 }
 
@@ -75,7 +95,14 @@ impl<R: Read + Seek> PlotReader<R> {
         if let Some(id) = info.group_id {
             let params =
                 ProofParams::for_group(id.into(), 0, info.meta_group, info.k, info.strength)?;
-            let group = if info.is_indexed() {
+            let group = if info.is_ranked() {
+                GroupDirectory::Ranked(crate::packed::ranked::Directory::load(
+                    &mut input,
+                    &info,
+                    memory_bytes,
+                    single_challenge,
+                )?)
+            } else if info.is_indexed() {
                 GroupDirectory::Indexed(crate::packed::indexed::Directory::load(
                     &mut input,
                     &info,
@@ -153,6 +180,7 @@ impl<R: Read + Seek> PlotReader<R> {
                     u32::from(crate::packed::DENSE_BITS)
                 }
                 Some(GroupDirectory::Packed(_)) => u32::from(crate::packed::REGION_BITS),
+                Some(GroupDirectory::Ranked(_)) => u32::from(crate::packed::RANKED_BITS),
                 Some(GroupDirectory::Standard(_) | GroupDirectory::Indexed(_)) => 6,
                 None => 16,
             }
@@ -161,7 +189,9 @@ impl<R: Read + Seek> PlotReader<R> {
     pub fn is_packed(&self) -> bool {
         matches!(
             self.group,
-            Some(GroupDirectory::Packed(_) | GroupDirectory::Indexed(_))
+            Some(
+                GroupDirectory::Packed(_) | GroupDirectory::Indexed(_) | GroupDirectory::Ranked(_)
+            )
         )
     }
 
@@ -212,6 +242,9 @@ impl<R: Read + Seek> PlotReader<R> {
                     dir.read(&mut self.input, &self.info, index, self.memory_bytes)
                 }
                 GroupDirectory::Packed(dir) => dir.read(&mut self.input, index),
+                GroupDirectory::Ranked(dir) => {
+                    dir.read(&mut self.input, &self.info, index, cancelled)
+                }
                 GroupDirectory::Indexed(dir) => dir
                     .read_chunk(
                         &mut self.input,
@@ -469,7 +502,13 @@ impl<R: Read + Seek> PlotReader<R> {
             }
             return Ok(chains);
         }
-        let ranges = core.select_challenge_sets(challenge).ranges;
+        let selected = core.select_challenge_sets(challenge);
+        if let Some(GroupDirectory::Ranked(dir)) = &mut self.group {
+            let sets =
+                dir.challenge_sets(&mut self.input, &self.info, selected.indexes, cancelled)?;
+            return search(sets.each_ref().map(Vec::as_slice));
+        }
+        let ranges = selected.ranges;
         let mut sets = std::array::from_fn(|_| Vec::new());
         for (set, range) in sets.iter_mut().zip(ranges) {
             *set = self.fragments_in_range(range, cancelled)?;

@@ -10,6 +10,8 @@ use std::io::{Error, ErrorKind};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
+const RANKED_NOTICE: &str = "Experimental DGXP v4 can save space at extra CPU cost. Each loaded k28 member map uses 32 MiB of RAM plus reader overhead. A cold group scan reads 32 MiB of maps per k28 member. Use fast storage for large groups.";
+
 #[derive(Parser)]
 #[command(about = "Native PoS2 and CUDA Gigahorse 3 plotting (C29–C33)")]
 struct Cli {
@@ -213,6 +215,10 @@ enum Command {
         /// Write an experimental indexed DGXP v3 .dgplot from a .gplot with one or more members.
         #[arg(long, conflicts_with = "dense")]
         indexed: bool,
+        /// Encode a .gplot as experimental DGXP v4 to save space at extra CPU cost.
+        /// Cold scans read a 32 MiB map per k28 member. Use fast storage for large groups.
+        #[arg(long, conflicts_with_all = ["dense", "indexed"])]
+        ranked: bool,
         source: PathBuf,
         destination: PathBuf,
     },
@@ -234,12 +240,16 @@ enum Command {
         engine: Engine,
     },
     Create {
-        /// Number of plots in a public .gplot or indexed .dgplot group.
+        /// Number of plots in a .gplot or an indexed or ranked .dgplot group.
         #[arg(long, default_value_t = 1)]
         group_size: u16,
         /// Write DGXP v3 directly to .dgplot, retaining each member's full sorted set.
         #[arg(long)]
         indexed: bool,
+        /// Write experimental DGXP v4 directly to .dgplot to save space at extra CPU cost.
+        /// Cold scans read a 32 MiB map per k28 member. Use fast storage for large groups.
+        #[arg(long, conflicts_with = "indexed")]
+        ranked: bool,
         /// Write a Chia group (.gplot), experimental packed group (.dgplot), or legacy file (.plot).
         #[arg(env = "DGX_PLOTTER_OUTPUT", long)]
         output: PathBuf,
@@ -394,16 +404,21 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
         Command::Transcode {
             dense,
             indexed,
+            ranked,
             source,
             destination,
         } => {
-            let info = if indexed {
-                dg_xch_plotter::packed::transcode_indexed(&source, &destination, &cancelled)?
+            let convert = if ranked {
+                eprintln!("{RANKED_NOTICE}");
+                dg_xch_plotter::packed::transcode_ranked
+            } else if indexed {
+                dg_xch_plotter::packed::transcode_indexed
             } else if dense {
-                dg_xch_plotter::packed::transcode_dense(&source, &destination, &cancelled)?
+                dg_xch_plotter::packed::transcode_dense
             } else {
-                dg_xch_plotter::packed::transcode(&source, &destination, &cancelled)?
+                dg_xch_plotter::packed::transcode
             };
+            let info = convert(&source, &destination, &cancelled)?;
             println!("{info:?}");
         }
         Command::Devices => {
@@ -466,6 +481,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
         Command::Create {
             group_size,
             indexed,
+            ranked,
             output,
             farmer_key,
             falcon_key_file,
@@ -481,20 +497,21 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             resources,
             engine,
         } => {
-            if indexed && (!dg_xch_plotter::packed::destination(&output) || index != 0) {
+            let packed_group = indexed || ranked;
+            if packed_group && (!dg_xch_plotter::packed::destination(&output) || index != 0) {
                 return Err(Error::other(
-                    "indexed output requires a .dgplot path and member zero",
+                    "indexed or ranked output requires a .dgplot path and member zero",
                 ));
             }
             if group_size == 0
-                || (!indexed
+                || (!packed_group
                     && group_size != 1
                     && !output
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("gplot")))
             {
                 return Err(Error::other(
-                    "specify a positive group size and use .gplot or --indexed for multiple members",
+                    "specify a positive group size and use .gplot, --indexed or --ranked for multiple members",
                 ));
             }
             if k != 28 && !experimental_size {
@@ -503,6 +520,27 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                     "non-k28 plots require --experimental-size",
                 ));
             }
+            let build_group = |request: &PlotRequest, profile| {
+                let build = if ranked {
+                    eprintln!("{RANKED_NOTICE}");
+                    dg_xch_plotter::packed::create_ranked_with_engine
+                } else if indexed {
+                    dg_xch_plotter::packed::create_indexed_with_engine
+                } else {
+                    dg_xch_plotter::create_group_for_profile_with_engine
+                };
+                build(
+                    request,
+                    profile,
+                    &output,
+                    group_size,
+                    resources.limits()?,
+                    &cancelled,
+                    |params: ProofParams, limits: PlotLimits, cancelled: &AtomicBool| {
+                        engine.compact(params, limits, cancelled)
+                    },
+                )
+            };
             if let Some(path) = falcon_key_file {
                 #[cfg(not(feature = "falcon"))]
                 {
@@ -533,7 +571,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                         meta_group,
                         testnet,
                     };
-                    let info = if group_size > 1 || indexed {
+                    let info = if group_size > 1 || packed_group {
                         let request = PlotRequest {
                             farmer_public_key: request.plot_public_key_id,
                             pool: request.pool,
@@ -543,22 +581,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                             meta_group,
                             testnet,
                         };
-                        let build = if indexed {
-                            dg_xch_plotter::packed::create_indexed_with_engine
-                        } else {
-                            dg_xch_plotter::create_group_for_profile_with_engine
-                        };
-                        build(
-                            &request,
-                            dg_xch_plotter::SignatureProfile::FnDsa512V2,
-                            &output,
-                            group_size,
-                            resources.limits()?,
-                            &cancelled,
-                            |params: ProofParams, limits: PlotLimits, cancelled: &AtomicBool| {
-                                engine.compact(params, limits, cancelled)
-                            },
-                        )?
+                        build_group(&request, dg_xch_plotter::SignatureProfile::FnDsa512V2)?
                     } else {
                         dg_xch_plotter::falcon::create_with_engine(
                             &request,
@@ -596,25 +619,8 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                 meta_group,
                 testnet,
             };
-            let info = if indexed {
-                dg_xch_plotter::packed::create_indexed_with_engine(
-                    &request,
-                    dg_xch_plotter::SignatureProfile::Bls12381Aug,
-                    &output,
-                    group_size,
-                    resources.limits()?,
-                    &cancelled,
-                    |params, limits, cancelled| engine.compact(params, limits, cancelled),
-                )?
-            } else if group_size > 1 {
-                dg_xch_plotter::create_group_with_engine(
-                    &request,
-                    &output,
-                    group_size,
-                    resources.limits()?,
-                    &cancelled,
-                    |params, limits, cancelled| engine.compact(params, limits, cancelled),
-                )?
+            let info = if group_size > 1 || packed_group {
+                build_group(&request, dg_xch_plotter::SignatureProfile::Bls12381Aug)?
             } else {
                 engine.create(&request, &output, resources.limits()?, &cancelled)?
             };
@@ -623,7 +629,9 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
         Command::Inspect { path } => {
             let info = dg_xch_plotter::inspect(&path)?;
             if info.is_packed() {
-                let layout = if info.is_indexed() {
+                let layout = if info.is_ranked() {
+                    "ranked-v4"
+                } else if info.is_indexed() {
                     "indexed-v3"
                 } else if info.is_dense() {
                     "dense-v2"
@@ -724,7 +732,7 @@ mod tests {
             args.extend(["input.gplot", "output.dgplot"]);
             assert!(matches!(
                 Cli::try_parse_from(args).unwrap().command,
-                Command::Transcode { dense: enabled, indexed: false, .. } if enabled == dense
+                Command::Transcode { dense: enabled, indexed: false, ranked: false, .. } if enabled == dense
             ));
         }
     }
@@ -743,10 +751,28 @@ mod tests {
             Command::Transcode {
                 indexed: true,
                 dense: false,
+                ranked: false,
                 ..
             }
         ));
         assert!(Cli::try_parse_from(args.into_iter().chain(["--dense"])).is_err());
+    }
+
+    #[test]
+    fn ranked_transcoding_excludes_dense_and_indexed() {
+        let args = ["plotter", "transcode", "--ranked", "in.gplot", "out.dgplot"];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Command::Transcode {
+                ranked: true,
+                indexed: false,
+                dense: false,
+                ..
+            }
+        ));
+        for conflicting in ["--dense", "--indexed"] {
+            assert!(Cli::try_parse_from(args.into_iter().chain([conflicting])).is_err());
+        }
     }
 
     #[test]
@@ -770,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn indexed_creation_requires_matching_output_and_member_zero() {
+    fn indexed_and_ranked_creation_require_matching_output_and_member_zero() {
         let args = [
             "create",
             "--output",
@@ -783,13 +809,15 @@ mod tests {
             "--pool-key",
             "ff",
         ];
+        let parse = |args: Vec<&str>| Cli::try_parse_from(std::iter::once("plotter").chain(args));
+        assert!(parse(args.into_iter().chain(["--ranked"]).collect()).is_err());
         assert!(matches!(
-            Cli::try_parse_from(std::iter::once("plotter").chain(args))
+            parse(args.into_iter().filter(|&arg| arg != "--indexed").collect())
                 .unwrap()
                 .command,
             Command::Create {
-                indexed: true,
-                group_size: 3,
+                indexed: false,
+                ranked: false,
                 ..
             }
         ));
@@ -799,20 +827,29 @@ mod tests {
                 .map(std::ffi::OsString::from)
                 .collect::<Vec<_>>())
         };
-        let mut wrong = args;
-        wrong[2] = "group.gplot";
-        assert!(
-            run_with(wrong.to_vec())
-                .unwrap_err()
-                .to_string()
-                .contains(".dgplot")
-        );
-        assert!(
-            run_with(args.into_iter().chain(["--index", "1"]).collect())
-                .unwrap_err()
-                .to_string()
-                .contains("member zero")
-        );
+        for flag in ["--indexed", "--ranked"] {
+            let mut args = args;
+            args[3] = flag;
+            assert!(matches!(
+                parse(args.to_vec()).unwrap().command,
+                Command::Create { indexed, ranked, group_size: 3, .. }
+                    if indexed == (flag == "--indexed") && ranked == (flag == "--ranked")
+            ));
+            let mut wrong = args;
+            wrong[2] = "group.gplot";
+            assert!(
+                run_with(wrong.to_vec())
+                    .unwrap_err()
+                    .to_string()
+                    .contains(".dgplot")
+            );
+            assert!(
+                run_with(args.into_iter().chain(["--index", "1"]).collect())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("member zero")
+            );
+        }
     }
 
     #[test]

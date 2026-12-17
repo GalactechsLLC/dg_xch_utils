@@ -78,27 +78,32 @@ pub struct PlotInfo {
 impl PlotInfo {
     fn has_packed_regions(&self, bits: u8) -> bool {
         self.group_id.is_some()
-            && self.group_size == 1
+            && self.group_size != 0
             && (18..=28).contains(&self.k)
             && self.chunks == 1u64 << (self.k - bits)
     }
 
     /// All DGXP versions use larger logical regions than standard groups.
     pub fn is_packed(&self) -> bool {
-        self.has_packed_regions(packed::REGION_BITS) || self.is_dense() || self.is_indexed()
+        (self.group_size == 1 && self.has_packed_regions(packed::REGION_BITS))
+            || self.is_dense()
+            || self.is_indexed()
+            || self.is_ranked()
     }
 
     /// DGXP v2 groups 32 standard regions into each dense region.
     pub fn is_dense(&self) -> bool {
-        self.has_packed_regions(packed::DENSE_BITS)
+        self.group_size == 1 && self.has_packed_regions(packed::DENSE_BITS)
     }
 
     /// In DGXP v3 each logical region spans sixteen standard regions of all members.
     pub fn is_indexed(&self) -> bool {
-        self.group_id.is_some()
-            && self.group_size != 0
-            && (18..=28).contains(&self.k)
-            && self.chunks == 1u64 << (self.k - packed::INDEXED_BITS)
+        self.has_packed_regions(packed::INDEXED_BITS)
+    }
+
+    /// DGXP v4 uses two standard regions per ranked region for each member.
+    pub fn is_ranked(&self) -> bool {
+        self.has_packed_regions(packed::RANKED_BITS)
     }
 }
 
@@ -273,6 +278,7 @@ pub fn inspect_reader(file: &mut (impl Read + Seek)) -> Result<PlotInfo, Error> 
         || &header[..5] == packed::MAGIC
         || &header[..5] == packed::DENSE_MAGIC
         || &header[..5] == packed::INDEXED_MAGIC
+        || &header[..5] == packed::RANKED_MAGIC
     {
         return group::inspect(file, file_bytes);
     }
