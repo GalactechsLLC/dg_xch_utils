@@ -349,7 +349,7 @@ where
             signage_points_total: self.signage_points_total.clone(),
             producer: self.producer.clone(),
             follow_inflight_since: self.follow_inflight_since.clone(),
-            health: HealthState::new(),
+            health: HealthState::for_chain(self.config.allows_chain_bootstrap()),
         }
     }
 }

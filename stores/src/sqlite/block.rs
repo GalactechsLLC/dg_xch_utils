@@ -1,5 +1,5 @@
 use crate::error::StoreError;
-use crate::sqlite::SqliteStore;
+use crate::sqlite::{SqliteIndexes, SqliteStore};
 use crate::traits::BlockStore;
 use crate::types::{BatchHandle, BlockStatus, Savepoint};
 use async_trait::async_trait;
@@ -853,24 +853,24 @@ impl BlockStore for SqliteStore {
     }
 
     async fn build_indexes(&self) -> Result<(), StoreError> {
-        // Strip comments before run_schema splits statements: comments can contain semicolons.
-        let sql = crate::strip_sql_comments(include_str!(
-            "../../migrations/sqlite/0006_reorg_indexes.sql"
-        ));
-        #[cfg(feature = "coin-index")]
-        let sql = sql
-            + &crate::strip_sql_comments(include_str!(
-                "../../migrations/sqlite/0003_service_indexes.sql"
-            ));
-        // Defer hint indexing too, so a restart mid-catch-up does not undo index shedding.
-        #[cfg(feature = "hint")]
-        let sql = sql + "CREATE INDEX IF NOT EXISTS coin_hint_coin_name ON coin_hint (coin_name);";
-        self.run_schema(sql).await
+        self.run_schema(super::maintenance::index_sql(SqliteIndexes::Full))
+            .await
+    }
+
+    async fn build_index_step(&self, indexes: SqliteIndexes) -> Result<bool, StoreError> {
+        if indexes == SqliteIndexes::Off {
+            return Ok(true);
+        }
+        self.run_schema_steps(
+            super::maintenance::index_sql(indexes),
+            super::maintenance::SchemaMode::SingleIndex,
+        )
+        .await
     }
 
     async fn shed_service_indexes(&self) -> Result<(), StoreError> {
         // SQLite has no BRIN: shed both reorg btrees to avoid bulk write amplification.
-        // ensure_reorg_indexes restores them before rollback queries if needed.
+        // ensure_reorg_indexes attempts to restore them before rollback queries.
         let statements = [
             "DROP INDEX IF EXISTS coin_record_puzzle_hash",
             "DROP INDEX IF EXISTS coin_record_history_page",

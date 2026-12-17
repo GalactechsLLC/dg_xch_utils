@@ -11,6 +11,7 @@ use memory::{
 };
 pub use rendering::render_metrics;
 
+use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::protocols::PeerMap;
 use dg_xch_node::{Mempool, SyncMetrics};
 use dg_xch_p2p::{NetCounters, PeerRegistry};
@@ -181,16 +182,20 @@ pub struct MetricsSources<S> {
 // Sync-liveness thresholds for the `/health` liveness probe.
 //
 // STALL_SECS: mainnet infuses a block roughly every 18.75s, so a healthy synced node's confirmed
-// peak advances far inside this window; a node BELOW tip, WITH peers, whose confirmed peak has
+// peak advances far inside this window. A stale node WITH peers whose confirmed peak has
 // not moved for this long is the silent-stall signature (e.g. a worker-thread panic that leaves
 // the process alive but sync dead). 300s = ~16 expected blocks of no progress — comfortably past
 // transient peer churn / one slow reorg.
 const STALL_SECS: u64 = 300;
+// Shared with FullNode::chain_is_current. Peer heights alone cannot establish freshness.
+pub(crate) const CHAIN_FRESHNESS_SECS: u64 = 7 * 60;
 // Boot grace: a fresh node must dial peers, fetch a ~14 MB weight proof, and run the multi-minute proof
 // verify before its first fast-sync peak lands. The probe cannot fail inside this window regardless of
 // progress — it covers the cold from-zero start where peak legitimately sits at 0 for a while.
 const BOOT_GRACE_SECS: u64 = 120;
 const CONFIRM_MAX_SECS: u64 = 300;
+// A confirmation queued behind a long index build may already exceed CONFIRM_MAX_SECS.
+const MAINTENANCE_RECOVERY_SECS: u64 = 60;
 
 // Seconds since the Unix epoch (0 on a clock before the epoch — never panics).
 fn unix_now() -> u64 {
@@ -207,6 +212,8 @@ fn unix_now() -> u64 {
 pub struct HealthState {
     // Wall-clock second the process started — anchors the boot grace window.
     boot_unix: u64,
+    // Private chains can pause indefinitely between manually produced blocks.
+    allow_chain_bootstrap: bool,
     // Highest confirmed peak height observed so far, and the second it last increased. The peak is the
     // primary sync-progress signal (mainnet infuses ~every 18.75s, so it moves on any healthy node).
     last_peak: AtomicU64,
@@ -227,6 +234,25 @@ struct Health {
     body: String,
 }
 
+// Keep the liveness probe independent of the expensive metrics sample, including mempool locks.
+#[derive(Default)]
+pub(crate) struct LivenessSnapshot {
+    // A confirmed genesis block and an empty store both report height zero.
+    has_peak: bool,
+    pub(crate) peak_height: u64,
+    pub(crate) claimed_peak: u64,
+    pub(crate) tip_lag: u64,
+    outbound_peers: u64,
+    last_tx_timestamp: Option<u64>,
+    maintenance: Option<IndexMaintenance>,
+    long_statement_finished_unix: u64,
+}
+
+struct IndexMaintenance {
+    started_unix: u64,
+    progress_unix: u64,
+}
+
 impl Health {
     fn ok(reason: &str) -> Self {
         Self {
@@ -234,19 +260,39 @@ impl Health {
             body: format!("ok: {reason}\n"),
         }
     }
-    fn stalled(since: u64, peers: u64) -> Self {
+    fn maintenance(job: &IndexMaintenance, since_confirm: u64, now: u64) -> Self {
+        // Both the job and the pause in confirmations must span a full stall window.
+        if job.started_unix == 0
+            || now.saturating_sub(job.started_unix) <= STALL_SECS
+            || since_confirm <= STALL_SECS
+        {
+            return Self::ok("index maintenance: confirmations may be paused");
+        }
+        let idle = now.saturating_sub(job.progress_unix.max(job.started_unix));
+        if idle > STALL_SECS {
+            return Self {
+                status: "503 Service Unavailable",
+                body: format!(
+                    "stalled: no index maintenance progress in {idle}s, no peak advance in {since_confirm}s\n"
+                ),
+            };
+        }
+        // A watchdog restart would discard a live CREATE INDEX and restart the same work.
         Self {
-            status: "503 Service Unavailable",
-            body: format!("stalled: no peak advance in {since}s (below tip, {peers} peers)\n"),
+            status: "200 OK",
+            body: format!(
+                "degraded: index maintenance progressing, no peak advance in {since_confirm}s\n"
+            ),
         }
     }
 }
 
 impl HealthState {
     // Construct with an explicit boot second (the test seam); `new` supplies the live clock.
-    fn new_at(now: u64) -> Arc<Self> {
+    fn new_at(now: u64, allow_chain_bootstrap: bool) -> Arc<Self> {
         Arc::new(Self {
             boot_unix: now,
+            allow_chain_bootstrap,
             last_peak: AtomicU64::new(0),
             // Seed the progress clock to boot so a node that never advances still gets the full grace
             // window before the first possible failure (rather than reading stalled from second one).
@@ -274,7 +320,11 @@ impl HealthState {
     /// A fresh `HealthState` anchored at the current wall clock.
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Self::new_at(unix_now())
+        Self::for_chain(false)
+    }
+
+    pub(crate) fn for_chain(allow_chain_bootstrap: bool) -> Arc<Self> {
+        Self::new_at(unix_now(), allow_chain_bootstrap)
     }
 
     // Record forward progress from a fresh sample: bump the progress clock when EITHER the confirmed
@@ -294,32 +344,40 @@ impl HealthState {
         }
     }
 
-    fn verdict(&self, snap: &MetricsSnapshot, now: u64, follow_inflight_since: u64) -> Health {
+    fn verdict(&self, snap: &LivenessSnapshot, now: u64, follow_inflight_since: u64) -> Health {
         if now.saturating_sub(self.boot_unix) < BOOT_GRACE_SECS {
             return Health::ok("boot grace");
         }
-        if snap
-            .store
-            .as_ref()
-            .is_some_and(|store| store.schema_active != 0)
-        {
-            return Health::ok("index maintenance: confirmations may be paused");
+        let since_confirm = now.saturating_sub(self.last_confirm_unix.load(Ordering::Relaxed));
+        if let Some(job) = &snap.maintenance {
+            return Health::maintenance(job, since_confirm, now);
         }
-        if snap.peak_height > 0 && snap.peak_height >= snap.claimed_peak {
+        // A shorter claim, or zero when no eligible forward target exists, says nothing
+        // about local freshness. Check the confirmed transaction time independently.
+        let no_forward_target = snap.has_peak && snap.peak_height >= snap.claimed_peak;
+        if no_forward_target && self.allow_chain_bootstrap {
+            return Health::ok("private chain idle, no forward sync target");
+        }
+        if no_forward_target
+            && snap
+                .last_tx_timestamp
+                .is_some_and(|ts| ts >= now.saturating_sub(CHAIN_FRESHNESS_SECS))
+        {
             return Health::ok("caught up to peer tip");
         }
         if snap.outbound_peers == 0 {
             return Health::ok("no outbound peers to sync from");
         }
-        let clock = if snap.peak_height > 0
-            && snap.claimed_peak.saturating_sub(snap.peak_height) <= 50_000
+        let since = if snap.has_peak && snap.claimed_peak.saturating_sub(snap.peak_height) <= 50_000
         {
-            &self.last_confirm_unix
+            since_confirm
         } else {
-            &self.last_progress_unix
+            self.progress_age(now)
         };
-        let since = now.saturating_sub(clock.load(Ordering::Relaxed));
         if since <= STALL_SECS {
+            if no_forward_target {
+                return Health::ok("waiting for a forward sync target");
+            }
             return Health::ok("advancing");
         }
         // Past the stall window with no witnessed peak advance or download climb — BUT a window-batched
@@ -336,7 +394,31 @@ impl HealthState {
         {
             return Health::ok("confirm in flight");
         }
-        Health::stalled(since, snap.outbound_peers)
+        // Only a completed long statement grants recovery time. A poll or a short
+        // maintenance retry must never move this deadline or the confirmation clock.
+        if snap.long_statement_finished_unix != 0
+            && let Some(age) = now.checked_sub(snap.long_statement_finished_unix)
+            && age < MAINTENANCE_RECOVERY_SECS
+        {
+            return Health {
+                status: "200 OK",
+                body: format!(
+                    "degraded: index maintenance finished {age}s ago, waiting for confirmations\n"
+                ),
+            };
+        }
+        let reason = if no_forward_target {
+            "stale or unknown chain time, no forward sync target"
+        } else {
+            "below tip"
+        };
+        Health {
+            status: "503 Service Unavailable",
+            body: format!(
+                "stalled: no peak advance in {since}s ({reason}, {} peers)\n",
+                snap.outbound_peers
+            ),
+        }
     }
 }
 
@@ -371,8 +453,7 @@ pub struct StoreSnapshot {
 pub struct MetricsSnapshot {
     pub peak_height: u64,
     pub claimed_peak: u64,
-    // claimed − confirmed, floored at 0 — THE at-tip/catching-up/stalled health number. 0 also when
-    // no peer has announced a tip yet (claimed 0): read it alongside the peer gauges.
+    // Claimed minus confirmed, floored at 0. A zero lag also covers a missing forward target.
     pub tip_lag: u64,
     // The local sync FLOOR: lowest confirmed main-chain height, read from the STORE's truth (an
     // era-anchored node reports its backfilled anchor floor, not its --sync-from CLI arg). None on
@@ -478,13 +559,17 @@ impl<S: BlockStore + Send + Sync> MetricsSources<S> {
     }
 
     pub async fn health_check(&self) -> (&'static str, String) {
-        let now = unix_now();
         let snap = self.sample_liveness().await;
+        self.health_from_snapshot(&snap)
+    }
+
+    pub(crate) fn health_from_snapshot(&self, snap: &LivenessSnapshot) -> (&'static str, String) {
+        let now = unix_now();
         let follow_inflight_since = self.follow_inflight_since.load(Ordering::Relaxed);
-        let health = self.health.verdict(&snap, now, follow_inflight_since);
+        let health = self.health.verdict(snap, now, follow_inflight_since);
         if health.status.starts_with("503") {
             if self.health.should_dump_stall() {
-                self.log_stall_dump(&snap, now);
+                self.log_stall_dump(snap, now);
             }
         } else {
             self.health.clear_stall();
@@ -514,7 +599,7 @@ impl<S: BlockStore + Send + Sync> MetricsSources<S> {
         // Store telemetry snapshot (sqlite only today): cheap atomic loads plus one WAL-file
         // metadata stat per scrape.
         let store = self.store.telemetry().map(|t| StoreSnapshot {
-            schema_active: t.schema_active.load(Ordering::Relaxed),
+            schema_active: t.schema_active.load(Ordering::Acquire),
             wal_bytes: self.store.wal_bytes(),
             near_tip: u64::from(self.store.near_tip()),
             commit_catch_up: t.commit_catch_up.snapshot(),
@@ -612,34 +697,70 @@ impl<S: BlockStore + Send + Sync> MetricsSources<S> {
 }
 
 impl<S: BlockStore + Send + Sync> MetricsSources<S> {
-    pub(crate) async fn sample_liveness(&self) -> MetricsSnapshot {
-        let peak_height = self
-            .store
-            .get_peak()
+    // The confirmed peak records the preceding transaction height even when it is
+    // itself a non-transaction block. At most two point reads, with no ancestry walk.
+    async fn last_tx_timestamp(&self, hash: Bytes32, height: u32) -> Option<u64> {
+        let peak = self.store.get_block_record(&hash).await.ok()??;
+        if peak.height != height || peak.header_hash != hash {
+            return None;
+        }
+        if let Some(timestamp) = peak.timestamp {
+            return Some(timestamp);
+        }
+        let tx_height = peak.latest_transaction_height();
+        if tx_height >= height {
+            return None;
+        }
+        self.store
+            .get_block_record_by_height(tx_height)
             .await
-            .ok()
-            .flatten()
-            .map_or(0, |(_, h)| u64::from(h));
+            .ok()??
+            .timestamp
+    }
+
+    pub(crate) async fn sample_liveness(&self) -> LivenessSnapshot {
+        let peak = self.store.get_peak().await.ok().flatten();
+        let peak_height = peak.map_or(0, |(_, h)| u64::from(h));
         let blocks_downloaded = self.metrics.blocks_downloaded.load(Ordering::Relaxed);
         self.health
             .observe(peak_height, blocks_downloaded, unix_now());
-        MetricsSnapshot {
+        let claimed_peak = u64::from(self.claimed_peak.load(Ordering::Relaxed));
+        let telemetry = self.store.telemetry();
+        let maintenance = telemetry.as_ref().and_then(|t| {
+            (t.schema_active.load(Ordering::Acquire) != 0).then(|| IndexMaintenance {
+                started_unix: t.schema_started_unix.load(Ordering::Relaxed),
+                progress_unix: t.schema_progress_unix.load(Ordering::Relaxed),
+            })
+        });
+        let long_statement_finished_unix = telemetry.map_or(0, |t| {
+            t.schema_long_statement_finished_unix
+                .load(Ordering::Relaxed)
+        });
+        let last_tx_timestamp = match peak {
+            Some((hash, height))
+                if !self.health.allow_chain_bootstrap
+                    && maintenance.is_none()
+                    && peak_height >= claimed_peak =>
+            {
+                self.last_tx_timestamp(hash, height).await
+            }
+            _ => None,
+        };
+        LivenessSnapshot {
+            has_peak: peak.is_some(),
             peak_height,
-            claimed_peak: u64::from(self.claimed_peak.load(Ordering::Relaxed)),
+            claimed_peak,
+            tip_lag: claimed_peak.saturating_sub(peak_height),
             outbound_peers: self.registry.outbound_count().await as u64,
-            // Liveness must see schema maintenance too: index builds hold the writer and
-            // can pause confirmations beyond the stall window while still making progress.
-            store: self.store.telemetry().map(|t| StoreSnapshot {
-                schema_active: t.schema_active.load(Ordering::Relaxed),
-                ..Default::default()
-            }),
-            ..Default::default()
+            last_tx_timestamp,
+            maintenance,
+            long_statement_finished_unix,
         }
     }
 
     // The stall dump: ONE structured line, logged when /health first reports 503 in an episode,
     // recording what the node was last doing. Ages are seconds; -1 = never/idle this process.
-    fn log_stall_dump(&self, snap: &MetricsSnapshot, now: u64) {
+    fn log_stall_dump(&self, snap: &LivenessSnapshot, now: u64) {
         let age = |unix: u64| -> i64 {
             if unix == 0 {
                 -1
@@ -652,16 +773,18 @@ impl<S: BlockStore + Send + Sync> MetricsSources<S> {
             .telemetry()
             .map_or(0, |t| t.last_commit_unix.load(Ordering::Relaxed));
         warn!(
-            "sync stalled — self-report of last activity (one line per stall episode) event={} peak_height={} claimed_peak={} tip_lag={} outbound_peers={} last_progress_age_secs={} last_commit_age_secs={} follow_inflight_age_secs={} wal_bytes={}",
+            "sync stalled — self-report of last activity (one line per stall episode) event={} peak_height={} claimed_peak={} tip_lag={} outbound_peers={} last_progress_age_secs={} last_commit_age_secs={} follow_inflight_age_secs={} wal_bytes={} last_tx_age_secs={} maintenance_progress_age_secs={}",
             "fullnode.stall.dump",
             snap.peak_height,
             snap.claimed_peak,
-            snap.claimed_peak.saturating_sub(snap.peak_height),
+            snap.tip_lag,
             snap.outbound_peers,
             self.health.progress_age(now),
             age(last_commit_unix),
             age(self.follow_inflight_since.load(Ordering::Relaxed)),
-            self.store.wal_bytes()
+            self.store.wal_bytes(),
+            age(snap.last_tx_timestamp.unwrap_or(0)),
+            age(snap.maintenance.as_ref().map_or(0, |m| m.progress_unix)),
         );
     }
 }

@@ -3,6 +3,129 @@ use crate::sqlite::SqliteStore;
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use sqlx::{Connection, Row};
 
+#[cfg(feature = "coin-index")]
+#[tokio::test]
+async fn rollback_states_match_before_and_after_index_creation() {
+    use crate::CoinStore;
+    use dg_xch_core::blockchain::coin::Coin;
+    use dg_xch_core::blockchain::coin_record::CoinRecord;
+    use std::sync::Arc;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        SqliteStore::open(&directory.path().join("rollback.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let coin = |tag: u8| CoinRecord {
+        coin: Coin {
+            parent_coin_info: Bytes32::from([tag; 32]),
+            puzzle_hash: Bytes32::from([9; 32]),
+            amount: u64::from(tag),
+        },
+        confirmed_block_index: 0,
+        spent_block_index: 0,
+        coinbase: tag == 5,
+        timestamp: 0,
+        spent: false,
+    };
+    let [old, at_fork, ephemeral, both, added, later, spent_at_fork] =
+        [1, 2, 3, 4, 5, 6, 7].map(coin);
+    let blocks = [
+        (9, vec![old, spent_at_fork], vec![]),
+        (10, vec![at_fork], vec![spent_at_fork.coin.name()]),
+        (
+            11,
+            vec![ephemeral],
+            vec![at_fork.coin.name(), ephemeral.coin.name()],
+        ),
+        (12, vec![both], vec![]),
+        (13, vec![added], vec![old.coin.name(), both.coin.name()]),
+        (14, vec![later], vec![]),
+    ];
+    for (height, additions, removals) in blocks {
+        store
+            .apply_block(height, u64::from(height) * 10, &additions, &removals)
+            .await
+            .unwrap();
+    }
+    // The span excludes the fork and includes the peak. Additions take priority
+    // over spends in the same block and in later blocks of the abandoned branch.
+    let expected = [
+        CoinRecord {
+            spent_block_index: 11,
+            spent: true,
+            ..ephemeral
+        },
+        CoinRecord {
+            confirmed_block_index: 10,
+            timestamp: 100,
+            ..at_fork
+        },
+        CoinRecord {
+            spent_block_index: 13,
+            spent: true,
+            ..both
+        },
+        added,
+        CoinRecord {
+            confirmed_block_index: 9,
+            timestamp: 90,
+            ..old
+        },
+    ];
+    for indexed in [false, true] {
+        if indexed {
+            store.ensure_reorg_indexes().await.unwrap();
+        }
+        assert_eq!(
+            store.rolled_back_coin_states(10, 13).await.unwrap(),
+            expected
+        );
+        assert!(
+            store
+                .rolled_back_coin_states(10, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .rolled_back_coin_states(12, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // DDL runs on a separate connection. Prepare the plan on a fresh connection
+        // so EXPLAIN cannot return a cached plan from before the schema change.
+        use sqlx::ConnectOptions;
+        let mut connection = store.maintenance_options.connect().await.unwrap();
+        let explain = format!("EXPLAIN QUERY PLAN {}", super::ROLLED_BACK_COINS);
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(explain))
+            .bind(11_i64)
+            .bind(13_i64)
+            .fetch_all(&mut connection)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get("detail"))
+            .collect();
+        let scans = plan
+            .iter()
+            .filter(|line| line.contains("SCAN coin_record"))
+            .count();
+        if indexed {
+            assert_eq!(scans, 0, "{plan:?}");
+            for index in ["coin_record_confirmed_index", "coin_record_spent_index"] {
+                assert!(plan.iter().any(|line| line.contains(index)), "{plan:?}");
+            }
+        } else {
+            assert_eq!(scans, 1, "{plan:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn batched_lookup_uses_primary_key_with_and_without_statistics() {
     let directory = tempfile::tempdir().unwrap();

@@ -117,6 +117,16 @@ impl<T: CoinStore + Send + Sync> CoinStore for Arc<T> {
         (**self).ensure_reorg_indexes().await
     }
 
+    async fn rolled_back_coin_states(
+        &self,
+        fork_height: u32,
+        peak_height: u32,
+    ) -> Result<Vec<CoinRecord>, StoreError> {
+        (**self)
+            .rolled_back_coin_states(fork_height, peak_height)
+            .await
+    }
+
     #[cfg(feature = "coin-index")]
     async fn get_unspent_by_puzzle_hash(
         &self,
@@ -345,6 +355,12 @@ impl<T: BlockStore + Send + Sync> BlockStore for Arc<T> {
     }
     async fn build_indexes(&self) -> Result<(), StoreError> {
         (**self).build_indexes().await
+    }
+    async fn build_index_step(
+        &self,
+        indexes: crate::sqlite::SqliteIndexes,
+    ) -> Result<bool, StoreError> {
+        (**self).build_index_step(indexes).await
     }
     async fn shed_service_indexes(&self) -> Result<(), StoreError> {
         (**self).shed_service_indexes().await

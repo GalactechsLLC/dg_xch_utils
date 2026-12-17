@@ -15,6 +15,16 @@ use std::sync::atomic::Ordering;
 const SELECT_COIN: &str = "SELECT confirmed_index, spent_index, coinbase, puzzle_hash, coin_parent, \
     amount, timestamp FROM coin_record WHERE coin_name = ?";
 
+// One table pass if the rollback indexes could not be built. SQLite can use both
+// range indexes for the OR when available. Each coin appears once, ordered by its
+// first change in the abandoned span, with additions before removals at a height.
+#[cfg(feature = "coin-index")]
+const ROLLED_BACK_COINS: &str = "SELECT confirmed_index, spent_index, coinbase, puzzle_hash, \
+    coin_parent, amount, timestamp FROM coin_record \
+    WHERE confirmed_index BETWEEN ?1 AND ?2 OR spent_index BETWEEN ?1 AND ?2 \
+    ORDER BY CASE WHEN confirmed_index BETWEEN ?1 AND ?2 THEN confirmed_index ELSE spent_index END, \
+    (confirmed_index BETWEEN ?1 AND ?2) DESC, coin_name";
+
 const COIN_LOOKUP_BATCH: usize = 256;
 
 #[cfg(test)]
@@ -494,11 +504,45 @@ impl CoinStore for SqliteStore {
         rollback_to_on(batch.sqlite_conn()?, fork_height).await
     }
 
+    #[cfg(feature = "coin-index")]
+    async fn rolled_back_coin_states(
+        &self,
+        fork_height: u32,
+        peak_height: u32,
+    ) -> Result<Vec<CoinRecord>, StoreError> {
+        if fork_height >= peak_height {
+            return Ok(Vec::new());
+        }
+        let span = fork_height + 1..=peak_height;
+        let rows = sqlx::query(ROLLED_BACK_COINS)
+            .bind(i64::from(*span.start()))
+            .bind(i64::from(*span.end()))
+            .fetch_all(&self.read)
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let mut record = row_to_coin_record(&row)?;
+                if span.contains(&record.confirmed_block_index) {
+                    // Coins created and spent on this branch disappear, retaining
+                    // their spend metadata just as in the CoinStore default.
+                    record.confirmed_block_index = 0;
+                    record.timestamp = 0;
+                } else {
+                    record.spent_block_index = 0;
+                    record.spent = false;
+                }
+                Ok(record)
+            })
+            .collect()
+    }
+
     async fn ensure_reorg_indexes(&self) -> Result<(), StoreError> {
-        self.run_schema(crate::strip_sql_comments(include_str!(
-            "../../migrations/sqlite/0006_reorg_indexes.sql"
-        )))
+        self.run_schema_steps(
+            super::maintenance::index_sql(super::SqliteIndexes::Reorg),
+            super::maintenance::SchemaMode::BeforeRollback,
+        )
         .await
+        .map(|_| ())
     }
 
     #[cfg(feature = "coin-index")]

@@ -14,20 +14,20 @@ fn outcome(log: i64, checkpointed: i64) -> Option<CheckpointOutcome> {
 fn write_activity_retriggers_after_reuse_and_coalesces_notifications() {
     let now = Instant::now();
     let mut schedule = Schedule::new(now);
-    assert_eq!(schedule.reason(now, 1000, 4120, 100, false), None);
+    assert_eq!(schedule.reason(now, 1000, 4120, 100, false, 0), None);
     assert_eq!(
-        schedule.reason(now + MIN_PASS_INTERVAL, 1000, 4120, 100, false),
+        schedule.reason(now + MIN_PASS_INTERVAL, 1000, 4120, 100, false, 0),
         Some("write_budget")
     );
     schedule.writes_at_pass = 1000;
     schedule.last_pass = now + MIN_PASS_INTERVAL;
     schedule.observe(schedule.last_pass, outcome(1000, 1000));
     assert_eq!(
-        schedule.reason(now + Duration::from_secs(1), 1000, 4120, 100, false),
+        schedule.reason(now + Duration::from_secs(1), 1000, 4120, 100, false, 0),
         None
     );
     assert_eq!(
-        schedule.reason(now + Duration::from_secs(1), 1001, 4120, 100, false),
+        schedule.reason(now + Duration::from_secs(1), 1001, 4120, 100, false, 0),
         Some("write_budget")
     );
 }
@@ -37,15 +37,15 @@ fn periodic_probe_covers_startup_and_unsampled_writes() {
     let now = Instant::now();
     let schedule = Schedule::new(now);
     assert_eq!(
-        schedule.reason(now + Duration::from_secs(1), 0, 4120, 100, false),
+        schedule.reason(now + Duration::from_secs(1), 0, 4120, 100, false, 0),
         None
     );
     assert_eq!(
-        schedule.reason(now + BULK_INTERVAL, 0, 4120, 100, false),
+        schedule.reason(now + BULK_INTERVAL, 0, 4120, 100, false, 0),
         Some("interval")
     );
     assert_eq!(
-        schedule.reason(now + Duration::from_secs(1), 0, 4120, 100, true),
+        schedule.reason(now + Duration::from_secs(1), 0, 4120, 100, true, 0),
         Some("interval")
     );
 }
@@ -57,7 +57,7 @@ fn stalled_backlog_requires_time_size_and_spaced_escalation() {
     schedule.observe(now, outcome(100, 10));
     assert!(!schedule.may_escalate(now, 4120, 100));
     assert_eq!(
-        schedule.reason(now + RETRY_INTERVAL, 0, 4120, 100, false),
+        schedule.reason(now + RETRY_INTERVAL, 0, 4120, 100, false, 0),
         Some("backlog")
     );
     let later = now + STALL_INTERVAL;
@@ -92,7 +92,7 @@ fn error_retries_without_inventing_a_pinned_reader() {
     assert!(schedule.retry);
     assert!(!schedule.may_escalate(now + STALL_INTERVAL, 4120, 100));
     assert_eq!(
-        schedule.reason(now + RETRY_INTERVAL, 0, 4120, 100, false),
+        schedule.reason(now + RETRY_INTERVAL, 0, 4120, 100, false, 0),
         Some("backlog")
     );
 }
@@ -183,22 +183,238 @@ fn caught_up_reclaims_large_checkpointed_wal_without_bulk_truncation_churn() {
     let now = Instant::now();
     let mut schedule = Schedule::new(now);
     schedule.observe(now, outcome(100, 100));
-    assert!(!schedule.may_reclaim_allocation(now, false, IDLE_WAL_RECLAIM_BYTES));
-    assert!(!schedule.may_reclaim_allocation(now, true, IDLE_WAL_RECLAIM_BYTES - 1));
-    assert!(schedule.may_reclaim_allocation(now, true, IDLE_WAL_RECLAIM_BYTES));
+    assert_eq!(
+        schedule.allocation_reclaim(now, false, IDLE_WAL_RECLAIM_BYTES),
+        None
+    );
+    assert_eq!(
+        schedule.allocation_reclaim(now, true, IDLE_WAL_RECLAIM_BYTES - 1),
+        None
+    );
+    assert_eq!(
+        schedule.allocation_reclaim(now, true, IDLE_WAL_RECLAIM_BYTES),
+        Some(Truncate::Opportunistic)
+    );
     schedule.last_escalation = Some(now);
-    assert!(!schedule.may_reclaim_allocation(now, true, IDLE_WAL_RECLAIM_BYTES));
-    assert!(schedule.may_reclaim_allocation(
-        now + ESCALATION_INTERVAL,
-        true,
-        IDLE_WAL_RECLAIM_BYTES
-    ));
+    assert_eq!(
+        schedule.allocation_reclaim(now, true, IDLE_WAL_RECLAIM_BYTES),
+        None
+    );
+    assert_eq!(
+        schedule.allocation_reclaim(now + ESCALATION_INTERVAL, true, IDLE_WAL_RECLAIM_BYTES),
+        Some(Truncate::Opportunistic)
+    );
     schedule.observe(now, outcome(200, 100));
-    assert!(!schedule.may_reclaim_allocation(
-        now + ESCALATION_INTERVAL,
-        true,
-        IDLE_WAL_RECLAIM_BYTES
+    assert_eq!(
+        schedule.allocation_reclaim(now + ESCALATION_INTERVAL, true, IDLE_WAL_RECLAIM_BYTES),
+        None
+    );
+}
+
+#[test]
+fn wal_pressure_overrides_idle_backoff_and_progress_in_both_phases() {
+    let now = Instant::now();
+    let mut schedule = Schedule::new(now);
+    schedule.observe(now, outcome(100, 100));
+    let due = now + MIN_PASS_INTERVAL;
+    assert_eq!(
+        schedule.allocation_reclaim(due, false, WAL_PRESSURE_BYTES - 1),
+        None
+    );
+    for near_tip in [false, true] {
+        assert_eq!(
+            schedule.reason(now, 0, 4120, u64::MAX, near_tip, WAL_PRESSURE_BYTES),
+            None
+        );
+        assert_eq!(
+            schedule.reason(due, 0, 4120, u64::MAX, near_tip, WAL_PRESSURE_BYTES),
+            Some("interval")
+        );
+        assert_eq!(
+            schedule.allocation_reclaim(due, near_tip, WAL_PRESSURE_BYTES),
+            Some(Truncate::Queued)
+        );
+    }
+    schedule.observe(due, outcome(200, 150));
+    assert_eq!(
+        schedule.allocation_reclaim(due, false, WAL_PRESSURE_BYTES),
+        Some(Truncate::Queued)
+    );
+}
+
+// Drive each checkpoint directly with a small database. The scheduling tests supply
+// synthetic file lengths so the suite never needs to allocate a 1 GiB WAL.
+async fn manual_probe() -> (tempfile::TempDir, SqliteStore, SqliteConnection) {
+    let (directory, mut store) = open_probe(u64::MAX).await;
+    store.checkpointer.abort();
+    assert!((&mut store.checkpointer).await.unwrap_err().is_cancelled());
+    let conn = store
+        .maintenance_options
+        .clone()
+        .busy_timeout(Duration::ZERO)
+        .connect()
+        .await
+        .unwrap();
+    write_probe(&store, 64 * 1024).await;
+    (directory, store, conn)
+}
+
+// Poll once while the writer is held to establish FIFO ordering without sleeps.
+fn assert_pending<F: Future>(future: std::pin::Pin<&mut F>) {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(future.poll(&mut context).is_pending());
+}
+
+#[tokio::test]
+async fn pressure_truncate_takes_a_turn_between_schema_writes() {
+    let (_directory, store, mut conn) = manual_probe().await;
+    let mut schedule = Schedule::new(Instant::now());
+    let mut previous = 0;
+    let mut maintenance = store.maintenance_options.connect().await.unwrap();
+    let active = store.writer.lock().await;
+    // Schema maintenance uses its own connection while holding the shared writer mutex.
+    let mut truncate = Box::pin(schedule.truncate(
+        Truncate::Queued,
+        &mut conn,
+        &store.telemetry,
+        &mut previous,
+        &store.writer,
     ));
+    assert_pending(truncate.as_mut());
+    sqlx::query("CREATE INDEX checkpoint_probe_idx ON checkpoint_probe(data)")
+        .execute(&mut maintenance)
+        .await
+        .unwrap();
+    let mut next_writer = Box::pin(store.writer.lock());
+    assert_pending(next_writer.as_mut());
+    drop(active);
+    tokio::select! {
+        biased;
+        _ = &mut next_writer => panic!("a later writer overtook the queued checkpoint"),
+        () = truncate => {}
+    }
+    let mut writer = next_writer.await;
+    assert_eq!(store.wal_file_bytes(), 0);
+    assert_eq!(
+        store
+            .telemetry
+            .checkpoint_truncate
+            .calls
+            .load(Ordering::Relaxed),
+        1
+    );
+    let bytes: i64 = sqlx::query_scalar(
+        "SELECT length(data) FROM checkpoint_probe INDEXED BY checkpoint_probe_idx",
+    )
+    .fetch_one(&mut *writer)
+    .await
+    .unwrap();
+    assert_eq!(bytes, 64 * 1024);
+}
+
+#[tokio::test]
+async fn pressure_truncate_backs_off_for_pinned_reader_then_reclaims() {
+    let (_directory, store, mut conn) = manual_probe().await;
+    let mut schedule = Schedule::new(Instant::now());
+    let mut previous = 0;
+    let mut reader = store.read.begin().await.unwrap();
+    let original: i64 = sqlx::query_scalar("SELECT length(data) FROM checkpoint_probe")
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+    write_probe(&store, 128 * 1024).await;
+    schedule
+        .truncate(
+            Truncate::Queued,
+            &mut conn,
+            &store.telemetry,
+            &mut previous,
+            &store.writer,
+        )
+        .await;
+    assert_eq!(
+        store
+            .telemetry
+            .checkpoint_busy_total
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert!(schedule.retry);
+    let retry = schedule.last_escalation.unwrap() + PRESSURE_RETRY_INTERVAL;
+    assert_eq!(
+        schedule.allocation_reclaim(retry - MIN_PASS_INTERVAL, true, WAL_PRESSURE_BYTES),
+        None
+    );
+    write_probe(&store, 256 * 1024).await;
+    let snapshot: i64 = sqlx::query_scalar("SELECT length(data) FROM checkpoint_probe")
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+    assert_eq!(snapshot, original);
+    reader.rollback().await.unwrap();
+    let mode = schedule
+        .allocation_reclaim(retry, false, WAL_PRESSURE_BYTES)
+        .unwrap();
+    schedule
+        .truncate(
+            mode,
+            &mut conn,
+            &store.telemetry,
+            &mut previous,
+            &store.writer,
+        )
+        .await;
+    assert_eq!(store.wal_file_bytes(), 0);
+    assert!(!schedule.retry);
+    let latest: i64 = sqlx::query_scalar("SELECT length(data) FROM checkpoint_probe")
+        .fetch_one(&store.read)
+        .await
+        .unwrap();
+    assert_eq!(latest, 256 * 1024);
+}
+
+#[tokio::test]
+async fn cancelling_a_queued_truncate_releases_its_writer_slot() {
+    let (_directory, store, mut conn) = manual_probe().await;
+    let mut schedule = Schedule::new(Instant::now());
+    let mut previous = 0;
+    let active = store.writer.lock().await;
+    schedule
+        .truncate(
+            Truncate::Opportunistic,
+            &mut conn,
+            &store.telemetry,
+            &mut previous,
+            &store.writer,
+        )
+        .await;
+    assert_eq!(
+        store
+            .telemetry
+            .checkpoint_escalation_deferred
+            .load(Ordering::Relaxed),
+        1
+    );
+    let mut waiting = Box::pin(schedule.truncate(
+        Truncate::Queued,
+        &mut conn,
+        &store.telemetry,
+        &mut previous,
+        &store.writer,
+    ));
+    assert_pending(waiting.as_mut());
+    drop(waiting);
+    drop(active);
+    assert!(store.writer.try_lock().is_ok());
+    assert!(schedule.last_escalation.is_none());
+    assert_eq!(
+        store
+            .telemetry
+            .checkpoint_truncate
+            .calls
+            .load(Ordering::Relaxed),
+        0
+    );
 }
 
 #[tokio::test]
@@ -508,15 +724,15 @@ fn drained_idle_wal_backs_off_but_new_writes_are_not_delayed() {
     let mut schedule = Schedule::new(now);
     schedule.observe(now, outcome(100, 100));
     assert_eq!(
-        schedule.reason(now + BULK_INTERVAL, 0, 4120, 100_000, true),
+        schedule.reason(now + BULK_INTERVAL, 0, 4120, 100_000, true, 0),
         None
     );
     assert_eq!(
-        schedule.reason(now + IDLE_PROBE_INTERVAL, 0, 4120, 100_000, true),
+        schedule.reason(now + IDLE_PROBE_INTERVAL, 0, 4120, 100_000, true, 0),
         Some("interval")
     );
     assert_eq!(
-        schedule.reason(now + RETRY_INTERVAL, 1, 4120, 100_000, true),
+        schedule.reason(now + RETRY_INTERVAL, 1, 4120, 100_000, true, 0),
         Some("interval")
     );
 }

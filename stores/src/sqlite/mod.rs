@@ -1,6 +1,7 @@
 mod block;
 mod checkpoint;
 mod coin;
+mod index_space;
 mod maintenance;
 
 use crate::error::StoreError;
@@ -15,6 +16,31 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
+
+/// Which deferred indexes the full node may create automatically on SQLite.
+/// Changing this setting never drops an existing index.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SqliteIndexes {
+    #[default]
+    Full,
+    Basic,
+    Reorg,
+    Off,
+}
+
+impl std::str::FromStr for SqliteIndexes {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "full" => Ok(Self::Full),
+            "basic" => Ok(Self::Basic),
+            "reorg" => Ok(Self::Reorg),
+            "off" => Ok(Self::Off),
+            _ => Err("--sqlite-indexes must be full, basic, reorg or off".into()),
+        }
+    }
+}
 
 /// A sqlx-SQLite backend for the coin + block stores. One single writer connection (sqlite is
 /// single-writer) behind an async mutex; a separate WAL read pool so point reads stay lock-free while a
@@ -228,9 +254,8 @@ async fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
     sqlx::raw_sql(include_str!("../../migrations/sqlite/0002_block.sql"))
         .execute(&mut *conn)
         .await?;
-    // 0003 (service indexes) and 0006 (reorg indexes) are deferred to `build_indexes` at the
-    // sync->tip transition: secondary coin_record indexes are pure write-amplification during
-    // sync (see the postgres migrate note).
+    // Defer 0003 (service) and 0006 (rollback) to the selected at-tip build.
+    // Reorgs can request 0006 on demand during catch-up.
     #[cfg(feature = "hint")]
     sqlx::raw_sql(include_str!("../../migrations/sqlite/0004_hint.sql"))
         .execute(&mut *conn)

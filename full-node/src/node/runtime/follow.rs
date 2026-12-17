@@ -226,24 +226,42 @@ where
             .claimed_peak
             .load(Ordering::Relaxed)
             .saturating_sub(local);
-        let at_tip = synced && tip_lag <= SHORT_SYNC_BLOCKS_BEHIND_THRESHOLD;
-        let deep_behind = !synced && local > 0 && tip_lag > SHED_TIP_LAG_BLOCKS;
+        let sqlite = matches!(self.config.backend, Backend::Sqlite(_));
+        let indexes = self.config.performance.sqlite_indexes;
+        // Give block intake priority between SQLite statements. A single statement
+        // must still own the writer until it commits or rolls back.
+        let at_tip = synced
+            && if sqlite {
+                indexes != crate::config::SqliteIndexes::Off && tip_lag == 0
+            } else {
+                tip_lag <= SHORT_SYNC_BLOCKS_BEHIND_THRESHOLD
+            };
+        let deep_behind = !synced
+            && local > 0
+            && tip_lag > SHED_TIP_LAG_BLOCKS
+            && (!sqlite || self.config.performance.sqlite_shed_indexes);
         if let Some(job) = self.index_maintenance.schedule(at_tip, deep_behind) {
             let store = self.store.clone();
             let mut tasks = self.maintenance_tasks.lock().await;
+            // Shutdown clears run before draining this same task set. An update
+            // already in flight may have been waiting for the lock during the drain.
+            if !self.run.load(Ordering::Relaxed) {
+                return;
+            }
             while tasks.try_join_next().is_some() {}
             tasks.spawn(async move {
                 let started = std::time::Instant::now();
                 let action = job.action;
                 info!("index maintenance started action={action:?} tip_lag={tip_lag}");
                 let result = match action {
-                    super::maintenance::IndexAction::Build => store.build_indexes().await,
-                    super::maintenance::IndexAction::Shed => store.shed_service_indexes().await,
+                    super::maintenance::IndexAction::Build => store.build_index_step(indexes).await,
+                    super::maintenance::IndexAction::Shed => store.shed_service_indexes().await.map(|_| true),
                 };
-                job.finish(result.is_ok());
+                let delay = job.finish(&result);
                 match result {
-                    Ok(()) => info!("index maintenance completed action={action:?} elapsed_ms={}", started.elapsed().as_millis()),
-                    Err(error) => warn!("index maintenance failed action={action:?} retry_after_secs=30 error={error}"),
+                    Ok(true) => info!("index maintenance completed action={action:?} elapsed_ms={}", started.elapsed().as_millis()),
+                    Ok(false) => info!("SQLite index built, deferring remaining indexes until caught up"),
+                    Err(error) => warn!("index maintenance failed action={action:?} retry_after_secs={} error={error}", delay.as_secs()),
                 }
             });
         }
@@ -273,6 +291,6 @@ where
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         curr.and_then(|r| r.timestamp)
-            .is_some_and(|ts| ts >= now.saturating_sub(60 * 7))
+            .is_some_and(|ts| ts >= now.saturating_sub(crate::metrics::CHAIN_FRESHNESS_SECS))
     }
 }

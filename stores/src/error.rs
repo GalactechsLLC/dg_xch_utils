@@ -10,6 +10,20 @@ pub enum StoreError {
     Corrupt(String),
     Batch(String),
 }
+
+impl StoreError {
+    /// Recognize both free-space preflight failures and SQLite's SQLITE_FULL result.
+    #[must_use]
+    pub fn is_storage_full(&self) -> bool {
+        match self {
+            Self::Io(error) | Self::Backend(sqlx::Error::Io(error)) => {
+                error.kind() == std::io::ErrorKind::StorageFull
+            }
+            Self::Backend(sqlx::Error::Database(error)) => error.code().as_deref() == Some("13"),
+            _ => false,
+        }
+    }
+}
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

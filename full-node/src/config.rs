@@ -1,6 +1,7 @@
 use dg_xch_core::consensus::chain_definition::{ChainDefinition, ChainSelection, ResolvedChain};
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_p2p::P2pSettings;
+pub use dg_xch_stores::sqlite::SqliteIndexes;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -310,6 +311,8 @@ pub struct PerformanceConfig {
     pub confirm_transaction_coin_changes: Option<usize>,
     pub confirm_transaction_coin_mb: Option<u64>,
     pub sqlite_writer_cache_mb: Option<u64>,
+    pub sqlite_indexes: SqliteIndexes,
+    pub sqlite_shed_indexes: bool,
     pub coalesce_coin_writes: bool,
 }
 
@@ -323,6 +326,8 @@ impl Default for PerformanceConfig {
             confirm_transaction_coin_changes: None,
             confirm_transaction_coin_mb: None,
             sqlite_writer_cache_mb: None,
+            sqlite_indexes: SqliteIndexes::Full,
+            sqlite_shed_indexes: false,
             coalesce_coin_writes: false,
         }
     }
@@ -330,6 +335,9 @@ impl Default for PerformanceConfig {
 
 impl PerformanceConfig {
     pub fn validate(&self) -> Result<(), String> {
+        if self.sqlite_shed_indexes && self.sqlite_indexes == SqliteIndexes::Off {
+            return Err("--sqlite-shed-indexes requires automatic SQLite index building".into());
+        }
         if self
             .confirm_transaction_coin_changes
             .is_some_and(|value| !(1..=100_000_000).contains(&value))

@@ -77,7 +77,7 @@ impl ActiveNode {
     pub async fn status_json(&self) -> String {
         with_backend!(self, h => {
             let snap = h.sources.sample_liveness().await;
-            let (health, _) = h.sources.health_check().await;
+            let (health, _) = h.sources.health_from_snapshot(&snap);
             format!(
                 "{{\"backend\":\"{}\",\"peak\":{},\"claimed\":{},\"tip_lag\":{},\"healthy\":{}}}",
                 self.backend_name(),
@@ -216,9 +216,11 @@ pub async fn run(
     );
     match &config.backend {
         Backend::Sqlite(path) => log::info!(
-            "storage backend=sqlite path={:?} sqlite_bulk_cache_mb={}",
+            "storage backend=sqlite path={:?} sqlite_bulk_cache_mb={} indexes={:?} shed_indexes={}",
             path,
-            config.performance.sqlite_writer_cache_mb.unwrap_or(256)
+            config.performance.sqlite_writer_cache_mb.unwrap_or(256),
+            config.performance.sqlite_indexes,
+            config.performance.sqlite_shed_indexes
         ),
         Backend::Rocksdb(path) => log::info!("storage backend=rocksdb path={path:?}"),
         Backend::Mmap(path) => log::info!("storage backend=mmap path={path:?}"),

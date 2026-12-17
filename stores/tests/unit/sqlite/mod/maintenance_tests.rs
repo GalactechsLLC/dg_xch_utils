@@ -1,6 +1,134 @@
 use super::*;
 use crate::{BlockStore, CoinStore};
 
+#[test]
+fn only_an_on_demand_rollback_can_skip_indexes_on_a_failed_space_check() {
+    let no_space = || StoreError::Io(std::io::ErrorKind::StorageFull.into());
+    for mode in [SchemaMode::All, SchemaMode::SingleIndex] {
+        assert!(
+            mode.preflight_error(no_space())
+                .unwrap_err()
+                .is_storage_full()
+        );
+    }
+    let mode = SchemaMode::BeforeRollback;
+    assert!(!mode.preflight_error(no_space()).unwrap());
+    assert!(
+        !mode
+            .preflight_error(StoreError::Io(std::io::ErrorKind::PermissionDenied.into()))
+            .unwrap()
+    );
+    assert!(
+        mode.preflight_error(StoreError::Backend(sqlx::Error::RowNotFound))
+            .is_err()
+    );
+}
+
+async fn deferred(store: &SqliteStore) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT name FROM sqlite_schema WHERE type='index' AND (name LIKE 'coin_record_%' OR name='coin_hint_coin_name') ORDER BY name"
+    ).fetch_all(&store.read).await.unwrap()
+}
+
+#[tokio::test]
+async fn deferred_indexes_resume_one_at_a_time_without_repeating_completed_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("resume.db");
+    {
+        let store = SqliteStore::open(&path).await.unwrap();
+        assert!(store.build_index_step(SqliteIndexes::Off).await.unwrap());
+        assert!(deferred(&store).await.is_empty());
+        assert!(!store.build_index_step(SqliteIndexes::Reorg).await.unwrap());
+        assert_eq!(deferred(&store).await, ["coin_record_confirmed_index"]);
+        // The regular writer is available before the next step.
+        let batch = store.begin().await.unwrap();
+        store.commit(batch).await.unwrap();
+    }
+    let store = Arc::new(SqliteStore::open(&path).await.unwrap());
+    assert!(store.build_index_step(SqliteIndexes::Reorg).await.unwrap());
+    assert_eq!(
+        deferred(&store).await,
+        ["coin_record_confirmed_index", "coin_record_spent_index"]
+    );
+    assert!(store.build_index_step(SqliteIndexes::Reorg).await.unwrap());
+    assert_eq!(store.telemetry.schema_statements.load(Ordering::Relaxed), 1);
+    store.shed_service_indexes().await.unwrap();
+    assert!(deferred(&store).await.is_empty());
+    store.ensure_reorg_indexes().await.unwrap();
+    assert_eq!(deferred(&store).await.len(), 2);
+}
+
+#[cfg(feature = "coin-index")]
+#[tokio::test]
+async fn basic_keeps_service_indexes_and_full_adds_only_paging_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("tiers.db"))
+        .await
+        .unwrap();
+    let mut count = 0;
+    loop {
+        let done = store.build_index_step(SqliteIndexes::Basic).await.unwrap();
+        count += 1;
+        assert_eq!(deferred(&store).await.len(), count);
+        if done {
+            break;
+        }
+        assert!(count < 6);
+    }
+    let basic = deferred(&store).await;
+    assert_eq!(basic.len(), 5 + usize::from(cfg!(feature = "hint")));
+    for name in [
+        "coin_record_puzzle_hash",
+        "coin_record_coin_parent",
+        "coin_record_unspent_by_ph",
+    ] {
+        assert!(basic.iter().any(|s| s == name));
+    }
+    #[cfg(feature = "hint")]
+    assert!(basic.iter().any(|s| s == "coin_hint_coin_name"));
+    for i in 1..=3 {
+        assert_eq!(
+            store.build_index_step(SqliteIndexes::Full).await.unwrap(),
+            i == 3
+        );
+        assert_eq!(deferred(&store).await.len(), count + i);
+    }
+    let all = deferred(&store).await;
+    for name in [
+        "coin_record_history_page",
+        "coin_record_parent_page",
+        "coin_record_summary_cursor",
+    ] {
+        assert!(all.iter().any(|s| s == name));
+    }
+    for profile in [
+        SqliteIndexes::Off,
+        SqliteIndexes::Reorg,
+        SqliteIndexes::Basic,
+    ] {
+        assert!(store.build_index_step(profile).await.unwrap());
+        assert_eq!(deferred(&store).await, all);
+    }
+}
+
+#[tokio::test]
+async fn sqlite_full_is_recognized_without_matching_error_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("full.db"))
+        .await
+        .unwrap();
+    let mut conn = store.maintenance_options.connect().await.unwrap();
+    sqlx::query("PRAGMA max_page_count=1")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let error = sqlx::query("CREATE TABLE too_large AS SELECT zeroblob(1048576) AS data")
+        .execute(&mut conn)
+        .await
+        .unwrap_err();
+    assert!(StoreError::Backend(error).is_storage_full());
+}
+
 #[tokio::test]
 async fn maintenance_has_an_isolated_disk_backed_sort_profile() {
     let directory = tempfile::tempdir().unwrap();

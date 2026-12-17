@@ -1,4 +1,4 @@
-use super::SqliteStore;
+use super::{SqliteIndexes, SqliteStore, index_space};
 use crate::{error::StoreError, telemetry::StoreTelemetry};
 use sqlx::{ConnectOptions, Connection};
 use std::sync::{
@@ -19,7 +19,7 @@ struct ActiveSchema(Arc<StoreTelemetry>);
 
 impl Drop for ActiveSchema {
     fn drop(&mut self) {
-        self.0.schema_active.store(0, Ordering::Relaxed);
+        self.0.schema_active.store(0, Ordering::Release);
     }
 }
 
@@ -29,8 +29,89 @@ fn now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+// All schema statements are fixed migrations. Keep the names in sync with SQLite's
+// catalog so interrupted jobs resume at the first missing index after a restart.
+fn index_name(statement: &str) -> Option<&str> {
+    statement
+        .strip_prefix("CREATE INDEX IF NOT EXISTS ")?
+        .split_whitespace()
+        .next()
+}
+
+pub(super) fn index_sql(indexes: SqliteIndexes) -> String {
+    if indexes == SqliteIndexes::Off {
+        return String::new();
+    }
+    let sql = crate::strip_sql_comments(include_str!(
+        "../../migrations/sqlite/0006_reorg_indexes.sql"
+    ));
+    #[cfg(feature = "coin-index")]
+    let sql = {
+        let mut sql = sql;
+        if indexes != SqliteIndexes::Reorg {
+            let service = crate::strip_sql_comments(include_str!(
+                "../../migrations/sqlite/0003_service_indexes.sql"
+            ));
+            for statement in service.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                if indexes == SqliteIndexes::Basic
+                    && matches!(
+                        index_name(statement),
+                        Some(
+                            "coin_record_history_page"
+                                | "coin_record_parent_page"
+                                | "coin_record_summary_cursor"
+                        )
+                    )
+                {
+                    continue;
+                }
+                sql.push_str(statement);
+                sql.push(';');
+            }
+            #[cfg(feature = "hint")]
+            sql.push_str(
+                "CREATE INDEX IF NOT EXISTS coin_hint_coin_name ON coin_hint (coin_name);",
+            );
+        }
+        sql
+    };
+    sql
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SchemaMode {
+    All,
+    SingleIndex,
+    BeforeRollback,
+}
+
+impl SchemaMode {
+    fn preflight_error(self, error: StoreError) -> Result<bool, StoreError> {
+        // A conservative capacity estimate must never prevent a switch to a heavier
+        // chain. Only a failed filesystem probe or an estimated shortfall can take
+        // this fallback. Propagate SQLite errors, including failures executing DDL.
+        if self == Self::BeforeRollback && matches!(error, StoreError::Io(_)) {
+            log::warn!(
+                "Skipping SQLite rollback indexes, rollback may scan the coin table: {error}"
+            );
+            return Ok(false);
+        }
+        Err(error)
+    }
+}
+
 impl SqliteStore {
     pub(crate) async fn run_schema(&self, sql: String) -> Result<(), StoreError> {
+        self.run_schema_steps(sql, SchemaMode::All)
+            .await
+            .map(|_| ())
+    }
+
+    pub(super) async fn run_schema_steps(
+        &self,
+        sql: String,
+        mode: SchemaMode,
+    ) -> Result<bool, StoreError> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(cancelled.clone());
         let options = self.maintenance_options.clone();
@@ -56,15 +137,41 @@ impl SqliteStore {
                 progress.schema_progress_unix.store(now(), Ordering::Relaxed);
                 !stopped.load(Ordering::Relaxed)
             });
-            telemetry.schema_active.store(1, Ordering::Relaxed);
             telemetry.schema_started_unix.store(now(), Ordering::Relaxed);
             telemetry.schema_progress_unix.store(now(), Ordering::Relaxed);
+            telemetry.schema_active.store(1, Ordering::Release);
             let _active = ActiveSchema(telemetry.clone());
-            let mut outcome = Ok(());
+            let mut outcome = Ok(true);
+            let mut executed = false;
             for statement in sql.split(';').map(str::trim).filter(|statement| !statement.is_empty()) {
+                if cancelled.load(Ordering::Relaxed) {
+                    outcome = Err(StoreError::Batch("schema maintenance cancelled".into()));
+                    break;
+                }
+                // The schema gate serializes index changes. Avoid taking the writer at all
+                // for completed statements, including when disk space is now scarce.
+                let index = index_name(statement);
+                if let Some(index) = index {
+                    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?)")
+                        .bind(index).fetch_one(&mut connection).await?;
+                    if exists {
+                        continue;
+                    }
+                    if mode == SchemaMode::SingleIndex && executed {
+                        outcome = Ok(false);
+                        break;
+                    }
+                }
                 let _writer_guard = writer.clone().lock_owned().await;
                 if cancelled.load(Ordering::Relaxed) {
                     outcome = Err(StoreError::Batch("schema maintenance cancelled".into()));
+                    break;
+                }
+                if let Some(index) = index
+                    && let Err(error) = index_space::preflight(&mut connection, index).await
+                {
+                    telemetry.schema_errors.fetch_add(1, Ordering::Relaxed);
+                    outcome = mode.preflight_error(error);
                     break;
                 }
                 let started = Instant::now();
@@ -72,7 +179,13 @@ impl SqliteStore {
                 // run_schema is crate-private and called only with embedded migrations or
                 // fixed index statements; no request data or identifiers are interpolated.
                 let result = sqlx::query(sqlx::AssertSqlSafe(statement)).execute(&mut connection).await;
-                telemetry.schema_seconds.record(started.elapsed().as_secs_f64());
+                let elapsed = started.elapsed();
+                let finished = now();
+                telemetry.schema_progress_unix.store(finished, Ordering::Relaxed);
+                if elapsed.as_secs() >= 300 {
+                    telemetry.schema_long_statement_finished_unix.store(finished, Ordering::Relaxed);
+                }
+                telemetry.schema_seconds.record(elapsed.as_secs_f64());
                 telemetry.schema_statements.fetch_add(1, Ordering::Relaxed);
                 if let Err(error) = result {
                     telemetry.schema_errors.fetch_add(1, Ordering::Relaxed);
@@ -81,6 +194,7 @@ impl SqliteStore {
                     break;
                 }
                 log::info!("SQLite index statement completed elapsed_ms={} sql={statement}", started.elapsed().as_millis());
+                executed = true;
                 drop(_writer_guard);
                 checkpoint.notify_one();
                 tokio::task::yield_now().await;
@@ -88,7 +202,9 @@ impl SqliteStore {
             connection.lock_handle().await?.remove_progress_handler();
             let closed = connection.close().await;
             checkpoint.notify_one();
-            outcome.and(closed.map_err(StoreError::Backend))
+            let complete = outcome?;
+            closed?;
+            Ok(complete)
         }).await.map_err(|error| StoreError::Io(std::io::Error::other(error)))?
     }
 

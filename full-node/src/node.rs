@@ -178,16 +178,10 @@ const SYNC_BLOCKS_BEHIND_THRESHOLD: u32 = 300;
 // the confirmed peak tracks the tip within 0-1. The tip_follower owns this band; batched catch-up
 // and the batch pipeline own the wider bands.
 const SHORT_SYNC_BLOCKS_BEHIND_THRESHOLD: u32 = 20;
-// Falling-edge hysteresis for the secondary-index shed (`update_synced`): shed only when the node
-// is more than this many blocks behind the claimed network tip. The shed pays for itself only if
-// the index-lean catch-up saves more than the one-time drop + CONCURRENTLY-rebuild round trip
-// (hours over ~435M coin rows on slow storage), so the threshold must sit well past that
-// crossover AND far outside every normal tip excursion: the raw `synced` bit decays on a 1-block
-// dip or a restart wobble, and SYNC_BLOCKS_BEHIND_THRESHOLD-scale (300-block) long-syncs are
-// routine — none of those may churn a multi-GB index set. 50,000 blocks (~10.8 days of mainnet
-// tip advance at 4,608 blocks/day) is reachable only by a genuine outage or a leg whose confirm
-// rate lost to the chain for days — exactly the deep re-catch-up phase the shed exists for, with
-// the rebuild cost amortized over the tens of thousands of index-lean block applies that follow.
+// Only consider dropping deferred indexes during a deep catch-up. At 4,608 blocks
+// per day, 50,000 blocks are about 10.8 days of mainnet history. Rebuilding can
+// take hours and block confirmations on SQLite, so that backend also requires
+// explicit opt-in. Ordinary tip fluctuations must never trigger a rebuild.
 const SHED_TIP_LAG_BLOCKS: u32 = 50_000;
 // Tip-follower safety re-check: a stored notify permit means an advance is never missed, so this is
 // only a backstop against a lost wakeup.
