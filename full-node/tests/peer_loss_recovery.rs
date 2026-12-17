@@ -81,7 +81,7 @@ impl FullNodeApi for GreetingPeer {
     async fn on_new_peak(&self, _peer: Bytes32, _peak: NewPeak) {}
 }
 
-async fn spawn_greeting_peer() -> (u16, Arc<AtomicBool>) {
+async fn spawn_greeting_peer() -> (u16, Arc<AtomicBool>, PeerMap) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let port = free_addr().port();
     let api: Arc<dyn FullNodeApi> = Arc::new(GreetingPeer {
@@ -105,7 +105,7 @@ async fn spawn_greeting_peer() -> (u16, Arc<AtomicBool>) {
             port,
             ssl_info: None,
         },
-        peers,
+        peers.clone(),
         handlers,
     )
     .expect("server");
@@ -115,7 +115,7 @@ async fn spawn_greeting_peer() -> (u16, Arc<AtomicBool>) {
         let _ = server.run(run_c).await;
     });
     network::wait_for_listener(port).await;
-    (port, run)
+    (port, run, peers)
 }
 
 async fn observed_claimed(node: &Arc<FullNode>) -> u32 {
@@ -169,11 +169,11 @@ async fn dial_as_outbound_slot(
 }
 
 // A lost peer must not permanently collapse the sync target: after the drop retracts the claim, a
-// redial's greeting re-records it (`on_connect` symmetry, ).
+// redial's greeting re-records it.
 #[tokio::test]
 async fn claimed_peak_recovers_after_a_peer_drop_and_redial() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let (peer_port, peer_run) = spawn_greeting_peer().await;
+    let (peer_port, peer_run, _) = spawn_greeting_peer().await;
 
     // The production node: EMPTY store (no local peak), unsynced, RPC live state attached so the raw
     // claimed_peak gauge is observable.
@@ -243,4 +243,105 @@ async fn claimed_peak_recovers_after_a_peer_drop_and_redial() {
 
     peer_run.store(false, Ordering::Relaxed);
     run2.store(false, Ordering::Relaxed);
+}
+
+#[tokio::test]
+async fn manual_peer_supervisor_redials_after_remote_drop_within_the_outbound_target() {
+    let (port, peer_run, server_peers) = spawn_greeting_peer().await;
+    let endpoint = ("127.0.0.1".to_string(), port);
+    let spare = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen = free_addr();
+    let mut cfg = config(listen, listen);
+    cfg.p2p.target_outbound = 1;
+    cfg.p2p.target_peer_count = 1;
+    cfg.advertise = Some("[2001:db8::1]:8444".parse().unwrap());
+    cfg.p2p.retry_timeout = Duration::from_millis(100);
+    cfg.manual_peers = vec![
+        (listen.ip().to_string(), listen.port()),
+        endpoint.clone(),
+        endpoint.clone(),
+    ];
+    let node = Arc::new(FullNode::boot(cfg).await.unwrap());
+    node.attach_rpc_live(Bytes32::default());
+    let services = Arc::new(node.start_services().await.unwrap());
+    assert_eq!(services.manual_peers, vec![endpoint.clone()]);
+    let registry = &services.peer_registry;
+    for host in ["2001:db8::1", "[2001:db8::1]"] {
+        assert_eq!(
+            registry.reserve_outbound(&(host.to_string(), 8444)).await,
+            Err(dg_xch_p2p::AdmitError::SelfConnection)
+        );
+    }
+    assert_eq!(
+        registry
+            .reserve_outbound(&(listen.ip().to_string(), listen.port()))
+            .await,
+        Err(dg_xch_p2p::AdmitError::SelfConnection)
+    );
+
+    // With one manual peer and a target of one, no discovery slot may take this address.
+    let book = services
+        .supervisor
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .book
+        .clone();
+    book.lock().await.insert_many(&[TimestampedPeerInfo {
+        host: "127.0.0.1".into(),
+        port: spare.local_addr().unwrap().port(),
+        timestamp: 1,
+    }]);
+
+    let runner = services.clone();
+    let task = tokio::spawn(async move { runner.run_peer_supervisor().await });
+    let live_peer = || async {
+        loop {
+            let peers = registry.outbound_peers().await;
+            assert!(peers.len() <= 1);
+            if let Some(peer) = peers.first()
+                && !peer.is_closed()
+                && peer.client.peer_peak.height() == Some(PEAK_H)
+                && observed_claimed(&node).await == PEAK_H
+            {
+                assert_eq!(peer.endpoint, endpoint);
+                return peer.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let first = tokio::time::timeout(network::NETWORK_TIMEOUT, live_peer())
+        .await
+        .expect("manual slot connects and receives the greeting");
+    {
+        let peers = server_peers.read().await;
+        assert_eq!(peers.len(), 1);
+        for peer in peers.values() {
+            peer.websocket.write().await.close(None).await.unwrap();
+        }
+    }
+    // No explicit second dial or re-seeding. The supervisor must register a fresh connection
+    // and the new socket must receive the peak announcement again.
+    tokio::time::timeout(network::NETWORK_TIMEOUT, async {
+        while !first.is_closed() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let second = live_peer().await;
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(
+            &first.client.peer_peak,
+            &second.client.peer_peak
+        ));
+    })
+    .await
+    .expect("manual slot automatically reconnects");
+    assert_eq!(book.lock().await.len(), 1);
+    services.begin_shutdown();
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(registry.outbound_count().await, 0);
+    peer_run.store(false, Ordering::Relaxed);
 }

@@ -10,12 +10,6 @@ pub const MAX_TRACKED_CLAIMS: usize = 256;
 pub const BAD_PEAK_CACHE_SIZE: usize = 100;
 /// Claim-liveness backstop: a claim not re-announced within this window stops being selectable.
 pub const STALE_CLAIM_TTL: Duration = Duration::from_secs(300);
-/// A claim HEAVIER than our confirmed peak yet more than this many blocks SHORTER is not a
-/// credible fork of our chain: out-weighing it from that far behind would need sustained higher
-/// difficulty for longer than a sub-epoch. Such a claim is a different chain (or a lie), and
-/// left selectable it becomes a sync target BELOW our own height, which every consumer band reads
-/// as "caught up", so the node silently stops following the real tip.
-pub const MAX_HEAVIER_SHORTER_BLOCKS: u32 = 384;
 
 /// One peer's announced peak (`header_hash`, `height`, `weight`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,7 +32,9 @@ struct Inner {
     claims: HashMap<Bytes32, Entry>,
     /// Quarantined peak hashes with the height they claimed.
     bad: Vec<(Bytes32, u32)>,
-    /// The last published heaviest claim, for change detection (the tip-follower wake signal).
+    /// The last confirmed (height, weight) read by the sync driver or follower.
+    local_peak: Option<(u32, u128)>,
+    /// The forward target used for lag reporting and the tip-follower wake signal.
     published: Option<PeakClaim>,
 }
 
@@ -57,6 +53,7 @@ impl PeakBook {
             inner: Mutex::new(Inner {
                 claims: HashMap::new(),
                 bad: Vec::new(),
+                local_peak: None,
                 published: None,
             }),
         }
@@ -87,8 +84,7 @@ impl PeakBook {
 
     /// Record `key`'s announced peak, replacing its previous claim: one claim per peer, newest
     /// announcement wins (which is also how an honest peer WITHDRAWS an over-claim: its next
-    /// announcement replaces it). Returns `true` when the published heaviest claim changed (the
-    /// tip-follower wake condition).
+    /// announcement replaces it). Returns `true` when the forward target changes.
     pub fn record(&self, key: Bytes32, inbound: bool, claim: PeakClaim) -> bool {
         let mut g = self.lock();
         let now = Instant::now();
@@ -170,56 +166,45 @@ impl PeakBook {
         self.republish(&mut g);
     }
 
-    /// Quarantine every live claim heavier than the local peak (`local_weight`) yet more than
-    /// [`MAX_HEAVIER_SHORTER_BLOCKS`] shorter than it (`local_height`). Returns the claims it
-    /// quarantined so the caller can log them. A no-op on an empty or honest book.
-    pub fn quarantine_implausible(&self, local_height: u32, local_weight: u128) -> Vec<PeakClaim> {
-        let implausible: Vec<PeakClaim> = {
-            let g = self.lock();
-            let mut seen: Vec<PeakClaim> = Vec::new();
-            for e in g.claims.values() {
-                let c = e.claim;
-                if c.weight > local_weight
-                    && c.height.saturating_add(MAX_HEAVIER_SHORTER_BLOCKS) < local_height
-                    && !g.bad.iter().any(|(h, _)| *h == c.header_hash)
-                    && !seen.iter().any(|s| s.header_hash == c.header_hash)
-                {
-                    seen.push(c);
-                }
-            }
-            seen
-        };
-        for c in &implausible {
-            self.quarantine(c.header_hash, c.height);
-        }
-        implausible
-    }
-
     #[must_use]
     pub fn is_quarantined(&self, header_hash: &Bytes32) -> bool {
         self.lock().bad.iter().any(|(h, _)| h == header_hash)
     }
 
-    /// The heaviest selectable claim, minus quarantined hashes and stale entries. Ties break to
-    /// the taller claim for determinism.
+    /// The heaviest live claim, including competing forks at or below the local height.
     #[must_use]
     pub fn heaviest(&self) -> Option<PeakClaim> {
         let g = self.lock();
-        Self::heaviest_of(&g, Instant::now())
+        Self::heaviest_of(&g, None)
     }
 
-    fn heaviest_of(g: &Inner, now: Instant) -> Option<PeakClaim> {
+    /// Select and publish the heaviest claim reachable by fetching from the next height.
+    /// Keep shorter and equal-height forks in the book. A peer's advertised height and
+    /// weight alone cannot establish that a header hash is invalid.
+    #[must_use]
+    pub(crate) fn forward_target(&self, local_peak: Option<(u32, u128)>) -> Option<PeakClaim> {
+        let mut g = self.lock();
+        g.local_peak = local_peak;
+        self.republish(&mut g);
+        g.published
+    }
+
+    fn heaviest_of(g: &Inner, local_peak: Option<(u32, u128)>) -> Option<PeakClaim> {
+        let now = Instant::now();
         g.claims
             .values()
             .filter(|e| now.duration_since(e.recorded_at) <= STALE_CLAIM_TTL)
             .map(|e| &e.claim)
+            .filter(|c| {
+                local_peak.is_none_or(|(height, weight)| c.height > height && c.weight > weight)
+            })
             .filter(|c| !g.bad.iter().any(|(h, _)| *h == c.header_hash))
             .max_by_key(|c| (c.weight, c.height))
             .copied()
     }
 
     /// The highest peak height claimed by an OUTBOUND peer — the peers the fetch producer actually
-    /// requests blocks from. The weight-heaviest target ([`PeakBook::heaviest`]) can ride an INBOUND
+    /// requests blocks from. The forward target can ride an INBOUND
     /// claim (a peer that dialed US, which we never fetch from) past this servable tip; the producer
     /// clamps its fetch frontier here so it never requests a range no fetch source can serve — a
     /// beyond-tip range every peer rejects, spun every tick. `None` when no live outbound peer has
@@ -236,9 +221,9 @@ impl PeakBook {
             .max()
     }
 
-    // Recompute + publish the heaviest claim; report whether it changed.
+    // Use the same eligibility check for a fresh announcement and a change of local peak.
     fn republish(&self, g: &mut Inner) -> bool {
-        let heaviest = Self::heaviest_of(g, Instant::now());
+        let heaviest = Self::heaviest_of(g, g.local_peak);
         self.published_height
             .store(heaviest.map_or(0, |c| c.height), Ordering::Relaxed);
         let changed = heaviest != g.published;

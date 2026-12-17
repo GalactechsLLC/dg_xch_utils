@@ -74,11 +74,14 @@ where
 
     /// Wire the node around an already-opened store and explicit consensus constants.
     pub fn boot_with_store_constants(
-        config: Config,
+        mut config: Config,
         store: Arc<S>,
         constants: ConsensusConstants,
     ) -> Result<Self, Error> {
         config.performance.validate().map_err(Error::other)?;
+        config
+            .normalize_manual_peers()
+            .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
         constants
             .rewards
             .validate(constants.max_coin_amount)
@@ -287,18 +290,18 @@ where
             },
         );
         supervisor.book = self.peer_addresses.clone();
-        if let Some(address) = self.config.advertise {
-            supervisor
-                .book
-                .lock()
-                .await
-                .add_self(&address.ip().to_string(), address.port());
-        }
-        if !self.config.listen.ip().is_unspecified() {
-            supervisor.book.lock().await.add_self(
-                &self.config.listen.ip().to_string(),
-                self.config.listen.port(),
-            );
+        // Both discovered and manually configured dials must reject our own endpoints.
+        for address in [Some(self.config.listen), self.config.advertise]
+            .into_iter()
+            .flatten()
+        {
+            // Gossip may carry a bare IPv6 address, while WebSocket authorities use brackets.
+            let ip = address.ip().to_canonical();
+            let bracketed = ip.is_ipv6().then(|| format!("[{ip}]"));
+            for host in std::iter::once(ip.to_string()).chain(bracketed) {
+                supervisor.book.lock().await.add_self(&host, address.port());
+                supervisor.registry.add_self((host, address.port())).await;
+            }
         }
         supervisor.set_handlers(self.outbound_handler_factory());
         {
@@ -310,12 +313,10 @@ where
         }
 
         if !self.config.manual_peers.is_empty() {
-            // Not seeded into the shared address book: there a manual peer is an ordinary
-            // evictable candidate and is never guaranteed a redial. Each one gets a dedicated
-            // manual slot instead (`NodeServices::run_peer_supervisor`).
             info!(
-                "manual peers configured count={} (dedicated redial slots)",
-                self.config.manual_peers.len()
+                "outbound slots manual={} discovery={}",
+                self.config.manual_peers.len(),
+                self.config.p2p.target_outbound - self.config.manual_peers.len()
             );
         }
 

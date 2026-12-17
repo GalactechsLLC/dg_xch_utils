@@ -43,7 +43,12 @@ impl ClientIdentity {
         })
     }
 
-    pub(super) fn signed_by(ca_cert: &[u8], ca_key: &[u8]) -> Result<Self, ConnectError> {
+    /// Generate a fresh client key and certificate signed by the supplied CA.
+    /// Call this on a blocking thread when dialing from an async runtime.
+    ///
+    /// # Errors
+    /// Returns a TLS error if signing or parsing the identity fails.
+    pub fn signed_by(ca_cert: &[u8], ca_key: &[u8]) -> Result<Self, ConnectError> {
         let (cert, key) = generate_ca_signed_cert_data(ca_cert, ca_key).map_err(|e| {
             ConnectError::Tls(Error::new(
                 e.kind(),

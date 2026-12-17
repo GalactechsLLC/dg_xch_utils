@@ -156,7 +156,7 @@ pub struct NodeServices {
     pub peer_run: Arc<AtomicBool>,
     pub peer_server: Arc<WebsocketServer>,
     pub introducer: Option<(String, u16)>,
-    /// `--peer` endpoints: each gets a dedicated, forever-redialing manual slot.
+    /// Each distinct `--peer` endpoint reserves one of the configured outbound slots.
     pub manual_peers: Vec<(String, u16)>,
     pub supervisor: tokio::sync::Mutex<Option<Supervisor>>,
 }
@@ -171,6 +171,7 @@ impl NodeServices {
             if let Some((host, port)) = &self.introducer {
                 supervisor.start_introducer_registration(host, *port);
             }
+            // Assign manual peers first so discovery uses only the remaining slots.
             for (host, port) in &self.manual_peers {
                 supervisor.start_manual(host, *port);
             }

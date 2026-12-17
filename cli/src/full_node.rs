@@ -35,6 +35,7 @@ pub struct FullNodeArgs {
     ssl_dir: Option<String>,
     #[arg(env = "DGX_FULL_NODE_INTRODUCER", long)]
     introducer: Option<String>,
+    /// Persistently reconnect to this host:port. Each distinct peer reserves one outbound slot.
     #[arg(env = "DGX_FULL_NODE_PEER", value_delimiter = ',', long = "peer")]
     peer: Vec<String>,
     /// External WAN address advertised for peer gossip behind NAT.
@@ -117,7 +118,7 @@ pub struct FullNodeArgs {
         help = "Coalesce coin writes within each bulk confirmation transaction"
     )]
     coalesce_coin_writes: bool,
-    /// Outbound connections to maintain.
+    /// Total outbound slots, including those reserved by --peer while offline.
     #[arg(env = "DGX_FULL_NODE_TARGET_OUTBOUND", long)]
     target_outbound: Option<usize>,
     /// Total inbound and outbound peers to accept.

@@ -101,3 +101,101 @@ async fn seed_is_one_shot_and_fills_the_pool() {
         .run
         .store(false, std::sync::atomic::Ordering::Relaxed);
 }
+
+#[tokio::test]
+async fn manual_and_discovered_peers_share_the_outbound_target() {
+    let _guard = NETWORK_TEST_LOCK.lock().await;
+    let manual = spawn_full_node(empty_api()).await;
+    let discovered = spawn_full_node(empty_api()).await;
+    let mut sup = Supervisor::new(fast_settings());
+    sup.seed_addresses(&[
+        peer("127.0.0.1", manual.port, 1),
+        peer("127.0.0.1", discovered.port, 1),
+    ])
+    .await;
+    // A duplicate flag must leave a slot available for discovery.
+    sup.start_manual("127.0.0.1", manual.port);
+    sup.start_manual("127.0.0.1", manual.port);
+    sup.start_outbound();
+    let reg = sup.registry.clone();
+    assert!(
+        wait_until(
+            || async { reg.outbound_count().await == 2 },
+            common::network::NETWORK_TIMEOUT
+        )
+        .await
+    );
+    let peers = reg.outbound_peers().await;
+    assert!(peers.iter().any(|p| p.endpoint.1 == manual.port));
+    assert!(peers.iter().any(|p| p.endpoint.1 == discovered.port));
+    sup.stop().await;
+    for server in [manual, discovered] {
+        server
+            .run
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[tokio::test]
+async fn stopping_a_manual_dial_cancels_tls_and_releases_the_endpoint() {
+    use tokio::io::AsyncReadExt;
+    let _guard = NETWORK_TEST_LOCK.lock().await;
+    common::install_crypto();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = (
+        "127.0.0.1".to_string(),
+        listener.local_addr().unwrap().port(),
+    );
+    let mut sup = Supervisor::new(fast_settings());
+    sup.start_manual(&endpoint.0, endpoint.1);
+    let (mut socket, _) = tokio::time::timeout(common::network::NETWORK_TIMEOUT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // Leave the TLS handshake unanswered. The client must drop its socket on cancellation.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        sup.stop().await;
+        let mut data = Vec::new();
+        match socket.read_to_end(&mut data).await {
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
+            Err(e) => panic!("unexpected socket error {e}"),
+        }
+    })
+    .await
+    .expect("shutdown must not wait for the connection timeout");
+    sup.registry.reserve_outbound(&endpoint).await.unwrap();
+    sup.registry.release_outbound(&endpoint).await;
+}
+
+#[tokio::test]
+async fn failed_manual_dial_releases_reservation_and_backoff_is_interruptible() {
+    let _guard = NETWORK_TEST_LOCK.lock().await;
+    common::install_crypto();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = (
+        "127.0.0.1".to_string(),
+        listener.local_addr().unwrap().port(),
+    );
+    let mut settings = fast_settings();
+    settings.retry_timeout = Duration::from_secs(30);
+    let mut sup = Supervisor::new(settings);
+    sup.start_manual(&endpoint.0, endpoint.1);
+    let (socket, _) = tokio::time::timeout(common::network::NETWORK_TIMEOUT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(socket);
+    // Wait for the failed dial to actually release its reservation before requesting shutdown.
+    assert!(
+        wait_until(
+            || async { sup.registry.reserve_outbound(&endpoint).await.is_ok() },
+            common::network::NETWORK_TIMEOUT
+        )
+        .await
+    );
+    sup.registry.release_outbound(&endpoint).await;
+    tokio::time::timeout(Duration::from_secs(2), sup.stop())
+        .await
+        .expect("shutdown must not wait for the retry timer");
+}

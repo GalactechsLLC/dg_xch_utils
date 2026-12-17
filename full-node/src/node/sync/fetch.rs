@@ -28,9 +28,7 @@ pub(in crate::node) async fn follow_fill_claimed<
 >(
     node: &Arc<FullNode<S>>,
 ) -> Option<u32> {
-    // The weight-gated heaviest claim (`sync_store.get_heaviest_peak` behind the new_peak weight
-    // drop): `None` = caught up or nothing heavier claimed — a longer-but-lighter fork never
-    // becomes the FOLLOW fill target.
+    // Fill toward the same forward target used by the driver and tip follower.
     let target = node.sync_target().await?;
     let claimed = target.height;
     let peak = node.store.get_peak().await.ok().flatten();

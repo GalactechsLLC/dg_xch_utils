@@ -203,50 +203,64 @@ fn retract_hash_drops_all_claimants_of_that_tip() {
     assert_eq!(published.load(Ordering::Relaxed), 100);
 }
 
-// A claim heavier than our peak but far SHORTER (a different chain announcing a bigger weight)
-// is quarantined instead of becoming a target below our own height. Observed on mainnet: a
-// peer announcing height ~4.76M with a heavier weight froze a node at 9.72M for 6.5 hours.
 #[test]
-fn heavier_but_far_shorter_claims_are_quarantined() {
+fn forward_target_keeps_competing_forks_without_blocking_progress() {
     let (b, published) = book();
-    let local_height = 9_719_552;
-    let local_weight = 1_000_000;
-    let honest = claim([0xAA; 32], local_height + 3, local_weight + 30);
-    let bogus = claim([0xEE; 32], 4_763_357, local_weight * 10);
+    let height = 9_719_552;
+    let local = Some((height, 1_000));
+    let honest = claim([0xAA; 32], height + 1, 1_010);
     b.record(Bytes32::const_new([1; 32]), false, honest);
-    b.record(Bytes32::const_new([2; 32]), false, bogus);
-    assert_eq!(b.heaviest(), Some(bogus));
-
-    let quarantined = b.quarantine_implausible(local_height, local_weight);
-    assert_eq!(quarantined, vec![bogus]);
-    assert!(b.is_quarantined(&bogus.header_hash));
-    assert_eq!(b.heaviest(), Some(honest));
-    assert_eq!(published.load(Ordering::Relaxed), local_height + 3);
-    // Idempotent: nothing new to quarantine on the next tick.
-    assert!(
-        b.quarantine_implausible(local_height, local_weight)
-            .is_empty()
-    );
+    let peer = Bytes32::const_new([2; 32]);
+    // Include the observed mainnet stall and the boundaries of the old 384-block heuristic.
+    for fork_height in [4_763_357, height - 385, height - 384, height - 1, height] {
+        let fork = claim([0xEE; 32], fork_height, 2_000);
+        b.record(peer, true, fork);
+        assert_eq!(b.heaviest(), Some(fork));
+        assert_eq!(b.forward_target(local), Some(honest));
+        assert_eq!(published.load(Ordering::Relaxed), height + 1);
+        assert!(!b.is_quarantined(&fork.header_hash));
+        // A rewind can make the original claim reachable without another announcement.
+        assert_eq!(b.forward_target(Some((fork_height - 1, 900))), Some(fork));
+    }
+    assert_eq!(b.forward_target(Some((height + 1, 1_010))), None);
+    assert_eq!(published.load(Ordering::Relaxed), 0);
 }
 
-// A heavier fork only slightly shorter (a plausible reorg) stays selectable, and so does a
-// shorter claim that is not heavier (it is never a target anyway).
 #[test]
-fn plausible_heavier_forks_are_left_alone() {
+fn conflicting_claims_never_quarantine_an_honest_hash() {
     let (b, _) = book();
-    let local_height = 1_000_000;
-    let local_weight = 5_000;
-    let near_fork = claim(
-        [0xAB; 32],
-        local_height - MAX_HEAVIER_SHORTER_BLOCKS,
-        local_weight + 1,
+    let local = Some((1_000, 5_000));
+    let honest = claim([0xAB; 32], 1_001, 5_010);
+    let incorrect = claim([0xAB; 32], 10, u128::MAX);
+    b.record(Bytes32::const_new([1; 32]), true, incorrect);
+    assert_eq!(b.forward_target(local), None);
+    assert!(b.record(Bytes32::const_new([2; 32]), false, honest));
+    assert_eq!(b.forward_target(local), Some(honest));
+    assert!(!b.is_quarantined(&honest.header_hash));
+    assert_eq!(b.outbound_tip(), Some(honest.height));
+}
+
+#[test]
+fn forward_target_excludes_stale_claims_even_with_a_full_quarantine_cache() {
+    let (b, published) = book();
+    for i in 0..BAD_PEAK_CACHE_SIZE {
+        b.quarantine(Bytes32::const_new([u8::try_from(i).unwrap(); 32]), 2_000);
+    }
+    let local = Some((1_000, 5_000));
+    let active = claim([0xAA; 32], 1_001, 5_001);
+    let expired_peer = Bytes32::const_new([3; 32]);
+    b.record(Bytes32::const_new([1; 32]), false, active);
+    b.record(
+        Bytes32::const_new([2; 32]),
+        true,
+        claim([0xBB; 32], 10, u128::MAX),
     );
-    let lighter_old = claim([0xCD; 32], 10, 1);
-    b.record(Bytes32::const_new([1; 32]), true, near_fork);
-    b.record(Bytes32::const_new([2; 32]), true, lighter_old);
-    assert!(
-        b.quarantine_implausible(local_height, local_weight)
-            .is_empty()
-    );
-    assert_eq!(b.heaviest(), Some(near_fork));
+    b.record(expired_peer, true, claim([0xCC; 32], 2_000, 10_000));
+    b.lock().claims.get_mut(&expired_peer).unwrap().recorded_at -=
+        STALE_CLAIM_TTL + Duration::from_secs(1);
+    assert_eq!(b.forward_target(local), Some(active));
+    assert_eq!(published.load(Ordering::Relaxed), active.height);
+    assert_eq!(b.lock().bad.len(), BAD_PEAK_CACHE_SIZE);
+    b.reconcile(&std::collections::HashSet::new());
+    assert_eq!(b.heaviest(), Some(active));
 }
