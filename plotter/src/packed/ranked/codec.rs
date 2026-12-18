@@ -137,18 +137,40 @@ pub(super) struct Alphabet<'a> {
 }
 
 impl Alphabet<'_> {
+    // Gather the requested bytes before shifting or combining the bits.
+    // Keeping both columns together exposes more independent loads to the CPU.
+    #[inline(always)]
+    fn k28_symbols(self, prefix: u64) -> u64 {
+        let mut labels = [0u32; 128];
+        let (left, right) = labels.split_at_mut(64);
+        for j in 0..64 {
+            (left[j], right[j]) = self.codec.k28(prefix | j as u64);
+        }
+        let bytes = labels.map(|x| u32::from(self.map[(x >> 3) as usize]));
+        let mut mask = 0;
+        for j in 0..64 {
+            let a = bytes[j] >> (labels[j] & 7);
+            let b = bytes[j + 64] >> (labels[j + 64] & 7);
+            mask |= u64::from(a & b & 1) << j;
+        }
+        mask
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn vector_symbols(self, prefix: u64) -> u64 {
+        self.k28_symbols(prefix)
+    }
+
     pub(super) fn symbols(self, prefix: u64) -> u64 {
         if self.codec.k() == 28 {
-            let mut fields = [(0u32, 0u32); 64];
-            for (i, f) in fields.iter_mut().enumerate() {
-                *f = self.codec.k28(prefix | i as u64);
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: The runtime check includes OS support for YMM state.
+                // All bitmap accesses use the same checked indexing as below.
+                return unsafe { self.vector_symbols(prefix) };
             }
-            let test = |field: u32| self.map[(field >> 3) as usize] >> (field & 7);
-            let mut mask = 0u64;
-            for (j, &(a, b)) in fields.iter().enumerate() {
-                mask |= u64::from(test(a) & test(b) & 1) << j;
-            }
-            return mask;
+            return self.k28_symbols(prefix);
         }
         let test = |index: usize| (self.map[index >> 3] >> (index & 7)) & 1;
         let mut mask = 0;
@@ -401,6 +423,47 @@ pub(super) fn decode(
 mod tests {
     use super::*;
 
+    #[test]
+    fn k28_symbol_masks_match_public_decoder_at_dictionary_boundaries() {
+        let params = ProofParams::for_group([21; 32].into(), 13, 3, 28, 2).unwrap();
+        let codec = Fields::new(params).unwrap();
+        let mut map = vec![0u8; bitmap_len(28)];
+        let last = (1u64 << 28) - 1;
+        for labels in [
+            0,
+            1,
+            last,
+            last << 28,
+            (last << 28) | last,
+            7 << 28 | 8,
+            31 << 28 | 32,
+        ] {
+            let v = codec.reference.encode_bits(labels);
+            let prefix = v & !MASK;
+            let a = (labels >> 28) as usize;
+            let b = (labels & last) as usize;
+            for i in [a, b] {
+                map[i >> 3] |= 1 << (i & 7);
+                let dict = Alphabet {
+                    codec: &codec,
+                    map: &map,
+                };
+                let mut expected = 0;
+                for j in 0..64 {
+                    let [x, y] = fields(&codec, prefix | j);
+                    expected |=
+                        u64::from((map[x >> 3] >> (x & 7)) & (map[y >> 3] >> (y & 7)) & 1) << j;
+                }
+                assert_eq!(dict.k28_symbols(prefix), expected);
+                assert_eq!(dict.symbols(prefix), expected);
+            }
+            let dict = Alphabet {
+                codec: &codec,
+                map: &map,
+            };
+            assert_ne!(dict.symbols(prefix) & (1 << (v & MASK)), 0);
+        }
+    }
     #[test]
     fn dispatched_and_portable_k28_batches_match_reference_including_tails() {
         let params = ProofParams::for_group([90; 32].into(), 23, 8, 28, 2).unwrap();
