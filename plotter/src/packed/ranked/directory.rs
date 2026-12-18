@@ -3,6 +3,9 @@
 //! by count/length streams and a six-byte row for each run of 256 regions.
 //! A CRC covers the bitmap and fixed table, whose integrity affects unrelated
 //! challenges. The final group trailer stores one absolute end per member.
+//! A V5 run can code each region's terminal byte jointly with its length.
+//! The high bit of the stream length marks this mode, consistently across
+//! the member. Old V5 runs and V4 use the unchanged byte-aligned format.
 use super::codec::{self, Alphabet, MAX_COUNT};
 use super::rectangles;
 use crate::packed::{
@@ -27,10 +30,38 @@ const ROW: usize = 6;
 const CHECKSUM: u64 = 4;
 const MAX_BODY: usize = 8 * MAX_COUNT;
 const MAX_STREAM: usize = 4 + RUN * 8;
-const _: () = assert!(MAX_STREAM <= u16::MAX as usize);
+const JOINT: u16 = 1 << 15;
+const _: () = assert!(MAX_STREAM < JOINT as usize);
 const WORK: u64 = 1 << 19;
 static COUNTS: LazyLock<Row> = LazyLock::new(|| Row::poisson(128));
+static RESIDUAL_COUNTS: LazyLock<Row> = LazyLock::new(|| Row::poisson(122));
 static LENGTHS: LazyLock<Row> = LazyLock::new(|| Row::new(&[1, 5, 80, 165, 36, 2, 1]));
+
+// An aligned terminal byte has s trailing zero bits. Its other bits apart
+// from the first one are nearly uniform. Model the byte length relative to
+// the prediction in half-bit units, conditioned on s. These fixed masses
+// and centers were fitted to k28 strength-2 residuals. They cost no bytes
+// per member. The integer curve is round(100000 * exp(-i² / 72)), so the
+// wire format never depends on floating point or a runtime training file.
+static TERMINALS: LazyLock<[Row; 8]> = LazyLock::new(|| {
+    const MASS: [u64; 9] = [35, 80, 103, 114, 119, 122, 123, 124, 180];
+    const CENTER: [i32; 9] = [-18, -17, -16, -14, -12, -11, -9, -7, -6];
+    const CURVE: [u64; 30] = [
+        100000, 98621, 94596, 88250, 80074, 70665, 60653, 50634, 41111, 32465, 24935, 18627, 13534,
+        9563, 6573, 4394, 2857, 1806, 1111, 665, 387, 219, 120, 64, 34, 17, 8, 4, 2, 1,
+    ];
+    std::array::from_fn(|phase| {
+        let mut weights = [0; 7 * 256];
+        for (symbol, w) in weights.iter_mut().enumerate() {
+            let s = (symbol as u8).trailing_zeros() as usize;
+            let delta = (symbol >> 8) as i32 - 3;
+            let distance = (2 * (8 * delta - phase as i32)).abs_diff(CENTER[s]);
+            let density = CURVE.get(distance as usize).copied().unwrap_or(0);
+            *w = (MASS[s] * density) << s.min(7);
+        }
+        Row::new(&weights)
+    })
+});
 
 fn runs(k: u8) -> usize {
     (1usize << (k - RANKED_BITS)) / RUN
@@ -73,14 +104,15 @@ pub(crate) fn valid_index(
 // A list spans twice as many addresses as a v3 list. At typical occupancy
 // the rank saves about 1.55 bits per value. A wrong estimate only changes
 // the length code. Both tails have a literal escape.
-fn estimate(k: u8, n: usize) -> i32 {
+fn estimate_bits(k: u8, n: usize) -> usize {
     let shape = MODEL.list(k, n);
     let delta = (71 * n + 64) / 128;
-    ((8 * shape.bytes + shape.radix.ilog2() as usize + 8 - delta) / 8) as i32
+    8 * shape.bytes + shape.radix.ilog2() as usize + 8 - delta
 }
 
 #[derive(Default)]
 pub(super) struct Writer {
+    pub(super) joint: bool,
     code: Encoder,
     streams: Vec<u8>,
     table: Vec<u8>,
@@ -88,34 +120,60 @@ pub(super) struct Writer {
     count: usize,
 }
 impl Writer {
-    pub fn push(&mut self, k: u8, n: usize, len: usize) -> Result<()> {
-        if !codec::valid_region(n, len) {
+    pub fn new(joint: bool) -> Self {
+        Self {
+            joint,
+            ..Self::default()
+        }
+    }
+
+    pub fn push(&mut self, k: u8, n: usize, stored: usize, terminal: Option<u8>) -> Result<()> {
+        let len = stored + usize::from(terminal.is_some());
+        if stored == 0
+            || (self.joint && n <= MAX) != terminal.is_some()
+            || !codec::valid_region(n, len)
+        {
             return Err(invalid("invalid ranked descriptor"));
         }
         if self.count.is_multiple_of(RUN) {
             self.code.start_directory();
         }
-        self.code.put(&COUNTS, n.min(MAX + 1));
+        let counts = if self.joint {
+            &RESIDUAL_COUNTS
+        } else {
+            &COUNTS
+        };
+        self.code.put(counts, n.min(MAX + 1));
         if n > MAX {
             self.code.uniform((n - 1) as u16, MAX_COUNT as u32);
         } else {
-            let symbol = (len as i32 - estimate(k, n) + 3).clamp(0, 6);
-            self.code.put(&LENGTHS, symbol as usize);
+            let bits = estimate_bits(k, n);
+            let symbol = (len as i32 - (bits / 8) as i32 + 3).clamp(0, 6) as usize;
+            if let Some(byte) = terminal {
+                self.code
+                    .put(&TERMINALS[bits & 7], (symbol << 8) | byte as usize);
+            } else {
+                self.code.put(&LENGTHS, symbol);
+            }
             if matches!(symbol, 0 | 6) {
                 self.code.uniform((len - 1) as u16, (MAX * 8) as u32);
             }
         }
-        self.bytes += len as u32;
+        self.bytes += stored as u32;
         self.count += 1;
         if self.count.is_multiple_of(RUN) {
-            let bytes = self.code.finish_directory();
+            let bytes = if self.joint {
+                self.code.finish_short()
+            } else {
+                self.code.finish_directory()
+            };
             if bytes.len() > MAX_STREAM {
                 return Err(invalid("oversized ranked index stream"));
             }
             self.streams.extend_from_slice(bytes);
             self.table.extend_from_slice(&self.bytes.to_le_bytes());
-            self.table
-                .extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            let size = bytes.len() as u16 | if self.joint { JOINT } else { 0 };
+            self.table.extend_from_slice(&size.to_le_bytes());
             self.bytes = 0;
         }
         Ok(())
@@ -163,13 +221,26 @@ struct Region {
     offset: u32,
     bytes: u32,
     count: usize,
+    terminal: Option<u8>,
 }
 
-fn decode_stream(k: u8, stream: &[u8], payload: u64, regions: &mut [Region]) -> Result<()> {
-    let mut code = Decoder::directory(stream)?;
+fn decode_stream(
+    k: u8,
+    stream: &[u8],
+    payload: u64,
+    regions: &mut [Region],
+    joint: bool,
+) -> Result<()> {
+    let mut code = if joint {
+        Decoder::short(stream)?
+    } else {
+        Decoder::directory(stream)?
+    };
+    let counts = if joint { &RESIDUAL_COUNTS } else { &COUNTS };
     let mut offset = 0;
     for region in regions {
-        let n = code.get(&COUNTS);
+        let n = code.get(counts);
+        let mut terminal = None;
         let (count, len) = if n > MAX {
             let count = usize::from(code.uniform(MAX_COUNT as u32)) + 1;
             if count <= MAX {
@@ -180,8 +251,15 @@ fn decode_stream(k: u8, stream: &[u8], payload: u64, regions: &mut [Region]) -> 
             if n == 0 {
                 return Err(invalid("empty ranked region"));
             }
-            let symbol = code.get(&LENGTHS);
-            let pred = estimate(k, n);
+            let bits = estimate_bits(k, n);
+            let symbol = if joint {
+                let both = code.get(&TERMINALS[bits & 7]);
+                terminal = Some(both as u8);
+                both >> 8
+            } else {
+                code.get(&LENGTHS)
+            };
+            let pred = (bits / 8) as i32;
             let len = if matches!(symbol, 0 | 6) {
                 let len = usize::from(code.uniform((MAX * 8) as u32)) + 1;
                 if (len as i32 - pred + 3).clamp(0, 6) as usize != symbol {
@@ -193,20 +271,26 @@ fn decode_stream(k: u8, stream: &[u8], payload: u64, regions: &mut [Region]) -> 
             };
             (n, len)
         };
-        if !codec::valid_region(count, len) {
+        if !codec::valid_region(count, len) || (terminal.is_some() && len < 2) {
             return Err(invalid("ranked region length out of bounds"));
         }
+        let stored = len as u32 - u32::from(terminal.is_some());
         *region = Region {
             offset,
-            bytes: len as u32,
+            bytes: stored,
             count,
+            terminal,
         };
-        offset += len as u32;
+        offset += stored;
     }
     if u64::from(offset) != payload {
         return Err(invalid("ranked region sizes do not cover run"));
     }
-    code.finish_directory()
+    if joint {
+        code.finish_short()
+    } else {
+        code.finish_directory()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -222,12 +306,15 @@ struct MapSource {
 }
 
 impl MapSource {
+    // The rectangle and raw bitmap streams carry checksums over the exact
+    // bytes we read. A coded bitmap is checked only after expansion. In that
+    // case skip hashing the compressed bytes and return the empty CRC.
     fn read(
         &self,
         input: &mut (impl Read + Seek),
         start: u64,
         map: &mut [u8],
-        table: &[u8],
+        table: Option<&[u8]>,
         cancelled: &AtomicBool,
     ) -> Result<u32> {
         const BLOCK: usize = 2 << 20;
@@ -238,12 +325,18 @@ impl MapSource {
             && map.len() > BLOCK
         {
             use std::os::unix::fs::FileExt;
-            let parts: Vec<Result<crc32fast::Hasher>> = map
-                .par_chunks_mut(BLOCK)
-                .enumerate()
+            let read_block = |(i, block): (usize, &mut [u8])| -> Result<()> {
+                check_cancelled(cancelled)?;
+                file.read_exact_at(block, start + (i * BLOCK) as u64)
+            };
+            let blocks = map.par_chunks_mut(BLOCK).enumerate();
+            let Some(table) = table else {
+                blocks.try_for_each(read_block)?;
+                return Ok(0);
+            };
+            let parts: Vec<Result<crc32fast::Hasher>> = blocks
                 .map(|(i, block)| {
-                    check_cancelled(cancelled)?;
-                    file.read_exact_at(block, start + (i * BLOCK) as u64)?;
+                    read_block((i, block))?;
                     let mut crc = crc32fast::Hasher::new();
                     crc.update(block);
                     Ok(crc)
@@ -261,7 +354,7 @@ impl MapSource {
             check_cancelled(cancelled)?;
             input.read_exact(block)?;
         }
-        Ok(checksum(map, table))
+        Ok(table.map_or(0, |rows| checksum(map, rows)))
     }
 }
 
@@ -279,6 +372,7 @@ struct Buffers {
 
 struct Member {
     index: u16,
+    joint: bool,
     focus: Option<rectangles::Regions>,
     codec: codec::Fields,
     buffers: Buffers,
@@ -320,10 +414,18 @@ impl Member {
         let mut positions = allocate(n + 1)?;
         let mut payload = 0u64;
         let mut stream = 0;
+        let joint = table[5] & 128 != 0;
+        if joint && !info.is_rectangular() {
+            return Err(invalid("unexpected ranked terminal coding"));
+        }
         for row in table.as_chunks::<ROW>().0 {
             positions.push(Position { payload, stream });
             let size = u32::from_le_bytes([row[0], row[1], row[2], row[3]]) as usize;
-            let len = u16::from_le_bytes([row[4], row[5]]) as usize;
+            let raw = u16::from_le_bytes([row[4], row[5]]);
+            if (raw & JOINT != 0) != joint {
+                return Err(invalid("inconsistent ranked terminal coding"));
+            }
+            let len = (raw & !JOINT) as usize;
             if !(RUN..=RUN * MAX_BODY).contains(&size) || !(4..=MAX_STREAM).contains(&len) {
                 return Err(invalid("invalid ranked run length"));
             }
@@ -357,7 +459,7 @@ impl Member {
                 &mut scratch,
                 focus,
                 cancelled,
-                |input, bytes| source.read(input, span.start + 8, bytes, &[], cancelled),
+                |input, bytes| source.read(input, span.start + 8, bytes, Some(&[]), cancelled),
             )?
         } else {
             if start - span.start != size as u64 {
@@ -378,10 +480,10 @@ impl Member {
             }
         }
         let actual = if prefix.stored == size {
-            source.read(input, map_start, &mut map, &table, cancelled)?
+            source.read(input, map_start, &mut map, Some(&table), cancelled)?
         } else {
             let bytes = scratch.coded(prefix.stored)?;
-            source.read(input, map_start, bytes, &[], cancelled)?;
+            source.read(input, map_start, bytes, None, cancelled)?;
             scratch.decode_map(&mut map, cancelled)?;
             checksum(&map, &table)
         };
@@ -395,6 +497,7 @@ impl Member {
         regions.resize(RUN, Region::default());
         Ok(Self {
             index,
+            joint,
             focus,
             codec,
             buffers: Buffers { map, scratch },
@@ -423,6 +526,7 @@ impl Member {
                 stream,
                 b.payload - a.payload,
                 &mut self.regions,
+                self.joint,
             )?;
             self.cached = Some(run);
         }
@@ -438,11 +542,18 @@ impl Member {
     fn decode(
         &self,
         index: u64,
-        n: usize,
+        region: Region,
         data: &[u8],
         cancelled: &AtomicBool,
     ) -> Result<Vec<u64>> {
-        let base = codec::decode(self.dict(), index, n, data, cancelled)?;
+        let base = codec::decode(
+            self.dict(),
+            index,
+            region.count,
+            data,
+            region.terminal,
+            cancelled,
+        )?;
         rectangles::merge(base, &self.extra, index, self.codec.k() as u8)
     }
 }
@@ -628,7 +739,7 @@ impl Directory {
         let mut data = allocate(desc.bytes as usize)?;
         data.resize(desc.bytes as usize, 0);
         input.read_exact(&mut data)?;
-        m.decode(region as u64, desc.count, &data, cancelled)
+        m.decode(region as u64, desc, &data, cancelled)
     }
 
     /// Each challenge needs four lists from this member. Read the directory
@@ -672,8 +783,12 @@ impl Directory {
             .enumerate()
             .try_for_each(|(i, list)| -> Result<()> {
                 let index = indexes[i];
-                let n = descriptors[i].1.count;
-                let mut values = member.decode(u64::from(index / 2), n, &bodies[i], cancelled)?;
+                let mut values = member.decode(
+                    u64::from(index / 2),
+                    descriptors[i].1,
+                    &bodies[i],
+                    cancelled,
+                )?;
                 values.retain(|&v| v >> (info.k + 6) == u64::from(index));
                 *list = values;
                 Ok(())
@@ -708,11 +823,93 @@ impl Directory {
                 let begin = (desc.offset - origin) as usize;
                 m.decode(
                     (first + i) as u64,
-                    desc.count,
+                    *desc,
                     &buf[begin..begin + desc.bytes as usize],
                     cancelled,
                 )
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_streams_cover_terminals_length_tails_and_literal_counts() {
+        for k in (18..=28).step_by(2) {
+            for joint in [false, true] {
+                let mut writer = Writer::new(joint);
+                let mut cursor = 0;
+                for case in 0..12 {
+                    let mut payload = 0;
+                    let mut expected = Vec::new();
+                    for i in 0..RUN {
+                        let n = match case {
+                            0..=6 => 80 + i,
+                            7 => 1,
+                            8 | 9 => MAX,
+                            10 => MAX + 1,
+                            _ => MAX_COUNT,
+                        };
+                        let terminal = (joint && n <= MAX).then_some(i as u8);
+                        let len = match case {
+                            0..=6 => estimate_bits(k, n) / 8 + case - 3,
+                            7 | 8 => 2,
+                            _ => n * 8,
+                        };
+                        let stored = len - usize::from(terminal.is_some());
+                        writer.push(k, n, stored, terminal).unwrap();
+                        expected.push((payload, stored, n, terminal));
+                        payload += stored;
+                    }
+                    let row = &writer.table[case * ROW..];
+                    let size = u16::from_le_bytes([row[4], row[5]]);
+                    assert_eq!(size & JOINT != 0, joint);
+                    let stream = &writer.streams[cursor..];
+                    assert_eq!(usize::from(size & !JOINT), stream.len());
+                    let mut regions = [Region::default(); RUN];
+                    decode_stream(k, stream, payload as u64, &mut regions, joint).unwrap();
+                    for (r, e) in regions.iter().zip(expected) {
+                        assert_eq!(
+                            (r.offset as usize, r.bytes as usize, r.count, r.terminal),
+                            e
+                        );
+                    }
+                    assert!(
+                        decode_stream(k, stream, 1 + payload as u64, &mut regions, joint).is_err()
+                    );
+                    // The CRC-protected row fixes the precise length. A
+                    // shorter stream can itself be a different valid code.
+                    let shorter = &stream[..stream.len() - 1];
+                    if decode_stream(k, shorter, payload as u64, &mut regions, joint).is_ok() {
+                        let mut check = Writer::new(joint);
+                        for r in regions {
+                            check
+                                .push(k, r.count, r.bytes as usize, r.terminal)
+                                .unwrap();
+                        }
+                        assert_eq!(check.streams, shorter, "k={k} joint={joint} case={case}");
+                    }
+                    let mut longer = stream.to_vec();
+                    longer.push(0);
+                    assert!(
+                        decode_stream(k, &longer, payload as u64, &mut regions, joint).is_err()
+                    );
+                    cursor += stream.len();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_mode_is_mandatory_only_for_coded_joint_regions() {
+        let mut joint = Writer::new(true);
+        assert!(joint.push(28, 1, 0, Some(0)).is_err());
+        assert!(joint.push(28, 1, 8, Some(0)).is_err());
+        assert!(joint.push(28, MAX, 255, None).is_err());
+        assert!(joint.push(28, MAX + 1, (MAX + 1) * 8 - 1, Some(0)).is_err());
+        assert!(Writer::new(false).push(28, 1, 2, Some(0)).is_err());
     }
 }

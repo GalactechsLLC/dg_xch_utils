@@ -348,7 +348,7 @@ fn convert<const RECTANGLES: bool>(
                     map: &map,
                 };
                 out.write_all(&map)?;
-                let mut batch = Batch::new(info.k);
+                let mut batch = Batch::new(info.k, false);
                 if let Some((file, _)) = &mut scratch {
                     for offset in order.into_iter().rev() {
                         block.read(file, offset, info.k, cancelled)?;

@@ -153,6 +153,23 @@ impl Code {
         self.front
     }
 
+    /// Rectangle regions carry their terminal byte in the directory. Choose
+    /// the admissible byte with the most trailing zero bits, counting 0 as 8.
+    #[inline(always)]
+    pub(crate) fn finish_coarsest(mut self) -> (usize, u8) {
+        // Work in unwrapped coordinates so choosing byte zero across a
+        // boundary still propagates the carry through the preceding bytes.
+        let first = ((self.low + u64::from(NORMAL) - 1) >> 24) as u32;
+        let last = ((self.low + u64::from(self.range) - 1) >> 24) as u32;
+        // The highest differing bit of first-1 and last gives the coarsest
+        // grid boundary in [first, last]. Wrapping first-1 covers first=0.
+        let different = first.wrapping_sub(1) ^ last;
+        let shift = (31 - different.leading_zeros()).min(8);
+        let point = last & (u32::MAX << shift);
+        self.low = u64::from(point) << 24;
+        (self.finish_short(), point as u8)
+    }
+
     #[inline(always)]
     fn advance(&mut self, a: u64, b: u64) -> bool {
         if b <= a || b > u64::from(self.range) {
@@ -603,6 +620,42 @@ mod tests {
                     assert_eq!(&slot[start..start + expected.len()], expected);
                     assert!(slot[..start].iter().all(|&v| v == 0xa5));
                     assert!(slot[start + expected.len()..].iter().all(|&v| v == 0xa5));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coarsest_terminal_matches_grid_search_and_carries_through_flushed_words() {
+        let grid = u64::from(NORMAL);
+        for byte in 0..512 {
+            for offset in [0, 1, grid - 1] {
+                let low = byte * grid + offset;
+                for range in [NORMAL, NORMAL + 1, 7 * NORMAL, 128 * NORMAL, u32::MAX] {
+                    let end = low + u64::from(range);
+                    if end > 1 << 33 {
+                        continue;
+                    }
+                    // Independent reference, trying all nine possible grids.
+                    let point = (24..=32)
+                        .rev()
+                        .map(|shift| low.next_multiple_of(1u64 << shift))
+                        .find(|&p| p < end)
+                        .unwrap();
+                    let mut slot = [0xa5; 12];
+                    let mut code = unsafe { Code::short(slot[1..].as_mut_ptr(), 10) };
+                    for i in 0..9 {
+                        code.low = if i == 0 { 0x5500_0000 } else { 0xff00_0000 };
+                        assert!(code.shift());
+                    }
+                    code.low = low;
+                    code.range = range;
+                    let terminal = (point >> 24) as u8;
+                    assert_eq!(code.finish_coarsest(), (10, terminal));
+                    let carry = point >= 1 << 32;
+                    assert_eq!(slot[1], 0x55 + u8::from(carry));
+                    assert_eq!(slot[2..10], [if carry { 0 } else { 0xff }; 8]);
+                    assert_eq!((slot[0], slot[10], slot[11]), (0xa5, terminal, 0xa5));
                 }
             }
         }

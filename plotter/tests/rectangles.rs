@@ -127,19 +127,22 @@ fn u32_at(data: &[u8], offset: usize) -> usize {
 }
 
 // V5 puts the endpoint table before each otherwise ordinary ranked member.
-// Read those residuals as V4 to check that only the merge returns the six edges.
+// Substitute empty endpoint tables to check that only the merge returns
+// the six edges. This fixture uses k18 with uncompressed bitmaps.
 fn residual_only(data: &[u8]) -> Vec<u8> {
     assert_eq!(&data[..5], packed::RECTANGLE_MAGIC);
     let trailer = u64_at(data, 42);
     let mut start = 51 + usize::from(data[50]);
     let mut residual = data[..start].to_vec();
-    residual[..5].copy_from_slice(packed::RANKED_MAGIC);
     let mut ends = Vec::new();
     for offset in (trailer..data.len()).step_by(8) {
         let end = u64_at(data, offset);
         let len = u32_at(data, start);
         assert!(len > 28, "expected nonempty endpoint records");
         assert!(u32_at(data, start + 8 + 4) > 0, "missing three-by-two row");
+        residual.extend_from_slice(&28u32.to_le_bytes());
+        residual.extend_from_slice(&crc32fast::hash(&[0; 28]).to_le_bytes());
+        residual.extend_from_slice(&[0; 28]);
         residual.extend_from_slice(&data[start + 8 + len..end]);
         ends.push(residual.len() as u64);
         start = end;
@@ -184,7 +187,7 @@ fn rectangles_restore_exactly_and_merge_every_challenge_range() {
     let mut plain = PlotReader::open(&standard, false, 8 << 20).unwrap();
     let residual = residual_only(&bytes);
     let mut base = PlotReader::from_reader(Cursor::new(residual), false, 8 << 20).unwrap();
-    assert!(base.info.is_ranked() && !base.info.is_rectangular());
+    assert!(base.info.is_rectangular() && base.info.file_bytes < original.info.file_bytes);
     assert!(reader.select_group_member(2).is_err());
     let mut rng = StdRng::seed_from_u64(0x0507);
     for member in [1, 0] {
@@ -315,7 +318,9 @@ fn bitmap(bytes: &[u8], start: usize, end: usize) -> std::ops::Range<usize> {
     let mut first = table;
     for row in (table..end - 4).step_by(6) {
         first -= u32_at(bytes, row);
-        first -= usize::from(u16::from_le_bytes([bytes[row + 4], bytes[row + 5]]));
+        let encoded = u16::from_le_bytes([bytes[row + 4], bytes[row + 5]]);
+        assert_ne!(encoded & 0x8000, 0);
+        first -= usize::from(encoded & 0x7fff);
     }
     assert!(u32_at(bytes, start + 12) > 0, "missing planted rectangle");
     start + 8 + u32_at(bytes, start)..first
@@ -458,6 +463,16 @@ fn rectangle_corruption_is_detected_on_the_affected_member() {
         bad[offset] ^= 1;
         reject(bad);
     }
+    // Keep the CRC valid while changing just one run to the legacy mode.
+    let mut bad = bytes.clone();
+    let table = trailer - 4 - 6 * (1 << (K - packed::RECTANGLE_BITS));
+    assert_ne!(bad[table + 11] & 128, 0);
+    bad[table + 11] ^= 128;
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&bad[map..map + (1 << (K - 3))]);
+    crc.update(&bad[table..trailer - 4]);
+    bad[trailer - 4..trailer].copy_from_slice(&crc.finalize().to_le_bytes());
+    reject(bad);
     // A valid CRC does not exempt malformed counts from the expansion bound.
     let mut bad = bytes;
     bad[body..body + 4].copy_from_slice(&u32::MAX.to_le_bytes());

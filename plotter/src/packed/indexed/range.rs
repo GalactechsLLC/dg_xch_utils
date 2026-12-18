@@ -75,6 +75,23 @@ impl Encoder {
         &self.bytes
     }
 
+    /// Choose the byte with the most trailing zeros in the final interval.
+    /// Its low byte goes in the directory, but any carry still belongs to
+    /// the body. Keep both endpoints unwrapped until the carry is applied.
+    pub(in crate::packed) fn finish_aligned(&mut self) -> &[u8] {
+        let unit = u64::from(NORMAL);
+        let first = self.low.div_ceil(unit);
+        let last = (self.low + u64::from(self.range) - 1) / unit;
+        let shift = if first == 0 {
+            8
+        } else {
+            ((first - 1) ^ last).ilog2().min(8)
+        };
+        self.low = first.next_multiple_of(1 << shift) * unit;
+        self.shift();
+        &self.bytes
+    }
+
     pub(in crate::packed) fn finish_directory(&mut self) -> &[u8] {
         for _ in 0..4 {
             self.shift();
@@ -120,6 +137,7 @@ impl Encoder {
 
 pub(in crate::packed) struct Decoder<'a> {
     body: &'a [u8],
+    terminal: Option<u8>,
     code: u32,
     range: u32,
     pos: usize,
@@ -135,6 +153,7 @@ impl<'a> Decoder<'a> {
             | u32::from(body.get(1).copied().unwrap_or(0));
         Ok(Self {
             body,
+            terminal: None,
             code,
             range: radix << 16,
             pos: 2,
@@ -152,6 +171,7 @@ impl<'a> Decoder<'a> {
         }
         Ok(Self {
             body,
+            terminal: None,
             code,
             range: u32::MAX,
             pos: 4,
@@ -159,15 +179,23 @@ impl<'a> Decoder<'a> {
     }
 
     pub(in crate::packed) fn short(body: &'a [u8]) -> Result<Self> {
+        Self::ranked(body, None)
+    }
+
+    pub(in crate::packed) fn ranked(body: &'a [u8], terminal: Option<u8>) -> Result<Self> {
         let mut head = [0; 4];
         let n = body.len().min(4);
         head[..n].copy_from_slice(&body[..n]);
+        if n < 4 {
+            head[n] = terminal.unwrap_or_default();
+        }
         let code = u32::from_be_bytes(head);
         if n == 0 || code == u32::MAX {
             return Err(invalid("invalid ranked region prefix"));
         }
         Ok(Self {
             body,
+            terminal,
             code,
             range: u32::MAX,
             pos: 4,
@@ -175,8 +203,18 @@ impl<'a> Decoder<'a> {
     }
 
     pub(in crate::packed) fn finish_short(self) -> Result<()> {
-        // Exactly three zero lookahead bytes follow the final byte.
-        if self.pos != self.body.len() + 3 || self.code >= NORMAL {
+        if let Some(byte) = self.terminal {
+            // Both adjacent coarser points must lie outside the final
+            // interval. A zero byte is already at maximum alignment.
+            let step = u64::from(NORMAL) << byte.trailing_zeros();
+            if self.pos != self.body.len() + 4
+                || self.code >= self.range
+                || u64::from(self.code) >= step
+                || u64::from(self.range - self.code) > step
+            {
+                return Err(invalid("noncanonical ranked terminal byte"));
+            }
+        } else if self.pos != self.body.len() + 3 || self.code >= NORMAL {
             return Err(invalid("unexpected ranked region termination"));
         }
         Ok(())
@@ -217,7 +255,14 @@ impl<'a> Decoder<'a> {
         self.range = upper - lower;
         while self.range < NORMAL {
             self.range <<= 8;
-            self.code = (self.code << 8) | u32::from(self.body.get(self.pos).copied().unwrap_or(0));
+            let next = self.body.get(self.pos).copied().unwrap_or_else(|| {
+                if self.pos == self.body.len() {
+                    self.terminal.unwrap_or_default()
+                } else {
+                    0
+                }
+            });
+            self.code = (self.code << 8) | u32::from(next);
             self.pos += 1;
         }
     }
@@ -299,5 +344,58 @@ impl<'a> Decoder<'a> {
         let bound = |x: u32| (u64::from(self.range) * u64::from(x) / u64::from(radix)) as u32;
         self.advance(bound(v), bound(v + 1));
         v as u16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligned_point_matches_exhaustive_search_including_carries() {
+        let unit = u64::from(NORMAL);
+        for lo in [0, 1, 127, 128, 223, 254, 255, 256, 257, 260] {
+            for step in [0, 1, unit - 1] {
+                let low = lo * unit + step;
+                for span in [NORMAL, NORMAL + 1, 7 * NORMAL, 127 * NORMAL, u32::MAX] {
+                    // A normalized interval never crosses two carry boundaries.
+                    if low + u64::from(span) >= 1u64 << 33 {
+                        continue;
+                    }
+                    let first = low.div_ceil(unit);
+                    let last = (low + u64::from(span) - 1) / unit;
+                    let point = (first..=last)
+                        .max_by_key(|&v| (v as u8).trailing_zeros())
+                        .unwrap();
+                    let mut encoder = Encoder {
+                        low,
+                        range: span,
+                        bytes: vec![42, 255, 255],
+                    };
+                    let bytes = encoder.finish_aligned();
+                    assert_eq!(bytes[3], point as u8);
+                    assert_eq!(
+                        &bytes[..3],
+                        if point >= 256 {
+                            &[43, 0, 0]
+                        } else {
+                            &[42, 255, 255]
+                        }
+                    );
+                    // Probe every alternative termination in this exact
+                    // interval. Only the maximally aligned point is valid.
+                    for i in first..=last {
+                        let reader = Decoder {
+                            body: &bytes[..3],
+                            terminal: Some(i as u8),
+                            pos: 7,
+                            range: span,
+                            code: (i * unit - low) as u32,
+                        };
+                        assert_eq!(reader.finish_short().is_ok(), i == point);
+                    }
+                }
+            }
+        }
     }
 }

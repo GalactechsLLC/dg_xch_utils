@@ -1,6 +1,9 @@
 //! Seven little-endian u32 counts, followed by one Elias–Fano section for
 //! each nonempty row class. The upper bit vector and the fixed-width fields
 //! are separately byte-aligned, LSB first. All lengths follow from the counts.
+//! The top bit of the first count flags a tail for unions of rectangles.
+//! No ordinary count can use this bit under the per-member edge limit.
+mod extra;
 use super::codec::Fields;
 use crate::invalid;
 use dg_xch_pos2::compute::{allocate, check_cancelled};
@@ -9,6 +12,7 @@ use std::io::Result;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 const HEADER: usize = 7 * 4;
+const UNION: u32 = 1 << 31;
 const BATCH: usize = 8192;
 const _: () = assert!(BATCH > 0 && BATCH.is_multiple_of(8));
 
@@ -221,6 +225,27 @@ pub(super) fn encode(
     Ok(bytes)
 }
 
+pub(super) fn union(
+    k: u8,
+    rows: &mut super::Rows,
+    patterns: &mut [super::Pattern],
+    cancelled: &AtomicBool,
+) -> Result<Option<Vec<u8>>> {
+    let (base, extra) = rayon::join(
+        || encode(k, rows, cancelled),
+        || extra::encode(k, patterns, cancelled),
+    );
+    let (mut base, extra) = (base?, extra?);
+    if extra.is_empty() || base.len() + extra.len() > 1usize << (k - 2) {
+        return Ok(None);
+    }
+    base.try_reserve_exact(extra.len())
+        .map_err(std::io::Error::other)?;
+    base[3] |= (UNION >> 24) as u8;
+    base.extend_from_slice(&extra);
+    Ok(Some(base))
+}
+
 // The section plan and the number of ones in each block are checked before
 // reading the body. No individual field spans more than eight bytes.
 #[inline]
@@ -336,19 +361,34 @@ pub(super) fn scan(
         .get(..HEADER)
         .ok_or_else(|| invalid("short rectangle header"))?;
     let words = header.as_chunks::<4>().0;
-    let counts = std::array::from_fn(|i| u32::from_le_bytes(words[i]) as usize);
+    let mut counts: [usize; 7] = std::array::from_fn(|i| u32::from_le_bytes(words[i]) as usize);
+    let extended = counts[0] & UNION as usize != 0;
+    counts[0] &= !(UNION as usize);
     let plan = Plan::new(codec.k(), counts)?;
-    if bytes.len() != plan.bytes {
+    if bytes.len() < plan.bytes || bytes.len() > 1usize << (codec.k() - 2) {
         return Err(invalid("incorrect rectangle data length"));
     }
+    let (bytes, tail) = bytes.split_at(plan.bytes);
+    if extended == tail.is_empty() {
+        return Err(invalid("missing or unexpected rectangle extension"));
+    }
+    let added = if extended {
+        extra::count(codec.k(), tail)?
+    } else {
+        0
+    };
+    if (extended && added == 0) || added > (1usize << (codec.k() - 4)) - plan.fragments {
+        return Err(invalid("invalid rectangle extension size"));
+    }
+    let total = plan.fragments + added;
     let limit = focus.map_or(0, |f| super::codec::MAX_COUNT * f.len());
-    let mut selected = allocate(limit.min(plan.fragments))?;
+    let mut selected = allocate(limit.min(total))?;
     let words = if focus.is_some() {
         plan.fragments.min(1 << 21)
     } else {
         plan.fragments
     };
-    let mut scratch = allocate(words)?;
+    let mut scratch = allocate(if focus.is_some() { words } else { total })?;
     rayon::iter::repeat_n(0u64, words)
         .with_min_len(1 << 16)
         .collect_into_vec(&mut scratch);
@@ -443,6 +483,14 @@ pub(super) fn scan(
     }
     check_cancelled(cancelled)?;
     let mut fragments = if focus.is_some() { selected } else { scratch };
+    if extended {
+        extra::expand(codec, tail, marks, focus, &mut fragments, cancelled)?;
+        if (focus.is_none() && fragments.len() != total)
+            || (focus.is_some() && fragments.len() > limit)
+        {
+            return Err(invalid("invalid rectangle extension output"));
+        }
+    }
     fragments.par_sort_unstable();
     check_cancelled(cancelled)?;
     if fragments
@@ -461,6 +509,97 @@ mod tests {
 
     static RUN: AtomicBool = AtomicBool::new(false);
     type Rows = [Vec<[u32; 10]>; 7];
+
+    #[test]
+    fn overlapping_components_preserve_edges_in_full_and_focused_reads() {
+        use super::super::{RectangleTable, hints};
+        let k = 20;
+        let params = dg_xch_pos2::ProofParams::for_group([37; 32].into(), 1, 8, k, 2).unwrap();
+        let codec = Fields::new(params.clone()).unwrap();
+        // One regular row, two squares sharing exactly one edge, and a
+        // complete 2 × 3. The absent cells of the two squares must stay absent.
+        let mut input = vec![
+            [0, 1, 2, 3],
+            [10, 11, 12, 13],
+            [11, 15, 13, 17],
+            [21, 22, 23, 24],
+            [21, 22, 23, 25],
+            [21, 22, 24, 25],
+        ];
+        let mut expected = Vec::new();
+        for &[a, c, b, d] in &input {
+            for x in [a, c] {
+                for y in [b, d] {
+                    expected.push(
+                        codec
+                            .reference
+                            .encode_bits((u64::from(x) << k) | u64::from(y)),
+                    );
+                }
+            }
+        }
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(expected.len(), 17);
+        let table = RectangleTable::from_candidates(&params, input.clone(), &RUN).unwrap();
+        assert_eq!(table.fragments(), expected);
+        assert_ne!(table.bytes[3] & 128, 0);
+        input.reverse();
+        let other = RectangleTable::from_candidates(&params, input, &RUN).unwrap();
+        assert_eq!(other.bytes, table.bytes);
+        let mask = hints(1 << (k - 3)).unwrap();
+        for &v in &expected {
+            let focus = [(v >> (k + 7)) as u32; 4];
+            let actual = scan(&codec, &table.bytes, Some(focus), &mask, &RUN).unwrap();
+            let matching: Vec<_> = expected
+                .iter()
+                .copied()
+                .filter(|&w| (w >> (k + 7)) == (v >> (k + 7)))
+                .collect();
+            assert_eq!(actual, matching);
+        }
+        for label in [0, 1, 2, 3, 10, 11, 12, 13, 15, 17, 21, 22, 23, 24, 25] {
+            assert_ne!(
+                mask[label / 8].load(Ordering::Relaxed) & (1 << (label % 8)),
+                0
+            );
+        }
+        let mut missing = table.bytes.clone();
+        missing[3] &= 127;
+        assert!(decode(&codec, &missing, &RUN).is_err());
+        let mut rows = Rows::default();
+        rows[0].push([2, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+        let plain = encode(k, &mut rows, &RUN).unwrap();
+        assert!(decode(&codec, &table.bytes[..plain.len()], &RUN).is_err());
+        assert_eq!(decode(&codec, &plain, &RUN).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn reject_duplicated_edges_and_combined_overflow_across_sections() {
+        let k = 18;
+        let codec =
+            Fields::new(dg_xch_pos2::ProofParams::for_group([55; 32].into(), 0, 0, k, 2).unwrap())
+                .unwrap();
+        let extension = super::super::Pattern {
+            left: 2,
+            right: 3,
+            labels: [2, 3, 4, 0, 1, 0, 0, 0, 0, 0],
+            mask: 63,
+        };
+        let mut rows = Rows::default();
+        rows[0].push([2, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+        let bytes = union(k, &mut rows, &mut [extension], &RUN)
+            .unwrap()
+            .unwrap();
+        assert!(decode(&codec, &bytes, &RUN).is_err());
+        rows[0] = (0..4096)
+            .map(|i| [2 * i + 6, 2 * i + 7, 0, 1, 0, 0, 0, 0, 0, 0])
+            .collect();
+        let bytes = union(k, &mut rows, &mut [extension], &RUN)
+            .unwrap()
+            .unwrap();
+        assert!(decode(&codec, &bytes, &RUN).is_err());
+    }
 
     #[test]
     fn circular_pairs_include_wrap_and_only_one_tie_orientation() {

@@ -1,10 +1,13 @@
 //! A rectangle stores every edge in A × B once using just its endpoints.
+//! Intersecting rectangles can share both endpoints and edges. Small unions
+//! keep their exact incidence mask, so missing cells remain absent.
 //! Rectangles attach to a member, so a reader never depends on another
 //! group's plot files. The remaining fragments use the ranked region codec.
 //! For the graph compression precedent see Hernández and Navarro,
 //! "Compression of Web and Social Graphs" (2011), on biclique extraction.
 //! Here the two sides come from the public fragment codec. The same endpoints
 //! also predict which labels occur in the residual bitmap.
+mod components;
 mod detect;
 mod predict;
 mod select;
@@ -22,6 +25,18 @@ use std::{
 };
 
 pub(super) type Regions = [u32; dg_xch_pos2::constants::NUM_CHALLENGE_SETS];
+
+type Rows = [Vec<[u32; 10]>; 7];
+
+// As with a complete row, right labels precede left labels. The bit for
+// (left i, right j) is i * right + j. The two sorted sides can share labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pattern {
+    left: u8,
+    right: u8,
+    labels: [u32; 10],
+    mask: u32,
+}
 
 /// One member's bitstream and the exact sorted values encoded in it. Use
 /// `fragments` to exclude these from the member's ordinary ranked regions.
@@ -61,9 +76,7 @@ impl RectangleTable {
         {
             return Err(invalid("invalid rectangle candidates"));
         }
-        let (mut rows, count) = select::rows(k, candidates, cancelled)?;
-        let bytes = wire::encode(k, &mut rows, cancelled)?;
-        drop(rows);
+        let (bytes, count) = Self::pack(k, candidates, cancelled)?;
         // Use the public decoder even for a freshly created table. The exact
         // set removed from the input must be the one readers will recover.
         // Only enable prediction for bitmaps with at least one full block.
@@ -83,6 +96,21 @@ impl RectangleTable {
             marks,
             fragments,
         })
+    }
+
+    fn pack(k: u8, candidates: Vec<[u32; 4]>, cancelled: &AtomicBool) -> Result<(Vec<u8>, usize)> {
+        // The hard cap is common to both layouts. If a dense set exceeds
+        // it, replay the original, capped greedy selection.
+        if !candidates.is_empty()
+            && let Some((mut rows, mut other, count)) =
+                components::collect(k, &candidates, cancelled)?
+            && !other.is_empty()
+            && let Some(bytes) = wire::union(k, &mut rows, &mut other, cancelled)?
+        {
+            return Ok((bytes, count));
+        }
+        let (mut rows, count) = select::rows(k, candidates, cancelled)?;
+        Ok((wire::encode(k, &mut rows, cancelled)?, count))
     }
 
     /// Complete sorted fragments covered by the endpoint table.

@@ -80,32 +80,96 @@ fn short_termination_and_duplicate_high_bits_roundtrip() {
                 assert_eq!(dict.symbols(v & !63), expected);
             }
             encoder
-                .encode(k, index, &items, Some(dict), &RUNNING)
+                .encode(k, index, &items, Some(dict), false, &RUNNING)
                 .unwrap();
-            let actual = codec::decode(dict, index, items.len(), &encoder.bytes, &RUNNING).unwrap();
+            let actual =
+                codec::decode(dict, index, items.len(), &encoder.bytes, None, &RUNNING).unwrap();
             assert_eq!(actual, items);
             let encoded = encoder.bytes.clone();
             let words = items
                 .iter()
                 .map(|&v| dict.rank(v).unwrap())
                 .collect::<Vec<_>>();
-            encoder.encode(k, index, &words, None, &RUNNING).unwrap();
+            encoder
+                .encode(k, index, &words, None, false, &RUNNING)
+                .unwrap();
             assert_eq!(encoded, encoder.bytes);
             // Removing the first byte can produce a shorter, valid code
             // for a different set. The enclosing directory binds its length.
             // Every accepted code must reproduce the precise bytes supplied.
-            if let Ok(other) = codec::decode(dict, index, items.len(), &encoded[1..], &RUNNING) {
+            if let Ok(other) =
+                codec::decode(dict, index, items.len(), &encoded[1..], None, &RUNNING)
+            {
                 assert_ne!(items, other);
                 encoder
-                    .encode(k, index, &other, Some(dict), &RUNNING)
+                    .encode(k, index, &other, Some(dict), false, &RUNNING)
                     .unwrap();
                 assert_eq!(encoder.bytes, &encoded[1..]);
             }
             let mut long = encoded;
             long.push(0);
-            assert!(codec::decode(dict, index, items.len(), &long, &RUNNING).is_err());
+            assert!(codec::decode(dict, index, items.len(), &long, None, &RUNNING).is_err());
+            // V5 moves the final byte to the directory except on the raw
+            // fallback. Both host words and device ranks use the same grid.
+            encoder
+                .encode(k, index, &items, Some(dict), true, &RUNNING)
+                .unwrap();
+            let aligned = encoder.bytes.clone();
+            encoder
+                .encode(k, index, &words, None, true, &RUNNING)
+                .unwrap();
+            assert_eq!(encoder.bytes, aligned);
+            let (body, terminal) = if items.len() <= super::super::indexed::model::MAX {
+                let (&y, body) = aligned.split_last().unwrap();
+                (body, Some(y))
+            } else {
+                (&aligned[..], None)
+            };
+            let restored =
+                codec::decode(dict, index, items.len(), body, terminal, &RUNNING).unwrap();
+            assert_eq!(restored, items);
+            if terminal.is_some() {
+                let mut longer = body.to_vec();
+                longer.push(0);
+                assert!(
+                    codec::decode(dict, index, items.len(), &longer, terminal, &RUNNING).is_err()
+                );
+            } else {
+                assert!(codec::decode(dict, index, items.len(), body, Some(0), &RUNNING).is_err());
+            }
         }
     }
+}
+
+#[test]
+fn rectangle_writer_rejects_error_sentinels_and_mixed_device_tokens() {
+    let k = 18;
+    let p = ProofParams::for_group([17; 32].into(), 0, 2, k, 2).unwrap();
+    let count = 1usize << (k - RANKED_BITS);
+    let tagged = 0x8000_2007;
+    let plain = 0x0002_0007;
+    let write = |first: u32, other: u32| {
+        let mut out = std::io::Cursor::new(Vec::new());
+        write_rectangle_group(&mut out, &p, 2, 1, &[0; 112], &RUNNING, |params| {
+            let table = RectangleTable::from_candidates(&params, Vec::new(), &RUNNING)?;
+            let mut tokens = vec![other; count];
+            tokens[0] = first;
+            // Supply exactly the claimed payload even for the error sentinel.
+            let len = (count - 1) * 7 + (first & 4095) as usize;
+            let member = RankedMember::Regions {
+                params,
+                bitmap: vec![255; codec::bitmap_len(k)],
+                tokens,
+                payload: vec![0; len],
+            };
+            Ok((table, member))
+        })
+    };
+    write(tagged, tagged).unwrap();
+    write(plain, plain).unwrap();
+    assert!(write(u32::MAX, tagged).is_err());
+    assert!(write(plain, tagged).is_err());
+    assert!(write(tagged, plain).is_err());
 }
 
 #[test]
@@ -120,16 +184,16 @@ fn invalid_device_words_and_empty_alphabets_are_rejected() {
     assert!(dict.rank(1).is_err());
     let mut region = Region::default();
     for bad in [&[][..], &[1], &[65, 64], &[64, 128], &[1 << 31]] {
-        assert!(region.encode(18, 0, bad, None, &RUNNING).is_err());
+        assert!(region.encode(18, 0, bad, None, false, &RUNNING).is_err());
     }
-    region.encode(18, 0, &[0], None, &RUNNING).unwrap();
-    assert!(codec::decode(dict, 0, 1, &region.bytes, &RUNNING).is_err());
+    region.encode(18, 0, &[0], None, false, &RUNNING).unwrap();
+    assert!(codec::decode(dict, 0, 1, &region.bytes, None, &RUNNING).is_err());
     assert!(
         region
-            .encode(18, 0, &[0], None, &AtomicBool::new(true))
+            .encode(18, 0, &[0], None, false, &AtomicBool::new(true))
             .is_err()
     );
-    assert!(codec::decode(dict, 0, 1, &region.bytes, &AtomicBool::new(true)).is_err());
+    assert!(codec::decode(dict, 0, 1, &region.bytes, None, &AtomicBool::new(true)).is_err());
 }
 
 #[test]
@@ -181,6 +245,35 @@ fn bitmap_and_run_table_corruption_are_rejected_on_first_use() {
     );
     assert!(dir.read(&mut input, &info, count, &RUNNING).is_err());
     assert!(Directory::load(&mut input, &info, 8192, false).is_err());
+
+    // Legacy V5 used exactly these V4 bodies and run descriptors. Insert
+    // the original empty endpoint record without invoking today's V5 writer.
+    let start = group::HEADER_BYTES as usize + 112;
+    let mut legacy = bytes[..start].to_vec();
+    legacy[..5].copy_from_slice(crate::packed::RECTANGLE_MAGIC);
+    legacy.extend_from_slice(&28u32.to_le_bytes());
+    legacy.extend_from_slice(&crc32fast::hash(&[0; 28]).to_le_bytes());
+    legacy.extend_from_slice(&[0; 28]);
+    legacy.extend_from_slice(&bytes[start..bytes.len() - 8]);
+    let end = (legacy.len() as u64).to_le_bytes();
+    legacy[42..50].copy_from_slice(&end);
+    legacy.extend_from_slice(&end);
+    let old = PlotInfo {
+        chunks: 1 << (k - crate::packed::RECTANGLE_BITS),
+        file_bytes: legacy.len() as u64,
+        ..info.clone()
+    };
+    for single in [false, true] {
+        let mut source = Cursor::new(&legacy);
+        let mut old_dir = Directory::load(&mut source, &old, 1 << 20, single).unwrap();
+        for i in [0, count - 1] {
+            let low = (i as u64) << (k + 7);
+            assert_eq!(
+                old_dir.read(&mut source, &old, i, &RUNNING).unwrap(),
+                [low, low + (1 << (k + 6))]
+            );
+        }
+    }
     for offset in [
         group::HEADER_BYTES as usize + 112,
         bytes.len() - 13,

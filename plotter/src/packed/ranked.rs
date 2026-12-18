@@ -44,8 +44,12 @@ pub enum RankedMember {
         bitmap: Vec<u8>,
         words: Vec<u64>,
     },
-    /// One (count << 16) | length token per region, then the complete,
-    /// concatenated body bytes in increasing region order.
+    /// One (count << 16) | length token per region, then concatenated
+    /// bodies in region order. A V5 accelerator can alternatively use
+    /// 0x80000000 | terminal << 23 | count << 12 | stored_length for
+    /// every region. The aligned final byte is then carried in the token
+    /// and excluded from the payload and its 12-bit stored length. The
+    /// all-ones error sentinel is reserved in both formats.
     Regions {
         params: ProofParams,
         bitmap: Vec<u8>,
@@ -61,12 +65,12 @@ struct Batch {
     directory: directory::Writer,
 }
 impl Batch {
-    fn new(k: u8) -> Self {
+    fn new(k: u8, joint: bool) -> Self {
         Self {
             k,
             next: 0,
             regions: Vec::new(),
-            directory: directory::Writer::default(),
+            directory: directory::Writer::new(joint),
         }
     }
     fn append(
@@ -98,13 +102,30 @@ impl Batch {
                 .par_iter_mut()
                 .enumerate()
                 .try_for_each(|(i, region)| {
-                    region.encode(self.k, (self.next + i) as u64, spans[i], dict, cancelled)?;
+                    region.encode(
+                        self.k,
+                        (self.next + i) as u64,
+                        spans[i],
+                        dict,
+                        self.directory.joint,
+                        cancelled,
+                    )?;
                     region.validate_halves(self.k)
                 })?;
             for region in batch {
+                let (body, terminal) =
+                    if self.directory.joint && region.count <= super::indexed::model::MAX {
+                        let (&end, body) = region
+                            .bytes
+                            .split_last()
+                            .ok_or_else(|| invalid("missing ranked terminal"))?;
+                        (body, Some(end))
+                    } else {
+                        (&region.bytes[..], None)
+                    };
                 self.directory
-                    .push(self.k, region.count, region.bytes.len())?;
-                output.write_all(&region.bytes)?;
+                    .push(self.k, region.count, body.len(), terminal)?;
+                output.write_all(body)?;
                 if region.count > 512 {
                     *region = Region::default();
                 }
@@ -189,6 +210,13 @@ fn write_member<W: Write>(
     table: Option<RectangleTable>,
     cancelled: &AtomicBool,
 ) -> Result<()> {
+    let joint = table.is_some()
+        && match &member {
+            RankedMember::Regions { tokens, .. } => {
+                tokens.first().is_some_and(|word| word >> 31 != 0)
+            }
+            _ => true,
+        };
     let write_map = move |out: &mut W, params: &ProofParams, map: &[u8]| {
         if let Some(table) = table {
             table.write(out, params, map, cancelled)
@@ -197,7 +225,7 @@ fn write_member<W: Write>(
         }
     };
     let k = params.k();
-    let mut batch = Batch::new(k);
+    let mut batch = Batch::new(k, joint);
     let count = 1usize << (k - RANKED_BITS);
     match member {
         RankedMember::Regions {
@@ -214,8 +242,19 @@ fn write_member<W: Write>(
                 if i.is_multiple_of(4096) {
                     check_cancelled(cancelled)?;
                 }
-                let len = (word & 65535) as usize;
-                batch.directory.push(k, (word >> 16) as usize, len)?;
+                if word == u32::MAX || joint != (word >> 31 != 0) {
+                    return Err(invalid("inconsistent ranked device token"));
+                }
+                let (n, len, terminal) = if joint {
+                    (
+                        ((word >> 12) & 2047) as usize,
+                        (word & 4095) as usize,
+                        Some((word >> 23) as u8),
+                    )
+                } else {
+                    ((word >> 16) as usize, (word & 65535) as usize, None)
+                };
+                batch.directory.push(k, n, len, terminal)?;
                 size += len as u64;
             }
             if size != payload.len() as u64 {

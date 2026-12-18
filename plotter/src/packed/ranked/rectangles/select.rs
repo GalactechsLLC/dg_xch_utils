@@ -179,7 +179,7 @@ struct Job<'a> {
 
 fn select(
     k: u8,
-    candidates: &mut [Candidate],
+    candidates: &mut Vec<Candidate>,
     bits: u8,
     capacity: usize,
     cancelled: &AtomicBool,
@@ -192,11 +192,14 @@ fn select(
     // column, hence never decreases the sum of the two band IDs. Equal sums
     // either denote the same job (preserve B,D order) or disjoint jobs.
     // The sum fits in eight bits above the two 28-bit column keys.
-    candidates.par_sort_unstable_by_key(|&[_, _, b, d]| {
+    candidates.par_sort_unstable_by_key(|&[a, c, b, d]| {
         let wave = u64::from((b >> shift) + (d >> shift));
-        (wave << 56) | (u64::from(b) << 28) | u64::from(d)
+        ((wave << 56) | (u64::from(b) << 28) | u64::from(d), a, c)
     });
     check_cancelled(cancelled)?;
+    // The same candidate can be reported more than once. Collapse it
+    // before classifying wide pairs or applying the column degree cap.
+    candidates.dedup();
     let mut jobs = allocate((bands * (bands + 1) / 2).min(candidates.len()))?;
     let mut plans = allocate(bands)?;
     for _ in 0..bands {
@@ -441,7 +444,9 @@ mod tests {
 
     #[test]
     fn selection_checks_group_bound_and_cancellation() {
-        assert!(rows(18, vec![[0, 1, 2, 3]; 2017], &RUN).is_err());
+        assert_eq!(rows(18, vec![[0, 1, 2, 3]; 2017], &RUN).unwrap().1, 4);
+        let oversized = (1..=2017).map(|i| [0, i, 2, 3]).collect();
+        assert!(rows(18, oversized, &RUN).is_err());
         assert!(rows(18, vec![[0, 1, 2, 3]; 8193], &RUN).is_err());
         assert_eq!(rows(18, Vec::new(), &RUN).unwrap().1, 0);
         let err = rows(18, Vec::new(), &AtomicBool::new(true)).unwrap_err();

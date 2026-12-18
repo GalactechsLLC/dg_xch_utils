@@ -9,6 +9,7 @@ pub(super) const REGIONS: usize = 1 << 21;
 pub(super) const SLOT: usize = 1024;
 pub(super) const LIMIT: usize = 256;
 pub(super) const CUTS: usize = (LIMIT + 1) * (LIMIT + 4) / 2;
+pub(super) const TERMINAL_TAG: u32 = 1 << 31;
 const HIGH_BITS: u32 = BITS + 1;
 
 #[inline(always)]
@@ -130,7 +131,13 @@ fn high(words: &[u64], cuts: &[u32], coder: &mut Code) -> bool {
 /// # Safety
 /// The caller owns SLOT writable bytes at slot, disjoint from the inputs.
 #[inline]
-unsafe fn encode_region(words: &mut [u64], region: usize, cuts: &[u32], slot: *mut u8) -> u32 {
+unsafe fn encode_region(
+    words: &mut [u64],
+    region: usize,
+    cuts: &[u32],
+    slot: *mut u8,
+    rectangles: bool,
+) -> u32 {
     if region >= REGIONS || cuts.len() < CUTS {
         return u32::MAX;
     }
@@ -171,6 +178,16 @@ unsafe fn encode_region(words: &mut [u64], region: usize, cuts: &[u32], slot: *m
         if !coder.uniform(rank, radix) {
             return 0;
         }
+    }
+    if rectangles {
+        // Finish in the slot to propagate carries. The compact pass copies
+        // only the prefix, leaving the last byte in the directory token.
+        let (size, terminal) = coder.finish_coarsest();
+        if size <= 1 || size > n * 8 {
+            return 0;
+        }
+        let tagged = TERMINAL_TAG | (u32::from(terminal) << 23);
+        return tagged | ((n as u32) << 12) | (size - 1) as u32;
     }
     let size = coder.finish_short();
     if size == 0 || size > n * 8 {
@@ -250,6 +267,7 @@ pub mod kernels {
         cuts: &[u32],
         slots: *mut u8,
         tokens: *mut u32,
+        rectangles: u32,
     ) {
         let region = thread::index_1d().get();
         if region >= REGIONS {
@@ -268,7 +286,8 @@ pub mod kernels {
         // reads another lane's words, slots or tokens.
         unsafe {
             let values = core::slice::from_raw_parts_mut(words.add(start), end - start);
-            let token = encode_region(values, region, cuts, slots.add(region * SLOT));
+            let slot = slots.add(region * SLOT);
+            let token = encode_region(values, region, cuts, slot, rectangles != 0);
             tokens.add(region).write(token);
         }
     }
@@ -310,14 +329,42 @@ mod tests {
     use super::*;
     use dg_xch_plotter::packed::indexed_encoding_tables;
 
-    fn encode(mut words: Vec<u64>, region: usize) -> (u32, Vec<u8>) {
+    fn encode_mode(mut words: Vec<u64>, region: usize, rectangles: bool) -> (u32, Vec<u8>) {
         let (_, cuts) = indexed_encoding_tables();
         let mut out = [0xa5; SLOT + 2];
-        let token =
-            unsafe { encode_region(&mut words, region, &cuts[..CUTS], out[1..].as_mut_ptr()) };
+        let slot = out[1..].as_mut_ptr();
+        let token = unsafe { encode_region(&mut words, region, &cuts[..CUTS], slot, rectangles) };
         assert_eq!((out[0], out[SLOT + 1]), (0xa5, 0xa5));
-        let n = if token == u32::MAX { 0 } else { token & 65535 };
-        (token, out[1..1 + n as usize].to_vec())
+        let n = if matches!(token, 0 | u32::MAX) {
+            0
+        } else if rectangles {
+            let len = (token & 0xfff) as usize;
+            assert_eq!((token >> 23) as u8, out[1 + len]);
+            len
+        } else {
+            (token & 65535) as usize
+        };
+        (token, out[1..1 + n].to_vec())
+    }
+
+    fn encode(words: Vec<u64>, region: usize) -> (u32, Vec<u8>) {
+        encode_mode(words, region, false)
+    }
+
+    #[test]
+    fn rectangle_tokens_exclude_the_terminal_byte_and_keep_the_distinct_count() {
+        assert_eq!(encode_mode(vec![0, 0], 0, true), (0x8000_1003, vec![0; 3]));
+        assert_eq!(
+            encode_mode(vec![16 << 12], 0, true),
+            (0xc000_1003, vec![0; 3])
+        );
+        let full: Vec<_> = (0..LIMIT as u64).map(|i| i << 12).collect();
+        let (token, prefix) = encode_mode(full.clone(), 0, true);
+        assert_ne!(token & TERMINAL_TAG, 0);
+        assert_eq!((token >> 12) & 0x7ff, LIMIT as u32);
+        assert_eq!(prefix.len() + 1, encode(full, 0).1.len());
+        assert_eq!(encode_mode(vec![1], 0, true).0, u32::MAX);
+        assert_eq!(encode_mode(Vec::new(), 0, true).0, 0);
     }
 
     #[test]

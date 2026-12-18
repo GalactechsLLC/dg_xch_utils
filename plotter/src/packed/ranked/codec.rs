@@ -241,6 +241,7 @@ impl Region {
         index: u64,
         values: &[u64],
         alphabet: Option<Alphabet<'_>>,
+        joint: bool,
         cancelled: &AtomicBool,
     ) -> Result<()> {
         check_cancelled(cancelled)?;
@@ -289,7 +290,12 @@ impl Region {
                 self.code
                     .uniform((word & MASK) as u16, ((word >> LOW) & MASK) as u32 + 1);
             }
-            self.bytes.extend_from_slice(self.code.finish_short());
+            let encoded = if joint {
+                self.code.finish_aligned()
+            } else {
+                self.code.finish_short()
+            };
+            self.bytes.extend_from_slice(encoded);
         }
         if !valid_region(self.count, self.bytes.len()) {
             return Err(invalid("invalid ranked region dimensions"));
@@ -313,10 +319,14 @@ pub(super) fn decode(
     index: u64,
     n: usize,
     bytes: &[u8],
+    terminal: Option<u8>,
     cancelled: &AtomicBool,
 ) -> Result<Vec<u64>> {
     check_cancelled(cancelled)?;
-    if !valid_region(n, bytes.len()) {
+    if bytes.is_empty()
+        || !valid_region(n, bytes.len() + usize::from(terminal.is_some()))
+        || (n > MAX && terminal.is_some())
+    {
         return Err(invalid("invalid ranked region length"));
     }
     let bits = dict.codec.k() + 1;
@@ -332,7 +342,7 @@ pub(super) fn decode(
         }
         None
     } else {
-        let mut code = Decoder::short(bytes)?;
+        let mut code = Decoder::ranked(bytes, terminal)?;
         decode_high(&mut code, &mut out, index << bits, bits);
         Some(code)
     };

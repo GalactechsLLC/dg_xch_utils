@@ -165,6 +165,7 @@ impl Encoder<'_> {
                 &plot.entries,
                 count,
                 &params,
+                self.rectangles,
                 memory_bytes,
                 self.cancelled,
             )? {
