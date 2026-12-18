@@ -265,6 +265,14 @@ fn get(body: &[u8], pos: &mut usize, width: u32) -> u64 {
 
 type Key = (u64, [u32; 8]);
 
+struct Span<'a> {
+    first_row: usize,
+    first_bit: usize,
+    upper: &'a [u8],
+    words: usize,
+    bounds: Option<(Key, Key)>,
+}
+
 struct Block<'a> {
     first_row: usize,
     first_bit: usize,
@@ -313,16 +321,6 @@ impl Block<'_> {
                     first = Some((key, left));
                 }
                 previous = Some((key, left));
-                if !marks.is_empty() {
-                    let mark = |x: u32| {
-                        marks[(x >> 3) as usize].fetch_or(1 << (x & 7), Ordering::Relaxed);
-                    };
-                    mark(b);
-                    mark(d);
-                    for &a in &left[..n] {
-                        mark(a);
-                    }
-                }
                 let out = rows
                     .next()
                     .ok_or_else(|| invalid("invalid rectangle block"))?;
@@ -331,6 +329,45 @@ impl Block<'_> {
                     *pair = [base | u64::from(b), base | u64::from(d)];
                 }
                 row += 1;
+            }
+        }
+        if !marks.is_empty() {
+            let mark = |x: usize| {
+                marks[x >> 3].fetch_or(1 << (x & 7), Ordering::Relaxed);
+            };
+            if n == 2 && k == 28 {
+                // Each 2x2 body emits (a,b), (a,d), (c,b), (c,d). Opposite
+                // corners alone name all four labels. Fetch a small group
+                // of cache lines before doing the contended atomic updates.
+                let labels = |[x, _, _, y]: [u64; 4]| {
+                    [
+                        (x >> 28) as usize,
+                        (x & 0x0fff_ffff) as usize,
+                        (y >> 28) as usize,
+                        (y & 0x0fff_ffff) as usize,
+                    ]
+                };
+                for chunk in self.output.as_chunks::<4>().0.chunks(48) {
+                    for &row in chunk {
+                        for x in labels(row) {
+                            let _ = marks[x >> 3].load(Ordering::Relaxed);
+                        }
+                    }
+                    for &row in chunk {
+                        for x in labels(row) {
+                            mark(x);
+                        }
+                    }
+                }
+            } else {
+                let mask = (1usize << k) - 1;
+                for row in self.output.chunks_exact(2 * n) {
+                    mark(row[0] as usize & mask);
+                    mark(row[1] as usize & mask);
+                    for pair in row.as_chunks::<2>().0 {
+                        mark((pair[0] >> k) as usize);
+                    }
+                }
             }
         }
         codec.encode_batch(self.output);
@@ -408,77 +445,93 @@ pub(super) fn scan(
         {
             return Err(invalid("invalid rectangle body padding"));
         }
-        // A full read assigns disjoint slices in the result. For a single
-        // challenge reuse a bounded scratch buffer across waves, keeping
-        // only matches for the four requested ranges. Even an all-ones
-        // upper block cannot emit more than 8 * BLOCK * 2 * n fragments.
-        const BLOCK: usize = 256;
-        let wave_bytes = if focus.is_some() {
-            (scratch.len() / (BLOCK * 8 * 2 * n)).max(1) * BLOCK
-        } else {
-            upper.len()
-        };
-        let mut first_row = 0usize;
-        let mut previous = None;
-        for (part, wave) in upper.chunks(wave_bytes).enumerate() {
-            check_cancelled(cancelled)?;
-            let start = if focus.is_some() { 0 } else { written };
-            let mut remaining = &mut scratch[start..];
-            let mut blocks = allocate(wave.len().div_ceil(BLOCK))?;
-            for (j, mask) in wave.chunks(BLOCK).enumerate() {
-                let ones = mask.iter().map(|x| x.count_ones() as usize).sum::<usize>();
-                if ones == 0 {
-                    continue;
-                }
-                if first_row + ones > count {
-                    return Err(invalid("too many rectangle rows"));
-                }
-                let len = ones * 2 * n;
-                let (output, next) = remaining.split_at_mut(len);
-                remaining = next;
-                blocks.push(Block {
+        // Count the upper bits once. Every body and output slice below
+        // follows from these counts, even for a malformed all-ones block.
+        let block_size = if focus.is_some() { 128 } else { 512 };
+        let mut blocks = allocate(upper.len().div_ceil(block_size))?;
+        let mut first_row = 0;
+        for (j, mask) in upper.chunks(block_size).enumerate() {
+            let ones = mask.iter().map(|x| x.count_ones() as usize).sum::<usize>();
+            if ones > 0 {
+                blocks.push(Span {
                     first_row,
-                    first_bit: (part * wave_bytes + j * BLOCK) * 8,
+                    first_bit: j * block_size * 8,
                     upper: mask,
-                    output,
+                    words: ones * 2 * n,
+                    bounds: None,
                 });
                 first_row += ones;
-                written += len;
-            }
-            let results: Vec<_> = blocks
-                .par_iter_mut()
-                .map(|block| {
-                    let (first, last) =
-                        block.expand(codec, n, section.low, body, marks, cancelled)?;
-                    let mut kept = 0;
-                    if let Some(indexes) = focus {
-                        let shift = codec.k() + 7;
-                        for i in 0..block.output.len() {
-                            let v = block.output[i];
-                            if indexes.contains(&((v >> shift) as u32)) {
-                                block.output[kept] = v;
-                                kept += 1;
-                            }
-                        }
-                    }
-                    Ok((first, last, kept))
-                })
-                .collect::<Result<_>>()?;
-            for (block, (first, last, len)) in blocks.into_iter().zip(results) {
-                if previous.is_some_and(|end| end >= first) {
-                    return Err(invalid("unordered rectangle blocks"));
-                }
-                previous = Some(last);
-                if len > 0 {
-                    if selected.len() + len > limit {
-                        return Err(invalid("oversized rectangle challenge"));
-                    }
-                    selected.extend_from_slice(&block.output[..len]);
-                }
             }
         }
         if first_row != count {
             return Err(invalid("incorrect rectangle row count"));
+        }
+
+        // Give each worker a disjoint slice. During a full read every
+        // block owns its final output. For a challenge, each worker can
+        // reuse one slice for many blocks and retain only matching values.
+        // Cap the number of jobs by the scratch budget, regardless of
+        // thread count. No large arrays live on worker stacks.
+        let largest = (block_size * 8 * 2 * n).min(words);
+        let per_job = if focus.is_some() {
+            blocks.len().div_ceil(words / largest)
+        } else {
+            1
+        };
+        let mut jobs = allocate(blocks.len().div_ceil(per_job))?;
+        let mut remaining = &mut scratch[written..];
+        for group in blocks.chunks_mut(per_job) {
+            let len = if focus.is_some() {
+                largest
+            } else {
+                group[0].words
+            };
+            let (output, next) = remaining.split_at_mut(len);
+            remaining = next;
+            jobs.push((group, output));
+        }
+        if focus.is_none() {
+            written += count * 2 * n;
+        }
+
+        let collected = std::sync::Mutex::new(&mut selected);
+        jobs.into_par_iter()
+            .try_for_each(|(group, output)| -> Result<()> {
+                for span in group {
+                    let mut block = Block {
+                        first_row: span.first_row,
+                        first_bit: span.first_bit,
+                        upper: span.upper,
+                        output: &mut output[..span.words],
+                    };
+                    span.bounds =
+                        Some(block.expand(codec, n, section.low, body, marks, cancelled)?);
+                    if let Some(indexes) = focus {
+                        let shift = codec.k() + 7;
+                        for &v in block.output.iter() {
+                            if indexes.contains(&((v >> shift) as u32)) {
+                                let mut out = collected
+                                    .lock()
+                                    .map_err(|_| std::io::Error::other("rectangle output lock"))?;
+                                if out.len() >= limit {
+                                    return Err(invalid("oversized rectangle challenge"));
+                                }
+                                out.push(v);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        let mut previous = None;
+        for span in blocks {
+            let (first, last) = span
+                .bounds
+                .ok_or_else(|| invalid("missing rectangle row"))?;
+            if previous.is_some_and(|end| end >= first) {
+                return Err(invalid("unordered rectangle blocks"));
+            }
+            previous = Some(last);
         }
     }
     check_cancelled(cancelled)?;
@@ -755,7 +808,7 @@ mod tests {
     #[test]
     fn focused_scan_matches_full_across_scratch_and_order_boundaries() {
         // All right pairs have the same upper key. The first 2^19 rows
-        // fill exactly 16 MiB of expansion scratch, then start a new wave.
+        // fill exactly 16 MiB, forcing a focused job to reuse its slice.
         let k = 26;
         let codec =
             Fields::new(dg_xch_pos2::ProofParams::for_group([73; 32].into(), 0, 0, k, 2).unwrap())
@@ -790,11 +843,41 @@ mod tests {
         let width = section.low as usize + 2 * k as usize - 1;
         assert!((split * width).is_multiple_of(8));
         let start = HEADER + section.high_bytes + split * width / 8;
-        // Repeat the first row at the start of the second wave. The
+        // Repeat the first row in the final block. The
         // disorder must be detected even on a disjoint challenge.
         bytes[start..].fill(0);
         assert!(scan(&codec, &bytes, Some([0; 4]), &[], &RUN).is_err());
         assert!(decode(&codec, &bytes, &RUN).is_err());
+    }
+
+    #[test]
+    fn focused_k28_scans_mark_all_endpoints_even_for_unrequested_rows() {
+        let params = dg_xch_pos2::ProofParams::for_group([81; 32].into(), 3, 0, 28, 2).unwrap();
+        let codec = Fields::new(params).unwrap();
+        let mut rows: Rows = Default::default();
+        let mut expected = vec![0u8; 1 << 25];
+        let top = (1u32 << 28) - 1;
+        // Include a short batch, shared bytes and both extremes of the map.
+        for i in 0..4097u32 {
+            let a = i * 2;
+            let b = top - a;
+            let pair = [b - 1, b, a, a + 1, 0, 0, 0, 0, 0, 0];
+            for label in &pair[..4] {
+                expected[(*label >> 3) as usize] |= 1 << (*label & 7);
+            }
+            rows[0].push(pair);
+        }
+        let bytes = encode(28, &mut rows, &RUN).unwrap();
+        let marks = super::super::hints(expected.len()).unwrap();
+        let selected = (codec.reference.encode_bits(u64::from(top)) >> 35) as u32;
+        let values = scan(&codec, &bytes, Some([selected; 4]), &marks, &RUN).unwrap();
+        assert!(values.contains(&codec.reference.encode_bits(u64::from(top))));
+        assert!(
+            marks
+                .iter()
+                .zip(expected)
+                .all(|(v, b)| v.load(Ordering::Relaxed) == b)
+        );
     }
 
     #[test]

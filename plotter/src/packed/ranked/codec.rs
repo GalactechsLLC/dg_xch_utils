@@ -42,19 +42,38 @@ impl Fields {
     /// inverse below lets the compiler vectorize independent adjacent lanes.
     pub(super) fn encode_batch(&self, labels: &mut [u64]) {
         if self.k() == 28 {
-            for value in labels {
-                let a = (*value >> 28) as u32;
-                let b = *value as u32 & 0x0fff_ffff;
-                let (a, b) = fragment_round_halves(28, a, b, self.keys[0]);
-                let (a, b) = fragment_round_halves(28, a, b, self.keys[1]);
-                let (a, b) = fragment_round_halves(28, a, b, self.keys[2]);
-                let (a, b) = fragment_round_halves(28, a, b, self.keys[3]);
-                *value = (u64::from(a) << 28) | u64::from(b);
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 availability includes OS support for YMM state.
+                // The accelerated body uses the same slice and integer rounds.
+                unsafe { self.fast_k28(labels) };
+                return;
             }
+            self.basic_k28(labels);
         } else {
             for value in labels {
                 *value = self.reference.encode_bits(*value);
             }
+        }
+    }
+    // Inline the scalar loop under the feature attribute so LLVM can
+    // process independent labels in wider lanes without changing targets
+    // for the rest of the crate.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn fast_k28(&self, labels: &mut [u64]) {
+        self.basic_k28(labels)
+    }
+    #[inline(always)]
+    fn basic_k28(&self, labels: &mut [u64]) {
+        for value in labels {
+            let a = (*value >> 28) as u32;
+            let b = *value as u32 & 0x0fff_ffff;
+            let (a, b) = fragment_round_halves(28, a, b, self.keys[0]);
+            let (a, b) = fragment_round_halves(28, a, b, self.keys[1]);
+            let (a, b) = fragment_round_halves(28, a, b, self.keys[2]);
+            let (a, b) = fragment_round_halves(28, a, b, self.keys[3]);
+            *value = (u64::from(a) << 28) | u64::from(b);
         }
     }
     // Grouped k28 uses fixed-width arithmetic. Keeping the lanes separate
@@ -376,4 +395,30 @@ pub(super) fn decode(
         reader.finish_short()?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatched_and_portable_k28_batches_match_reference_including_tails() {
+        let params = ProofParams::for_group([90; 32].into(), 23, 8, 28, 2).unwrap();
+        let codec = Fields::new(params).unwrap();
+        let mask = (1u64 << 56) - 1;
+        let mut words = vec![0, mask, 1 << 28, (1 << 28) - 1];
+        words.extend((0..=4096u64).map(|i| i.wrapping_mul(0xd134_2543_de82_ef95) & mask));
+        let expected: Vec<_> = words
+            .iter()
+            .map(|&x| codec.reference.encode_bits(x))
+            .collect();
+        for n in (0..=33).chain([255, 256, 257, 1023, 1024, 1025, words.len()]) {
+            let mut portable = words[..n].to_vec();
+            let mut dispatched = portable.clone();
+            codec.basic_k28(&mut portable);
+            codec.encode_batch(&mut dispatched);
+            assert_eq!(portable, expected[..n]);
+            assert_eq!(dispatched, expected[..n]);
+        }
+    }
 }
