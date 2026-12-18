@@ -79,13 +79,9 @@ impl RectangleTable {
         let (bytes, count) = Self::pack(k, candidates, cancelled)?;
         // Use the public decoder even for a freshly created table. The exact
         // set removed from the input must be the one readers will recover.
-        // Only enable prediction for bitmaps with at least one full block.
+        // DGXT bitmap prediction and the DGXP v1 guide use the decoded endpoints.
         let size = codec::bitmap_len(k);
-        let marks = if count != 0 && size >= 1 << 16 {
-            hints(size)?
-        } else {
-            Vec::new()
-        };
+        let marks = if count != 0 { hints(size)? } else { Vec::new() };
         let fragments = wire::scan(&codec, &bytes, None, &marks, cancelled)?;
         if fragments.len() != count {
             return Err(invalid("incorrect rectangle edge count"));
@@ -130,6 +126,15 @@ impl RectangleTable {
         memory: u64,
         cancelled: &AtomicBool,
     ) -> Result<(Self, super::RankedMember)> {
+        let (table, compact) = Self::split(plot, memory, cancelled)?;
+        Ok((table, super::RankedMember::Compact(compact)))
+    }
+
+    pub(super) fn split(
+        plot: dg_xch_pos2::compact::CompactPlot,
+        memory: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<(Self, dg_xch_pos2::compact::CompactPlot)> {
         let params = plot.params();
         let k = params.k();
         let values = plot.fragments();
@@ -149,7 +154,7 @@ impl RectangleTable {
         let candidates = detect::detect(&codec, values, memory, cancelled)?;
         let table = Self::from_candidates(params, candidates, cancelled)?;
         if table.fragments.is_empty() {
-            return Ok((table, super::RankedMember::Compact(plot)));
+            return Ok((table, plot));
         }
         let mut residual = allocate(values.len().saturating_sub(table.fragments.len()))?;
         let mut next = 0;
@@ -196,7 +201,7 @@ impl RectangleTable {
             .count();
         if nonempty != 1usize << (k - 6) {
             let empty = Self::from_candidates(params, Vec::new(), cancelled)?;
-            return Ok((empty, super::RankedMember::Compact(plot)));
+            return Ok((empty, plot));
         }
         let mut counts = plot.table_counts;
         counts[3] = residual.len();
@@ -206,7 +211,50 @@ impl RectangleTable {
             counts,
             cancelled,
         )?;
-        Ok((table, super::RankedMember::Compact(rest)))
+        Ok((table, rest))
+    }
+
+    /// Build the DGXP v1 class guide from one residual count per label. Count
+    /// both roles, saturating at any value >= 27. The guide owns the table
+    /// whose endpoints condition the classes, so they cannot be mixed.
+    pub fn into_layered_guide(
+        mut self,
+        counts: Vec<u8>,
+        cancelled: &AtomicBool,
+    ) -> Result<super::LayeredGuide> {
+        check_cancelled(cancelled)?;
+        self.fragments = Vec::new();
+        let k = self.params.k();
+        if self.marks.is_empty() {
+            self.marks = hints(codec::bitmap_len(k))?;
+        }
+        let (wire, map) = super::layered::shape(k, counts, &self.marks, cancelled)?;
+        self.marks = Vec::new();
+        Ok(super::LayeredGuide {
+            table: self,
+            wire,
+            map,
+        })
+    }
+
+    fn write_table(&self, out: &mut impl Write) -> Result<()> {
+        let len = u32::try_from(self.bytes.len()).map_err(Error::other)?;
+        out.write_all(&len.to_le_bytes())?;
+        out.write_all(&crc32fast::hash(&self.bytes).to_le_bytes())?;
+        out.write_all(&self.bytes)
+    }
+
+    pub(super) fn write_layered(
+        self,
+        out: &mut impl Write,
+        params: &ProofParams,
+        wire: &[u8],
+    ) -> Result<()> {
+        if &self.params != params {
+            return Err(invalid("incorrect layered member identity"));
+        }
+        self.write_table(out)?;
+        out.write_all(wire)
     }
 
     pub(super) fn write(
@@ -219,13 +267,11 @@ impl RectangleTable {
         if &self.params != params || bitmap.len() != codec::bitmap_len(params.k()) {
             return Err(invalid("incorrect rectangle member identity or bitmap"));
         }
+        self.write_table(out)?;
         drop(self.fragments);
-        let len = u32::try_from(self.bytes.len()).map_err(Error::other)?;
-        out.write_all(&len.to_le_bytes())?;
-        out.write_all(&crc32fast::hash(&self.bytes).to_le_bytes())?;
-        out.write_all(&self.bytes)?;
         drop(self.bytes);
-        if !self.marks.is_empty()
+        if bitmap.len() >= 1 << 16
+            && !self.marks.is_empty()
             && let Some(coded) = predict::encode(bitmap, &self.marks, cancelled)?
         {
             return out.write_all(&coded);
@@ -236,7 +282,7 @@ impl RectangleTable {
 
 // The directory gives the exact size of each member prefix. Subtracting
 // the endpoint table leaves the bitmap length. A full-sized bitmap is raw.
-// This also keeps the original uncompressed V5 layout readable.
+// This also handles DGXT rectangles files with uncompressed bitmaps.
 // Reuse these allocations only in the streamed member slot. The bytes
 // first hold the endpoint table and then the encoded member bitmap. Marks
 // are rebuilt for each member, even on a same-size cache replacement.
@@ -265,6 +311,10 @@ impl Scratch {
 
     pub fn decode_map(&self, map: &mut [u8], cancelled: &AtomicBool) -> Result<()> {
         predict::decode(&self.bytes, &self.marks, map, cancelled)
+    }
+
+    pub fn decode_layered(&self, k: u8, map: &mut [u8], cancelled: &AtomicBool) -> Result<()> {
+        super::layered::decode(k, &self.bytes, &self.marks, map, cancelled)
     }
 }
 

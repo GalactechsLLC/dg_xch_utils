@@ -1,7 +1,8 @@
-//! A fragment's high bits stay in challenge order. For its six low bits
-//! the file stores a rank in an ordered alphabet. Both ends derive that
-//! alphabet from the public fragment codec and the same member-local map.
+//! A fragment's high bits stay in challenge order. DGXT ranked and rectangles
+//! rank six low bits. DGXP v1 uses a weighted seven-bit alphabet. Both ends
+//! derive the alphabet from the public fragment codec and the same member-local map.
 //! This is a lossless code, including when many values share a high prefix.
+use super::layered::alphabet::{self, Choices};
 use crate::invalid;
 use crate::packed::indexed::{
     model::{MAX, MODEL},
@@ -79,7 +80,7 @@ impl Fields {
     // Grouped k28 uses fixed-width arithmetic. Keeping the lanes separate
     // from the bitmap lookups lets LLVM vectorize the standard inverse rounds.
     #[inline(always)]
-    fn k28(&self, value: u64) -> (u32, u32) {
+    pub(super) fn k28(&self, value: u64) -> (u32, u32) {
         let left = (value >> 28) as u32;
         let right = value as u32 & 0x0fff_ffff;
         let (right, left) = fragment_round_halves(28, right, left, self.keys[3]);
@@ -137,6 +138,11 @@ pub(super) struct Alphabet<'a> {
 }
 
 impl Alphabet<'_> {
+    // The layout determines the decoded map size before constructing an
+    // alphabet. DGXT ranked and rectangles use one bit per label, DGXP v1 two.
+    pub(super) fn layered(self) -> bool {
+        self.map.len() == 2 * bitmap_len(self.codec.k() as u8)
+    }
     // Gather the requested bytes before shifting or combining the bits.
     // Keeping both columns together exposes more independent loads to the CPU.
     #[inline(always)]
@@ -207,12 +213,12 @@ fn select(mut symbols: u64, rank: u16) -> Result<u64> {
 
 // Each high coordinate has k+1 bits within a two-region block. Keep
 // repeated high coordinates at the same leaf, including exact boundaries.
-fn encode_high(code: &mut Encoder, words: &[u64], bits: u32) {
+fn encode_high<const SHIFT: u32>(code: &mut Encoder, words: &[u64], bits: u32) {
     if words.is_empty() || bits == 0 {
         return;
     }
     if let [word] = words {
-        let v = word >> 12;
+        let v = word >> SHIFT;
         if bits > 16 {
             code.uniform(
                 ((v >> 16) & ((1 << (bits - 16)) - 1)) as u16,
@@ -223,11 +229,11 @@ fn encode_high(code: &mut Encoder, words: &[u64], bits: u32) {
         code.uniform((v & ((1 << width) - 1)) as u16, 1 << width);
         return;
     }
-    let mask = 1u64 << (bits + 11);
+    let mask = 1u64 << (bits + SHIFT - 1);
     let left = words.partition_point(|&v| v & mask == 0);
     code.put(&MODEL.splits[words.len()], left);
-    encode_high(code, &words[..left], bits - 1);
-    encode_high(code, &words[left..], bits - 1);
+    encode_high::<SHIFT>(code, &words[..left], bits - 1);
+    encode_high::<SHIFT>(code, &words[left..], bits - 1);
 }
 
 fn decode_high(code: &mut Decoder<'_>, high: &mut [u64], base: u64, bits: u32) {
@@ -271,9 +277,9 @@ pub(super) struct Region {
 }
 
 impl Region {
-    pub fn validate_halves(&self, k: u8) -> Result<()> {
-        // A device word has six more low bits than a fragment.
-        validate_halves(&self.words, k + 12)
+    pub fn validate_halves(&self, k: u8, layered: bool) -> Result<()> {
+        // A DGXT ranked or rectangles device word has six extra low bits.
+        validate_halves(&self.words, k + if layered { 6 } else { 12 })
     }
 
     pub fn encode(
@@ -288,6 +294,7 @@ impl Region {
         check_cancelled(cancelled)?;
         self.words.clear();
         self.bytes.clear();
+        let layered = alphabet.filter(|a| a.layered());
         let mut prev = None;
         for (i, &v) in values.iter().enumerate() {
             if i.is_multiple_of(1024) {
@@ -303,6 +310,10 @@ impl Region {
             let word = if let Some(dict) = alphabet {
                 if v >> (k + 7) != index {
                     return Err(invalid("fragment outside ranked region"));
+                }
+                if layered.is_some() {
+                    self.words.push(v);
+                    continue;
                 }
                 dict.rank(v)?
             } else {
@@ -326,10 +337,17 @@ impl Region {
             }
         } else {
             self.code.start_directory();
-            encode_high(&mut self.code, &self.words, u32::from(k) + 1);
-            for &word in &self.words {
-                self.code
-                    .uniform((word & MASK) as u16, ((word >> LOW) & MASK) as u32 + 1);
+            if let Some(dict) = layered {
+                encode_high::<{ alphabet::LOW }>(&mut self.code, &self.words, u32::from(k));
+                for &v in &self.words {
+                    Choices::new(dict.codec, dict.map, v & !127).encode(&mut self.code, v)?;
+                }
+            } else {
+                encode_high::<12>(&mut self.code, &self.words, u32::from(k) + 1);
+                for &word in &self.words {
+                    self.code
+                        .uniform((word & MASK) as u16, ((word >> LOW) & MASK) as u32 + 1);
+                }
             }
             let encoded = if joint {
                 self.code.finish_aligned()
@@ -369,6 +387,9 @@ pub(super) fn decode(
         || (n > MAX && terminal.is_some())
     {
         return Err(invalid("invalid ranked region length"));
+    }
+    if dict.layered() {
+        return decode_layered(dict, index, n, bytes, terminal, cancelled);
     }
     let bits = dict.codec.k() + 1;
     let mut out = allocate(n)?;
@@ -415,6 +436,46 @@ pub(super) fn decode(
     }
     if let Some(reader) = reader {
         reader.finish_short()?;
+    }
+    Ok(out)
+}
+
+fn decode_layered(
+    dict: Alphabet<'_>,
+    index: u64,
+    n: usize,
+    bytes: &[u8],
+    terminal: Option<u8>,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u64>> {
+    let k = dict.codec.k();
+    let mut out = allocate(n)?;
+    if n > MAX {
+        for word in bytes.as_chunks::<8>().0 {
+            let value = u64::from_le_bytes(*word);
+            if value >> (k + alphabet::LOW) != index {
+                return Err(invalid("raw layered fragment out of range"));
+            }
+            out.push(value);
+        }
+    } else {
+        if terminal.is_none() {
+            return Err(invalid("missing layered terminal"));
+        }
+        let mut code = Decoder::ranked(bytes, terminal)?;
+        out.resize(n, 0);
+        decode_high(&mut code, &mut out, index << k, k);
+        for (i, v) in out.iter_mut().enumerate() {
+            if i.is_multiple_of(64) {
+                check_cancelled(cancelled)?;
+            }
+            let prefix = *v << alphabet::LOW;
+            *v = prefix | Choices::new(dict.codec, dict.map, prefix).decode(&mut code)?;
+        }
+        code.finish_short()?;
+    }
+    if out.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(invalid("unordered layered fragments"));
     }
     Ok(out)
 }

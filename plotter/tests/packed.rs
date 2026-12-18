@@ -57,7 +57,7 @@ fn fixture(dir: &Path) -> (PathBuf, PathBuf) {
         },
     )
     .unwrap();
-    let info = packed::transcode(&standard, &packed, &RUN).unwrap();
+    let info = packed::transcode_golomb(&standard, &packed, &RUN).unwrap();
     assert_eq!(info, read_metadata(&packed).unwrap().info);
     (standard, packed)
 }
@@ -168,7 +168,7 @@ fn packed_reader_rejects_truncation_invalid_directory_and_damaged_payload() {
     let dir = tempfile::tempdir().unwrap();
     let (_, packed) = fixture(dir.path());
     let bytes = fs::read(&packed).unwrap();
-    assert_eq!(&bytes[..5], b"DGXP\x01");
+    assert_eq!(&bytes[..5], b"DGXTG");
     let start = 51 + usize::from(bytes[50]);
     let index = u64::from_le_bytes(bytes[42..50].try_into().unwrap()) as usize;
     let rejects = |data: &[u8]| {
@@ -186,6 +186,12 @@ fn packed_reader_rejects_truncation_invalid_directory_and_damaged_payload() {
         rejects(&bytes[..len]);
     }
     let mut bad = bytes.clone();
+    // The old Golomb prototype used the current v1 signature. Its
+    // single-member byte directory cannot be a DGXP v1 trailer.
+    bad[..5].copy_from_slice(b"DGXP\x01");
+    assert!(dg_xch_plotter::inspect_reader(&mut Cursor::new(&bad)).is_err());
+    rejects(&bad);
+    bad.copy_from_slice(&bytes);
     bad[42..50].copy_from_slice(&u64::MAX.to_le_bytes());
     rejects(&bad);
     bad.copy_from_slice(&bytes);
@@ -215,7 +221,7 @@ fn dense_reader_rejects_truncated_and_inconsistent_directory() {
     let dense = dir.path().join("dense.dgplot");
     packed::transcode_dense(&standard, &dense, &RUN).unwrap();
     let mut bytes = fs::read(&dense).unwrap();
-    assert_eq!(&bytes[..5], b"DGXP\x02");
+    assert_eq!(&bytes[..5], b"DGXTD");
     let start = 51 + usize::from(bytes[50]);
     let index = u64::from_le_bytes(bytes[42..50].try_into().unwrap()) as usize;
     assert_eq!(
@@ -258,7 +264,7 @@ fn packed_directory_honors_reader_memory_budget() {
     PreparedGroup::new(&request, SignatureProfile::Bls12381Aug)
         .unwrap()
         .publish(&path, &RUN, |params, file, memo| {
-            packed::write_encoded(
+            packed::Layout::Packed.write_encoded(
                 file,
                 &params,
                 request.meta_group,
@@ -287,8 +293,11 @@ fn compact_output_checks_identity_cancellation_and_large_duplicate_runs() {
     let build = |params, _, cancelled: &AtomicBool| {
         CompactPlot::from_sorted_fragments(params, vec![1; 8193], [1 << K, 0, 0, 8193], cancelled)
     };
-    let info =
-        create_compact_with_engine(&request(), &path, PlotLimits::default(), &RUN, build).unwrap();
+    let info = dg_xch_plotter::create_with_writer(&request(), &path, &RUN, |params, out, memo| {
+        let plot = build(params, PlotLimits::default(), &RUN)?;
+        packed::Layout::Packed.write_compact(out, &plot, request().meta_group, memo, &RUN)
+    })
+    .unwrap();
     assert!(info.is_packed());
     let mut reader = PlotReader::open(&path, false, MEMORY).unwrap();
     assert_eq!(
@@ -309,21 +318,34 @@ fn compact_output_checks_identity_cancellation_and_large_duplicate_runs() {
     let memo = [0; 112];
     let cancelled = AtomicBool::new(true);
     assert_eq!(
-        packed::write_compact(&mut out, &plot, info.meta_group, &memo, &cancelled)
+        packed::Layout::Packed
+            .write_compact(&mut out, &plot, info.meta_group, &memo, &cancelled)
             .unwrap_err()
             .kind(),
         ErrorKind::Interrupted
     );
-    assert!(packed::write_compact(&mut out, &plot, info.meta_group + 1, &memo, &RUN).is_err());
+    assert!(
+        packed::Layout::Packed
+            .write_compact(&mut out, &plot, info.meta_group + 1, &memo, &RUN)
+            .is_err()
+    );
     let other =
         ProofParams::for_group(params.group_id().unwrap(), 1, info.meta_group, K, 2).unwrap();
     let other = build(other, PlotLimits::default(), &RUN).unwrap();
-    assert!(packed::write_compact(&mut out, &other, info.meta_group, &memo, &RUN).is_err());
+    assert!(
+        packed::Layout::Packed
+            .write_compact(&mut out, &other, info.meta_group, &memo, &RUN)
+            .is_err()
+    );
     assert!(out.get_ref().is_empty());
     let crowded =
         CompactPlot::from_sorted_fragments(params, (0..4097).collect(), [1 << K, 0, 0, 4097], &RUN)
             .unwrap();
-    assert!(packed::write_compact(&mut out, &crowded, info.meta_group, &memo, &RUN).is_err());
+    assert!(
+        packed::Layout::Packed
+            .write_compact(&mut out, &crowded, info.meta_group, &memo, &RUN)
+            .is_err()
+    );
 }
 
 #[test]
@@ -335,7 +357,7 @@ fn packed_k18_is_smaller_and_recovers_independently_validated_proof() {
     let dense = dir.path().join("dense.dgplot");
     let limits = PlotLimits::default();
     let original = create(&request(), &standard, limits, &RUN).unwrap();
-    let encoded = packed::transcode(&standard, &packed, &RUN).unwrap();
+    let encoded = packed::transcode_golomb(&standard, &packed, &RUN).unwrap();
     let compressed = packed::transcode_dense(&standard, &dense, &RUN).unwrap();
     assert!(encoded.file_bytes < original.file_bytes);
     assert!(compressed.file_bytes < original.file_bytes);

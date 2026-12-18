@@ -1,15 +1,12 @@
 //! Experimental DGX storage for PoS2 groups. The plot identity,
 //! fragment space, challenge selection and proof format are unchanged.
 //!
-//! The header follows a grouped plot except for the magic. V1 uses Golomb
-//! streams covering 2^(k+8) addresses and one biased byte length per region
-//! with a u16 escape. V2 uses 2^(k+11) addresses and fixed u16 byte lengths.
-//! Both are single-member formats. V3 indexes pages of sixteen independently
-//! decodable lists in region-major, member-minor order, including multi-member groups.
-//! V4 ranks the last six bits of each fragment using the group's public
-//! fragment codec and one occupancy bitmap per member.
-//! V5 groups repeated field pairs into complete rectangles. Their endpoint
-//! streams expand to exact fragments alongside the remaining ranked lists.
+//! DGXP v1 follows a grouped plot header. Each member stores complete
+//! rectangles and a three-level guide for coding seven suffix bits of
+//! every residual fragment. Only the probabilities are approximate.
+//!
+//! The separate DGXT namespace keeps the earlier experiments available
+//! for comparisons without assigning them published DGXP versions.
 mod codec;
 mod dense;
 pub(crate) mod indexed;
@@ -20,9 +17,11 @@ pub use indexed::accelerator::{
 };
 pub use indexed::{create_indexed_with_engine, transcode_indexed, write_indexed_compact};
 pub use ranked::{
-    RankedMember, RectangleTable, create_ranked_with_engine, create_rectangles_with_engine,
-    ranked_reader_bytes, rectangle_reader_bytes, restore_ranked, transcode_ranked,
-    transcode_rectangles, write_ranked_group, write_rectangle_group,
+    LayeredGuide, LayeredMember, RankedMember, RectangleTable, create_layered_with_engine,
+    create_ranked_with_engine, create_rectangles_with_engine, layered_reader_bytes,
+    ranked_reader_bytes, rectangle_reader_bytes, restore_ranked, transcode_layered,
+    transcode_ranked, transcode_rectangles, write_layered_group, write_ranked_group,
+    write_rectangle_group,
 };
 
 use crate::{
@@ -38,20 +37,43 @@ use std::io::{BufWriter, Read, Result, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+/// DGXP v1 uses an eight-byte trailer entry per member. A private
+/// Golomb test build used this same signature but required at least
+/// 1,024 index bytes for exactly one member. The length checks in
+/// group inspection reject that layout before opening any regions.
 pub const MAGIC: &[u8; 5] = b"DGXP\x01";
+pub const LAYERED_MAGIC: &[u8; 5] = MAGIC;
+pub const GOLOMB_MAGIC: &[u8; 5] = b"DGXTG";
+pub const DENSE_MAGIC: &[u8; 5] = b"DGXTD";
+pub const INDEXED_MAGIC: &[u8; 5] = b"DGXTI";
+pub const RANKED_MAGIC: &[u8; 5] = b"DGXTR";
+pub const RECTANGLE_MAGIC: &[u8; 5] = b"DGXTX";
 pub const REGION_BITS: u8 = 8;
-pub const DENSE_MAGIC: &[u8; 5] = b"DGXP\x02";
 pub const DENSE_BITS: u8 = 11;
-pub const INDEXED_MAGIC: &[u8; 5] = b"DGXP\x03";
 pub const INDEXED_BITS: u8 = 10;
-pub const RANKED_MAGIC: &[u8; 5] = b"DGXP\x04";
 pub const RANKED_BITS: u8 = 7;
-pub const RECTANGLE_MAGIC: &[u8; 5] = b"DGXP\x05";
-/// A v5 logical directory entry indexes a run of 256 ranked regions.
+/// A rectangle test directory entry indexes a run of 256 ranked regions.
 pub const RECTANGLE_BITS: u8 = RANKED_BITS + 8;
+/// DGXP v1 has one directory entry per 512 weighted regions.
+pub const LAYERED_BITS: u8 = RANKED_BITS + 9;
+
+/// Recognize the canonical format and explicitly tagged test layouts.
+pub fn known_magic(magic: &[u8]) -> bool {
+    [
+        MAGIC,
+        GOLOMB_MAGIC,
+        DENSE_MAGIC,
+        INDEXED_MAGIC,
+        RANKED_MAGIC,
+        RECTANGLE_MAGIC,
+    ]
+    .iter()
+    .any(|&tag| tag == magic)
+}
+
 const ESCAPE: u8 = 255;
 
-/// Select the V1 or V2 wire format for a single-member group.
+/// Select a single-member DGXT test layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
     Packed,
@@ -68,7 +90,7 @@ impl Layout {
 
     fn magic(self) -> &'static [u8; 5] {
         match self {
-            Self::Packed => MAGIC,
+            Self::Packed => GOLOMB_MAGIC,
             Self::Dense => DENSE_MAGIC,
         }
     }
@@ -221,7 +243,7 @@ pub fn encode_region(values: &[u64], k: u8, base: u64, output: &mut Vec<u8>) -> 
     codec::encode(values, k, base, output)
 }
 
-/// Encode one V2 region using the same stream as the CUDA writer.
+/// Encode one dense region using the same stream as the CUDA writer.
 pub fn encode_dense_region(values: &[u64], k: u8, base: u64, output: &mut Vec<u8>) -> Result<()> {
     dense::encode(values, k, base, output)
 }
@@ -280,21 +302,6 @@ impl Layout {
     }
 }
 
-/// Write a series of V1 regions from a device.
-pub fn write_encoded<W: Write + Seek>(
-    output: &mut W,
-    params: &ProofParams,
-    meta_group: u8,
-    memo: &[u8],
-    offsets: &[u32],
-    cancelled: &AtomicBool,
-    payload: impl FnOnce(&mut W) -> Result<()>,
-) -> Result<()> {
-    Layout::Packed.write_encoded(
-        output, params, meta_group, memo, offsets, cancelled, payload,
-    )
-}
-
 fn write(
     layout: Layout,
     output: &mut (impl Write + Seek),
@@ -342,14 +349,23 @@ fn write(
     output.flush()
 }
 
+/// Write a single DGXP v1 member using the plotter memory budget.
 pub fn write_compact(
     output: &mut (impl Write + Seek),
-    plot: &CompactPlot,
+    plot: CompactPlot,
     meta_group: u8,
     memo: &[u8],
+    memory_bytes: u64,
     cancelled: &AtomicBool,
 ) -> Result<()> {
-    Layout::Packed.write_compact(output, plot, meta_group, memo, cancelled)
+    let first = plot.params().clone();
+    let mut input = Some(plot);
+    write_layered_group(output, &first, meta_group, 1, memo, cancelled, |_| {
+        let plot = input
+            .take()
+            .ok_or_else(|| invalid("unexpected second plot member"))?;
+        LayeredMember::from_plot(plot, memory_bytes, cancelled)
+    })
 }
 
 impl Layout {
@@ -399,23 +415,36 @@ pub fn create(
     limits: PlotLimits,
     cancelled: &AtomicBool,
 ) -> Result<PlotInfo> {
-    if !destination(path) {
-        return Err(invalid("packed output requires a .dgplot extension"));
-    }
-    PreparedGroup::new(request, profile)?.publish(path, cancelled, |params, file, memo| {
-        let plot = CompactPlot::build(params, limits, cancelled)?;
-        write_compact(file, &plot, request.meta_group, memo, cancelled)
-    })
+    create_layered_with_engine(
+        request,
+        profile,
+        path,
+        1,
+        limits,
+        cancelled,
+        CompactPlot::build,
+    )
 }
 
-/// Pack a single-member group as V1 or restore a DGXP group of any version.
+/// Convert a standard group to DGXP v1 or restore a packed group.
 /// The source file is always left intact. Plot identities are preserved.
 /// Export requires enough fragments in each standard chunk for Chia's FSE codec.
 pub fn transcode(source: &Path, target: &Path, cancelled: &AtomicBool) -> Result<PlotInfo> {
+    if destination(target) {
+        return transcode_layered(source, target, cancelled);
+    }
     convert(source, target, Layout::Packed, cancelled)
 }
 
-/// Pack a single-member group or repack a V1 DGX plot into the denser V2 layout.
+/// Encode the single-member Golomb layout for DGXT comparisons.
+pub fn transcode_golomb(source: &Path, target: &Path, cancelled: &AtomicBool) -> Result<PlotInfo> {
+    if !destination(target) {
+        return Err(invalid("Golomb output requires .dgplot"));
+    }
+    convert(source, target, Layout::Packed, cancelled)
+}
+
+/// Encode a standard or Golomb group using the single-member dense test layout.
 pub fn transcode_dense(source: &Path, target: &Path, cancelled: &AtomicBool) -> Result<PlotInfo> {
     convert(source, target, Layout::Dense, cancelled)
 }

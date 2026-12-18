@@ -126,7 +126,7 @@ fn u32_at(data: &[u8], offset: usize) -> usize {
     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize
 }
 
-// V5 puts the endpoint table before each otherwise ordinary ranked member.
+// The rectangle test layout puts the endpoint table before each otherwise ordinary ranked member.
 // Substitute empty endpoint tables to check that only the merge returns
 // the six edges. This fixture uses k18 with uncompressed bitmaps.
 fn residual_only(data: &[u8]) -> Vec<u8> {
@@ -337,6 +337,178 @@ fn reject_second_member(bytes: Vec<u8>, budget: u64) {
     );
     reader.select_group_member(0).unwrap();
     assert_eq!(reader.fragments_in_range(point, &RUN).unwrap(), [0]);
+}
+
+#[test]
+fn single_member_writers_default_to_dgxp_v1_for_both_signature_profiles() {
+    use dg_xch_plotter::{create_compact_with_engine, falcon};
+    let dir = tempfile::tempdir().unwrap();
+    let limits = PlotLimits::default();
+    let build = |params: ProofParams, _: PlotLimits, stop: &AtomicBool| {
+        let values = fixture(&params, 0).values;
+        let counts = [1 << K, 0, 0, values.len()];
+        CompactPlot::from_sorted_fragments(params, values, counts, stop)
+    };
+    for profile in [SignatureProfile::Bls12381Aug, SignatureProfile::FnDsa512V2] {
+        let path = dir.path().join(format!("{profile:?}.DGPLOT"));
+        let info = if profile.is_bls() {
+            create_compact_with_engine(&request(), &path, limits, &RUN, build)
+        } else {
+            let request = falcon::FalconPlotRequest {
+                plot_public_key_id: [9; 48],
+                pool: PoolBinding::PublicKey([8; 48]),
+                k: K,
+                strength: 2,
+                index: 0,
+                meta_group: 11,
+                testnet: false,
+            };
+            falcon::create_with_engine(&request, &path, limits, &RUN, build)
+        }
+        .unwrap();
+        assert_eq!(info.signature_profile, profile);
+        assert!(info.is_layered());
+        let mut bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[..5], b"DGXP\x01");
+        let mut reader =
+            PlotReader::open(&path, false, packed::layered_reader_bytes(K, 1)).unwrap();
+        assert_eq!(
+            reader
+                .fragments_in_range(Range { start: 0, end: 0 }, &RUN)
+                .unwrap(),
+            [0]
+        );
+        for version in 2..=6 {
+            bytes[4] = version;
+            assert!(dg_xch_plotter::inspect_reader(&mut Cursor::new(&bytes)).is_err());
+        }
+    }
+    let failed = dir.path().join("failed.dgplot");
+    let tiny = PlotLimits {
+        memory_bytes: 1 << 20,
+        ..limits
+    };
+    assert!(create_compact_with_engine(&request(), &failed, tiny, &RUN, build).is_err());
+    assert!(!failed.exists());
+}
+
+#[test]
+fn layered_guide_roundtrips_staging_challenges_and_each_marker() {
+    assert!(packed::layered_reader_bytes(28, 32) <= 256 << 20);
+    assert_eq!(packed::layered_reader_bytes(27, 1), u64::MAX);
+    assert_eq!(packed::layered_reader_bytes(28, 0), u64::MAX);
+    for (k, members) in [(K, 1), (K, 2), (PREDICTIVE_K, 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let direct = dir.path().join("direct.dgplot");
+        let standard = dir.path().join("standard.gplot");
+        let converted = dir.path().join("converted.dgplot");
+        let restored = dir.path().join("restored.gplot");
+        let mut expected = Vec::new();
+        let info = dg_xch_plotter::create_group_with_engine(
+            &PlotRequest { k, ..request() },
+            &direct,
+            members,
+            PlotLimits::default(),
+            &RUN,
+            |params, _, stop| {
+                let data = fixture(&params, expected.len() as u64);
+                let values: Vec<_> = data.values.iter().flat_map(|&v| [v, v]).collect();
+                expected.push(data);
+                let counts = [1 << k, 0, 0, values.len()];
+                CompactPlot::from_sorted_fragments(params, values, counts, stop)
+            },
+        )
+        .unwrap();
+        assert_eq!(info.chunks, 1 << (k - packed::LAYERED_BITS));
+        assert!(info.is_layered() && info.is_rectangular() && info.is_ranked() && info.is_packed());
+        let reference = packed::transcode(&direct, &standard, &RUN).unwrap();
+        assert_eq!(reference.group_id, info.group_id);
+        assert_eq!(
+            packed::transcode(&standard, &converted, &RUN).unwrap(),
+            info
+        );
+        assert_eq!(
+            packed::transcode(&converted, &restored, &RUN).unwrap(),
+            reference
+        );
+        let bytes = fs::read(&direct).unwrap();
+        assert_eq!(&bytes[..5], b"DGXP\x01");
+        assert!(bytes == fs::read(&converted).unwrap());
+        assert!(fs::read(&standard).unwrap() == fs::read(&restored).unwrap());
+        let budget = packed::layered_reader_bytes(k, members);
+        assert!(PlotReader::open_for_challenge(&direct, false, budget - 1).is_err());
+        let mut layered = PlotReader::open_for_challenge(&direct, false, budget).unwrap();
+        let mut plain = PlotReader::open(&standard, false, 16 << 20).unwrap();
+        let limits = SearchLimits {
+            max_hashes: 10_000_000,
+            max_results: 1024,
+        };
+        for challenge in [[19; 32].into(), [91; 32].into()] {
+            layered.prepare_group_challenge(challenge, &RUN).unwrap();
+            plain.prepare_group_challenge(challenge, &RUN).unwrap();
+            for member in (0..members).rev() {
+                layered.select_group_member(member).unwrap();
+                plain.select_group_member(member).unwrap();
+                assert_eq!(layered.params(), plain.params());
+                assert_eq!(
+                    layered.qualities(challenge, limits, &RUN).unwrap(),
+                    plain.qualities(challenge, limits, &RUN).unwrap()
+                );
+                let data = &expected[usize::from(member)];
+                for &edge in &data.rectangle {
+                    let span = Range {
+                        start: edge,
+                        end: edge,
+                    };
+                    assert_eq!(layered.fragments_in_range(span, &RUN).unwrap(), [edge]);
+                }
+                // Cross every DGXP v1 directory boundary, including the first
+                // low-suffix transition and the very last fragment.
+                let step = 1u64 << (k + packed::LAYERED_BITS);
+                let space = 1u64 << (2 * k);
+                for j in 0..=space / step {
+                    let point = j * step;
+                    let span = Range {
+                        start: point.saturating_sub(128),
+                        end: (point + 128).min(space - 1),
+                    };
+                    assert_eq!(
+                        layered.fragments_in_range(span, &RUN).unwrap(),
+                        plain.fragments_in_range(span, &RUN).unwrap()
+                    );
+                }
+            }
+        }
+        if members == 2 {
+            let trailer = u64_at(&bytes, 42);
+            let second = u64_at(&bytes, trailer);
+            let end = u64_at(&bytes, trailer + 8);
+            let first = second + 8 + u32_at(&bytes, second);
+            let size = 27664usize << (k - 18);
+            let index = end - 4 - 6 * (info.chunks as usize);
+            for off in [
+                first,
+                first + size / 2,
+                first + size - 1,
+                second + 4,
+                index + 5,
+                end - 1,
+            ] {
+                let mut bad = bytes.clone();
+                bad[off] ^= if off == index + 5 { 128 } else { 1 };
+                reject_second_member(bad, budget);
+            }
+        }
+        let cancel = AtomicBool::new(true);
+        let no_file = dir.path().join("cancel.dgplot");
+        assert_eq!(
+            packed::transcode_layered(&standard, &no_file, &cancel)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Interrupted
+        );
+        assert!(!no_file.exists());
+    }
 }
 
 #[test]

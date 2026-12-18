@@ -869,7 +869,9 @@ fn discover(
             Ok(plot) => {
                 // A ranked copy that cannot be opened must not hide a usable duplicate.
                 if plot.info.is_ranked() {
-                    let required = if plot.info.is_rectangular() {
+                    let required = if plot.info.is_layered() {
+                        dg_xch_plotter::packed::layered_reader_bytes
+                    } else if plot.info.is_rectangular() {
                         dg_xch_plotter::packed::rectangle_reader_bytes
                     } else {
                         dg_xch_plotter::packed::ranked_reader_bytes
@@ -1535,12 +1537,17 @@ mod tests {
 
     #[test]
     fn discovery_checks_ranked_memory_before_deduplicating() {
-        check_ranked_discovery(false);
+        check_ranked_discovery(GroupStorage::Ranked);
     }
 
     #[test]
     fn discovery_checks_rectangle_memory_before_deduplicating() {
-        check_ranked_discovery(true);
+        check_ranked_discovery(GroupStorage::Rectangles);
+    }
+
+    #[test]
+    fn discovery_checks_layered_memory_before_deduplicating() {
+        check_ranked_discovery(GroupStorage::Layered);
     }
 
     #[test]
@@ -1548,15 +1555,20 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (standard, keys, constants) = single_group(directory.path());
         let running = AtomicBool::new(true);
-        for rectangles in [false, true] {
-            let convert = if rectangles {
-                dg_xch_plotter::packed::transcode_rectangles
-            } else {
-                dg_xch_plotter::packed::transcode_ranked
-            };
-            let corrupt = directory
-                .path()
-                .join(format!("corrupt-{rectangles}.dgplot"));
+        type Transcode = fn(
+            &std::path::Path,
+            &std::path::Path,
+            &AtomicBool,
+        ) -> std::io::Result<dg_xch_plotter::PlotInfo>;
+        for (name, convert) in [
+            (
+                "ranked",
+                dg_xch_plotter::packed::transcode_ranked as Transcode,
+            ),
+            ("rectangles", dg_xch_plotter::packed::transcode_rectangles),
+            ("layered", dg_xch_plotter::packed::transcode_layered),
+        ] {
+            let corrupt = directory.path().join(format!("corrupt-{name}.dgplot"));
             convert(&standard, &corrupt, &AtomicBool::new(false)).unwrap();
             let mut bytes = std::fs::read(&corrupt).unwrap();
             let trailer = bytes.len() - 8;
@@ -1572,19 +1584,24 @@ mod tests {
         }
     }
 
-    fn check_ranked_discovery(rectangles: bool) {
+    fn check_ranked_discovery(storage: GroupStorage) {
         let directory = tempfile::tempdir().unwrap();
         let (single, keys, constants) = single_group(directory.path());
         let ranked = directory.path().join("ranked.dgplot");
-        let convert = if rectangles {
+        let convert = if storage == GroupStorage::Layered {
+            dg_xch_plotter::packed::transcode_layered
+        } else if storage == GroupStorage::Rectangles {
             dg_xch_plotter::packed::transcode_rectangles
         } else {
             dg_xch_plotter::packed::transcode_ranked
         };
         let info = convert(&single, &ranked, &AtomicBool::new(false)).unwrap();
         assert!(info.is_ranked() && info.is_packed());
-        assert_eq!(info.is_rectangular(), rectangles);
-        let required = if rectangles {
+        assert_eq!(info.is_rectangular(), storage != GroupStorage::Ranked);
+        assert_eq!(info.is_layered(), storage == GroupStorage::Layered);
+        let required = if storage == GroupStorage::Layered {
+            dg_xch_plotter::packed::layered_reader_bytes(info.k, info.group_size)
+        } else if storage == GroupStorage::Rectangles {
             dg_xch_plotter::packed::rectangle_reader_bytes(info.k, info.group_size)
         } else {
             dg_xch_plotter::packed::ranked_reader_bytes(info.k, info.group_size)
@@ -1643,6 +1660,7 @@ mod tests {
         Indexed,
         Ranked,
         Rectangles,
+        Layered,
     }
 
     #[tokio::test]
@@ -1676,9 +1694,15 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "creates, converts and farms a two-member k18 DGXP v5 group in release mode"]
+    #[ignore = "creates, converts and farms a two-member k18 rectangle test group in release mode"]
     async fn farms_rectangles_signage_point() {
         farm_public_group(GroupStorage::Rectangles).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "creates, converts and farms a two-member k18 DGXP v1 group in release mode"]
+    async fn farms_layered_signage_point() {
+        farm_public_group(GroupStorage::Layered).await;
     }
 
     async fn farm_public_group(storage: GroupStorage) {
@@ -1745,11 +1769,12 @@ mod tests {
             testnet: constants.is_testnet,
         };
         let (name, members) = match storage {
-            GroupStorage::Packed | GroupStorage::Dense => ("fixture.dgplot", 1),
+            GroupStorage::Packed | GroupStorage::Dense => ("fixture.gplot", 1),
             GroupStorage::Standard
             | GroupStorage::Indexed
             | GroupStorage::Ranked
-            | GroupStorage::Rectangles => ("fixture.gplot", 2),
+            | GroupStorage::Rectangles
+            | GroupStorage::Layered => ("fixture.gplot", 2),
         };
         let source = directory.path().join(name);
         let cancelled = AtomicBool::new(false);
@@ -1764,17 +1789,23 @@ mod tests {
         )
         .unwrap();
         let info = match storage {
-            GroupStorage::Dense
+            GroupStorage::Packed
+            | GroupStorage::Dense
             | GroupStorage::Indexed
             | GroupStorage::Ranked
-            | GroupStorage::Rectangles => {
+            | GroupStorage::Rectangles
+            | GroupStorage::Layered => {
                 let target = directory.path().join("converted.dgplot");
-                let convert = if storage == GroupStorage::Rectangles {
+                let convert = if storage == GroupStorage::Layered {
+                    dg_xch_plotter::packed::transcode_layered
+                } else if storage == GroupStorage::Rectangles {
                     dg_xch_plotter::packed::transcode_rectangles
                 } else if storage == GroupStorage::Ranked {
                     dg_xch_plotter::packed::transcode_ranked
                 } else if storage == GroupStorage::Indexed {
                     dg_xch_plotter::packed::transcode_indexed
+                } else if storage == GroupStorage::Packed {
+                    dg_xch_plotter::packed::transcode_golomb
                 } else {
                     dg_xch_plotter::packed::transcode_dense
                 };
@@ -1784,7 +1815,7 @@ mod tests {
                 std::fs::remove_file(source).unwrap();
                 converted
             }
-            GroupStorage::Standard | GroupStorage::Packed => info,
+            GroupStorage::Standard => info,
         };
         assert_eq!(info.group_size, members);
         assert_eq!(info.is_packed(), storage != GroupStorage::Standard);
@@ -1792,9 +1823,16 @@ mod tests {
         assert_eq!(info.is_indexed(), storage == GroupStorage::Indexed);
         assert_eq!(
             info.is_ranked(),
-            matches!(storage, GroupStorage::Ranked | GroupStorage::Rectangles)
+            matches!(
+                storage,
+                GroupStorage::Ranked | GroupStorage::Rectangles | GroupStorage::Layered
+            )
         );
-        assert_eq!(info.is_rectangular(), storage == GroupStorage::Rectangles);
+        assert_eq!(
+            info.is_rectangular(),
+            matches!(storage, GroupStorage::Rectangles | GroupStorage::Layered)
+        );
+        assert_eq!(info.is_layered(), storage == GroupStorage::Layered);
         let backend = match std::env::var("POS2_TEST_BACKEND").as_deref() {
             Ok("vulkan") => Pos2Backend::Vulkan,
             Ok("cuda") => Pos2Backend::Cuda,

@@ -1,4 +1,4 @@
-//! Shared tables and publication for the k28 DGXP v3 accelerator.
+//! Shared tables and publication for the k28 DGXT indexed accelerator.
 use super::{
     GroupWriter, directory,
     model::{LISTS, MAX, MODEL},
@@ -141,7 +141,7 @@ struct JoinedPage {
     token: Token,
 }
 
-/// Transpose complete accelerated members into standard DGXP v3 group order.
+/// Transpose complete accelerated members into DGXT indexed group order.
 /// Only the count splits and prefixes are recoded. List bodies are copied
 /// verbatim, so the source must be produced by a trusted list encoder.
 pub fn write_indexed_members(

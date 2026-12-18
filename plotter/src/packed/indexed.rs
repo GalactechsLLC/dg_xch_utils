@@ -1,4 +1,4 @@
-//! Opt-in DGXP v3. A logical stripe spans 16 ordinary regions. The stripe
+//! DGXT indexed. A logical stripe spans 16 ordinary regions. The stripe
 //! contains as many physical pages as there are members. Each page holds
 //! 16 lists in (region, member) order, so a group scan reads adjacent pages.
 //! Each list retains all its sorted fragments and can be decoded on its own.
@@ -32,7 +32,7 @@ use std::sync::atomic::AtomicBool;
 
 const CONVERSION_MEMORY: u64 = 256 << 20;
 
-/// Pack all members of a standard PoS2 group into an indexed DGXP v3 file.
+/// Pack all members of a standard PoS2 group into a DGXT indexed file.
 /// Restoring the original grouped layout uses [super::transcode]. Conversion
 /// preserves the farming memo, group and member identities and every fragment.
 pub fn transcode_indexed(source: &Path, target: &Path, cancelled: &AtomicBool) -> Result<PlotInfo> {
@@ -341,7 +341,7 @@ pub fn write_indexed_compact(
     writer.finish()
 }
 
-/// Create one opt-in DGXP v3 group without an intermediate .gplot.
+/// Create one DGXT indexed group without an intermediate .gplot.
 /// The engine receives each member's own parameters and the remaining budget.
 pub fn create_indexed_with_engine(
     request: &PlotRequest,

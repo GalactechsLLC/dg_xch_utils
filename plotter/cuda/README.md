@@ -35,7 +35,9 @@ dg_xch_plotter_cuda --k 28 --strength 2 --count 11 --output "$PLOT_DIRECTORY" \
   --memory-mib 12288 --max-entries 310000000 --max-work 10000000000
 ```
 
-The default batch format remains `.gplot`. For experimental DGXP v1 use a `.dgplot` path for one file or add `--packed` to the batch command above. For DGXP v2 use `--dense` with a `.dgplot` path for one file, or add `--dense` alone to the batch command. All three encoders run on the GPU at k28 strength 2. If a full pinned buffer is unavailable, the helper streams the encoded payload through smaller buffers.
+The default batch format remains `.gplot`. A `.dgplot` output path selects DGXP v1. The GPU constructs the fragments and the CPU writes each member using exact rectangles and a three-level guide. For one multi-member file, use a `.dgplot` path with `--layered --group-members N`.
+
+The standalone helper also supports test layouts with `DGXT` headers. Select them explicitly with `--packed` (Golomb), `--dense`, `--indexed`, `--ranked` or `--rectangles`.
 
 For comparisons, `DGX_CUDA_WARP_MATCH=0` selects the previous matcher and `DGX_CUDA_GROUP_PACK=0` disables GPU encoding and the pinned batch buffer. Host encoding of `.dgplot` downloads the compact fragments, about 2 GiB at k28. Batch elapsed times are cumulative and include file publication.
 
@@ -53,7 +55,7 @@ On an idle Linux GPU host, run the RAM-backed comparison from this directory wit
 python3 bench_ram.py /path/to/dg_xch_plotter_cuda /path/to/xchplot2 --plots 60
 ```
 
-Add `--packed --dense` to include two runs of each DGXP version. The script checks each file's header and reports mean file size. For exact space savings, use the [same-identity comparison](../README.md#experimental-packed-plots).
+Add `--packed --dense` to include the Golomb and dense test layouts. The script checks each file's header and reports mean file size. For exact space savings, use the [same-identity comparison](../README.md#experimental-packed-plots).
 
 This uses GPU 0, disposable BLS identities, k28 strength 2 and `/dev/shm`. Allow 62 GiB of free tmpfs space for 60 measured plots and enough additional RAM for the plotters. The script reports elapsed time between completed plots and total process time separately. It rejects comparisons when either process incurs physical block I/O or the host swaps pages.
 

@@ -1,13 +1,14 @@
-//! A V4 member begins with a bitmap, V5 with endpoints and a raw or coded
-//! bitmap. Region bodies are followed
-//! by count/length streams and a six-byte row for each run of 256 regions.
-//! A CRC covers the bitmap and fixed table, whose integrity affects unrelated
-//! challenges. The final group trailer stores one absolute end per member.
-//! A V5 run can code each region's terminal byte jointly with its length.
-//! The high bit of the stream length marks this mode, consistently across
-//! the member. Old V5 runs and V4 use the unchanged byte-aligned format.
+//! DGXP v1 stores rectangle endpoints and a fixed-size guide per member.
+//! DGXT ranked stores a bitmap. DGXT rectangles stores endpoints and a raw
+//! or compressed bitmap. Count and length streams follow the region bodies.
+//! Each six-byte row covers 512 regions in DGXP v1 or 256 in these DGXT layouts.
+//! A CRC covers the fixed table and the bitmap or encoded guide. The final
+//! group trailer stores one absolute end per member.
+//! The high bit of each stream length signals joint coding of the terminal
+//! byte and body length. All rows in a member agree. DGXP v1 requires this
+//! mode, DGXT rectangles allows it, and DGXT ranked keeps byte alignment.
 use super::codec::{self, Alphabet, MAX_COUNT};
-use super::rectangles;
+use super::{layered, rectangles};
 use crate::packed::{
     RANKED_BITS,
     indexed::{
@@ -29,7 +30,8 @@ pub(super) const RUN: usize = 256;
 const ROW: usize = 6;
 const CHECKSUM: u64 = 4;
 const MAX_BODY: usize = 8 * MAX_COUNT;
-const MAX_STREAM: usize = 4 + RUN * 8;
+pub(super) const MAX_RUN: usize = 512;
+const MAX_STREAM: usize = 4 + MAX_RUN * 8;
 const JOINT: u16 = 1 << 15;
 const _: () = assert!(MAX_STREAM < JOINT as usize);
 const WORK: u64 = 1 << 19;
@@ -44,40 +46,69 @@ static LENGTHS: LazyLock<Row> = LazyLock::new(|| Row::new(&[1, 5, 80, 165, 36, 2
 // per member. The integer curve is round(100000 * exp(-i² / 72)), so the
 // wire format never depends on floating point or a runtime training file.
 static TERMINALS: LazyLock<[Row; 8]> = LazyLock::new(|| {
-    const MASS: [u64; 9] = [35, 80, 103, 114, 119, 122, 123, 124, 180];
-    const CENTER: [i32; 9] = [-18, -17, -16, -14, -12, -11, -9, -7, -6];
     const CURVE: [u64; 30] = [
         100000, 98621, 94596, 88250, 80074, 70665, 60653, 50634, 41111, 32465, 24935, 18627, 13534,
         9563, 6573, 4394, 2857, 1806, 1111, 665, 387, 219, 120, 64, 34, 17, 8, 4, 2, 1,
     ];
+    terminal_rows(3, 2, [-18, -17, -16, -14, -12, -11, -9, -7, -6], &CURVE)
+});
+// Weighted suffixes have longer tails. Model the distance in bits with
+// round(100000 * exp(-i² / (2 * 11.5²))) and a literal escape at +/-10.
+static WEIGHTED: LazyLock<[Row; 8]> = LazyLock::new(|| {
+    const CURVE: [u64; 57] = [
+        100000, 99623, 98499, 96655, 94130, 90981, 87275, 83089, 78508, 73621, 68518, 63288, 58018,
+        52785, 47663, 42713, 37989, 33533, 29377, 25542, 22041, 18876, 16043, 13534, 11330, 9414,
+        7763, 6354, 5161, 4160, 3329, 2643, 2083, 1629, 1264, 974, 745, 565, 426, 318, 236, 174,
+        127, 92, 66, 47, 34, 24, 16, 11, 8, 5, 4, 2, 2, 1, 1,
+    ];
+    terminal_rows(10, 1, [-8, -7, -6, -5, -5, -4, -3, -2, -1], &CURVE)
+});
+
+fn terminal_rows(radius: usize, scale: i32, centers: [i32; 9], curve: &[u64]) -> [Row; 8] {
+    const MASS: [u64; 9] = [35, 80, 103, 114, 119, 122, 123, 124, 180];
     std::array::from_fn(|phase| {
-        let mut weights = [0; 7 * 256];
+        let mut weights = vec![0; (2 * radius + 1) * 256];
         for (symbol, w) in weights.iter_mut().enumerate() {
             let s = (symbol as u8).trailing_zeros() as usize;
-            let delta = (symbol >> 8) as i32 - 3;
-            let distance = (2 * (8 * delta - phase as i32)).abs_diff(CENTER[s]);
-            let density = CURVE.get(distance as usize).copied().unwrap_or(0);
+            let delta = (symbol >> 8) as i32 - radius as i32;
+            let distance = (scale * (8 * delta - phase as i32)).abs_diff(centers[s]);
+            let density = curve.get(distance as usize).copied().unwrap_or(0);
             *w = (MASS[s] * density) << s.min(7);
         }
         Row::new(&weights)
     })
-});
-
-fn runs(k: u8) -> usize {
-    (1usize << (k - RANKED_BITS)) / RUN
 }
-fn size_range(k: u8, rectangular: bool) -> (u64, u64) {
-    let fixed = codec::bitmap_len(k) as u64 + CHECKSUM;
-    let n = runs(k) as u64;
+
+fn terminals(phase: usize, layered: bool) -> &'static Row {
+    if layered {
+        &WEIGHTED[phase]
+    } else {
+        &TERMINALS[phase]
+    }
+}
+
+pub(super) fn run_size(layered: bool) -> usize {
+    if layered { MAX_RUN } else { RUN }
+}
+fn runs(k: u8, layered: bool) -> usize {
+    (1usize << (k - RANKED_BITS)) / run_size(layered)
+}
+fn size_range(k: u8, rectangular: bool, layered: bool) -> (u64, u64) {
+    let map = codec::bitmap_len(k) as u64;
+    let (least, most) = if layered {
+        let wire = layered::wire_bytes(k) as u64;
+        (wire, wire)
+    } else if rectangular {
+        (map / 2, map)
+    } else {
+        (map, map)
+    };
+    let run = run_size(layered);
+    let n = runs(k, layered) as u64;
     (
-        fixed + n * (ROW + 4 + RUN) as u64 + if rectangular { 36 } else { 0 }
-            - if rectangular {
-                codec::bitmap_len(k) as u64 / 2
-            } else {
-                0
-            },
-        fixed
-            + n * (ROW + MAX_STREAM + RUN * MAX_BODY) as u64
+        least + CHECKSUM + n * (ROW + 4 + run) as u64 + if rectangular { 36 } else { 0 },
+        most + CHECKSUM
+            + n * (ROW + 4 + run * 8 + run * MAX_BODY) as u64
             + if rectangular {
                 8 + (1u64 << (k - 2))
             } else {
@@ -92,27 +123,31 @@ pub(crate) fn valid_index(
     payload: u64,
     index_bytes: u64,
     rectangular: bool,
+    layered: bool,
 ) -> bool {
-    if !(18..=28).contains(&k) || group_size == 0 {
+    if !(18..=28).contains(&k) || !k.is_multiple_of(2) || group_size == 0 || layered && !rectangular
+    {
         return false;
     }
-    let (lo, hi) = size_range(k, rectangular);
+    let (lo, hi) = size_range(k, rectangular, layered);
     let count = u64::from(group_size);
     index_bytes == count * 8 && (count * lo..=count * hi).contains(&payload)
 }
 
-// A list spans twice as many addresses as a v3 list. At typical occupancy
+// A list spans twice as many addresses as a DGXT indexed list. At typical occupancy
 // the rank saves about 1.55 bits per value. A wrong estimate only changes
 // the length code. Both tails have a literal escape.
-fn estimate_bits(k: u8, n: usize) -> usize {
+fn estimate_bits(k: u8, n: usize, layered: bool) -> usize {
     let shape = MODEL.list(k, n);
-    let delta = (71 * n + 64) / 128;
+    let factor = if layered { 64 } else { 71 };
+    let delta = (factor * n + 64) / 128;
     8 * shape.bytes + shape.radix.ilog2() as usize + 8 - delta
 }
 
 #[derive(Default)]
 pub(super) struct Writer {
     pub(super) joint: bool,
+    pub(super) layered: bool,
     code: Encoder,
     streams: Vec<u8>,
     table: Vec<u8>,
@@ -135,7 +170,7 @@ impl Writer {
         {
             return Err(invalid("invalid ranked descriptor"));
         }
-        if self.count.is_multiple_of(RUN) {
+        if self.count.is_multiple_of(run_size(self.layered)) {
             self.code.start_directory();
         }
         let counts = if self.joint {
@@ -147,27 +182,30 @@ impl Writer {
         if n > MAX {
             self.code.uniform((n - 1) as u16, MAX_COUNT as u32);
         } else {
-            let bits = estimate_bits(k, n);
-            let symbol = (len as i32 - (bits / 8) as i32 + 3).clamp(0, 6) as usize;
+            let bits = estimate_bits(k, n, self.layered);
+            let radius = if self.layered { 10 } else { 3 };
+            let symbol = (len as i32 - (bits / 8) as i32 + radius).clamp(0, 2 * radius) as usize;
             if let Some(byte) = terminal {
-                self.code
-                    .put(&TERMINALS[bits & 7], (symbol << 8) | byte as usize);
+                self.code.put(
+                    terminals(bits & 7, self.layered),
+                    (symbol << 8) | byte as usize,
+                );
             } else {
                 self.code.put(&LENGTHS, symbol);
             }
-            if matches!(symbol, 0 | 6) {
+            if symbol == 0 || symbol == 2 * radius as usize {
                 self.code.uniform((len - 1) as u16, (MAX * 8) as u32);
             }
         }
         self.bytes += stored as u32;
         self.count += 1;
-        if self.count.is_multiple_of(RUN) {
+        if self.count.is_multiple_of(run_size(self.layered)) {
             let bytes = if self.joint {
                 self.code.finish_short()
             } else {
                 self.code.finish_directory()
             };
-            if bytes.len() > MAX_STREAM {
+            if bytes.len() > 4 + 8 * run_size(self.layered) {
                 return Err(invalid("oversized ranked index stream"));
             }
             self.streams.extend_from_slice(bytes);
@@ -186,7 +224,12 @@ impl Writer {
         cancelled: &AtomicBool,
     ) -> Result<()> {
         check_cancelled(cancelled)?;
-        if self.count != runs(k) * RUN || bitmap.len() != codec::bitmap_len(k) {
+        let size = if self.layered {
+            layered::wire_bytes(k)
+        } else {
+            codec::bitmap_len(k)
+        };
+        if self.count != 1usize << (k - RANKED_BITS) || bitmap.len() != size {
             return Err(invalid("incomplete ranked member"));
         }
         output.write_all(&self.streams)?;
@@ -231,6 +274,8 @@ fn decode_stream(
     regions: &mut [Region],
     joint: bool,
 ) -> Result<()> {
+    let layered = regions.len() == MAX_RUN;
+    let radius = if layered { 10 } else { 3 };
     let mut code = if joint {
         Decoder::short(stream)?
     } else {
@@ -251,23 +296,23 @@ fn decode_stream(
             if n == 0 {
                 return Err(invalid("empty ranked region"));
             }
-            let bits = estimate_bits(k, n);
+            let bits = estimate_bits(k, n, layered);
             let symbol = if joint {
-                let both = code.get(&TERMINALS[bits & 7]);
+                let both = code.get(terminals(bits & 7, layered));
                 terminal = Some(both as u8);
                 both >> 8
             } else {
                 code.get(&LENGTHS)
             };
             let pred = (bits / 8) as i32;
-            let len = if matches!(symbol, 0 | 6) {
+            let len = if symbol == 0 || symbol == 2 * radius as usize {
                 let len = usize::from(code.uniform((MAX * 8) as u32)) + 1;
-                if (len as i32 - pred + 3).clamp(0, 6) as usize != symbol {
+                if (len as i32 - pred + radius).clamp(0, 2 * radius) as usize != symbol {
                     return Err(invalid("invalid ranked length escape"));
                 }
                 len
             } else {
-                (pred + symbol as i32 - 3) as usize
+                (pred + symbol as i32 - radius) as usize
             };
             (n, len)
         };
@@ -403,7 +448,9 @@ impl Member {
         let params =
             ProofParams::for_group(id.into(), index, info.meta_group, info.k, info.strength)?;
         let codec = codec::Fields::new(params)?;
-        let n = runs(info.k);
+        let layered = info.is_layered();
+        let run = run_size(layered);
+        let n = runs(info.k, layered);
         let table_offset = span.end - CHECKSUM - (ROW * n) as u64;
         input.seek(SeekFrom::Start(table_offset))?;
         let mut table = allocate(ROW * n)?;
@@ -415,7 +462,7 @@ impl Member {
         let mut payload = 0u64;
         let mut stream = 0;
         let joint = table[5] & 128 != 0;
-        if joint && !info.is_rectangular() {
+        if (joint && !info.is_rectangular()) || (layered && !joint) {
             return Err(invalid("unexpected ranked terminal coding"));
         }
         for row in table.as_chunks::<ROW>().0 {
@@ -426,7 +473,7 @@ impl Member {
                 return Err(invalid("inconsistent ranked terminal coding"));
             }
             let len = (raw & !JOINT) as usize;
-            if !(RUN..=RUN * MAX_BODY).contains(&size) || !(4..=MAX_STREAM).contains(&len) {
+            if !(run..=run * MAX_BODY).contains(&size) || !(4..=4 + run * 8).contains(&len) {
                 return Err(invalid("invalid ranked run length"));
             }
             payload += size as u64;
@@ -443,7 +490,7 @@ impl Member {
             pos.payload += start;
             pos.stream += start + payload;
         }
-        let size = codec::bitmap_len(info.k);
+        let size = codec::bitmap_len(info.k) * if layered { 2 } else { 1 };
         let prefix = if info.is_rectangular() {
             // A full expansion may use the entire scratch allowance. The
             // smaller streamed scan leaves space to recycle these buffers.
@@ -467,6 +514,9 @@ impl Member {
             }
             rectangles::Prefix::plain(info.k)
         };
+        if layered && prefix.stored != layered::wire_bytes(info.k) {
+            return Err(invalid("wrong layered guide length"));
+        }
         let map_start = start - prefix.stored as u64;
         if map.len() != size {
             map.clear();
@@ -479,7 +529,15 @@ impl Member {
                 map.resize(size, 0);
             }
         }
-        let actual = if prefix.stored == size {
+        let actual = if layered {
+            let bytes = scratch.coded(prefix.stored)?;
+            let crc = source.read(input, map_start, bytes, Some(&table), cancelled)?;
+            if crc != u32::from_le_bytes(check) {
+                return Err(invalid("layered guide or run table checksum mismatch"));
+            }
+            scratch.decode_layered(info.k, &mut map, cancelled)?;
+            crc
+        } else if prefix.stored == size {
             source.read(input, map_start, &mut map, Some(&table), cancelled)?
         } else {
             let bytes = scratch.coded(prefix.stored)?;
@@ -493,8 +551,8 @@ impl Member {
         if focus.is_none() || info.k < 26 {
             scratch = rectangles::Scratch::default();
         }
-        let mut regions = allocate(RUN)?;
-        regions.resize(RUN, Region::default());
+        let mut regions = allocate(run)?;
+        regions.resize(run, Region::default());
         Ok(Self {
             index,
             joint,
@@ -566,12 +624,13 @@ pub(crate) struct Directory {
     source: MapSource,
     k: u8,
     rectangular: bool,
+    layered: bool,
 }
 
-fn member_bytes(k: u8) -> u64 {
-    (codec::bitmap_len(k)
-        + (runs(k) + 1) * size_of::<Position>()
-        + RUN * size_of::<Region>()
+fn member_bytes(k: u8, layered: bool) -> u64 {
+    (codec::bitmap_len(k) * if layered { 2 } else { 1 }
+        + (runs(k, layered) + 1) * size_of::<Position>()
+        + run_size(layered) * size_of::<Region>()
         + size_of::<Member>()) as u64
 }
 
@@ -585,16 +644,34 @@ pub fn ranked_reader_bytes(k: u8, group_size: u16) -> u64 {
     if !(18..=28).contains(&k) || !k.is_multiple_of(2) || group_size == 0 {
         return u64::MAX;
     }
-    (fixed_bytes(group_size) + member_bytes(k)).max(1 << 20)
+    (fixed_bytes(group_size) + member_bytes(k, false)).max(1 << 20)
 }
 
-/// V5 reserves an expanded edge array for each resident member and one
+/// DGXT rectangles reserves an expanded edge array per resident member and one
 /// temporary compressed endpoint stream while loading a new member.
 pub fn rectangle_reader_bytes(k: u8, group_size: u16) -> u64 {
     if ranked_reader_bytes(k, group_size) == u64::MAX {
         return u64::MAX;
     }
-    (fixed_bytes(group_size) + member_bytes(k) + (1u64 << (k - 1)) + (1u64 << (k - 2))).max(1 << 20)
+    (fixed_bytes(group_size) + member_bytes(k, false) + (1u64 << (k - 1)) + (1u64 << (k - 2)))
+        .max(1 << 20)
+}
+
+// During expansion the map is released to leave room for the compressed
+// endpoints. When they have been expanded, the fixed scratch consists of
+// the one-bit rectangle marks and the encoded guide. In a focused read the
+// smaller edge buffer also leaves room to reuse a full-size input buffer.
+fn guide_scratch(k: u8) -> u64 {
+    (codec::bitmap_len(k) + layered::wire_bytes(k)) as u64
+}
+
+/// Minimum DGXP v1 reader budget for one active member and its group directory.
+pub fn layered_reader_bytes(k: u8, group_size: u16) -> u64 {
+    if ranked_reader_bytes(k, group_size) == u64::MAX {
+        return u64::MAX;
+    }
+    (fixed_bytes(group_size) + member_bytes(k, true) + (1u64 << (k - 1)) + guide_scratch(k))
+        .max(1 << 20)
 }
 
 impl Directory {
@@ -631,9 +708,17 @@ impl Directory {
             return Err(invalid("invalid ranked table start"));
         }
         let rectangular = info.is_rectangular();
-        let bytes = member_bytes(info.k) + if rectangular { 1u64 << (info.k - 1) } else { 0 };
-        let fixed =
-            fixed_bytes(info.group_size) + if rectangular { 1u64 << (info.k - 2) } else { 0 };
+        let layered = info.is_layered();
+        let bytes =
+            member_bytes(info.k, layered) + if rectangular { 1u64 << (info.k - 1) } else { 0 };
+        let fixed = fixed_bytes(info.group_size)
+            + if layered {
+                guide_scratch(info.k)
+            } else if rectangular {
+                1u64 << (info.k - 2)
+            } else {
+                0
+            };
         let max = if single_challenge { 1 } else { count };
         let capacity = (budget.saturating_sub(fixed) / bytes).min(max as u64) as usize;
         if capacity == 0 || budget < 1 << 20 {
@@ -643,7 +728,7 @@ impl Directory {
         }
         let mut ends = allocate(count + 1)?;
         input.seek(SeekFrom::Start(table))?;
-        let (lo, hi) = size_range(info.k, rectangular);
+        let (lo, hi) = size_range(info.k, rectangular, layered);
         let mut prev = first;
         ends.push(prev);
         for _ in 0..count {
@@ -665,6 +750,7 @@ impl Directory {
             source: MapSource::default(),
             k: info.k,
             rectangular,
+            layered,
         })
     }
 
@@ -678,7 +764,10 @@ impl Directory {
     ) -> Result<&mut Member> {
         check_cancelled(cancelled)?;
         let i = usize::from(index);
-        if i + 1 >= self.ends.len() || self.k != info.k || self.rectangular != info.is_rectangular()
+        if i + 1 >= self.ends.len()
+            || self.k != info.k
+            || self.rectangular != info.is_rectangular()
+            || self.layered != info.is_layered()
         {
             return Err(invalid("ranked member out of range"));
         }
@@ -733,8 +822,9 @@ impl Directory {
             Some([region as u32; NUM_CHALLENGE_SETS]),
             cancelled,
         )?;
-        let (start, _) = m.run(input, region / RUN)?;
-        let desc = m.regions[region % RUN];
+        let run = m.regions.len();
+        let (start, _) = m.run(input, region / run)?;
+        let desc = m.regions[region % run];
         input.seek(SeekFrom::Start(start + u64::from(desc.offset)))?;
         let mut data = allocate(desc.bytes as usize)?;
         data.resize(desc.bytes as usize, 0);
@@ -765,8 +855,9 @@ impl Directory {
         for i in order {
             check_cancelled(cancelled)?;
             let index = indexes[i] as usize / 2;
-            let (start, _) = member.run(input, index / RUN)?;
-            let region = member.regions[index % RUN];
+            let run = member.regions.len();
+            let (start, _) = member.run(input, index / run)?;
+            let region = member.regions[index % run];
             descriptors[i] = (start + u64::from(region.offset), region);
         }
         for i in order {
@@ -808,8 +899,9 @@ impl Directory {
         cancelled: &AtomicBool,
     ) -> Result<Vec<Vec<u64>>> {
         let m = self.member(input, info, index, None, cancelled)?;
-        let (start, _) = m.run(input, first / RUN)?;
-        let slot = first % RUN;
+        let run = m.regions.len();
+        let (start, _) = m.run(input, first / run)?;
+        let slot = first % run;
         let list = &m.regions[slot..slot + amount];
         let origin = list[0].offset;
         let size = list.iter().map(|v| v.bytes as usize).sum();
@@ -838,27 +930,32 @@ mod tests {
 
     #[test]
     fn run_streams_cover_terminals_length_tails_and_literal_counts() {
+        let tails = [
+            (1, 2),
+            (MAX, 2),
+            (MAX, MAX * 8),
+            (MAX + 1, (MAX + 1) * 8),
+            (MAX_COUNT, MAX_COUNT * 8),
+        ];
         for k in (18..=28).step_by(2) {
-            for joint in [false, true] {
+            for (joint, layered) in [(false, false), (true, false), (true, true)] {
                 let mut writer = Writer::new(joint);
+                writer.layered = layered;
+                let run = run_size(layered);
+                let radius = if layered { 10 } else { 3 };
+                let deltas = 2 * radius + 1;
                 let mut cursor = 0;
-                for case in 0..12 {
+                for case in 0..deltas + tails.len() {
                     let mut payload = 0;
                     let mut expected = Vec::new();
-                    for i in 0..RUN {
-                        let n = match case {
-                            0..=6 => 80 + i,
-                            7 => 1,
-                            8 | 9 => MAX,
-                            10 => MAX + 1,
-                            _ => MAX_COUNT,
+                    for i in 0..run {
+                        let (n, len) = if case < deltas {
+                            let n = 80 + i;
+                            (n, estimate_bits(k, n, layered) / 8 + case - radius)
+                        } else {
+                            tails[case - deltas]
                         };
                         let terminal = (joint && n <= MAX).then_some(i as u8);
-                        let len = match case {
-                            0..=6 => estimate_bits(k, n) / 8 + case - 3,
-                            7 | 8 => 2,
-                            _ => n * 8,
-                        };
                         let stored = len - usize::from(terminal.is_some());
                         writer.push(k, n, stored, terminal).unwrap();
                         expected.push((payload, stored, n, terminal));
@@ -869,7 +966,7 @@ mod tests {
                     assert_eq!(size & JOINT != 0, joint);
                     let stream = &writer.streams[cursor..];
                     assert_eq!(usize::from(size & !JOINT), stream.len());
-                    let mut regions = [Region::default(); RUN];
+                    let mut regions = vec![Region::default(); run];
                     decode_stream(k, stream, payload as u64, &mut regions, joint).unwrap();
                     for (r, e) in regions.iter().zip(expected) {
                         assert_eq!(
@@ -885,7 +982,8 @@ mod tests {
                     let shorter = &stream[..stream.len() - 1];
                     if decode_stream(k, shorter, payload as u64, &mut regions, joint).is_ok() {
                         let mut check = Writer::new(joint);
-                        for r in regions {
+                        check.layered = layered;
+                        for r in &regions {
                             check
                                 .push(k, r.count, r.bytes as usize, r.terminal)
                                 .unwrap();

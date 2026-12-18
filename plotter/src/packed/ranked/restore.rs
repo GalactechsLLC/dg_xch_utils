@@ -44,10 +44,11 @@ impl Source<'_> {
             // Target 32 MiB of decoded values, with at least one whole region.
             let max_values =
                 (self.cap * 2).min(members.len().saturating_mul(super::codec::MAX_COUNT));
-            let run_left = directory::RUN - region % directory::RUN;
+            let run = directory::run_size(self.info.is_layered());
+            let run_left = run - region % run;
             let amount = run_left.min(((4 << 20) / max_values).max(1));
             self.end = region + amount;
-            let mut room = [self.cap * 2; directory::RUN];
+            let mut room = [self.cap * 2; directory::MAX_RUN];
             for member in members.clone() {
                 let part = self.dir.batch(
                     &mut self.file,
@@ -224,9 +225,11 @@ pub(in crate::packed) fn restore(
     restore_with_budget(source, target, metadata, cancelled, READER_BYTES)
 }
 
-/// Restore a V4 or V5 group with a chosen reader cache budget in bytes.
-/// Allow at least [super::ranked_reader_bytes] or [super::rectangle_reader_bytes]
-/// for one member. Multiplying by the group size avoids spill files. Output
+/// Restore a DGXT ranked, DGXT rectangles or DGXP v1 group with a chosen
+/// reader cache budget in bytes.
+/// Allow at least [super::ranked_reader_bytes], [super::rectangle_reader_bytes]
+/// or [super::layered_reader_bytes] respectively for one member.
+/// Multiplying by the group size avoids spill files. Output
 /// encoding, buffers and the decoded batch use additional working memory.
 pub fn restore_ranked(
     source: &Path,
@@ -237,7 +240,9 @@ pub fn restore_ranked(
     check_cancelled(cancelled)?;
     let metadata = crate::read_metadata(source)?;
     if !metadata.info.is_ranked() {
-        return Err(invalid("reader cache budget requires a V4 or V5 source"));
+        return Err(invalid(
+            "reader cache budget requires a DGXT ranked, DGXT rectangles or DGXP v1 source",
+        ));
     }
     restore_with_budget(source, target, metadata, cancelled, reader_bytes)
 }
@@ -258,7 +263,9 @@ fn restore_with_budget(
     }
     let info = metadata.info;
     // Charging the fixed directory overhead per member is conservative.
-    let per_member = if info.is_rectangular() {
+    let per_member = if info.is_layered() {
+        super::layered_reader_bytes(info.k, info.group_size)
+    } else if info.is_rectangular() {
         super::rectangle_reader_bytes(info.k, info.group_size)
     } else {
         ranked_reader_bytes(info.k, info.group_size)

@@ -74,7 +74,7 @@ fn check(k: u8, lists: &Lists) -> (Token, Vec<u8>) {
 
 #[test]
 fn k28_page_has_stable_wire_bytes() {
-    // This captures the v3 radix, count splits, suffix order and nested prefixes.
+    // Pin the DGXT indexed radix, count splits, suffix order and nested prefixes.
     // A reader and writer changing together must not silently invalidate old plots.
     let lists: Lists = std::array::from_fn(|_| vec![1, (1 << 33) + 3]);
     let (token, bytes) = check(28, &lists);

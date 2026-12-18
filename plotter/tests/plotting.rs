@@ -62,6 +62,7 @@ fn reconstructed_group_reads_every_list_in_pages_and_runs() {
         ("pages", packed::transcode_indexed as Transcode),
         ("lists", packed::transcode_ranked),
         ("runs", packed::transcode_rectangles),
+        ("v1", packed::transcode),
     ] {
         let path = directory.path().join(format!("{name}.dgplot"));
         let info = transcode(&source, &path, &cancelled).unwrap();

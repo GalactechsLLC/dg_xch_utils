@@ -63,8 +63,14 @@ impl Encoder {
     }
 
     pub(in crate::packed) fn uniform(&mut self, value: u16, radix: u32) {
+        self.interval(u32::from(value), 1, radix);
+    }
+
+    #[inline]
+    pub(in crate::packed) fn interval(&mut self, start: u32, width: u32, radix: u32) {
+        debug_assert!(width > 0 && start + width <= radix && radix <= NORMAL);
         let bound = |x: u32| (u64::from(self.range) * u64::from(x) / u64::from(radix)) as u32;
-        self.advance(bound(u32::from(value)), bound(u32::from(value) + 1));
+        self.advance(bound(start), bound(start + width));
     }
 
     /// A ranked region ends on the first byte grid point in its last
@@ -338,11 +344,22 @@ impl<'a> Decoder<'a> {
         left
     }
 
-    pub(in crate::packed) fn uniform(&mut self, radix: u32) -> u16 {
-        let v =
-            (((u64::from(self.code) + 1) * u64::from(radix) - 1) / u64::from(self.range)) as u32;
+    #[inline]
+    pub(in crate::packed) fn point(&self, radix: u32) -> u32 {
+        (((u64::from(self.code) + 1) * u64::from(radix) - 1) / u64::from(self.range)) as u32
+    }
+
+    #[inline]
+    pub(in crate::packed) fn interval(&mut self, start: u32, width: u32, radix: u32) {
+        debug_assert!(width > 0 && start + width <= radix && radix <= NORMAL);
+        debug_assert!((start..start + width).contains(&self.point(radix)));
         let bound = |x: u32| (u64::from(self.range) * u64::from(x) / u64::from(radix)) as u32;
-        self.advance(bound(v), bound(v + 1));
+        self.advance(bound(start), bound(start + width));
+    }
+
+    pub(in crate::packed) fn uniform(&mut self, radix: u32) -> u16 {
+        let v = self.point(radix);
+        self.interval(v, 1, radix);
         v as u16
     }
 }

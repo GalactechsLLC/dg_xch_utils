@@ -227,25 +227,34 @@ impl Block {
 /// groups use one pass and one temporary file beside the target, roughly the
 /// size of the input. No temporary file contains the farming memo.
 pub fn transcode_ranked(source: &Path, target: &Path, cancelled: &AtomicBool) -> Result<PlotInfo> {
-    convert::<false>(source, target, cancelled)
+    convert(source, target, crate::packed::RANKED_MAGIC, cancelled)
 }
 
 /// Convert standard groups using per-member rectangle detection. This path
-/// uses up to 12 GiB of managed memory and the same group scratch as v4.
+/// uses up to 12 GiB of managed memory and the same group scratch as DGXT ranked.
 pub fn transcode_rectangles(
     source: &Path,
     target: &Path,
     cancelled: &AtomicBool,
 ) -> Result<PlotInfo> {
-    convert::<true>(source, target, cancelled)
+    convert(source, target, crate::packed::RECTANGLE_MAGIC, cancelled)
 }
 
-fn convert<const RECTANGLES: bool>(
+/// Store an existing standard group as DGXP v1 with weighted suffixes.
+/// Detection and staging use the same limits as DGXT rectangles.
+pub fn transcode_layered(source: &Path, target: &Path, cancelled: &AtomicBool) -> Result<PlotInfo> {
+    convert(source, target, crate::packed::LAYERED_MAGIC, cancelled)
+}
+
+fn convert(
     source: &Path,
     target: &Path,
+    magic: &[u8; 5],
     cancelled: &AtomicBool,
 ) -> Result<PlotInfo> {
     check_cancelled(cancelled)?;
+    let rectangular = magic != crate::packed::RANKED_MAGIC;
+    let layered = magic == crate::packed::LAYERED_MAGIC;
     let meta = crate::read_metadata(source)?;
     let info = meta.info;
     if info.group_id.is_none() || info.is_packed() || !destination(target) {
@@ -270,18 +279,23 @@ fn convert<const RECTANGLES: bool>(
         } else {
             None
         };
-        write_group::<RECTANGLES, _>(
+        write_group(
             file,
-            &first,
-            info.meta_group,
-            info.group_size,
-            memo,
+            magic,
+            super::Header {
+                first: &first,
+                meta_group: info.meta_group,
+                group_size: info.group_size,
+                memo,
+            },
             cancelled,
             |out, i, params| {
                 let codec = codec::Fields::new(params.clone())?;
-                let builder = (!RECTANGLES).then(|| MapBuilder::new(info.k)).transpose()?;
+                let builder = (!rectangular)
+                    .then(|| MapBuilder::new(info.k))
+                    .transpose()?;
                 let capacity = (1usize << info.k) + (1usize << (info.k - 2));
-                let mut full = if RECTANGLES {
+                let mut full = if rectangular {
                     allocate(capacity)?
                 } else {
                     Vec::new()
@@ -302,7 +316,7 @@ fn convert<const RECTANGLES: bool>(
                     let mut offset = tails[usize::from(i)];
                     let mut end = info.chunks as usize;
                     while offset != NONE {
-                        if !RECTANGLES {
+                        if !rectangular {
                             order.try_reserve(1).map_err(Error::other)?;
                             order.push(offset);
                         }
@@ -310,7 +324,7 @@ fn convert<const RECTANGLES: bool>(
                         if block.end != end {
                             return Err(invalid("discontinuous ranked staging blocks"));
                         }
-                        if RECTANGLES {
+                        if rectangular {
                             block.values.reverse();
                         }
                         add(&block.values)?;
@@ -335,12 +349,30 @@ fn convert<const RECTANGLES: bool>(
                         counts,
                         cancelled,
                     )?;
-                    let (table, member) = super::RectangleTable::separate(
+                    let (table, member) = super::RectangleTable::split(
                         plot,
                         (12 << 30) - CONVERSION_MEMORY,
                         cancelled,
                     )?;
-                    return super::write_member(out, params, member, Some(table), cancelled);
+                    return if layered {
+                        super::write_layered_member(
+                            out,
+                            params,
+                            super::LayeredMember::Compact {
+                                table,
+                                plot: member,
+                            },
+                            cancelled,
+                        )
+                    } else {
+                        super::write_member(
+                            out,
+                            params,
+                            super::RankedMember::Compact(member),
+                            Some(table),
+                            cancelled,
+                        )
+                    };
                 };
                 let map = builder.finish(cancelled)?;
                 let dict = Alphabet {

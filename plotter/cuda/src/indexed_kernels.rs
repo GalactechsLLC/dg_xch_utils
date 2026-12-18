@@ -1,4 +1,4 @@
-//! DGXP v3 on k28. Each lane encodes one final sorted list in its own
+//! DGXT indexed storage on k28. Each lane encodes one final sorted list in its own
 //! zeroed slot. A second kernel combines the list prefixes into page headers.
 //! The host only scans page sizes. A zero token asks the caller to use the Rust writer.
 use super::{REGIONS, SLOT_BYTES, SPAN_BITS, bounds, fragment};

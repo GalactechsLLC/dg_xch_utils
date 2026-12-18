@@ -109,8 +109,8 @@ fn short_termination_and_duplicate_high_bits_roundtrip() {
             let mut long = encoded;
             long.push(0);
             assert!(codec::decode(dict, index, items.len(), &long, None, &RUNNING).is_err());
-            // V5 moves the final byte to the directory except on the raw
-            // fallback. Both host words and device ranks use the same grid.
+            // In DGXT rectangles the last byte moves to the directory unless
+            // the region is raw. Host words and device ranks use the same grid.
             encoder
                 .encode(k, index, &items, Some(dict), true, &RUNNING)
                 .unwrap();
@@ -246,8 +246,8 @@ fn bitmap_and_run_table_corruption_are_rejected_on_first_use() {
     assert!(dir.read(&mut input, &info, count, &RUNNING).is_err());
     assert!(Directory::load(&mut input, &info, 8192, false).is_err());
 
-    // Legacy V5 used exactly these V4 bodies and run descriptors. Insert
-    // the original empty endpoint record without invoking today's V5 writer.
+    // The byte-aligned DGXT rectangles layout shares the DGXT ranked bodies
+    // and run descriptors. Insert an empty endpoint record without the writer.
     let start = group::HEADER_BYTES as usize + 112;
     let mut legacy = bytes[..start].to_vec();
     legacy[..5].copy_from_slice(crate::packed::RECTANGLE_MAGIC);

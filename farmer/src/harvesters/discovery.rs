@@ -1,7 +1,5 @@
 use dg_xch_core::plots::PlotHeader;
-use dg_xch_plotter::packed::{
-    DENSE_MAGIC, INDEXED_MAGIC, MAGIC as PACKED_MAGIC, RANKED_MAGIC, RECTANGLE_MAGIC,
-};
+use dg_xch_plotter::packed;
 use dg_xch_pos::plots::plot_reader::read_plot_file_header_async;
 use log::warn;
 use std::collections::{HashMap, HashSet};
@@ -22,15 +20,9 @@ pub fn detect_plot_format(mut input: impl Read) -> Result<PlotFormat, Error> {
     input.read_exact(&mut prefix[..4])?;
     match &prefix[..4] {
         b"pos2" | b"PoS2" => return Ok(PlotFormat::Pos2),
-        magic if magic == &PACKED_MAGIC[..4] => {
+        b"DGXP" | b"DGXT" => {
             input.read_exact(&mut prefix[4..5])?;
-            let magic = &prefix[..5];
-            if magic != PACKED_MAGIC
-                && magic != DENSE_MAGIC
-                && magic != INDEXED_MAGIC
-                && magic != RANKED_MAGIC
-                && magic != RECTANGLE_MAGIC
-            {
+            if !packed::known_magic(&prefix[..5]) {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
                     "Unsupported packed plot version",
@@ -180,6 +172,9 @@ pub(crate) async fn read_classic_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dg_xch_plotter::packed::{
+        DENSE_MAGIC, GOLOMB_MAGIC, INDEXED_MAGIC, LAYERED_MAGIC, RANKED_MAGIC, RECTANGLE_MAGIC,
+    };
 
     fn legacy_header(description: &[u8]) -> Vec<u8> {
         let mut header = vec![0; 54];
@@ -196,16 +191,25 @@ mod tests {
             (b"pos2".to_vec(), PlotFormat::Pos2),
             (b"PoS2\x02".to_vec(), PlotFormat::Pos2),
             (b"DGXP\x01".to_vec(), PlotFormat::Pos2),
-            (b"DGXP\x02".to_vec(), PlotFormat::Pos2),
-            (b"DGXP\x03".to_vec(), PlotFormat::Pos2),
-            (b"DGXP\x04".to_vec(), PlotFormat::Pos2),
-            (b"DGXP\x05".to_vec(), PlotFormat::Pos2),
+            (b"DGXTG".to_vec(), PlotFormat::Pos2),
+            (b"DGXTD".to_vec(), PlotFormat::Pos2),
+            (b"DGXTI".to_vec(), PlotFormat::Pos2),
+            (b"DGXTR".to_vec(), PlotFormat::Pos2),
+            (b"DGXTX".to_vec(), PlotFormat::Pos2),
             (b"PLOT".to_vec(), PlotFormat::Bladebit),
             (legacy_header(b"mmx-v3.0"), PlotFormat::Gigahorse),
             (legacy_header(b"mmx-v2.5"), PlotFormat::Gigahorse),
             (legacy_header(b"mmx-v9.9"), PlotFormat::Gigahorse),
         ] {
             assert_eq!(detect_plot_format(header.as_slice()).unwrap(), expected);
+        }
+        for version in 2..=6 {
+            assert_eq!(
+                detect_plot_format(&[b'D', b'G', b'X', b'P', version][..])
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Unsupported
+            );
         }
         assert!(detect_plot_format(legacy_header(b"unknown").as_slice()).is_err());
         assert!(detect_plot_format(&b"Proof"[..]).is_err());
@@ -228,14 +232,15 @@ mod tests {
             ("compressed.plot", b"PLOT".to_vec()),
             ("next.plot", b"pos2".to_vec()),
             ("group.gplot", b"PoS2\x02".to_vec()),
-            ("packed.dgplot", PACKED_MAGIC.to_vec()),
+            ("packed.dgplot", GOLOMB_MAGIC.to_vec()),
             ("restored.GPLOT", b"PoS2\x02".to_vec()),
             ("dense.DGPLOT", DENSE_MAGIC.to_vec()),
             ("indexed.dgplot", INDEXED_MAGIC.to_vec()),
             ("ranked.dgplot", RANKED_MAGIC.to_vec()),
             ("rectangles.dgplot", RECTANGLE_MAGIC.to_vec()),
+            ("layered.dgplot", LAYERED_MAGIC.to_vec()),
             ("bad.dgplot", b"DGXP\xff".to_vec()),
-            ("pending.dgplot.partial", PACKED_MAGIC.to_vec()),
+            ("pending.dgplot.partial", GOLOMB_MAGIC.to_vec()),
             ("unsupported.plot", legacy_header(b"mmx-v2.5")),
             ("c30.plot", legacy_header(b"mmx-v3.0")),
             ("bad.plot", vec![0; 54]),
@@ -248,7 +253,7 @@ mod tests {
         ])
         .await
         .unwrap();
-        assert_eq!(inventory.entries.len(), 12);
+        assert_eq!(inventory.entries.len(), 13);
         assert_eq!(inventory.classic_paths().len(), 2);
         assert_eq!(inventory.paths(PlotFormat::Gigahorse).len(), 2);
         assert_eq!(
@@ -257,6 +262,7 @@ mod tests {
                 "dense.DGPLOT",
                 "group.gplot",
                 "indexed.dgplot",
+                "layered.dgplot",
                 "next.plot",
                 "packed.dgplot",
                 "ranked.dgplot",

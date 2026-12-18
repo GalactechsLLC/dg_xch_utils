@@ -84,9 +84,10 @@ pub fn create_with_engine(
             if crate::packed::destination(destination) {
                 return crate::packed::write_compact(
                     output,
-                    &plot,
+                    plot,
                     request.meta_group,
                     memo,
+                    limits.memory_bytes,
                     cancelled,
                 );
             }

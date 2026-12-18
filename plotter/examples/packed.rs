@@ -16,29 +16,33 @@ static CANCELLED: AtomicBool = AtomicBool::new(false);
 #[derive(Parser)]
 #[command(name = "packed")]
 enum Command {
-    /// Convert a single-member .gplot to DGXP v1 by default, or restore any DGXP version.
+    /// Convert a .gplot group to a layered DGXP v1 .dgplot or restore a .dgplot to .gplot.
     ///
-    /// For v4 and v5 group conversions, allow temporary space beside the output roughly
-    /// equal to the multi-member input size, in addition to the output. Restoring large
-    /// groups may also require temporary space for members that do not fit in memory.
+    /// Layered conversion uses up to 12 GiB of managed memory. For multi-member layered,
+    /// ranked or rectangles output, allow temporary space beside the output roughly equal
+    /// to the input size. Restoring large groups may also need temporary space.
     Convert {
         input: PathBuf,
         output: PathBuf,
-        /// Encode a single-member .gplot or repack a V1 .dgplot using dense storage.
+        /// Write the dense test layout from a single-member .gplot or Golomb test plot.
         #[arg(long)]
         dense: bool,
-        /// Encode a .gplot with one or more members using experimental indexed DGXP v3.
+        /// Write the indexed test layout from a .gplot with one or more members.
         #[arg(long, conflicts_with = "dense")]
         indexed: bool,
-        /// Encode a .gplot as experimental ranked DGXP v4 to save space at extra CPU cost.
+        /// Write the ranked test layout to save space at extra CPU cost.
         /// Cold scans read a 32 MiB map per k28 member. Use fast storage for large groups.
         #[arg(long, conflicts_with_all = ["dense", "indexed"])]
         ranked: bool,
-        /// Encode a .gplot as experimental DGXP v5 using up to 12 GiB of managed memory.
+        /// Write the rectangles test layout using up to 12 GiB of managed memory.
         /// At k28, allow 225 MiB per reader. Cold scans read a 32 MiB map and up to
         /// 64 MiB of rectangle data per member. Use fast storage for large groups.
         #[arg(long, conflicts_with_all = ["dense", "indexed", "ranked"])]
         rectangles: bool,
+        /// Explicitly select layered DGXP v1, the default for .dgplot output.
+        /// At k28 allow 256 MiB per reader. Use fast storage for large groups.
+        #[arg(long, conflicts_with_all = ["dense", "indexed", "ranked", "rectangles"])]
+        layered: bool,
     },
     /// Compare two encodings of the same group using identical member and range queries.
     Compare {
@@ -65,15 +69,23 @@ fn main() -> Result<(), Error> {
             indexed,
             ranked,
             rectangles,
+            layered,
         } => {
-            if ranked || rectangles {
+            let layered = layered
+                || (!(dense || indexed || ranked || rectangles) && packed::destination(&output));
+            if ranked || rectangles || layered {
                 eprintln!(
                     "For multi-member groups allow temporary space beside the output roughly equal to the input size, in addition to the output."
                 );
             }
-            let convert = if rectangles {
+            let convert = if layered {
                 eprintln!(
-                    "DGXP v5 conversion uses up to 12 GiB of managed memory. Use fast storage for large groups."
+                    "DGXP v1 conversion uses up to 12 GiB of managed memory. Use fast storage for large groups."
+                );
+                packed::transcode_layered
+            } else if rectangles {
+                eprintln!(
+                    "The rectangles test layout uses up to 12 GiB of managed memory. Use fast storage for large groups."
                 );
                 packed::transcode_rectangles
             } else if ranked {
@@ -88,7 +100,7 @@ fn main() -> Result<(), Error> {
             let start = Instant::now();
             let info = convert(&input, &output, &CANCELLED)?;
             println!(
-                "convert plot_id={} output_bytes={} elapsed_ms={} dense={} indexed={} ranked={} rectangles={} members={}",
+                "convert plot_id={} output_bytes={} elapsed_ms={} dense={} indexed={} ranked={} rectangles={} layered={} members={}",
                 hex::encode(info.plot_id),
                 info.file_bytes,
                 start.elapsed().as_millis(),
@@ -96,6 +108,7 @@ fn main() -> Result<(), Error> {
                 info.is_indexed(),
                 info.is_ranked(),
                 info.is_rectangular(),
+                info.is_layered(),
                 info.group_size
             );
             Ok(())
@@ -164,9 +177,11 @@ fn packed_ranges(info: &PlotInfo) -> Result<(u64, u64), Error> {
     } else {
         packed::REGION_BITS
     };
-    // V5 counts runs of 256 ranked regions in the header. The reader still
-    // addresses the same 2^(k+7) regions as V4.
-    let directory_bits = if info.is_rectangular() {
+    // The rectangles test layout and layered DGXP count runs of 256 and 512
+    // regions respectively. Both address 2^(k+7) values per region.
+    let directory_bits = if info.is_layered() {
+        packed::LAYERED_BITS
+    } else if info.is_rectangular() {
         packed::RECTANGLE_BITS
     } else {
         bits
@@ -215,6 +230,7 @@ fn compare(
     let indexed = packed.info.is_indexed();
     let ranked = packed.info.is_ranked();
     let rectangles = packed.info.is_rectangular();
+    let layered = packed.info.is_layered();
     let (packed_regions, packed_span) = packed_ranges(&packed.info)?;
     let regions = 1u64 << (info.k - 6);
     let span = 1u64 << (info.k + 6);
@@ -234,7 +250,7 @@ fn compare(
     );
 
     println!(
-        "layout standard_chunks={} packed_chunks={} packed_regions={packed_regions} lookup_span={span} dense={dense} indexed={indexed} ranked={ranked} rectangles={rectangles} members={members} memory_bytes_per_reader={MEMORY_BYTES}",
+        "layout standard_chunks={} packed_chunks={} packed_regions={packed_regions} lookup_span={span} dense={dense} indexed={indexed} ranked={ranked} rectangles={rectangles} layered={layered} members={members} memory_bytes_per_reader={MEMORY_BYTES}",
         info.chunks, packed.info.chunks
     );
     let mut readers = [standard, packed];
@@ -379,6 +395,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn layered_alias_excludes_test_layouts() {
+        let args = ["packed", "convert", "in.gplot", "out.dgplot", "--layered"];
+        assert!(matches!(
+            Command::try_parse_from(args).unwrap(),
+            Command::Convert { layered: true, .. }
+        ));
+        for flag in ["--dense", "--indexed", "--ranked", "--rectangles"] {
+            assert!(Command::try_parse_from(args.into_iter().chain([flag])).is_err());
+        }
+    }
+
+    #[test]
     fn rectangle_runs_cover_all_ranked_regions() {
         for k in [18, 28] {
             let mut info = PlotInfo {
@@ -399,6 +427,10 @@ mod tests {
             assert_eq!(regions, info.chunks * 256);
             assert_eq!(span, 1 << (k + 7));
             assert_eq!(regions * span, 1 << (2 * k));
+            info.chunks = 1 << (k - 16);
+            assert!(info.is_layered() && info.is_rectangular());
+            assert_eq!(regions, info.chunks * 512);
+            assert_eq!(packed_ranges(&info).unwrap(), (regions, span));
             info.chunks = regions;
             assert!(!info.is_rectangular());
             assert_eq!(packed_ranges(&info).unwrap(), (regions, span));

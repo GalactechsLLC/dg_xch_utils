@@ -56,7 +56,7 @@ const _: () =
 use dg_xch_plotter::packed::Layout::{Dense, Packed};
 
 pub(super) struct Encoded {
-    /// Exclusive offsets for Chia, V1 and V2. V3 uses (count, prefix) page tokens.
+    /// Exclusive offsets for Chia, Golomb and dense layouts. Indexed pages use (count, prefix) tokens.
     pub directory: Vec<u32>,
     pub packed: DeviceBuffer<u8>,
 }

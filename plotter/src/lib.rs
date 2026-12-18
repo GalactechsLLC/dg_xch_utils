@@ -83,7 +83,7 @@ impl PlotInfo {
             && self.chunks == 1u64 << (self.k - bits)
     }
 
-    /// All DGXP versions use larger logical regions than standard groups.
+    /// Packed plots use larger logical regions than standard groups.
     pub fn is_packed(&self) -> bool {
         (self.group_size == 1 && self.has_packed_regions(packed::REGION_BITS))
             || self.is_dense()
@@ -91,24 +91,29 @@ impl PlotInfo {
             || self.is_ranked()
     }
 
-    /// DGXP v2 groups 32 standard regions into each dense region.
+    /// The dense test layout groups 32 standard regions into each dense region.
     pub fn is_dense(&self) -> bool {
         self.group_size == 1 && self.has_packed_regions(packed::DENSE_BITS)
     }
 
-    /// In DGXP v3 each logical region spans sixteen standard regions of all members.
+    /// In the indexed test layout each logical region spans sixteen standard regions of all members.
     pub fn is_indexed(&self) -> bool {
         self.has_packed_regions(packed::INDEXED_BITS)
     }
 
-    /// Both ranked layouts code two standard regions per body.
+    /// All ranked layouts code two standard regions per body.
     pub fn is_ranked(&self) -> bool {
         self.has_packed_regions(packed::RANKED_BITS) || self.is_rectangular()
     }
 
-    /// DGXP v5 stores complete rectangles and indexes the residual lists by run.
+    /// Both rectangle layouts store complete rectangles and index residual lists by run.
     pub fn is_rectangular(&self) -> bool {
-        self.has_packed_regions(packed::RECTANGLE_BITS)
+        self.has_packed_regions(packed::RECTANGLE_BITS) || self.is_layered()
+    }
+
+    /// DGXP v1 weights all 128 suffixes with a three-level member guide.
+    pub fn is_layered(&self) -> bool {
+        self.has_packed_regions(packed::LAYERED_BITS)
     }
 
     pub(crate) fn ranked_regions(&self) -> u64 {
@@ -283,13 +288,7 @@ pub fn inspect_reader(file: &mut (impl Read + Seek)) -> Result<PlotInfo, Error> 
     file.rewind()?;
     let mut header = [0; 43];
     file.read_exact(&mut header)?;
-    if &header[..4] == b"PoS2"
-        || &header[..5] == packed::MAGIC
-        || &header[..5] == packed::DENSE_MAGIC
-        || &header[..5] == packed::INDEXED_MAGIC
-        || &header[..5] == packed::RANKED_MAGIC
-        || &header[..5] == packed::RECTANGLE_MAGIC
-    {
+    if &header[..4] == b"PoS2" || packed::known_magic(&header[..5]) {
         return group::inspect(file, file_bytes);
     }
     if &header[..4] != b"pos2" || !matches!(header[4], 1 | 2) {
@@ -446,8 +445,16 @@ pub fn create_group_for_profile_with_engine(
     if group_size == 0 {
         return Err(invalid("plot group cannot be empty"));
     }
-    if packed::destination(destination) && group_size != 1 {
-        return Err(invalid("packed plots require a single-member group"));
+    if packed::destination(destination) {
+        return packed::create_layered_with_engine(
+            request,
+            profile,
+            destination,
+            group_size,
+            limits,
+            cancelled,
+            engine,
+        );
     }
     let (first, memo) = identity_for_request(request, profile, true)?;
     publish_with_writer(first, &memo, destination, cancelled, |first, file, memo| {
@@ -459,9 +466,6 @@ pub fn create_group_for_profile_with_engine(
             cancelled,
             engine,
         )?;
-        if packed::destination(destination) {
-            return packed::write_compact(file, &plots[0], request.meta_group, memo, cancelled);
-        }
         let span = 1u64 << (request.k + 6);
         let mut positions = vec![0; plots.len()];
         group::write(
@@ -567,7 +571,14 @@ pub fn create_compact_with_engine(
             return Err(invalid("plot engine returned different parameters"));
         }
         if packed::destination(destination) {
-            return packed::write_compact(output, &plot, request.meta_group, memo, cancelled);
+            return packed::write_compact(
+                output,
+                plot,
+                request.meta_group,
+                memo,
+                limits.memory_bytes,
+                cancelled,
+            );
         }
         format::write_compact(
             output,

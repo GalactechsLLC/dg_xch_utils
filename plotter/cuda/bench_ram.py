@@ -66,8 +66,8 @@ def run(args, tool, work):
     if proc.returncode:
         raise SystemExit(f"{tool} failed with exit code {proc.returncode}\n{proc.stderr}")
     packed = tool in ("packed", "dense", "indexed", "ranked", "rectangles")
-    magic = {"packed": b"DGXP\x01", "dense": b"DGXP\x02", "indexed": b"DGXP\x03",
-             "ranked": b"DGXP\x04", "rectangles": b"DGXP\x05"}.get(tool, b"PoS2\x02")
+    magic = {"packed": b"DGXTG", "dense": b"DGXTD", "indexed": b"DGXTI",
+             "ranked": b"DGXTR", "rectangles": b"DGXTX"}.get(tool, b"PoS2\x02")
     files = list(output.glob("*.dgplot" if packed else "*.gplot"))
     minimum = {"ranked": 960_000_000, "rectangles": 950_000_000}.get(tool, 980_000_000)
     if len(files) != count or any(not minimum < f.stat().st_size < 1_020_000_000 for f in files):
@@ -115,12 +115,12 @@ def main():
     parser.add_argument("--plots", type=int, default=10, help="measured plots per run, plus one warmup")
     parser.add_argument("--ram", type=Path, default=Path("/dev/shm"))
     parser.add_argument("--dgx-memory-mib", type=int, default=12288,
-                        help="DGX managed memory budget, use 20480 to allow overlapped V5 batches")
-    parser.add_argument("--packed", action="store_true", help="also time experimental DGX .dgplot batches")
-    parser.add_argument("--dense", action="store_true", help="also time denser DGXP v2 batches")
-    parser.add_argument("--indexed", action="store_true", help="also time indexed DGXP v3 batches")
-    parser.add_argument("--ranked", action="store_true", help="also time ranked DGXP v4 batches")
-    parser.add_argument("--rectangles", action="store_true", help="also time experimental DGXP v5 batches with GPU detection and CPU rectangle selection")
+                        help="DGX managed memory budget, use 20480 to overlap rectangle test batches")
+    parser.add_argument("--packed", action="store_true", help="also time DGXT Golomb batches")
+    parser.add_argument("--dense", action="store_true", help="also time DGXT dense batches")
+    parser.add_argument("--indexed", action="store_true", help="also time DGXT indexed batches")
+    parser.add_argument("--ranked", action="store_true", help="also time DGXT ranked batches")
+    parser.add_argument("--rectangles", action="store_true", help="also time DGXT rectangles batches with GPU detection and CPU rectangle selection")
     args = parser.parse_args()
     if args.plots < 1:
         parser.error("--plots must be positive")

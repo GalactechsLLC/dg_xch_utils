@@ -138,7 +138,7 @@ fn ranked_rejects_invalid_metadata_and_member_ends() {
     let path = dir.path().join("group.dgplot");
     create(&path, 2);
     let mut bytes = fs::read(path).unwrap();
-    assert_eq!(&bytes[..5], b"DGXP\x04");
+    assert_eq!(&bytes[..5], b"DGXTR");
     let table = bytes.len() - 16;
     assert_eq!(&bytes[42..50], &(table as u64).to_le_bytes());
     assert_eq!(&bytes[table + 8..], &(table as u64).to_le_bytes());

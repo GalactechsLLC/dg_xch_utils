@@ -534,7 +534,7 @@ impl PlotOutput {
         }
     }
 
-    /// Report the encoder that wrote the DGXP payload. Standard plots use a separate writer.
+    /// Report the encoder that wrote the DGXT payload. Standard plots use a separate writer.
     #[allow(clippy::too_many_arguments)]
     fn write(
         self,
@@ -622,27 +622,27 @@ struct Arguments {
     /// Produce multiple independent BLS k28 strength-2 groups in an existing directory.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..), conflicts_with_all = ["probe_device", "prove_plot"])]
     count: u32,
-    /// Use experimental DGX storage for a batch. For one file, use the .dgplot extension.
+    /// Write the DGXT Golomb test layout. Use a .dgplot path for one file.
     #[arg(long, conflicts_with_all = ["probe_device", "prove_plot"])]
     packed: bool,
-    /// Select denser DGXP v2 storage. Use a .dgplot path for one file.
+    /// Select the DGXT dense test layout. Use a .dgplot path for one file.
     #[arg(long, conflicts_with_all = ["probe_device", "prove_plot", "packed"])]
     dense: bool,
-    /// Write experimental DGXP v3 storage. Use a .dgplot path for one file.
+    /// Write the DGXT indexed test layout. Use a .dgplot path for one file.
     #[arg(
         long,
         group = "member_layout",
         conflicts_with_all = ["probe_device", "prove_plot", "packed", "dense", "full_gpu_tables", "index"]
     )]
     indexed: bool,
-    /// Write experimental DGXP v4 storage. K28 needs a 32 MiB map per active member and extra decoding work.
+    /// Write the DGXT ranked test layout. K28 needs a 32 MiB map per active member and extra decoding work.
     #[arg(
         long,
         group = "member_layout",
         conflicts_with_all = ["probe_device", "prove_plot", "packed", "dense", "indexed", "full_gpu_tables", "index"]
     )]
     ranked: bool,
-    /// Write experimental DGXP v5 with inline rectangle records. Allow 225 MiB per active k28 reader.
+    /// Write the DGXT rectangles test layout. Allow 225 MiB per active k28 reader.
     /// A 20480 MiB budget enables overlapping CPU packing and GPU plotting when device memory permits.
     #[arg(
         long,
@@ -650,7 +650,15 @@ struct Arguments {
         conflicts_with_all = ["probe_device", "prove_plot", "packed", "dense", "indexed", "ranked", "full_gpu_tables", "index"]
     )]
     rectangles: bool,
-    /// Members per indexed, ranked or rectangle group. Multiple members require --count 1.
+    /// Write DGXP v1, the default for one .dgplot file. CUDA computes the
+    /// fragments and the CPU encodes them. Requires --count 1.
+    #[arg(
+        long,
+        group = "member_layout",
+        conflicts_with_all = ["probe_device", "prove_plot", "packed", "dense", "full_gpu_tables", "index"]
+    )]
+    layered: bool,
+    /// Members per group. Multiple members require --count 1.
     #[arg(
         long,
         value_name = "N",
@@ -701,19 +709,27 @@ struct Arguments {
 }
 
 impl Arguments {
+    fn uses_layered(&self) -> bool {
+        self.layered
+            || (self.count == 1
+                && !self.packed
+                && !self.dense
+                && !self.indexed
+                && !self.ranked
+                && !self.rectangles
+                && self
+                    .output
+                    .as_deref()
+                    .is_some_and(dg_xch_plotter::packed::destination))
+    }
+
     fn layout(&self) -> group_packing::Layout {
         use group_packing::Layout;
         if self.indexed {
             Layout::Indexed
         } else if self.dense {
             Layout::Dgx(dg_xch_plotter::packed::Layout::Dense)
-        } else if self.packed
-            || (self.count == 1
-                && self
-                    .output
-                    .as_deref()
-                    .is_some_and(dg_xch_plotter::packed::destination))
-        {
+        } else if self.packed {
             Layout::Dgx(dg_xch_plotter::packed::Layout::Packed)
         } else {
             Layout::Chia
@@ -726,7 +742,12 @@ impl Arguments {
                 .output
                 .as_deref()
                 .is_some_and(dg_xch_plotter::packed::destination);
-            if (self.packed || self.dense || self.indexed || self.ranked || self.rectangles)
+            if (self.packed
+                || self.dense
+                || self.indexed
+                || self.ranked
+                || self.rectangles
+                || self.layered)
                 && !packed_name
             {
                 return Err(Error::new(
@@ -742,10 +763,10 @@ impl Arguments {
             }
             return Ok(());
         }
-        if self.group_members > 1 {
+        if self.layered || self.group_members > 1 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "--group-members above one requires --count 1",
+                "--layered or --group-members above one requires --count 1",
             ));
         }
         if self.falcon {
@@ -909,6 +930,30 @@ fn main() -> Result<(), Error> {
     } else {
         dg_xch_plotter::SignatureProfile::Bls12381Aug
     };
+    if args.uses_layered() {
+        eprintln!(
+            "DGXP v1 uses CUDA for plot construction and CPU storage encoding. Allow 256 MiB per active k28 reader."
+        );
+        let info = dg_xch_plotter::packed::create_layered_with_engine(
+            &request,
+            profile,
+            output,
+            args.group_members,
+            limits,
+            &cancelled,
+            |params, limits, stop| {
+                let mut engine = CudaHasher::new(&params, args.device)?;
+                dg_xch_pos2::compact::CompactPlot::build_with_engine(
+                    params,
+                    limits,
+                    stop,
+                    &mut engine,
+                )
+            },
+        )?;
+        println!("{info:?}");
+        return Ok(());
+    }
     if args.indexed && args.group_members > 1 {
         let info = indexed_group::create(
             &request,
@@ -1298,8 +1343,14 @@ mod tests {
         };
         let default = parse(&[]).unwrap();
         assert!(!default.indexed);
+        assert!(default.uses_layered());
+        let layered = parse(&["--layered", "--group-members", "3"]).unwrap();
+        assert!(layered.uses_layered());
+        layered.validate_batch().unwrap();
+        let golomb = parse(&["--packed"]).unwrap();
+        assert!(!golomb.uses_layered());
         assert_eq!(
-            default.layout(),
+            golomb.layout(),
             group_packing::Layout::Dgx(dg_xch_plotter::packed::Layout::Packed)
         );
         default.validate_batch().unwrap();
@@ -1330,6 +1381,13 @@ mod tests {
             &["--group-members", "1"][..],
             &["--indexed", "--group-members", "0"],
             &["--indexed", "--group-members", "65536"],
+            &["--layered", "--indexed"],
+            &["--layered", "--ranked"],
+            &["--layered", "--rectangles"],
+            &["--layered", "--dense"],
+            &["--layered", "--packed"],
+            &["--layered", "--index", "1"],
+            &["--layered", "--full-gpu-tables"],
             &["--indexed", "--packed"],
             &["--indexed", "--dense"],
             &["--ranked", "--dense"],
@@ -1382,6 +1440,7 @@ mod tests {
 
     #[test]
     fn indexed_output_is_unavailable_for_probes_and_proofs() {
+        assert!(Arguments::try_parse_from(["plotter", "--probe-device", "--layered"]).is_err());
         assert!(Arguments::try_parse_from(["plotter", "--probe-device", "--indexed"]).is_err());
         assert!(Arguments::try_parse_from(["plotter", "--probe-device", "--ranked"]).is_err());
         assert!(Arguments::try_parse_from(["plotter", "--probe-device", "--rectangles"]).is_err());
@@ -1393,6 +1452,7 @@ mod tests {
             "unused",
         ];
         assert!(Arguments::try_parse_from(prove).is_ok());
+        assert!(Arguments::try_parse_from(prove.into_iter().chain(["--layered"])).is_err());
         assert!(Arguments::try_parse_from(prove.into_iter().chain(["--indexed"])).is_err());
         assert!(Arguments::try_parse_from(prove.into_iter().chain(["--ranked"])).is_err());
         assert!(Arguments::try_parse_from(prove.into_iter().chain(["--rectangles"])).is_err());

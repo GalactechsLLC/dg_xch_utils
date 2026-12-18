@@ -33,7 +33,7 @@ The example creates a single-member group. Chia testnet11 activates PoS2 at heig
 The output extension selects the PoS2 format.
 
 - `.gplot` uses the grouped format in `chia-pos2 1.0.1`. Members start at index zero. Set `--group-size` to write multiple members. The writer retains fragments from earlier members, so larger groups require more RAM.
-- `.dgplot` selects experimental DGX storage for a single-member group at index zero. It keeps the group identity, memo and exact fragments. Use matching DGX reader, farmer and CUDA helper versions. Chia tools require a standard `.gplot`.
+- `.dgplot` selects opt-in DGXP v1 storage for one or more members. It preserves the group identity, memo and exact fragments. Budget 256 MiB per active k28 reader. Chia tools require a standard `.gplot`.
 - Chia mainnet and testnet11 specify k28. Their maximum eligible strength is 17 minus the current base filter width. At activation, that permits strengths 2–8 on mainnet and 2–9 on testnet11 under the current schedule.
 - `.plot` uses the legacy DGX PoS2 format. Its even k18–k32 range and separate `--testnet` hash domain apply to legacy plots. Grouped plots use the same hashing rules across networks.
 - Pass `--experimental-size` for sizes other than k28. Grouped plots support even k18–k28.
@@ -44,18 +44,17 @@ Checkpoint/resume, disk-backed sorting, and format-2 Benes plots are not impleme
 
 ## Experimental packed plots
 
-Choose a `.dgplot` output for direct creation or convert a single-member group in either direction. The converter leaves the source intact and refuses to overwrite a destination. Keep the backup outside watched plot directories. Both copies have the same plot identity and only one can farm. Keep the original until you verify the conversion. Export requires enough fragments per standard chunk for Chia's FSE encoder.
+Use `dgx plotter create --output k28.dgplot` with the creation options above to write DGXP v1 directly. Add `--group-size N` for multiple members. The optional `--layered` flag selects the same format. Each member stores exact rectangles and a three-level guide for lossless coding of the remaining fragments.
 
-DGXP v1 uses Golomb codes with about 256 fragments per region for fast random reads. The optional `--dense` mode writes DGXP v2 using a single finite-state entropy coder with about 2,048 fragments per region. It saves more space and decodes a larger region for each random lookup. Both versions use the same extension. The reader selects the decoder from the file header.
+Conversion uses up to 12 GiB of managed RAM. For multiple members, allow scratch space roughly the size of the input beside the output. The converter preserves the source and refuses to overwrite a destination. Keep the original outside watched plot directories until you verify the conversion. Only one copy of the same plot identity can farm. Export requires enough fragments per standard chunk for Chia's FSE encoder.
 
 ```sh
 dgx plotter transcode original.gplot packed.dgplot
-dgx plotter transcode --dense packed.dgplot dense.dgplot
-dgx plotter transcode dense.dgplot restored.gplot
-cargo run --release -p dg_xch_plotter --example packed -- compare original.gplot dense.dgplot --exhaustive
+dgx plotter transcode packed.dgplot restored.gplot
+cargo run --release -p dg_xch_plotter --example packed -- compare original.gplot packed.dgplot --exhaustive
 ```
 
-You can also convert directly from `.gplot` with `--dense`. The comparison alternates read order for the same ranges and challenges. The optional exhaustive pass compares every fragment. Use a RAM disk for both files to measure the codecs separately from storage latency.
+The comparison alternates read order for the same ranges and challenges. The optional `--exhaustive` pass compares every fragment of a single-member group. For multiple members, omit that flag and compare the restored `.gplot` with the original byte for byte.
 
 ## GPUs and proof checks
 
@@ -65,7 +64,7 @@ dgx plotter devices
 
 For AMD or another hardware Vulkan adapter, add `--backend vulkan --device 0` to the creation command, using the ordinal from the device list. NVIDIA can use the [CUDA helper](cuda/README.md), selected in the GUI by absolute path.
 
-Both full-resident k28 strength-2 pipelines keep intermediate tables, sorting, matching, and output packing on the GPU. A 12 GiB managed budget covers the standard pipeline. Available VRAM and device limits still matter. Other settings use lower-memory or GPU-hashing/CPU-matching paths. CUDA can also compress single-member `.gplot` regions on the GPU. The CPU writes the directory and publishes each file.
+Both full-resident k28 strength-2 pipelines keep intermediate tables, sorting and matching on the GPU. A 12 GiB managed budget covers the standard pipeline. Available VRAM and device limits still matter. Other settings use lower-memory or GPU-hashing/CPU-matching paths. CUDA can compress single-member `.gplot` regions on the GPU. DGXP v1 uses the CPU to encode the compact fragments. The CPU writes the directory and publishes each file.
 
 GPU errors do not silently select CPU. Vulkan software adapters are rejected. CUDA and Vulkan ordinals are independent; macOS UI rendering is separate from compute support.
 
