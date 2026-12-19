@@ -1,11 +1,10 @@
-//! A fragment's high bits stay in challenge order. DGXT ranked and rectangles
-//! rank six low bits. DGXP v1 uses a weighted seven-bit alphabet, with
-//! two more weighted bits for bundled regions. Both ends
+//! A fragment's high bits stay in challenge order. DGXP v1 uses a weighted
+//! seven-bit alphabet, with two more weighted bits for bundles. Both ends
 //! derive the alphabet from the public fragment codec and the same member-local map.
 //! This is a lossless code, including when many values share a high prefix.
 use super::layered::alphabet::{self, Choices};
 use crate::invalid;
-use crate::packed::indexed::{
+use crate::packed::{
     model::{MAX, MODEL},
     range::{Decoder, Encoder},
 };
@@ -14,9 +13,8 @@ use dg_xch_pos2::{
     compute::{allocate, check_cancelled},
     device::fragment_round_halves,
 };
-use rayon::prelude::*;
 use std::io::Result;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 
 pub(super) const MAX_COUNT: usize = 8192;
 // A DGXP bundle shares one arithmetic interval across eight adjacent
@@ -26,9 +24,6 @@ pub(super) const BUNDLE: usize = 1 << BUNDLE_BITS;
 const BAND_BITS: u32 = 2;
 const BANDS: usize = 1 << BAND_BITS;
 const BUNDLE_LOW: u32 = alphabet::LOW + BAND_BITS;
-const LOW: u32 = 6;
-const MASK: u64 = (1 << LOW) - 1;
-
 pub(super) fn bitmap_len(k: u8) -> usize {
     1usize << (k - 3)
 }
@@ -96,46 +91,6 @@ impl Fields {
         let (right, left) = fragment_round_halves(28, right, left, self.keys[1]);
         let (right, left) = fragment_round_halves(28, right, left, self.keys[0]);
         (left, right)
-    }
-}
-
-fn fields(codec: &Fields, fragment: u64) -> [usize; 2] {
-    let v = codec.reference.decode(fragment);
-    let k = codec.k();
-    [(v >> k) as usize, (v & ((1 << k) - 1)) as usize]
-}
-
-pub(super) struct MapBuilder(Vec<AtomicU64>);
-impl MapBuilder {
-    pub fn new(k: u8) -> Result<Self> {
-        let bytes = bitmap_len(k);
-        let mut words = allocate(bytes / 8)?;
-        words.resize_with(bytes / 8, AtomicU64::default);
-        Ok(Self(words))
-    }
-    pub fn mark(&self, codec: &Fields, fragments: &[u64], cancelled: &AtomicBool) -> Result<()> {
-        check_cancelled(cancelled)?;
-        let words = &self.0;
-        fragments
-            .par_chunks(8192)
-            .try_for_each(|part| -> Result<()> {
-                check_cancelled(cancelled)?;
-                for &v in part {
-                    for j in fields(codec, v) {
-                        words[j >> 6].fetch_or(1 << (j & 63), Ordering::Relaxed);
-                    }
-                }
-                Ok(())
-            })?;
-        Ok(())
-    }
-    pub fn finish(self, cancelled: &AtomicBool) -> Result<Vec<u8>> {
-        let mut map = allocate(self.0.len() * 8)?;
-        for word in self.0 {
-            map.extend_from_slice(&word.into_inner().to_le_bytes());
-        }
-        check_cancelled(cancelled)?;
-        Ok(map)
     }
 }
 
@@ -212,78 +167,6 @@ impl Alphabet<'_> {
         }
         Err(invalid("invalid layered suffix band"))
     }
-
-    // The layout determines the decoded map size before constructing an
-    // alphabet. DGXT ranked and rectangles use one bit per label, DGXP v1 two.
-    pub(super) fn layered(self) -> bool {
-        self.map.len() == 2 * bitmap_len(self.codec.k() as u8)
-    }
-    // Gather the requested bytes before shifting or combining the bits.
-    // Keeping both columns together exposes more independent loads to the CPU.
-    #[inline(always)]
-    fn k28_symbols(self, prefix: u64) -> u64 {
-        let mut labels = [0u32; 128];
-        let (left, right) = labels.split_at_mut(64);
-        for j in 0..64 {
-            (left[j], right[j]) = self.codec.k28(prefix | j as u64);
-        }
-        let bytes = labels.map(|x| u32::from(self.map[(x >> 3) as usize]));
-        let mut mask = 0;
-        for j in 0..64 {
-            let a = bytes[j] >> (labels[j] & 7);
-            let b = bytes[j + 64] >> (labels[j + 64] & 7);
-            mask |= u64::from(a & b & 1) << j;
-        }
-        mask
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    fn vector_symbols(self, prefix: u64) -> u64 {
-        self.k28_symbols(prefix)
-    }
-
-    pub(super) fn symbols(self, prefix: u64) -> u64 {
-        if self.codec.k() == 28 {
-            #[cfg(target_arch = "x86_64")]
-            if std::is_x86_feature_detected!("avx2") {
-                // SAFETY: The runtime check includes OS support for YMM state.
-                // All bitmap accesses use the same checked indexing as below.
-                return unsafe { self.vector_symbols(prefix) };
-            }
-            return self.k28_symbols(prefix);
-        }
-        let test = |index: usize| (self.map[index >> 3] >> (index & 7)) & 1;
-        let mut mask = 0;
-        for j in 0..64 {
-            let [a, b] = fields(self.codec, prefix | j);
-            mask |= u64::from(test(a) & test(b)) << j;
-        }
-        mask
-    }
-
-    // Same intermediate word as the accelerator. The suffix and cardinality
-    // each fit in six bits, including a completely occupied alphabet.
-    pub(super) fn rank(self, value: u64) -> Result<u64> {
-        let symbols = self.symbols(value & !MASK);
-        let bit = 1u64 << (value & MASK);
-        if symbols & bit == 0 {
-            return Err(invalid("ranked bitmap omits a stored symbol"));
-        }
-        Ok((value >> LOW << 12)
-            | (u64::from(symbols.count_ones() - 1) << LOW)
-            | u64::from((symbols & (bit - 1)).count_ones()))
-    }
-}
-
-fn select(mut symbols: u64, rank: u16) -> Result<u64> {
-    for _ in 0..rank {
-        symbols &= symbols.wrapping_sub(1);
-    }
-    if symbols == 0 {
-        return Err(invalid("rank outside ranked alphabet"));
-    }
-    Ok(u64::from(symbols.trailing_zeros()))
 }
 
 // Each high coordinate has k+1 bits within a two-region block. Keep
@@ -403,24 +286,17 @@ impl Region {
         Ok(())
     }
 
-    pub fn validate_halves(&self, k: u8, layered: bool) -> Result<()> {
-        // A DGXT ranked or rectangles device word has six extra low bits.
-        validate_halves(&self.words, k + if layered { 6 } else { 12 })
-    }
-
     pub fn encode(
         &mut self,
         k: u8,
         index: u64,
         values: &[u64],
-        alphabet: Option<Alphabet<'_>>,
-        joint: bool,
+        dict: Alphabet<'_>,
         cancelled: &AtomicBool,
     ) -> Result<()> {
         check_cancelled(cancelled)?;
         self.words.clear();
         self.bytes.clear();
-        let layered = alphabet.filter(|a| a.layered());
         let mut prev = None;
         for (i, &v) in values.iter().enumerate() {
             if i.is_multiple_of(1024) {
@@ -430,35 +306,19 @@ impl Region {
                 continue;
             }
             if self.words.len() >= MAX_COUNT || prev.is_some_and(|last| last > v) {
-                return Err(invalid("invalid ranked fragment sequence"));
+                return Err(invalid("invalid DGXP fragment sequence"));
             }
             prev = Some(v);
-            let word = if let Some(dict) = alphabet {
-                if v >> (dict.coordinate_bits() + alphabet::LOW) != index {
-                    return Err(invalid("fragment outside ranked region"));
-                }
-                if layered.is_some() {
-                    self.words.push(v);
-                    continue;
-                }
-                dict.rank(v)?
-            } else {
-                v
-            };
-            if word >> (k + 13) != index
-                || (word & MASK) > ((word >> LOW) & MASK)
-                || self
-                    .words
-                    .last()
-                    .is_some_and(|&last| last >> 12 == word >> 12 && last >> LOW != word >> LOW)
-            {
-                return Err(invalid("invalid or inconsistent ranked symbol"));
+            if v >> (dict.coordinate_bits() + alphabet::LOW) != index {
+                return Err(invalid("fragment outside DGXP region"));
             }
-            self.words.push(word);
+            self.words.push(v);
         }
         self.count = self.words.len();
-        if layered.is_some_and(|a| a.bundled) {
+        if dict.bundled {
             validate_bundle(&self.words, k)?;
+        } else {
+            validate_halves(&self.words, k + 6)?;
         }
         if self.count > MAX {
             for &word in &self.words {
@@ -466,24 +326,11 @@ impl Region {
             }
         } else {
             self.code.start_directory();
-            if let Some(dict) = layered {
-                dict.encode_layered(&mut self.code, &self.words, cancelled)?;
-            } else {
-                encode_high::<12>(&mut self.code, &self.words, u32::from(k) + 1);
-                for &word in &self.words {
-                    self.code
-                        .uniform((word & MASK) as u16, ((word >> LOW) & MASK) as u32 + 1);
-                }
-            }
-            let encoded = if joint {
-                self.code.finish_aligned()
-            } else {
-                self.code.finish_short()
-            };
-            self.bytes.extend_from_slice(encoded);
+            dict.encode_layered(&mut self.code, &self.words, cancelled)?;
+            self.bytes.extend_from_slice(self.code.finish_aligned());
         }
         if !valid_region(self.count, self.bytes.len()) {
-            return Err(invalid("invalid ranked region dimensions"));
+            return Err(invalid("invalid DGXP region dimensions"));
         }
         Ok(())
     }
@@ -494,7 +341,7 @@ impl Region {
 pub(super) fn validate_halves(sorted: &[u64], bit: u8) -> Result<()> {
     let mid = sorted.partition_point(|&x| (x >> bit) & 1 == 0);
     if !(1..=4096).contains(&mid) || !(1..=4096).contains(&(sorted.len() - mid)) {
-        return Err(invalid("invalid ranked challenge set size"));
+        return Err(invalid("invalid DGXP challenge set size"));
     }
     Ok(())
 }
@@ -523,68 +370,8 @@ pub(super) fn decode(
         || !valid_region(n, bytes.len() + usize::from(terminal.is_some()))
         || (n > MAX && terminal.is_some())
     {
-        return Err(invalid("invalid ranked region length"));
+        return Err(invalid("invalid DGXP region length"));
     }
-    if dict.layered() {
-        return decode_layered(dict, index, n, bytes, terminal, cancelled);
-    }
-    let bits = dict.codec.k() + 1;
-    let mut out = allocate(n)?;
-    out.resize(n, 0);
-    let mut reader = if n > MAX {
-        for (v, word) in out.iter_mut().zip(bytes.as_chunks::<8>().0) {
-            let w = u64::from_le_bytes(*word);
-            *v = w >> 12;
-            if *v >> bits != index {
-                return Err(invalid("raw ranked coordinate out of range"));
-            }
-        }
-        None
-    } else {
-        let mut code = Decoder::ranked(bytes, terminal)?;
-        decode_high(&mut code, &mut out, index << bits, bits);
-        Some(code)
-    };
-    let mut previous = None;
-    for (i, v) in out.iter_mut().enumerate() {
-        if i.is_multiple_of(128) {
-            check_cancelled(cancelled)?;
-        }
-        let prefix = *v << LOW;
-        let symbols = dict.symbols(prefix);
-        let radix = symbols.count_ones();
-        if radix == 0 {
-            return Err(invalid("empty ranked alphabet"));
-        }
-        let rank = if let Some(code) = reader.as_mut() {
-            code.uniform(radix)
-        } else {
-            let word = u64::from_le_bytes(bytes.as_chunks::<8>().0[i]);
-            if (word >> LOW) & MASK != u64::from(radix - 1) {
-                return Err(invalid("raw ranked cardinality mismatch"));
-            }
-            (word & MASK) as u16
-        };
-        *v = prefix | select(symbols, rank)?;
-        if previous.is_some_and(|x| x >= *v) {
-            return Err(invalid("unordered ranked fragments"));
-        }
-        previous = Some(*v);
-    }
-    if let Some(reader) = reader {
-        reader.finish_short()?;
-    }
-    Ok(out)
-}
-
-fn decode_layered(
-    dict: Alphabet<'_>,
-    index: u64,
-    n: usize,
-    bytes: &[u8],
-    terminal: Option<u8>,
-    cancelled: &AtomicBool,
-) -> Result<Vec<u64>> {
     let k = dict.coordinate_bits();
     let mut out = allocate(n)?;
     if n > MAX {
@@ -624,49 +411,6 @@ fn decode_layered(
 mod tests {
     use super::*;
 
-    #[test]
-    fn k28_symbol_masks_match_public_decoder_at_dictionary_boundaries() {
-        let params = ProofParams::for_group([21; 32].into(), 13, 3, 28, 2).unwrap();
-        let codec = Fields::new(params).unwrap();
-        let mut map = vec![0u8; bitmap_len(28)];
-        let last = (1u64 << 28) - 1;
-        for labels in [
-            0,
-            1,
-            last,
-            last << 28,
-            (last << 28) | last,
-            7 << 28 | 8,
-            31 << 28 | 32,
-        ] {
-            let v = codec.reference.encode_bits(labels);
-            let prefix = v & !MASK;
-            let a = (labels >> 28) as usize;
-            let b = (labels & last) as usize;
-            for i in [a, b] {
-                map[i >> 3] |= 1 << (i & 7);
-                let dict = Alphabet {
-                    bundled: false,
-                    codec: &codec,
-                    map: &map,
-                };
-                let mut expected = 0;
-                for j in 0..64 {
-                    let [x, y] = fields(&codec, prefix | j);
-                    expected |=
-                        u64::from((map[x >> 3] >> (x & 7)) & (map[y >> 3] >> (y & 7)) & 1) << j;
-                }
-                assert_eq!(dict.k28_symbols(prefix), expected);
-                assert_eq!(dict.symbols(prefix), expected);
-            }
-            let dict = Alphabet {
-                bundled: false,
-                codec: &codec,
-                map: &map,
-            };
-            assert_ne!(dict.symbols(prefix) & (1 << (v & MASK)), 0);
-        }
-    }
     #[test]
     fn dispatched_and_portable_k28_batches_match_reference_including_tails() {
         let params = ProofParams::for_group([90; 32].into(), 23, 8, 28, 2).unwrap();

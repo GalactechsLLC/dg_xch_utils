@@ -177,66 +177,32 @@ pub(crate) fn inspect(input: &mut (impl Read + Seek), file_bytes: u64) -> Result
             .map_err(|_| invalid("invalid group index offset"))?,
     );
     let memo_len = header[50] as usize;
-    let dense = &header[..5] == crate::packed::DENSE_MAGIC;
-    let indexed = &header[..5] == crate::packed::INDEXED_MAGIC;
-    let layered = &header[..5] == crate::packed::LAYERED_MAGIC;
-    let rectangular = layered || &header[..5] == crate::packed::RECTANGLE_MAGIC;
-    let ranked = rectangular || &header[..5] == crate::packed::RANKED_MAGIC;
-    let packed = ranked || indexed || dense || &header[..5] == crate::packed::GOLOMB_MAGIC;
+    let packed = &header[..5] == crate::packed::MAGIC;
     if (!packed && &header[..5] != MAGIC) || group_size == 0 || ![112, 128].contains(&memo_len) {
         return Err(invalid("invalid PoS2 group header or farming memo length"));
     }
     let params = ProofParams::for_group(group_id.into(), 0, meta_group, k, strength)?;
-    let region_bits = if layered {
+    let region_bits = if packed {
         crate::packed::LAYERED_BITS
-    } else if rectangular {
-        crate::packed::RECTANGLE_BITS
-    } else if ranked {
-        crate::packed::RANKED_BITS
-    } else if indexed {
-        crate::packed::INDEXED_BITS
-    } else if dense {
-        crate::packed::DENSE_BITS
-    } else if packed {
-        crate::packed::REGION_BITS
     } else {
         6
     };
     let chunks = 1u64 << (k - region_bits);
     let memo_end = HEADER_BYTES + memo_len as u64;
-    let (payload_bytes, index_bytes) = if layered && k == 28 && index_offset == memo_end {
-        // New DGXP k28 files put the same absolute member ends before
-        // the payload. All other layouts still require a trailing index.
-        let bytes = u64::from(group_size) * 8;
-        let payload = file_bytes
-            .checked_sub(memo_end + bytes)
-            .ok_or_else(|| invalid("truncated group index"))?;
-        (payload, bytes)
+    let valid = if packed {
+        if index_offset != memo_end {
+            return Err(invalid("DGXP member index must follow the memo"));
+        }
+        let index_bytes = u64::from(group_size) * 8;
+        let payload_bytes = file_bytes
+            .checked_sub(memo_end + index_bytes)
+            .ok_or_else(|| invalid("truncated DGXP member index"))?;
+        crate::packed::ranked::valid_payload(k, group_size, payload_bytes)
     } else {
         if index_offset <= memo_end || index_offset >= file_bytes {
             return Err(invalid("invalid group index offset"));
         }
-        (index_offset - memo_end, file_bytes - index_offset)
-    };
-    let valid = if ranked {
-        crate::packed::ranked::valid_index(
-            k,
-            group_size,
-            payload_bytes,
-            index_bytes,
-            rectangular,
-            layered,
-        )
-    } else if indexed {
-        crate::packed::indexed::valid_index(chunks * u64::from(group_size), index_bytes)
-    } else if packed {
-        let valid_size = if dense {
-            index_bytes == chunks * 2
-        } else {
-            (chunks..=chunks * 3).contains(&index_bytes)
-        };
-        group_size == 1 && index_offset <= u64::from(u32::MAX) && valid_size
-    } else {
+        let index_bytes = file_bytes - index_offset;
         let (_, rice) = index_params(group_size);
         ((chunks * u64::from(rice + 2)).div_ceil(8)..=(chunks * u64::from(rice + 65)).div_ceil(8))
             .contains(&index_bytes)
@@ -842,16 +808,16 @@ mod tests {
     }
 
     #[test]
-    fn dense_header_requires_one_member_and_two_index_bytes_per_region() {
+    fn dgxp_index_must_immediately_follow_the_memo() {
         let memo = memo();
         let id =
             crate::group_id_for_profile(&memo, 2, crate::SignatureProfile::Bls12381Aug).unwrap();
         let params = ProofParams::for_group(id, 0, 3, 18, 2).unwrap();
         let mut header = Vec::new();
-        let index_offset = HEADER_BYTES + memo.len() as u64 + 512;
+        let index_offset = HEADER_BYTES + memo.len() as u64;
         write_header(
             &mut header,
-            crate::packed::DENSE_MAGIC,
+            crate::packed::MAGIC,
             &params,
             3,
             1,
@@ -859,16 +825,15 @@ mod tests {
             index_offset,
         )
         .unwrap();
-        // Header inspection checks the index bounds without decoding the payload.
-        let file_bytes = index_offset + 2 * 128;
+        let file_bytes = index_offset + 8 + (1 << 20);
         let info = inspect(&mut Cursor::new(&header), file_bytes).unwrap();
-        assert_eq!(info.chunks, 128);
-        assert!(info.is_dense() && info.is_packed());
-        for length in [file_bytes - 1, file_bytes + 1] {
-            assert!(inspect(&mut Cursor::new(&header), length).is_err());
+        assert_eq!(info.chunks, 4);
+        assert!(info.is_packed());
+        assert!(inspect(&mut Cursor::new(&header), index_offset + 7).is_err());
+        for offset in [0, index_offset - 1, index_offset + 1, file_bytes - 8] {
+            header[42..50].copy_from_slice(&offset.to_le_bytes());
+            assert!(inspect(&mut Cursor::new(&header), file_bytes).is_err());
         }
-        header[39..41].copy_from_slice(&2u16.to_le_bytes());
-        assert!(inspect(&mut Cursor::new(&header), file_bytes).is_err());
     }
 
     fn fixture_for_memo(

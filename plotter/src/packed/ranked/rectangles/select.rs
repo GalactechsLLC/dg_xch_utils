@@ -354,8 +354,8 @@ mod tests {
         input.reverse();
         let (mut actual, count) = rows(k, input, &RUN).unwrap();
         assert_eq!(count, edges.len());
-        let bytes = wire::encode(k, &mut actual, false, &RUN).unwrap();
-        assert_eq!(bytes, wire::encode(k, &mut expected, false, &RUN).unwrap());
+        let bytes = wire::encode(k, &mut actual, &RUN).unwrap();
+        assert_eq!(bytes, wire::encode(k, &mut expected, &RUN).unwrap());
         let params = ProofParams::for_group([21; 32].into(), 1, 2, k, 2).unwrap();
         let codec = ProofCore::new(params.clone()).unwrap().fragment_codec;
         let decoder = super::super::codec::Fields::new(params).unwrap();

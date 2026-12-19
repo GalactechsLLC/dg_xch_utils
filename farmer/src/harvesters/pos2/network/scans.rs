@@ -25,7 +25,7 @@ impl Drives {
             .map_err(|_| Error::other("drive registry poisoned"))?;
         drives.retain(|_, gate| gate.strong_count() != 0);
         for plot in plots.values_mut() {
-            if !plot.info.is_layered() {
+            if !plot.info.is_packed() {
                 continue;
             }
             let Some(device) = device(&plot.path.path) else {
@@ -321,7 +321,7 @@ mod tests {
         constants.hard_fork2_height = 0;
         constants.number_zero_bits_plot_filter_v2 = 0;
         let path = dir.join("packed.dgplot");
-        dg_xch_plotter::packed::transcode_layered(&source, &path, &AtomicBool::new(false)).unwrap();
+        dg_xch_plotter::packed::transcode(&source, &path, &AtomicBool::new(false)).unwrap();
         let ordinary = FarmingPlot::open(source, &keys, &constants).unwrap();
         let mut layered = FarmingPlot::open(path, &keys, &constants).unwrap();
         layered.drive = Some(Arc::default());

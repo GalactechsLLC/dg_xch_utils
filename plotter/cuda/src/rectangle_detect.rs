@@ -135,51 +135,11 @@ fn scan(
 
 /// Return all [a1, a2, b1, b2] rectangles in unspecified order. A degree,
 /// candidate or memory limit returns None, never a partial candidate list.
-pub(super) fn detect(
-    context: &Arc<CudaContext>,
-    stream: &Arc<CudaStream>,
-    entries: &DeviceBuffer<[u32; 4]>,
-    count: usize,
-    params: &ProofParams,
-    memory_bytes: u64,
-    cancelled: &AtomicBool,
-) -> Result<Option<Vec<[u32; 4]>>> {
-    Ok(detect_impl::<false>(
-        context,
-        stream,
-        entries,
-        count,
-        params,
-        memory_bytes,
-        cancelled,
-    )?
-    .map(|(rectangles, _)| rectangles))
-}
-
+///
 /// DGXP k28 strength 2 additionally returns chordless [a,c,e,b,d,f]
 /// cycles, ordered by b < d < f. If the optional search hits a limit,
 /// keep the complete rectangle result and discard all cycle candidates.
-pub(super) fn detect_layered(
-    context: &Arc<CudaContext>,
-    stream: &Arc<CudaStream>,
-    entries: &DeviceBuffer<[u32; 4]>,
-    count: usize,
-    params: &ProofParams,
-    memory_bytes: u64,
-    cancelled: &AtomicBool,
-) -> Result<Option<Candidates>> {
-    detect_impl::<true>(
-        context,
-        stream,
-        entries,
-        count,
-        params,
-        memory_bytes,
-        cancelled,
-    )
-}
-
-fn detect_impl<const LAYERED: bool>(
+pub(super) fn detect(
     context: &Arc<CudaContext>,
     stream: &Arc<CudaStream>,
     entries: &DeviceBuffer<[u32; 4]>,
@@ -320,9 +280,9 @@ fn detect_impl<const LAYERED: bool>(
         };
         found = state.count as usize;
     }
-    // The original path drops the graph immediately. The optional pass can
-    // tag a spare high bit in each cursor and reuse the candidate buffer.
-    let cycles = LAYERED && params.strength() == 2 && (6..MARKED).contains(&count);
+    // Keep the graph only for the cycle pass, which can tag a spare high
+    // bit in each cursor and reuse the candidate buffer.
+    let cycles = params.strength() == 2 && (6..MARKED).contains(&count);
     let graph = cycles.then_some((rows, columns, row_edges, column_edges, counters));
     context.check_err().map_err(gpu_error)?;
     if found > output.len() {
@@ -622,6 +582,22 @@ pub(super) fn residual(
 mod tests {
     use super::*;
     use dg_xch_pos2::ProofCore;
+
+    #[test]
+    fn k28_fields_match_group_codec() -> Result<()> {
+        for index in [0, 17] {
+            let params = ProofParams::for_group([0x6c; 32].into(), index, 5, 28, 2)?;
+            let keys = dg_xch_pos2::compute::config(&params).fragment_keys;
+            let codec = ProofCore::new(params)?.fragment_codec;
+            let mask = (1u64 << 28) - 1;
+            for field in [0, 7, 8, 31, 32, mask] {
+                let pair = (field << 28) | (mask - field);
+                let (high, low) = crate::rectangle_kernels::decode(codec.encode_bits(pair), &keys);
+                assert_eq!((u64::from(high) << 28) | u64::from(low), pair);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires DGX_CUDA_TEST_DEVICE and a hardware CUDA GPU"]
@@ -939,7 +915,7 @@ mod tests {
             edge(204, 10),
         ]);
         expected.extend([[200, 201, 7, 8], [200, 201, 7, 9], [200, 201, 8, 9]]);
-        let mut actual =
+        let (mut actual, _) =
             run(&mut values)?.ok_or_else(|| Error::other("CUDA rectangle detector unavailable"))?;
         expected.sort_unstable();
         actual.sort_unstable();
@@ -1013,7 +989,7 @@ mod tests {
         // Two unconnected edges leave their fourth corner absent.
         values.extend([edge(3, 0), edge(0, 7)]);
         values.sort_unstable();
-        let mut actual = run(&values, budget, false)?
+        let (mut actual, _) = run(&values, budget, false)?
             .ok_or_else(|| Error::other("CUDA rectangle detector unavailable"))?;
         expected.sort_unstable();
         actual.sort_unstable();
@@ -1031,7 +1007,10 @@ mod tests {
         }
         let mut star: Vec<_> = (0..=DEGREE_LIMIT).map(|b| edge(0, b)).collect();
         star.sort_unstable();
-        assert_eq!(run(&star[1..], budget, false)?, Some(Vec::new()));
+        assert_eq!(
+            run(&star[1..], budget, false)?,
+            Some((Vec::new(), Vec::new()))
+        );
         assert!(run(&star, budget, false)?.is_none());
 
         // Three disjoint K64,64 components produce 12,192,768 rectangles

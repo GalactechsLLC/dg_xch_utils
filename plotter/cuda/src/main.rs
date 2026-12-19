@@ -12,10 +12,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod batch;
+mod dgxp;
 mod full_resident;
 mod group_kernels;
 mod group_packing;
-mod indexed_group;
 mod layered;
 mod layered_kernels;
 mod packing;
@@ -23,9 +23,6 @@ mod packing_kernels;
 mod quality_scan;
 mod radix;
 mod radix_kernels;
-mod ranked_group;
-mod ranked_kernels;
-mod ranked_transform;
 mod rectangle_detect;
 mod rectangle_kernels;
 mod resident;
@@ -522,11 +519,6 @@ enum PlotOutput {
     Host(dg_xch_pos2::compact::CompactPlot),
 }
 
-enum PackedEncoder {
-    Cpu,
-    Cuda,
-}
-
 impl PlotOutput {
     #[cfg(test)]
     fn table_counts(&self) -> [usize; 4] {
@@ -536,75 +528,33 @@ impl PlotOutput {
         }
     }
 
-    /// Report the encoder that wrote the DGXT payload. Standard plots use a separate writer.
-    #[allow(clippy::too_many_arguments)]
     fn write(
         self,
-        layout: group_packing::Layout,
         output: &mut (impl std::io::Write + std::io::Seek),
         index: u16,
         meta_group: u8,
         memo: &[u8],
         memory_bytes: u64,
         cancelled: &AtomicBool,
-    ) -> Result<Option<PackedEncoder>, Error> {
-        use group_packing::Layout;
-        let compact = match self {
-            Self::Device(plot) if layout == Layout::Chia => {
-                packing::write(
-                    output,
-                    plot.context.clone(),
-                    plot.stream.clone(),
-                    &plot.entries,
-                    plot.count,
-                    &plot.params,
-                    index,
-                    meta_group,
-                    memo,
-                    memory_bytes,
-                    cancelled,
-                )?;
-                return Ok(None);
-            }
-            Self::Device(plot) => {
-                if packing::group_pack_enabled()
-                    && group_packing::try_write(
-                        layout,
-                        output,
-                        &plot.context,
-                        &plot.stream,
-                        &plot.entries,
-                        plot.count,
-                        &plot.params,
-                        meta_group,
-                        memo,
-                        memory_bytes,
-                        cancelled,
-                    )?
-                {
-                    plot.context.check_err().map_err(gpu_error)?;
-                    return Ok(Some(PackedEncoder::Cuda));
-                }
-                plot.download(cancelled)?
-            }
-            Self::Host(plot) => plot,
-        };
-        match layout {
-            Layout::Chia => dg_xch_plotter::format::write_compact(
-                output, &compact, index, meta_group, memo, cancelled,
-            ),
-            Layout::Dgx(variant) => {
-                variant.write_compact(output, &compact, meta_group, memo, cancelled)
-            }
-            Layout::Indexed => dg_xch_plotter::packed::write_indexed_compact(
+    ) -> Result<(), Error> {
+        match self {
+            Self::Device(plot) => packing::write(
                 output,
-                &[compact],
+                plot.context,
+                plot.stream,
+                &plot.entries,
+                plot.count,
+                &plot.params,
+                index,
                 meta_group,
                 memo,
+                memory_bytes,
                 cancelled,
             ),
-        }?;
-        Ok((layout != Layout::Chia).then_some(PackedEncoder::Cpu))
+            Self::Host(plot) => dg_xch_plotter::format::write_compact(
+                output, &plot, index, meta_group, memo, cancelled,
+            ),
+        }
     }
 }
 
@@ -614,6 +564,7 @@ struct Arguments {
     /// Interpret ownership fields as Falcon public key IDs instead of BLS keys.
     #[arg(long)]
     falcon: bool,
+    /// Use a .dgplot path for DGXP v1, a .gplot path for standard groups, or a directory for a batch.
     #[arg(
         env = "DGX_PLOTTER_OUTPUT",
         long,
@@ -624,48 +575,11 @@ struct Arguments {
     /// Produce multiple independent BLS k28 strength-2 groups in an existing directory.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..), conflicts_with_all = ["probe_device", "prove_plot"])]
     count: u32,
-    /// Write the DGXT Golomb test layout. Use a .dgplot path for one file.
-    #[arg(long, conflicts_with_all = ["probe_device", "prove_plot"])]
-    packed: bool,
-    /// Select the DGXT dense test layout. Use a .dgplot path for one file.
-    #[arg(long, conflicts_with_all = ["probe_device", "prove_plot", "packed"])]
-    dense: bool,
-    /// Write the DGXT indexed test layout. Use a .dgplot path for one file.
-    #[arg(
-        long,
-        group = "member_layout",
-        conflicts_with_all = ["probe_device", "prove_plot", "packed", "dense", "full_gpu_tables", "index"]
-    )]
-    indexed: bool,
-    /// Write the DGXT ranked test layout. K28 needs a 32 MiB map per active member and extra decoding work.
-    #[arg(
-        long,
-        group = "member_layout",
-        conflicts_with_all = ["probe_device", "prove_plot", "packed", "dense", "indexed", "full_gpu_tables", "index"]
-    )]
-    ranked: bool,
-    /// Write the DGXT rectangles test layout. Allow 225 MiB per active k28 reader.
-    /// A 20480 MiB budget enables overlapping CPU packing and GPU plotting when device memory permits.
-    #[arg(
-        long,
-        group = "member_layout",
-        conflicts_with_all = ["probe_device", "prove_plot", "packed", "dense", "indexed", "ranked", "full_gpu_tables", "index"]
-    )]
-    rectangles: bool,
-    /// Write DGXP v1, the default for one .dgplot file. At k28 strengths 2–4
-    /// CUDA can also detect rectangles and compute the suffix intervals.
-    /// Requires --count 1.
-    #[arg(
-        long,
-        group = "member_layout",
-        conflicts_with_all = ["probe_device", "prove_plot", "packed", "dense", "full_gpu_tables", "index"]
-    )]
-    layered: bool,
-    /// Members per group. Multiple members require --count 1.
+    /// Members in one DGXP v1 file. Multiple members require --count 1 and .dgplot output.
     #[arg(
         long,
         value_name = "N",
-        requires = "member_layout",
+        conflicts_with_all = ["probe_device", "prove_plot"],
         default_value_t = 1,
         value_parser = clap::value_parser!(u16).range(1..)
     )]
@@ -712,64 +626,30 @@ struct Arguments {
 }
 
 impl Arguments {
-    fn uses_layered(&self) -> bool {
-        self.layered
-            || (self.count == 1
-                && !self.packed
-                && !self.dense
-                && !self.indexed
-                && !self.ranked
-                && !self.rectangles
-                && self
-                    .output
-                    .as_deref()
-                    .is_some_and(dg_xch_plotter::packed::destination))
-    }
-
-    fn layout(&self) -> group_packing::Layout {
-        use group_packing::Layout;
-        if self.indexed {
-            Layout::Indexed
-        } else if self.dense {
-            Layout::Dgx(dg_xch_plotter::packed::Layout::Dense)
-        } else if self.packed {
-            Layout::Dgx(dg_xch_plotter::packed::Layout::Packed)
-        } else {
-            Layout::Chia
-        }
-    }
-
     fn validate_batch(&self) -> Result<(), Error> {
         if self.count == 1 {
             let packed_name = self
                 .output
                 .as_deref()
                 .is_some_and(dg_xch_plotter::packed::destination);
-            if (self.packed
-                || self.dense
-                || self.indexed
-                || self.ranked
-                || self.rectangles
-                || self.layered)
-                && !packed_name
-            {
+            if self.group_members > 1 && !packed_name {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
-                    "single packed output requires a .dgplot path",
+                    "multiple members require a .dgplot path",
                 ));
             }
             if packed_name && (self.full_gpu_tables || self.index != 0) {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
-                    "packed output requires member index zero and compact tables",
+                    "DGXP output requires member index zero and compact tables",
                 ));
             }
             return Ok(());
         }
-        if self.layered || self.group_members > 1 {
+        if self.group_members > 1 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "--layered or --group-members above one requires --count 1",
+                "--group-members above one requires --count 1",
             ));
         }
         if self.falcon {
@@ -913,13 +793,8 @@ fn main() -> Result<(), Error> {
         .as_deref()
         .ok_or_else(|| Error::other("output required"))?;
     let cancelled = AtomicBool::new(false);
-    if args.ranked || args.rectangles || args.uses_layered() {
-        return ranked_group::create(&args, &request, output, limits, &cancelled);
-    }
-    let layout = args.layout();
     if args.count > 1 {
         return batch::create(
-            layout,
             &request,
             output,
             args.count,
@@ -928,24 +803,14 @@ fn main() -> Result<(), Error> {
             &cancelled,
         );
     }
+    if dg_xch_plotter::packed::destination(output) {
+        return dgxp::create(&args, &request, output, limits, &cancelled);
+    }
     let profile = if args.falcon {
         dg_xch_plotter::SignatureProfile::FnDsa512V2
     } else {
         dg_xch_plotter::SignatureProfile::Bls12381Aug
     };
-    if args.indexed && args.group_members > 1 {
-        let info = indexed_group::create(
-            &request,
-            profile,
-            output,
-            args.group_members,
-            args.device,
-            limits,
-            &cancelled,
-        )?;
-        println!("{info:?}");
-        return Ok(());
-    }
     let info = dg_xch_plotter::create_with_writer_for_profile(
         &request,
         profile,
@@ -979,7 +844,6 @@ fn main() -> Result<(), Error> {
                 )?),
             };
             plot.write(
-                layout,
                 output,
                 request.index,
                 request.meta_group,
@@ -987,7 +851,6 @@ fn main() -> Result<(), Error> {
                 limits.memory_bytes,
                 &cancelled,
             )
-            .map(|_| ())
         },
     )?;
     println!("{info:?}");
@@ -1071,20 +934,12 @@ mod tests {
         if fixture.k != 28 || fixture.strength != 2 || fixture.group_size != 1 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "benchmark input must be a k28 strength-2 legacy plot or single-member group",
+                "benchmark input must be a standalone k28 strength-2 plot or single-member group",
             ));
         }
-        let packed = dg_xch_plotter::packed::destination(&destination);
-        let dense = packed && std::env::var_os("DGX_POS2_BENCHMARK_DENSE").is_some();
-        let indexed = std::env::var_os("DGX_POS2_BENCHMARK_INDEXED").is_some();
-        if indexed && (!packed || dense) {
+        if dg_xch_plotter::packed::destination(&destination) {
             return Err(Error::other(
-                "indexed benchmarking requires a .dgplot destination and excludes dense storage",
-            ));
-        }
-        if packed && fixture.group_id.is_none() {
-            return Err(Error::other(
-                "packed benchmark output requires a grouped seed",
+                "use the k28_dgxp_group_plotting benchmark for .dgplot output",
             ));
         }
         // Preserve the seed's hash domain regardless of the destination layout.
@@ -1146,17 +1001,7 @@ mod tests {
             .suffix(".partial")
             .tempfile_in(parent)?;
         let table_counts = plot.table_counts();
-        let layout = if indexed {
-            group_packing::Layout::Indexed
-        } else if dense {
-            group_packing::Layout::Dgx(dg_xch_plotter::packed::Layout::Dense)
-        } else if packed {
-            group_packing::Layout::Dgx(dg_xch_plotter::packed::Layout::Packed)
-        } else {
-            group_packing::Layout::Chia
-        };
-        let encoder = plot.write(
-            layout,
+        plot.write(
             temporary.as_file_mut(),
             fixture.index,
             fixture.meta_group,
@@ -1179,21 +1024,12 @@ mod tests {
             replay.memo.as_slice() == seed.memo.as_slice(),
             "memo changed"
         );
-        assert_eq!(info.is_packed(), packed);
-        assert_eq!(info.is_dense(), dense);
-        assert_eq!(info.is_indexed(), indexed);
+        assert!(!info.is_packed());
         assert_eq!(info.plot_id, fixture.plot_id);
         assert_eq!(info.group_id, fixture.group_id);
         assert_eq!(info.group_size, fixture.group_size);
         assert_eq!(info.k, 28);
         assert_eq!(info.strength, 2);
-        if let Some(encoder) = encoder {
-            let backend = match encoder {
-                PackedEncoder::Cpu => "cpu",
-                PackedEncoder::Cuda => "cuda",
-            };
-            println!("benchmark_encoding layout={layout:?} backend={backend}");
-        }
         println!(
             "benchmark backend=cuda k=28 strength=2 testnet=false grouped={} plot_id={} bytes={} chunks={} table_counts={:?} memory_budget_bytes={} max_entries={} max_work={} rayon_threads={}",
             info.group_id.is_some(),
@@ -1307,7 +1143,7 @@ mod tests {
     }
 
     #[test]
-    fn indexed_group_creation_is_opt_in() {
+    fn dgxp_members_require_a_single_group_file() {
         let base = [
             "plotter",
             "--output",
@@ -1321,120 +1157,44 @@ mod tests {
             Arguments::try_parse_from(base.into_iter().chain(extra.iter().copied()))
         };
         let default = parse(&[]).unwrap();
-        assert!(!default.indexed);
-        assert!(default.uses_layered());
-        let layered = parse(&["--layered", "--group-members", "3"]).unwrap();
-        assert!(layered.uses_layered());
-        layered.validate_batch().unwrap();
-        let golomb = parse(&["--packed"]).unwrap();
-        assert!(!golomb.uses_layered());
-        assert_eq!(
-            golomb.layout(),
-            group_packing::Layout::Dgx(dg_xch_plotter::packed::Layout::Packed)
-        );
+        assert_eq!(default.group_members, 1);
         default.validate_batch().unwrap();
-        let single = parse(&["--indexed"]).unwrap();
-        assert_eq!(single.layout(), group_packing::Layout::Indexed);
-        assert_eq!(single.group_members, 1);
-        single.validate_batch().unwrap();
-        let ranked = parse(&["--ranked", "--group-members", "3"]).unwrap();
-        assert!(ranked.ranked);
-        assert_eq!(ranked.group_members, 3);
-        ranked.validate_batch().unwrap();
-        let rectangles = parse(&["--rectangles", "--group-members", "2"]).unwrap();
-        assert!(rectangles.rectangles);
-        rectangles.validate_batch().unwrap();
-        let mut group = parse(&["--indexed", "--group-members", "3", "--count", "1"]).unwrap();
+        let mut group = parse(&["--group-members", "3"]).unwrap();
         assert_eq!(group.group_members, 3);
         group.validate_batch().unwrap();
         group.output = Some("fixture.gplot".into());
         assert!(group.validate_batch().is_err());
-        assert!(
-            parse(&["--indexed", "--count", "2"])
-                .unwrap()
-                .validate_batch()
-                .is_err()
-        );
-
         for invalid in [
-            &["--group-members", "1"][..],
-            &["--indexed", "--group-members", "0"],
-            &["--indexed", "--group-members", "65536"],
-            &["--layered", "--indexed"],
-            &["--layered", "--ranked"],
-            &["--layered", "--rectangles"],
-            &["--layered", "--dense"],
-            &["--layered", "--packed"],
-            &["--layered", "--index", "1"],
-            &["--layered", "--full-gpu-tables"],
-            &["--indexed", "--packed"],
-            &["--indexed", "--dense"],
-            &["--ranked", "--dense"],
-            &["--ranked", "--packed"],
-            &["--ranked", "--indexed"],
-            &["--ranked", "--full-gpu-tables"],
-            &["--ranked", "--index", "1"],
-            &["--rectangles", "--indexed"],
-            &["--rectangles", "--ranked"],
-            &["--rectangles", "--dense"],
-            &["--rectangles", "--packed"],
-            &["--rectangles", "--full-gpu-tables"],
-            &["--rectangles", "--index", "0"],
-            &["--indexed", "--index", "0"],
-            &["--indexed", "--index", "1"],
-            &["--indexed", "--full-gpu-tables"],
+            &["--count", "2"][..],
+            &["--index", "1"],
+            &["--full-gpu-tables"],
         ] {
-            assert!(parse(invalid).is_err(), "{invalid:?}");
+            assert!(
+                parse(invalid).unwrap().validate_batch().is_err(),
+                "{invalid:?}"
+            );
+        }
+        for count in ["0", "65536"] {
+            assert!(parse(&["--group-members", count]).is_err());
         }
     }
 
     #[test]
-    fn indexed_batches_require_independent_single_member_groups() {
-        let directory = tempfile::tempdir().unwrap();
-        let base = [
-            "plotter",
-            "--output",
-            directory.path().to_str().unwrap(),
-            "--farmer-key",
-            "unused",
-            "--contract",
-            "unused",
-            "--k",
-            "28",
-            "--indexed",
-            "--count",
-            "2",
-        ];
-        let parse = |extra: &[&str]| {
-            Arguments::try_parse_from(base.into_iter().chain(extra.iter().copied())).unwrap()
-        };
-        for args in [parse(&[]), parse(&["--group-members", "1"])] {
-            args.validate_batch().unwrap();
-            assert_eq!(args.layout(), group_packing::Layout::Indexed);
-            assert_eq!(args.group_members, 1);
+    fn group_size_is_unavailable_for_probes_and_proofs() {
+        let size = ["--group-members", "2"];
+        for command in [
+            &["plotter", "--probe-device"][..],
+            &[
+                "plotter",
+                "--prove-plot",
+                "fixture.dgplot",
+                "--challenge",
+                "unused",
+            ],
+        ] {
+            assert!(Arguments::try_parse_from(command).is_ok());
+            assert!(Arguments::try_parse_from(command.iter().copied().chain(size)).is_err());
         }
-        assert!(parse(&["--group-members", "2"]).validate_batch().is_err());
-        assert!(parse(&["--falcon"]).validate_batch().is_err());
-    }
-
-    #[test]
-    fn indexed_output_is_unavailable_for_probes_and_proofs() {
-        assert!(Arguments::try_parse_from(["plotter", "--probe-device", "--layered"]).is_err());
-        assert!(Arguments::try_parse_from(["plotter", "--probe-device", "--indexed"]).is_err());
-        assert!(Arguments::try_parse_from(["plotter", "--probe-device", "--ranked"]).is_err());
-        assert!(Arguments::try_parse_from(["plotter", "--probe-device", "--rectangles"]).is_err());
-        let prove = [
-            "plotter",
-            "--prove-plot",
-            "fixture.dgplot",
-            "--challenge",
-            "unused",
-        ];
-        assert!(Arguments::try_parse_from(prove).is_ok());
-        assert!(Arguments::try_parse_from(prove.into_iter().chain(["--layered"])).is_err());
-        assert!(Arguments::try_parse_from(prove.into_iter().chain(["--indexed"])).is_err());
-        assert!(Arguments::try_parse_from(prove.into_iter().chain(["--ranked"])).is_err());
-        assert!(Arguments::try_parse_from(prove.into_iter().chain(["--rectangles"])).is_err());
     }
 
     #[test]
@@ -1455,6 +1215,9 @@ mod tests {
         ])
         .unwrap();
         args.validate_batch().unwrap();
+        args.group_members = 2;
+        assert!(args.validate_batch().is_err());
+        args.group_members = 1;
         args.index = 1;
         assert!(args.validate_batch().is_err());
         args.index = 0;
@@ -1464,10 +1227,7 @@ mod tests {
         assert!(error.to_string().contains("--falcon"));
         args.count = 1;
         args.validate_batch().unwrap();
-        args.packed = true;
-        assert!(args.validate_batch().is_err());
-        args.packed = false;
-        args.dense = true;
+        args.group_members = 2;
         assert!(args.validate_batch().is_err());
         args.output = Some(directory.path().join("example.dgplot"));
         args.validate_batch().unwrap();

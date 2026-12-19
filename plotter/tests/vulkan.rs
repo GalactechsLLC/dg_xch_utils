@@ -71,7 +71,7 @@ fn vulkan_dgxp_bls_matches_cpu_byte_for_byte() {
     let request = grouped_request();
     let single = directory.path().join("single.dgplot");
     let info = gpu::create(&request, &single, limits, &cancelled, ordinal).unwrap();
-    assert!(info.is_layered());
+    assert!(info.is_packed());
     assert_eq!(info.signature_profile, SignatureProfile::Bls12381Aug);
 
     // Rebuild the same BLS identity from its parameters and private memo.
@@ -111,7 +111,7 @@ fn vulkan_dgxp_group_matches_cpu_and_proves_restored_members() {
     let restored = directory.path().join("restored.gplot");
     let info =
         gpu::create_layered(&request, profile, &group, 2, limits, &cancelled, ordinal).unwrap();
-    assert!(info.is_layered());
+    assert!(info.is_packed());
     assert_eq!(info.group_size, 2);
     assert_eq!(info.signature_profile, profile);
     dg_xch_plotter::create_group_for_profile_with_engine(

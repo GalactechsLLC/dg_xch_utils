@@ -362,7 +362,7 @@ fn main() -> Result<()> {
     let mut seen = HashSet::new();
     for (file, path) in args.files.iter().enumerate() {
         let info = inspect(path)?;
-        if args.hdd_drives > 1 && (!info.is_layered() || info.group_size != 1) {
+        if args.hdd_drives > 1 && (!info.is_packed() || info.group_size != 1) {
             return Err(Error::other(
                 "multiple modeled disks require single-member DGXP files",
             ));

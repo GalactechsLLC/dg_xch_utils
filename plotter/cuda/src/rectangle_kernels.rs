@@ -1,7 +1,7 @@
 //! Complete 2 × 2 subgraphs and optional chordless six-edge cycles in the
 //! two public fields of a sorted k28 table.
 //! Rows retain every distinct edge. Columns index only possible starting edges.
-use crate::ranked_kernels::decode;
+use crate::device;
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
 use cuda_device::{cuda_module, kernel, thread, warp};
 
@@ -26,6 +26,19 @@ pub(super) const BINS: usize = 256;
 pub(super) const PER_BIN: usize = LABELS / BINS;
 pub(super) const CHUNK: usize = 1024;
 pub(super) const CHUNKS: usize = PER_BIN / CHUNK;
+
+/// The two public fields of ProofFragmentCodec::decode, in high, low order.
+#[inline(always)]
+pub(super) fn decode(value: u64, keys: &[[u32; 4]; 4]) -> (u32, u32) {
+    const BITS: u32 = 28;
+    let left = (value >> BITS) as u32;
+    let right = value as u32 & ((1 << BITS) - 1);
+    let (right, left) = device::fragment_round_halves(BITS, right, left, keys[3]);
+    let (right, left) = device::fragment_round_halves(BITS, right, left, keys[2]);
+    let (right, left) = device::fragment_round_halves(BITS, right, left, keys[1]);
+    let (right, left) = device::fragment_round_halves(BITS, right, left, keys[0]);
+    (left, right)
+}
 
 #[inline(always)]
 fn fragment(item: [u32; 4]) -> u64 {

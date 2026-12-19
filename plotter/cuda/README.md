@@ -35,13 +35,11 @@ dg_xch_plotter_cuda --k 28 --strength 2 --count 11 --output "$PLOT_DIRECTORY" \
   --memory-mib 12288 --max-entries 310000000 --max-work 10000000000
 ```
 
-The default batch format remains `.gplot`. For [DGXP v1](../README.md#experimental-packed-plots), keep `--count 1` and give a `.dgplot` output path. For a multi-member file, add `--layered --group-members N`. The helper processes one member at a time. Upgrade the DGX reader and CUDA helper on both plotter and farmer before using bundled regions and Rice-coded rectangle keys. [Falcon](../README.md#falcon-development-chains) is not yet supported on Chia.
+Batch output uses standard `.gplot` files. For [DGXP v1](../README.md#dgxp-v1-compression), use a `.dgplot` output path and leave `--count` at one. Add `--group-members N` to store multiple members in a single file. The helper processes one member at a time. [Falcon](../README.md#falcon-development-chains) is not yet supported on Chia.
 
 For k28 DGXP at strengths 2–4, the CUDA path finds rectangle candidates, removes the selected fragments and counts the remaining labels. Strength 2 also looks for six-edge cycles within a fixed work and memory budget. The CPU selects disjoint patterns and builds the three-level guide. The GPU then computes the weighted suffix intervals in batches of up to 4,194,304 fragments. The CPU range-encodes the result and writes the directory. Allow a 12 GiB managed memory budget plus driver and process overhead. The budget covers host and device buffers, including 24 bytes of host data per residual fragment (about 6 GiB for 2²⁸ fragments).
 
 Use `--max-work 20000000000` for strength 3 or `--max-work 40000000000` for strength 4. Later tables use additional matching passes. Keep `--count 1` for these strengths. See [cold reads and spinning disks](../README.md#cold-reads-and-spinning-disks) for the farm replay.
-
-The standalone helper also supports test layouts with `DGXT` headers. Select them explicitly with `--packed` (Golomb), `--dense`, `--indexed`, `--ranked` or `--rectangles`.
 
 For comparisons, `DGX_CUDA_WARP_MATCH=0` selects the previous matcher and `DGX_CUDA_GROUP_PACK=0` disables GPU encoding and the pinned batch buffer. If GPU encoding is disabled, lacks memory or cannot represent a member, DGXP can encode compact fragments on the CPU. A member with more than 2,048 residual fragments in a bundle uses individual regions. Set `DGX_POS2_PROFILE=1` to report CUDA phase timings. Batch elapsed times are cumulative and include file publication.
 
@@ -59,7 +57,7 @@ On an idle Linux GPU host, run the RAM-backed comparison from this directory wit
 python3 bench_ram.py /path/to/dg_xch_plotter_cuda /path/to/xchplot2 --plots 60
 ```
 
-Add `--packed --dense` to include the Golomb and dense test layouts. The script checks each file's header and reports mean file size. For exact space savings, use the [same-identity comparison](../README.md#experimental-packed-plots).
+The script checks each standard file's header and reports mean file size. To measure DGXP space savings, [compare the same group in both formats](../README.md#dgxp-v1-compression).
 
 This uses GPU 0, disposable BLS identities, k28 strength 2 and `/dev/shm`. Allow 62 GiB of free tmpfs space for 60 measured plots and enough additional RAM for the plotters. The script reports elapsed time between completed plots and total process time separately. It rejects comparisons when either process incurs physical block I/O or the host swaps pages.
 
@@ -70,11 +68,11 @@ The ignored hardware tests cover hashing, table generation, radix sorting, packi
 To check DGXP v1 byte parity, start with a standard k28 strength-2 `.gplot`. Create a CPU reference with `dgx plotter transcode original.gplot cpu.dgplot`. The following test reconstructs the same group from its metadata and fails if any member falls back to CPU interval computation. Use a new output path and change the architecture and device ordinal for your card.
 
 ```sh
-DGX_POS2_BENCHMARK_LAYERED=1 DGX_POS2_BENCHMARK_DEVICE=0 \
+DGX_POS2_BENCHMARK_DEVICE=0 \
   DGX_POS2_BENCHMARK_INPUT="$PWD/original.gplot" \
   DGX_POS2_BENCHMARK_OUTPUT="$PWD/cuda.dgplot" \
   CUDA_TOOLKIT_PATH=/path/to/cuda cargo oxide test --arch sm_86 -- \
-    --release --locked -- --ignored ranked_group::tests::k28_ranked_group_plotting
+    --release --locked -- --ignored dgxp::tests::k28_dgxp_group_plotting
 cmp cpu.dgplot cuda.dgplot
 ```
 

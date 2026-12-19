@@ -1,7 +1,7 @@
 //! Standard files interleave members by region. Stage a multi-member source
-//! in a single private file, linked backwards per member. Order is irrelevant
-//! when collecting the bitmap, so that pass also discovers the forward order.
-use super::{Alphabet, BATCH, Batch, CONVERSION_MEMORY, MapBuilder, codec, write_group};
+//! in a single private file, linked backwards per member. Reverse each
+//! column while assembling the member so its fragments stay ordered.
+use super::{BATCH, CONVERSION_MEMORY, codec, write_group};
 use crate::{
     PlotInfo, PreparedGroup, group, invalid,
     packed::{codec as golomb, destination},
@@ -31,32 +31,19 @@ fn visit_single(
     dir: &group::Directory,
     info: &PlotInfo,
     cancelled: &AtomicBool,
-    mut visit: impl FnMut(&[u64], usize) -> Result<()>,
+    mut visit: impl FnMut(&[u64]) -> Result<()>,
 ) -> Result<()> {
-    // Standard batches can end between the two halves of a ranked region.
-    let mut values = Vec::new();
     let mut first = 0;
-    let mut pending = 0;
     while first < info.chunks as usize {
         let chunks = dir.read_batch(input, info, first, CONVERSION_MEMORY, cancelled)?;
         first += chunks.len();
         for chunk in chunks {
             let slice = chunk.member(0)?;
             if slice.len() > codec::MAX_COUNT / 2 {
-                return Err(invalid("standard list too large for ranked storage"));
+                return Err(invalid("standard list too large for DGXP storage"));
             }
-            values.try_reserve(slice.len()).map_err(Error::other)?;
-            values.extend_from_slice(slice);
-            pending += 1;
-            if pending % 2 == 0 && (pending >= BATCH * 2 || values.len() >= 1 << 20) {
-                visit(&values, pending / 2)?;
-                values.clear();
-                pending = 0;
-            }
+            visit(slice)?;
         }
-    }
-    if pending != 0 {
-        visit(&values, pending / 2)?;
     }
     Ok(())
 }
@@ -80,7 +67,7 @@ impl Column {
 
     fn append(&mut self, k: u8, region: usize, list: &[u64]) -> Result<()> {
         if !(1..=codec::MAX_COUNT / 2).contains(&list.len()) {
-            return Err(invalid("invalid standard list for ranked storage"));
+            return Err(invalid("invalid standard list for DGXP storage"));
         }
         let pos = self.data.len();
         self.data.extend_from_slice(&[0; 2]);
@@ -183,12 +170,12 @@ impl Block {
             || size == 0
             || size > MAX_BLOCK + 2 * (2 + u16::MAX as usize)
         {
-            return Err(invalid("invalid ranked staging block"));
+            return Err(invalid("invalid DGXP staging block"));
         }
         self.data.resize(size, 0);
         file.read_exact(&mut self.data)?;
         if checksum(&header.as_flattened()[..16], &self.data) != crc {
-            return Err(invalid("ranked staging block checksum mismatch"));
+            return Err(invalid("DGXP staging block checksum mismatch"));
         }
         self.values.clear();
         self.end = self.first;
@@ -197,12 +184,12 @@ impl Block {
             check_cancelled(cancelled)?;
             let (len, tail) = data
                 .split_first_chunk::<2>()
-                .ok_or_else(|| invalid("truncated ranked staging length"))?;
+                .ok_or_else(|| invalid("truncated DGXP staging length"))?;
             let (list, rest) = tail
                 .split_at_checked(usize::from(u16::from_le_bytes(*len)))
-                .ok_or_else(|| invalid("truncated ranked staging list"))?;
+                .ok_or_else(|| invalid("truncated DGXP staging list"))?;
             if list.is_empty() || self.end >= chunks || self.end - self.first >= 2 * BATCH {
-                return Err(invalid("invalid ranked staging list"));
+                return Err(invalid("invalid DGXP staging list"));
             }
             let base = (self.end as u64) << (k + 6);
             golomb::decode(list, k, base, &mut self.values)?;
@@ -211,60 +198,33 @@ impl Block {
                 .last()
                 .is_none_or(|v| *v >> (k + 6) != self.end as u64)
             {
-                return Err(invalid("fragment outside ranked staging list"));
+                return Err(invalid("fragment outside DGXP staging list"));
             }
             self.end += 1;
             data = rest;
         }
         if !self.end.is_multiple_of(2) {
-            return Err(invalid("incomplete ranked staging pair"));
+            return Err(invalid("incomplete DGXP staging pair"));
         }
         Ok(previous)
     }
 }
 
-/// Convert a standard group. A single member uses two source passes. Larger
-/// groups use one pass and one temporary file beside the target, roughly the
-/// size of the input. No temporary file contains the farming memo.
-pub fn transcode_ranked(source: &Path, target: &Path, cancelled: &AtomicBool) -> Result<PlotInfo> {
-    convert(source, target, crate::packed::RANKED_MAGIC, cancelled)
-}
-
-/// Convert standard groups using per-member rectangle detection. This path
-/// uses up to 12 GiB of managed memory and the same group scratch as DGXT ranked.
-pub fn transcode_rectangles(
-    source: &Path,
-    target: &Path,
-    cancelled: &AtomicBool,
-) -> Result<PlotInfo> {
-    convert(source, target, crate::packed::RECTANGLE_MAGIC, cancelled)
-}
-
-/// Store an existing standard group as DGXP v1 with weighted suffixes.
-/// Detection and staging use the same limits as DGXT rectangles.
+/// Convert a standard group to DGXP v1 with up to 12 GiB of managed memory.
+/// A multi-member group uses one anonymous temporary file beside the target,
+/// roughly the size of the input. No temporary file contains the farming memo.
 pub fn transcode_layered(source: &Path, target: &Path, cancelled: &AtomicBool) -> Result<PlotInfo> {
-    convert(source, target, crate::packed::LAYERED_MAGIC, cancelled)
-}
-
-fn convert(
-    source: &Path,
-    target: &Path,
-    magic: &[u8; 5],
-    cancelled: &AtomicBool,
-) -> Result<PlotInfo> {
     check_cancelled(cancelled)?;
-    let rectangular = magic != crate::packed::RANKED_MAGIC;
-    let layered = magic == crate::packed::LAYERED_MAGIC;
     let meta = crate::read_metadata(source)?;
     let info = meta.info;
     if info.group_id.is_none() || info.is_packed() || !destination(target) {
         return Err(invalid(
-            "ranked conversion requires .gplot input and .dgplot output",
+            "DGXP conversion requires .gplot input and .dgplot output",
         ));
     }
     let reader = PlotReader::open(source, false, CONVERSION_MEMORY)?;
     if reader.info != info {
-        return Err(invalid("source changed before ranked conversion"));
+        return Err(invalid("source changed before DGXP conversion"));
     }
     let job = PreparedGroup {
         params: reader.params().clone(),
@@ -281,7 +241,6 @@ fn convert(
         };
         write_group(
             file,
-            magic,
             super::Header {
                 first: &first,
                 meta_group: info.meta_group,
@@ -290,114 +249,48 @@ fn convert(
             },
             cancelled,
             |out, i, params| {
-                let codec = codec::Fields::new(params.clone())?;
-                let builder = (!rectangular)
-                    .then(|| MapBuilder::new(info.k))
-                    .transpose()?;
                 let capacity = (1usize << info.k) + (1usize << (info.k - 2));
-                let mut full = if rectangular {
-                    allocate(capacity)?
-                } else {
-                    Vec::new()
-                };
+                let mut full = allocate(capacity)?;
                 let mut add = |values: &[u64]| -> Result<()> {
-                    if let Some(builder) = &builder {
-                        return builder.mark(&codec, values, cancelled);
-                    }
                     if full.len() + values.len() > capacity {
                         return Err(invalid("rectangle conversion exceeds member limit"));
                     }
                     full.extend_from_slice(values);
                     Ok(())
                 };
-                let mut order = Vec::new();
                 let mut block = Block::default();
                 if let Some((file, tails)) = &mut scratch {
                     let mut offset = tails[usize::from(i)];
                     let mut end = info.chunks as usize;
                     while offset != NONE {
-                        if !rectangular {
-                            order.try_reserve(1).map_err(Error::other)?;
-                            order.push(offset);
-                        }
                         offset = block.read(file, offset, info.k, cancelled)?;
                         if block.end != end {
-                            return Err(invalid("discontinuous ranked staging blocks"));
+                            return Err(invalid("discontinuous DGXP staging blocks"));
                         }
-                        if rectangular {
-                            block.values.reverse();
-                        }
+                        block.values.reverse();
                         add(&block.values)?;
                         end = block.first;
                     }
                     if end != 0 {
-                        return Err(invalid("incomplete ranked staging blocks"));
+                        return Err(invalid("incomplete DGXP staging blocks"));
                     }
+                    full.reverse();
                 } else {
-                    visit_single(&mut input, &dir, &info, cancelled, |values, _| add(values))?;
+                    visit_single(&mut input, &dir, &info, cancelled, add)?;
                 }
-                let Some(builder) = builder else {
-                    // A linked column was traversed tail first. Reversing
-                    // the assembled stream restores all original boundaries.
-                    if scratch.is_some() {
-                        full.reverse();
-                    }
-                    let counts = [1usize << info.k, 0, 0, full.len()];
-                    let plot = dg_xch_pos2::compact::CompactPlot::from_sorted_fragments(
-                        params.clone(),
-                        full,
-                        counts,
-                        cancelled,
-                    )?;
-                    let (table, member) = super::RectangleTable::split(
-                        plot,
-                        (12 << 30) - CONVERSION_MEMORY,
-                        layered,
-                        cancelled,
-                    )?;
-                    return if layered {
-                        super::write_layered_member(
-                            out,
-                            params,
-                            super::LayeredMember::Compact {
-                                table,
-                                plot: member,
-                            },
-                            cancelled,
-                        )
-                    } else {
-                        super::write_member(
-                            out,
-                            params,
-                            super::RankedMember::Compact(member),
-                            Some(table),
-                            cancelled,
-                        )
-                    };
-                };
-                let map = builder.finish(cancelled)?;
-                let dict = Alphabet {
-                    bundled: false,
-                    codec: &codec,
-                    map: &map,
-                };
-                out.write_all(&map)?;
-                let mut batch = Batch::new(info.k, false);
-                if let Some((file, _)) = &mut scratch {
-                    for offset in order.into_iter().rev() {
-                        block.read(file, offset, info.k, cancelled)?;
-                        if block.first != batch.next * 2 {
-                            return Err(invalid("out-of-order ranked staging block"));
-                        }
-                        let n = (block.end - block.first) / 2;
-                        batch.append(out, &block.values, n, Some(dict), None, cancelled)?;
-                    }
-                } else {
-                    visit_single(&mut input, &dir, &info, cancelled, |values, n| {
-                        batch.append(out, values, n, Some(dict), None, cancelled)
-                    })?;
-                }
-                batch.directory.finish(out, info.k, &map, cancelled)
+                let counts = [1usize << info.k, 0, 0, full.len()];
+                let plot = dg_xch_pos2::compact::CompactPlot::from_sorted_fragments(
+                    params.clone(),
+                    full,
+                    counts,
+                    cancelled,
+                )?;
+                let member = super::LayeredMember::from_plot(
+                    plot,
+                    (12 << 30) - CONVERSION_MEMORY,
+                    cancelled,
+                )?;
+                super::write_layered_member(out, params, member, cancelled)
             },
         )
     })

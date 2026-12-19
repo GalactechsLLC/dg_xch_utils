@@ -1,7 +1,7 @@
 //! Seven little-endian u32 counts, followed by one sorted section for
 //! each nonempty row class. The upper bit vector and the fixed-width fields
 //! are separately byte-aligned, LSB first. Bit 30 in a count selects Rice
-//! gaps with a restart table instead of the original Elias–Fano upper vector.
+//! gaps with a restart table for sections smaller than their Elias–Fano encoding.
 //! The top bit of the first count flags a tail for unions of rectangles.
 //! Bit 29 enables ranked endpoint nibbles for a three- or four-label
 //! section, or for the union tail when set on the first count.
@@ -258,7 +258,6 @@ fn pack_section(
 pub(super) fn encode(
     k: u8,
     entries: &mut [Vec<[u32; 10]>; 7],
-    layered: bool,
     cancelled: &AtomicBool,
 ) -> Result<Vec<u8>> {
     check_cancelled(cancelled)?;
@@ -295,12 +294,10 @@ pub(super) fn encode(
             key(a).cmp(&key(b)).then_with(|| a[2..end].cmp(&b[2..end]))
         });
         let mut section = plan.sections[i];
-        if layered {
-            if k == 28 && (1..=2).contains(&i) && rows.len() >= 8 {
-                section.rank(i + 2, rows.len());
-            }
-            section = choose_section(k, rows, section, cancelled)?;
+        if k == 28 && (1..=2).contains(&i) && rows.len() >= 8 {
+            section.rank(i + 2, rows.len());
         }
+        section = choose_section(k, rows, section, cancelled)?;
         let count = counts[i] as u32
             | if section.rice { RICE } else { 0 }
             | if section.ranked { TOPS } else { 0 };
@@ -316,25 +313,15 @@ pub(super) fn encode(
     Ok(bytes)
 }
 
-pub(in crate::packed::ranked) fn requires_layered(bytes: &[u8]) -> bool {
-    // The same DGXT compatibility guard applies to both DGXP extensions.
-    bytes[..HEADER]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .any(|word| u32::from_le_bytes(*word) & (RICE | TOPS) != 0)
-}
-
 pub(super) fn union(
     k: u8,
     rows: &mut super::Rows,
     patterns: &mut [super::Pattern],
-    layered: bool,
     cancelled: &AtomicBool,
 ) -> Result<Option<Vec<u8>>> {
-    let ranked = layered && k == 28 && patterns.len() >= 8;
+    let ranked = k == 28 && patterns.len() >= 8;
     let (base, extra) = rayon::join(
-        || encode(k, rows, layered, cancelled),
+        || encode(k, rows, cancelled),
         || extra::encode(k, patterns, ranked, cancelled),
     );
     let (mut base, extra) = (base?, extra?);
@@ -540,13 +527,16 @@ pub(super) fn scan(
     let mut plan = Plan::new(codec.k(), counts)?;
     let mut offset = HEADER;
     for (i, section) in plan.sections.iter_mut().enumerate() {
+        if i > 0 && ranked[i] != (codec.k() == 28 && i <= 2 && counts[i] >= 8) {
+            return Err(invalid("invalid ranked rectangle class"));
+        }
         if i > 0 && ranked[i] {
-            if i > 2 || counts[i] == 0 {
-                return Err(invalid("invalid ranked rectangle class"));
-            }
             section.rank(i + 2, counts[i]);
         }
         if rice[i] {
+            if codec.k() != 28 || counts[i] < BLOCK {
+                return Err(invalid("invalid rectangle Rice class"));
+            }
             let raw = bytes
                 .get(offset..)
                 .and_then(|tail| tail.first_chunk::<4>())
@@ -747,6 +737,43 @@ mod tests {
     static RUN: AtomicBool = AtomicBool::new(false);
     type Rows = [Vec<[u32; 10]>; 7];
 
+    // Compute the exact edges from the uncompressed candidate tables.
+    pub(super) fn expected_edges(
+        codec: &Fields,
+        rows: &Rows,
+        patterns: &[super::super::Pattern],
+    ) -> Vec<u64> {
+        let mut expected = Vec::new();
+        let mut add = |a: u32, b: u32| {
+            expected.push(
+                codec
+                    .reference
+                    .encode_bits((u64::from(a) << codec.k()) | u64::from(b)),
+            );
+        };
+        for (i, section) in rows.iter().enumerate() {
+            for row in section {
+                for &a in &row[2..4 + i] {
+                    for &b in &row[..2] {
+                        add(a, b);
+                    }
+                }
+            }
+        }
+        for pattern in patterns {
+            let right = usize::from(pattern.right);
+            for i in 0..usize::from(pattern.left) {
+                for j in 0..right {
+                    if pattern.mask & (1 << (i * right + j)) != 0 {
+                        add(pattern.labels[right + i], pattern.labels[j]);
+                    }
+                }
+            }
+        }
+        expected.sort_unstable();
+        expected
+    }
+
     #[test]
     fn ranked_endpoints_combine_with_rice_and_mixed_union_masks() {
         let params = dg_xch_pos2::ProofParams::for_group([48; 32].into(), 1, 2, 28, 2).unwrap();
@@ -776,12 +803,8 @@ mod tests {
                 mask: 511 ^ 1 ^ 16,
             });
         }
-        let legacy = union(28, &mut rows, &mut patterns, false, &RUN)
-            .unwrap()
-            .unwrap();
-        let bytes = union(28, &mut rows, &mut patterns, true, &RUN)
-            .unwrap()
-            .unwrap();
+        let expected = expected_edges(&codec, &rows, &patterns);
+        let bytes = union(28, &mut rows, &mut patterns, &RUN).unwrap().unwrap();
         assert_eq!(
             u32::from_le_bytes(bytes[..4].try_into().unwrap()),
             UNION | TOPS
@@ -790,15 +813,11 @@ mod tests {
             let count = u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap());
             assert_eq!(count, RICE | TOPS | 8193);
         }
-        assert!(bytes.len() + 7 * 1024 < legacy.len());
-        let expected = decode(&codec, &legacy, &RUN).unwrap();
         assert_eq!(decode(&codec, &bytes, &RUN).unwrap(), expected);
         rows[1].reverse();
         patterns.reverse();
         assert_eq!(
-            union(28, &mut rows, &mut patterns, true, &RUN)
-                .unwrap()
-                .unwrap(),
+            union(28, &mut rows, &mut patterns, &RUN).unwrap().unwrap(),
             bytes
         );
         let focus = [0, 1, 2, 3].map(|i| (expected[i * 32768] >> 35) as u32);
@@ -841,21 +860,12 @@ mod tests {
             labels: [0, 1, 2, 9010, 9011, 0, 0, 0, 0, 0],
             mask: 63,
         };
-        let encode_table = |rows: &mut Rows, layered| {
-            union(28, rows, &mut [tail], layered, &RUN)
-                .unwrap()
-                .unwrap()
-        };
-        let old = encode_table(&mut rows, false);
-        let bytes = encode_table(&mut rows, true);
-        assert!(!requires_layered(&old));
-        assert!(requires_layered(&bytes));
+        let expected = expected_edges(&codec, &rows, &[tail]);
+        let bytes = union(28, &mut rows, &mut [tail], &RUN).unwrap().unwrap();
         assert_eq!(&bytes[..4], &(UNION | RICE | 4097).to_le_bytes());
         assert_eq!(&bytes[4..8], &1u32.to_le_bytes());
         // 4097 rows + 7168 high increments - 2048 wraps = 9217 bits.
         assert_eq!(&bytes[HEADER..HEADER + 4], &1153u32.to_le_bytes());
-        assert_eq!(bytes.len() + 359, old.len());
-        let expected = decode(&codec, &old, &RUN).unwrap();
         assert_eq!(decode(&codec, &bytes, &RUN).unwrap(), expected);
         let focus = [0, 1, 2, 3].map(|i| (expected[4000 * i] >> 35) as u32);
         let matching = scan(&codec, &bytes, Some(focus), &[], &RUN).unwrap();
@@ -886,32 +896,8 @@ mod tests {
             let x = (2 * i + 1) << 17;
             rows[0].push([x, x + 1, 2 * i, 2 * i + 1, 0, 0, 0, 0, 0, 0]);
         }
-        let old = encode(28, &mut rows, false, &RUN).unwrap();
-        assert!(!requires_layered(&old));
-        assert_eq!(encode(28, &mut rows, true, &RUN).unwrap(), old);
-    }
-
-    #[test]
-    fn only_layered_candidates_can_emit_rice_and_dgxt_rejects_them() {
-        use super::super::RectangleTable;
-        let params = dg_xch_pos2::ProofParams::for_group([8; 32].into(), 0, 0, 28, 2).unwrap();
-        let candidates: Vec<_> = (0..4097u32)
-            .map(|i| [2 * i, 2 * i + 1, i << 15, (i << 15) + 1])
-            .collect();
-        let old = RectangleTable::from_candidates(&params, candidates.clone(), &RUN).unwrap();
-        assert!(!requires_layered(&old.bytes));
-        let expected = old.fragments().to_vec();
-        drop(old);
-        let layered = RectangleTable::from_layered_candidates(&params, candidates, &RUN).unwrap();
-        assert!(requires_layered(&layered.bytes));
-        assert_eq!(layered.fragments(), expected);
-        let mut output = Vec::new();
-        assert!(
-            layered
-                .write(&mut output, &params, &vec![0; 1 << 25], &RUN)
-                .is_err()
-        );
-        assert!(output.is_empty());
+        let bytes = encode(28, &mut rows, &RUN).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), 1024);
     }
 
     #[test]
@@ -973,7 +959,7 @@ mod tests {
         assert!(decode(&codec, &missing, &RUN).is_err());
         let mut rows = Rows::default();
         rows[0].push([2, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
-        let plain = encode(k, &mut rows, false, &RUN).unwrap();
+        let plain = encode(k, &mut rows, &RUN).unwrap();
         assert!(decode(&codec, &table.bytes[..plain.len()], &RUN).is_err());
         assert_eq!(decode(&codec, &plain, &RUN).unwrap().len(), 4);
     }
@@ -992,14 +978,14 @@ mod tests {
         };
         let mut rows = Rows::default();
         rows[0].push([2, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
-        let bytes = union(k, &mut rows, &mut [extension], false, &RUN)
+        let bytes = union(k, &mut rows, &mut [extension], &RUN)
             .unwrap()
             .unwrap();
         assert!(decode(&codec, &bytes, &RUN).is_err());
         rows[0] = (0..4096)
             .map(|i| [2 * i + 6, 2 * i + 7, 0, 1, 0, 0, 0, 0, 0, 0])
             .collect();
-        let bytes = union(k, &mut rows, &mut [extension], false, &RUN)
+        let bytes = union(k, &mut rows, &mut [extension], &RUN)
             .unwrap()
             .unwrap();
         assert!(decode(&codec, &bytes, &RUN).is_err());
@@ -1037,7 +1023,7 @@ mod tests {
             )
             .unwrap();
             let mut entries: Rows = Default::default();
-            let empty = encode(k, &mut entries, false, &RUN).unwrap();
+            let empty = encode(k, &mut entries, &RUN).unwrap();
             assert!(decode(&codec, &empty, &RUN).unwrap().is_empty());
             let last = (1 << k) - 1;
             let half = 1 << (k - 1);
@@ -1070,12 +1056,12 @@ mod tests {
                 }
             }
             expected.sort_unstable();
-            let bytes = encode(k, &mut entries, false, &RUN).unwrap();
+            let bytes = encode(k, &mut entries, &RUN).unwrap();
             assert_eq!(decode(&codec, &bytes, &RUN).unwrap(), expected);
             for rows in &mut entries {
                 rows.reverse();
             }
-            assert_eq!(encode(k, &mut entries, false, &RUN).unwrap(), bytes);
+            assert_eq!(encode(k, &mut entries, &RUN).unwrap(), bytes);
         }
     }
 
@@ -1112,10 +1098,10 @@ mod tests {
                 }
             }
         }
-        assert!(encode(k as u8, &mut entries, false, &RUN).unwrap() == expected);
+        assert!(encode(k as u8, &mut entries, &RUN).unwrap() == expected);
         // Encoding sorted the rows, so this duplicate straddles the split.
         entries[1][BATCH] = entries[1][BATCH - 1];
-        assert!(encode(k as u8, &mut entries, false, &RUN).is_err());
+        assert!(encode(k as u8, &mut entries, &RUN).is_err());
     }
 
     #[test]
@@ -1129,10 +1115,10 @@ mod tests {
             let mut bad = row;
             bad[index] = value;
             entries[0] = vec![bad];
-            assert!(encode(18, &mut entries, false, &RUN).is_err());
+            assert!(encode(18, &mut entries, &RUN).is_err());
         }
         entries[0] = vec![row];
-        let bytes = encode(18, &mut entries, false, &RUN).unwrap();
+        let bytes = encode(18, &mut entries, &RUN).unwrap();
         for end in 0..bytes.len() {
             assert!(decode(&codec, &bytes[..end], &RUN).is_err());
         }
@@ -1149,10 +1135,10 @@ mod tests {
         *bad.last_mut().unwrap() |= 0x80;
         assert!(decode(&codec, &bad, &RUN).is_err());
         entries[1].push([1, 5, 3, 6, 9, 0, 0, 0, 0, 0]);
-        let overlapping = encode(18, &mut entries, false, &RUN).unwrap();
+        let overlapping = encode(18, &mut entries, &RUN).unwrap();
         assert!(decode(&codec, &overlapping, &RUN).is_err());
         let stop = AtomicBool::new(true);
-        assert!(encode(18, &mut entries, false, &stop).is_err());
+        assert!(encode(18, &mut entries, &stop).is_err());
         assert!(decode(&codec, &bytes, &stop).is_err());
     }
 
@@ -1170,7 +1156,7 @@ mod tests {
             let a = 2 * i as u32;
             entries[0].push([0, 1, a, a + 1, 0, 0, 0, 0, 0, 0]);
         }
-        let mut bytes = encode(k, &mut entries, false, &RUN).unwrap();
+        let mut bytes = encode(k, &mut entries, &RUN).unwrap();
         let all = decode(&codec, &bytes, &RUN).unwrap();
         assert_eq!(all.len(), 4 * (split + 1));
         let shift = k + 7;
@@ -1218,7 +1204,7 @@ mod tests {
             }
             rows[0].push(pair);
         }
-        let bytes = encode(28, &mut rows, false, &RUN).unwrap();
+        let bytes = encode(28, &mut rows, &RUN).unwrap();
         let marks = super::super::hints(expected.len()).unwrap();
         let selected = (codec.reference.encode_bits(u64::from(top)) >> 35) as u32;
         let values = scan(&codec, &bytes, Some([selected; 4]), &marks, &RUN).unwrap();

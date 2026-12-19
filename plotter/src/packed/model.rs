@@ -1,26 +1,21 @@
-//! Integer probability tables shared by the indexed writer and reader.
-//! A page is sixteen consecutive (Chia region, group member) lists. The
-//! outer code stores their counts. Each list can then be read independently.
+//! Integer probability tables for the DGXP v1 encoder and reader.
 use std::sync::LazyLock;
 
-pub(in crate::packed) const LISTS: usize = 16;
-pub(in crate::packed) const MEAN: usize = 64 * LISTS;
-pub(in crate::packed) const MAX: usize = 2 * MEAN;
-pub(in crate::packed) const LOG: u32 = 22;
-pub(in crate::packed) const SCALE: u32 = 1 << LOG;
-pub(in crate::packed) const LOOKUP_BITS: u32 = 12;
-pub(in crate::packed) static MODEL: LazyLock<Model> = LazyLock::new(Model::new);
+pub(super) const MAX: usize = 2048;
+pub(super) const LOG: u32 = 22;
+pub(super) const SCALE: u32 = 1 << LOG;
+pub(super) static MODEL: LazyLock<Model> = LazyLock::new(Model::new);
 
 /// Cumulative counts. Far tails have frequency two and need no table entries.
-pub(in crate::packed) struct Row {
+pub(super) struct Row {
     first: usize,
     cuts: Box<[u32]>,
-    pub(in crate::packed) symbols: usize,
-    pub(in crate::packed) hints: Box<[u16]>,
+    pub(super) symbols: usize,
+    pub(super) hints: Box<[u16]>,
 }
 
 impl Row {
-    pub(in crate::packed) fn poisson(mean: usize) -> Self {
+    pub(super) fn poisson(mean: usize) -> Self {
         let mut weights = vec![0; MAX + 2];
         weights[mean] = 1u64 << 52;
         for i in (1..=mean).rev() {
@@ -32,7 +27,7 @@ impl Row {
         Self::new(&weights)
     }
 
-    pub(in crate::packed) fn new(weights: &[u64]) -> Self {
+    pub(super) fn new(weights: &[u64]) -> Self {
         let symbols = weights.len();
         let first = weights.iter().position(|&w| w != 0).unwrap_or(0);
         let last = weights.iter().rposition(|&w| w != 0).unwrap_or(0);
@@ -68,7 +63,7 @@ impl Row {
     }
 
     #[inline]
-    pub(in crate::packed) fn cut(&self, j: usize) -> u32 {
+    pub(super) fn cut(&self, j: usize) -> u32 {
         if let Some(c) = self.cuts.get(j.wrapping_sub(self.first)) {
             *c
         } else if j < self.first {
@@ -79,12 +74,11 @@ impl Row {
     }
 }
 
-/// A block has an integral number of body bytes and a small integer in
-/// [0, radix) stored one level up. Both sizes follow solely from its count.
+/// Reference length for predicting the size of a coded region.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::packed) struct Shape {
-    pub(in crate::packed) bytes: usize,
-    pub(in crate::packed) radix: u32,
+pub(super) struct Shape {
+    pub(super) bytes: usize,
+    pub(super) radix: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -94,7 +88,7 @@ struct Factorial {
 }
 
 impl Factorial {
-    fn shape(self, bits: u32, n: usize, numerator: u128, denominator: u128) -> Shape {
+    fn shape(self, bits: u32, n: usize) -> Shape {
         if n == 0 {
             return Shape { bytes: 0, radix: 1 };
         }
@@ -103,8 +97,8 @@ impl Factorial {
         // range at least 2^24 and bounds both rounding and interval losses.
         let full = n * bits as usize - self.exponent;
         let mut bytes = (full - 9) / 8;
-        let scaled = numerator << (63 + full - 8 * bytes);
-        let mut radix = scaled.div_ceil(denominator * u128::from(self.mantissa)) as u32;
+        let scaled = (30000 + n as u128) << (63 + full - 8 * bytes);
+        let mut radix = scaled.div_ceil(30000 * u128::from(self.mantissa)) as u32;
         if radix > u32::from(u16::MAX) {
             bytes += 1;
             radix = radix.div_ceil(256);
@@ -113,11 +107,9 @@ impl Factorial {
     }
 }
 
-pub(in crate::packed) struct Model {
-    pub(in crate::packed) splits: Vec<Row>,
-    pub(in crate::packed) counts: Row,
-    pub(in crate::packed) guess: Vec<u16>,
-    shapes: [Vec<[Shape; 2]>; 11],
+pub(super) struct Model {
+    pub(super) splits: Vec<Row>,
+    shapes: [Vec<Shape>; 11],
 }
 
 impl Model {
@@ -147,17 +139,6 @@ impl Model {
             }
             factorials.push(factorial);
         }
-        // Poisson(MEAN), followed by an escape for counts above MAX.
-        let counts = Row::poisson(MEAN);
-        let mut symbol = 0;
-        let guess = (0..1u32 << LOOKUP_BITS)
-            .map(|x| {
-                while counts.cut(symbol + 1) <= x << (LOG - LOOKUP_BITS) {
-                    symbol += 1;
-                }
-                symbol as u16
-            })
-            .collect();
         // Hoist integer factorial division out of random reads. The same
         // small tables serve every open plot, including different groups.
         let shapes = std::array::from_fn(|i| {
@@ -166,42 +147,13 @@ impl Model {
                 .iter()
                 .copied()
                 .enumerate()
-                .map(|(n, f)| {
-                    [
-                        // For up to 34 levels of binary splits, the sum of
-                        // (node size + 1) across internal nodes is bounded by 51n.
-                        // For n <= 2048, reserving frequencies costs < 1+n/30000.
-                        f.shape(k + 6, n, 30000 + n as u128, 30000),
-                        // For radix r, rounding and subdivision cost at most
-                        // (r/(r-1))/(1-r/2^24) < 1.004. All sixteen factors
-                        // including the four count levels cost < 1.075.
-                        // The product of the list margins 1+n_i/30000 is
-                        // bounded by 30000/(30000-sum(n_i)).
-                        f.shape(k + 10, n, 32250, 30000 - n as u128),
-                    ]
-                })
+                .map(|(n, f)| f.shape(k + 6, n))
                 .collect()
         });
-        Self {
-            splits,
-            counts,
-            guess,
-            shapes,
-        }
+        Self { splits, shapes }
     }
 
-    pub(in crate::packed) fn list(&self, k: u8, n: usize) -> Shape {
-        self.shapes[usize::from(k - 18)][n][0]
-    }
-
-    pub(in crate::packed) fn page(&self, k: u8, n: usize) -> Shape {
-        if n > MAX {
-            // Oversized pages have explicit u16 list counts and u64 values.
-            return Shape {
-                bytes: LISTS * 2 + n * 8,
-                radix: 1,
-            };
-        }
-        self.shapes[usize::from(k - 18)][n][1]
+    pub(super) fn list(&self, k: u8, n: usize) -> Shape {
+        self.shapes[usize::from(k - 18)][n]
     }
 }

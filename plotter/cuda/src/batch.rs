@@ -1,10 +1,10 @@
 //! One CUDA producer and one publisher. A single reusable host slot bounds
 //! the queue and applies backpressure when durable storage is slower than CUDA.
-use crate::{PlotOutput, full_resident, gpu_error, group_packing, packing};
+use crate::{full_resident, gpu_error, group_packing, packing};
 use cuda_core::{CudaContext, IntoResult, PinnedHostBuffer};
+use dg_xch_plotter::format::write_encoded_group;
 use dg_xch_plotter::{PlotRequest, PreparedGroup, SignatureProfile};
 use dg_xch_pos2::{compute::check_cancelled, plotting::PlotLimits};
-use group_packing::Layout;
 use std::io::{Error, ErrorKind, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -21,16 +21,11 @@ fn finish(publisher: Publisher<'_>) -> Result<Slot, Error> {
         .map_err(|_| Error::other("plot publisher panicked"))?
 }
 
-fn plot_name(layout: Layout, plot_id: [u8; 32]) -> String {
-    let extension = match layout {
-        Layout::Chia => "gplot",
-        Layout::Dgx(_) | Layout::Indexed => "dgplot",
-    };
-    format!("{}.{extension}", hex::encode(plot_id))
+fn plot_name(plot_id: [u8; 32]) -> String {
+    format!("{}.gplot", hex::encode(plot_id))
 }
 
 pub(super) fn create(
-    layout: Layout,
     request: &PlotRequest,
     directory: &Path,
     count: u32,
@@ -68,7 +63,7 @@ pub(super) fn create(
         for ordinal in 1..=count {
             check_cancelled(cancelled)?;
             let job = PreparedGroup::new(request, SignatureProfile::Bls12381Aug)?;
-            let path = directory.join(plot_name(layout, job.params().plot_id().const_bytes()));
+            let path = directory.join(plot_name(job.params().plot_id().const_bytes()));
             let plot =
                 full_resident::build_device(context.clone(), job.params(), limits, cancelled)?
                     .ok_or_else(|| {
@@ -76,7 +71,6 @@ pub(super) fn create(
                     })?;
             let encoded = if group_pack {
                 group_packing::encode(
-                    layout,
                     &context,
                     &plot.stream,
                     &plot.entries,
@@ -93,19 +87,6 @@ pub(super) fn create(
                 // The host writer still has access to the original resident fragments.
                 drop(slot);
                 let info = job.publish(&path, cancelled, |params, file, memo| {
-                    if layout != Layout::Chia {
-                        return PlotOutput::Host(plot.download(cancelled)?)
-                            .write(
-                                layout,
-                                file,
-                                0,
-                                meta_group,
-                                memo,
-                                limits.memory_bytes,
-                                cancelled,
-                            )
-                            .map(|_| ());
-                    }
                     packing::write_streaming(
                         file,
                         plot.context,
@@ -140,12 +121,10 @@ pub(super) fn create(
                 // Publish synchronously with the smaller single-file transfer buffers.
                 context.check_err().map_err(gpu_error)?;
                 if std::env::var_os("DGX_POS2_PROFILE").is_some() {
-                    eprintln!(
-                        "pos2_cuda_group layout={layout:?} fallback=stream_transfer bytes={bytes}"
-                    );
+                    eprintln!("pos2_cuda_group fallback=stream_transfer bytes={bytes}");
                 }
                 let info = job.publish(&path, cancelled, |params, file, memo| {
-                    layout.write(
+                    write_encoded_group(
                         file,
                         &params,
                         meta_group,
@@ -183,7 +162,7 @@ pub(super) fn create(
             let encoded_directory = encoded.directory;
             pending = Some(threads.spawn(move || {
                 let info = job.publish(&path, cancelled, |params, file, memo| {
-                    layout.write(
+                    write_encoded_group(
                         file,
                         &params,
                         meta_group,
@@ -215,14 +194,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn batch_names_keep_the_member_id_and_layout_extension() {
-        use dg_xch_plotter::packed::Layout::{Dense, Packed};
-
+    fn batch_names_keep_the_member_id() {
         let id = [0xab; 32];
-        let stem = hex::encode(id);
-        assert_eq!(plot_name(Layout::Chia, id), format!("{stem}.gplot"));
-        for layout in [Layout::Dgx(Packed), Layout::Dgx(Dense), Layout::Indexed] {
-            assert_eq!(plot_name(layout, id), format!("{stem}.dgplot"));
-        }
+        assert_eq!(plot_name(id), format!("{}.gplot", hex::encode(id)));
     }
 }

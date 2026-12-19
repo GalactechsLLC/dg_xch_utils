@@ -1,5 +1,5 @@
 //! DGXP v1 counts and exact intervals for sorted, distinct k28 residuals.
-use crate::ranked_kernels::decode;
+use crate::rectangle_kernels::decode;
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
 use cuda_device::{cuda_module, kernel, thread, warp};
 

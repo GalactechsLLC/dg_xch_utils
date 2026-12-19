@@ -10,13 +10,7 @@ use std::io::{Error, ErrorKind};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
-const RANKED_NOTICE: &str = "The ranked test layout can save space at extra CPU cost. Each loaded k28 member map uses 32 MiB of RAM plus reader overhead. A cold group scan reads 32 MiB of maps per k28 member. Use fast storage for large groups.";
-const RECTANGLES_NOTICE: &str = "The rectangles test layout can require 225 MiB per reader at k28. A cold scan reads a 32 MiB map and up to 64 MiB of rectangle data per k28 member. Use fast storage for large groups.";
-const LAYERED_NOTICE: &str = "DGXP v1 requires a compatible DGX farmer. At k28 allow 256 MiB per active reader and up to 92 MiB of cold metadata reads per member. Use fast storage for large groups.";
-
-fn layered_output(path: &std::path::Path, explicit: bool, test_layout: bool) -> bool {
-    explicit || (!test_layout && dg_xch_plotter::packed::destination(path))
-}
+const DGXP_NOTICE: &str = "DGXP v1 requires a compatible DGX farmer. At k28 allow 256 MiB per active reader and up to 92 MiB of cold metadata reads per member. Use fast storage for large groups.";
 
 #[derive(Parser)]
 #[command(about = "Native PoS2 and CUDA Gigahorse 3 plotting (C29–C33)")]
@@ -211,35 +205,15 @@ enum Command {
     },
     #[command(about = "List hardware Vulkan devices; software adapters are excluded")]
     Devices,
-    /// Convert a .gplot group to a layered DGXP v1 .dgplot or restore a .dgplot to .gplot.
+    /// Convert a standard .gplot group to DGXP v1 (.dgplot) or restore it to .gplot.
     ///
-    /// Layered conversion uses up to 12 GiB of managed memory. For multi-member layered,
-    /// ranked or rectangles output, allow temporary space beside the output roughly equal
-    /// to the input size. Restoring large groups may also need temporary space.
+    /// DGXP encoding uses up to 12 GiB of managed memory. For multiple members,
+    /// allow temporary space beside the output roughly equal to the input size.
+    /// Restoring large groups may also need temporary space.
     Transcode {
-        /// Write the dense test layout from a single-member .gplot or Golomb test plot.
-        #[arg(long)]
-        dense: bool,
-        /// Write the indexed test layout from a .gplot with one or more members.
-        #[arg(long, conflicts_with = "dense")]
-        indexed: bool,
-        /// Write the ranked test layout to save space at extra CPU cost.
-        /// Cold scans read a 32 MiB map per k28 member. Use fast storage for large groups.
-        #[arg(long, conflicts_with_all = ["dense", "indexed"])]
-        ranked: bool,
-        /// Write the rectangles test layout using up to 12 GiB of managed memory.
-        /// At k28, allow 225 MiB per reader and up to 96 MiB of cold metadata reads per member.
-        /// Use fast storage for large groups.
-        #[arg(long, conflicts_with_all = ["dense", "indexed", "ranked"])]
-        rectangles: bool,
-        /// Explicitly select layered DGXP v1, the default for .dgplot output.
-        /// At k28 allow 256 MiB per reader. Use fast storage for large groups.
-        #[arg(long,conflicts_with_all=["dense","indexed","ranked","rectangles"])]
-        layered: bool,
-        /// Set the restore reader cache in MiB (default 1072). At k28, allow 256 MiB per
-        /// layered member, 33 MiB per ranked member or 225 MiB per rectangles member to avoid staging.
-        /// The output encoder needs additional working memory.
-        #[arg(long, value_parser=clap::value_parser!(u64).range(1..), conflicts_with_all=["dense","indexed","ranked","rectangles","layered"])]
+        /// Set the .gplot restore cache in MiB (default 1072). At k28, allow 256 MiB
+        /// per member to avoid staging. The output encoder needs additional memory.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         restore_memory_mib: Option<u64>,
         source: PathBuf,
         destination: PathBuf,
@@ -265,23 +239,7 @@ enum Command {
         /// Number of plots in a .gplot or .dgplot group.
         #[arg(long, default_value_t = 1)]
         group_size: u16,
-        /// Write the indexed test layout to .dgplot.
-        #[arg(long)]
-        indexed: bool,
-        /// Write the ranked test layout to .dgplot to save space at extra CPU cost.
-        /// Cold scans read a 32 MiB map per k28 member. Use fast storage for large groups.
-        #[arg(long, conflicts_with = "indexed")]
-        ranked: bool,
-        /// Write the rectangles test layout to .dgplot.
-        /// At k28, allow 225 MiB per reader and up to 96 MiB of cold metadata reads per member.
-        /// Use fast storage for large groups.
-        #[arg(long, conflicts_with_all = ["indexed", "ranked"])]
-        rectangles: bool,
-        /// Explicitly select layered DGXP v1, the default for .dgplot output.
-        /// At k28 allow 256 MiB per reader. Use fast storage for large groups.
-        #[arg(long,conflicts_with_all=["indexed","ranked","rectangles"])]
-        layered: bool,
-        /// Write a Chia group (.gplot), layered DGXP v1 group (.dgplot), or legacy file (.plot).
+        /// Write a Chia group (.gplot), DGXP v1 group (.dgplot), or legacy file (.plot).
         #[arg(env = "DGX_PLOTTER_OUTPUT", long)]
         output: PathBuf,
         #[arg(
@@ -455,58 +413,32 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             );
         }
         Command::Transcode {
-            dense,
-            indexed,
-            ranked,
-            rectangles,
-            layered,
             restore_memory_mib,
             source,
             destination,
         } => {
-            if let Some(mib) = restore_memory_mib {
+            let info = if let Some(mib) = restore_memory_mib {
                 let bytes = mib.checked_mul(1 << 20).ok_or_else(|| {
                     Error::new(
                         ErrorKind::InvalidInput,
                         "restore reader budget overflows bytes",
                     )
                 })?;
-                let info = dg_xch_plotter::packed::restore_ranked(
+                dg_xch_plotter::packed::restore_with_memory(
                     &source,
                     &destination,
                     bytes,
                     &cancelled,
-                )?;
-                println!("{info:?}");
-                return Ok(());
-            }
-            let layered = layered_output(
-                &destination,
-                layered,
-                dense || indexed || ranked || rectangles,
-            );
-            if ranked || rectangles || layered {
-                eprintln!(
-                    "For multi-member groups allow temporary space beside the output roughly equal to the input size, in addition to the output."
-                );
-            }
-            let convert = if layered {
-                eprintln!("{LAYERED_NOTICE} Conversion uses up to 12 GiB of managed memory.");
-                dg_xch_plotter::packed::transcode_layered
-            } else if rectangles {
-                eprintln!("{RECTANGLES_NOTICE} Conversion uses up to 12 GiB of managed memory.");
-                dg_xch_plotter::packed::transcode_rectangles
-            } else if ranked {
-                eprintln!("{RANKED_NOTICE}");
-                dg_xch_plotter::packed::transcode_ranked
-            } else if indexed {
-                dg_xch_plotter::packed::transcode_indexed
-            } else if dense {
-                dg_xch_plotter::packed::transcode_dense
+                )?
             } else {
-                dg_xch_plotter::packed::transcode
+                if dg_xch_plotter::packed::destination(&destination) {
+                    eprintln!("{DGXP_NOTICE} Conversion uses up to 12 GiB of managed memory.");
+                    eprintln!(
+                        "For multi-member groups allow temporary space beside the output roughly equal to the input size, in addition to the output."
+                    );
+                }
+                dg_xch_plotter::packed::transcode(&source, &destination, &cancelled)?
             };
-            let info = convert(&source, &destination, &cancelled)?;
             println!("{info:?}");
         }
         Command::Devices => {
@@ -557,10 +489,6 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
         }
         Command::Create {
             group_size,
-            indexed,
-            ranked,
-            rectangles,
-            layered,
             output,
             farmer_key,
             falcon_key_file,
@@ -576,12 +504,9 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             resources,
             engine,
         } => {
-            let layered = layered_output(&output, layered, indexed || ranked || rectangles);
-            let packed_group = indexed || ranked || rectangles || layered;
-            if packed_group && (!dg_xch_plotter::packed::destination(&output) || index != 0) {
-                return Err(Error::other(
-                    "indexed, ranked, rectangle or layered output requires a .dgplot path and member zero",
-                ));
+            let packed_group = dg_xch_plotter::packed::destination(&output);
+            if packed_group && index != 0 {
+                return Err(Error::other("DGXP v1 groups must start at member zero"));
             }
             if group_size == 0
                 || (!packed_group
@@ -601,8 +526,8 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                 ));
             }
             let build_group = |request: &PlotRequest, profile| {
-                let build = if layered {
-                    eprintln!("{LAYERED_NOTICE}");
+                if packed_group {
+                    eprintln!("{DGXP_NOTICE}");
                     #[cfg(feature = "vulkan")]
                     if matches!(engine.backend, Backend::Vulkan) {
                         return dg_xch_plotter::vulkan::create_layered(
@@ -615,28 +540,15 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                             engine.device,
                         );
                     }
-                    dg_xch_plotter::packed::create_layered_with_engine
-                } else if rectangles {
-                    eprintln!("{RECTANGLES_NOTICE}");
-                    dg_xch_plotter::packed::create_rectangles_with_engine
-                } else if ranked {
-                    eprintln!("{RANKED_NOTICE}");
-                    dg_xch_plotter::packed::create_ranked_with_engine
-                } else if indexed {
-                    dg_xch_plotter::packed::create_indexed_with_engine
-                } else {
-                    dg_xch_plotter::create_group_for_profile_with_engine
-                };
-                build(
+                }
+                dg_xch_plotter::create_group_for_profile_with_engine(
                     request,
                     profile,
                     &output,
                     group_size,
                     resources.limits()?,
                     &cancelled,
-                    |params: ProofParams, limits: PlotLimits, cancelled: &AtomicBool| {
-                        engine.compact(params, limits, cancelled)
-                    },
+                    |params, limits, cancelled| engine.compact(params, limits, cancelled),
                 )
             };
             if let Some(path) = falcon_key_file {
@@ -727,20 +639,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
         Command::Inspect { path } => {
             let info = dg_xch_plotter::inspect(&path)?;
             if info.is_packed() {
-                let layout = if info.is_layered() {
-                    "layered-v1"
-                } else if info.is_rectangular() {
-                    "test-rectangles"
-                } else if info.is_ranked() {
-                    "test-ranked"
-                } else if info.is_indexed() {
-                    "test-indexed"
-                } else if info.is_dense() {
-                    "test-dense"
-                } else {
-                    "test-golomb"
-                };
-                println!("layout={layout} {info:?}");
+                println!("layout=dgxp-v1 {info:?}");
             } else {
                 println!("{info:?}");
             }
@@ -825,120 +724,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dense_transcoding_is_opt_in() {
-        for dense in [false, true] {
-            let mut args = vec!["plotter", "transcode"];
-            if dense {
-                args.push("--dense");
-            }
-            args.extend(["input.gplot", "output.dgplot"]);
+    fn transcode_accepts_both_directions_and_an_optional_positive_restore_budget() {
+        for (source, destination) in [("in.gplot", "out.dgplot"), ("in.dgplot", "out.gplot")] {
             assert!(matches!(
-                Cli::try_parse_from(args).unwrap().command,
-                Command::Transcode { dense: enabled, indexed: false, ranked: false, rectangles: false, .. } if enabled == dense
+                Cli::try_parse_from(["plotter", "transcode", source, destination])
+                    .unwrap()
+                    .command,
+                Command::Transcode {
+                    restore_memory_mib: None,
+                    ..
+                }
             ));
         }
-    }
-
-    #[test]
-    fn indexed_transcoding_excludes_dense() {
-        let args = [
-            "plotter",
-            "transcode",
-            "--indexed",
-            "in.gplot",
-            "out.dgplot",
-        ];
-        assert!(matches!(
-            Cli::try_parse_from(args).unwrap().command,
-            Command::Transcode {
-                indexed: true,
-                dense: false,
-                ranked: false,
-                rectangles: false,
-                ..
-            }
-        ));
-        assert!(Cli::try_parse_from(args.into_iter().chain(["--dense"])).is_err());
-    }
-
-    #[test]
-    fn ranked_transcoding_excludes_dense_and_indexed() {
-        let args = ["plotter", "transcode", "--ranked", "in.gplot", "out.dgplot"];
-        assert!(matches!(
-            Cli::try_parse_from(args).unwrap().command,
-            Command::Transcode {
-                ranked: true,
-                indexed: false,
-                dense: false,
-                rectangles: false,
-                ..
-            }
-        ));
-        for conflicting in ["--dense", "--indexed"] {
-            assert!(Cli::try_parse_from(args.into_iter().chain([conflicting])).is_err());
-        }
-    }
-
-    #[test]
-    fn layered_defaults_only_to_dgplot_without_a_test_layout() {
-        for output in ["group.dgplot", "group.DgPlOt"] {
-            let path = std::path::Path::new(output);
-            assert!(layered_output(path, false, false));
-            assert!(layered_output(path, true, false));
-            assert!(!layered_output(path, false, true));
-        }
-        for output in ["group.gplot", "group.plot"] {
-            assert!(!layered_output(std::path::Path::new(output), false, false));
-        }
-    }
-
-    #[test]
-    fn layered_transcoding_alias_excludes_test_layouts() {
-        let args = [
-            "plotter",
-            "transcode",
-            "--layered",
-            "in.gplot",
-            "out.dgplot",
-        ];
-        assert!(matches!(
-            Cli::try_parse_from(args).unwrap().command,
-            Command::Transcode {
-                layered: true,
-                rectangles: false,
-                ..
-            }
-        ));
-        for flag in ["--dense", "--indexed", "--ranked", "--rectangles"] {
-            assert!(Cli::try_parse_from(args.into_iter().chain([flag])).is_err());
-        }
-    }
-    #[test]
-    fn rectangles_transcoding_excludes_other_layouts() {
-        let args = [
-            "plotter",
-            "transcode",
-            "--rectangles",
-            "in.gplot",
-            "out.dgplot",
-        ];
-        assert!(matches!(
-            Cli::try_parse_from(args).unwrap().command,
-            Command::Transcode {
-                rectangles: true,
-                ranked: false,
-                indexed: false,
-                dense: false,
-                ..
-            }
-        ));
-        for conflicting in ["--dense", "--indexed", "--ranked", "--layered"] {
-            assert!(Cli::try_parse_from(args.into_iter().chain([conflicting])).is_err());
-        }
-    }
-
-    #[test]
-    fn restore_memory_is_opt_in_and_excludes_encoding() {
         let args = [
             "plotter",
             "transcode",
@@ -954,15 +751,6 @@ mod tests {
                 ..
             }
         ));
-        for flag in [
-            "--dense",
-            "--indexed",
-            "--ranked",
-            "--rectangles",
-            "--layered",
-        ] {
-            assert!(Cli::try_parse_from(args.into_iter().chain([flag])).is_err());
-        }
         let mut zero = args;
         zero[5] = "0";
         assert!(Cli::try_parse_from(zero).is_err());
@@ -989,76 +777,22 @@ mod tests {
     }
 
     #[test]
-    fn packed_creation_requires_matching_output_and_member_zero() {
+    fn dgxp_creation_requires_member_zero() {
         let args = [
             "create",
             "--output",
             "group.dgplot",
-            "--indexed",
             "--group-size",
             "3",
+            "--index",
+            "1",
             "--farmer-key",
             "ff",
             "--pool-key",
             "ff",
         ];
-        let parse = |args: Vec<&str>| Cli::try_parse_from(std::iter::once("plotter").chain(args));
-        assert!(matches!(
-            parse(args.into_iter().filter(|&arg| arg != "--indexed").collect())
-                .unwrap()
-                .command,
-            Command::Create {
-                indexed: false,
-                ranked: false,
-                rectangles: false,
-                ..
-            }
-        ));
-        let run_with = |items: Vec<&str>| {
-            run(&items
-                .into_iter()
-                .map(std::ffi::OsString::from)
-                .collect::<Vec<_>>())
-        };
-        assert!(
-            run_with(
-                args.into_iter()
-                    .filter(|&arg| arg != "--indexed")
-                    .chain(["--index", "1"])
-                    .collect()
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("member zero")
-        );
-        let layouts = ["--indexed", "--ranked", "--rectangles", "--layered"];
-        for flag in layouts {
-            let mut args = args;
-            args[3] = flag;
-            assert!(matches!(
-                parse(args.to_vec()).unwrap().command,
-                Command::Create { indexed, ranked, rectangles, layered,group_size: 3, .. }
-                    if indexed == (flag == "--indexed") && ranked == (flag == "--ranked")
-                        && rectangles == (flag == "--rectangles") && layered==(flag=="--layered")
-            ));
-            for other in layouts.into_iter().filter(|&other| other != flag) {
-                assert!(parse(args.into_iter().chain([other]).collect()).is_err());
-            }
-            let mut wrong = args;
-            wrong[2] = "group.gplot";
-            assert!(
-                run_with(wrong.to_vec())
-                    .unwrap_err()
-                    .to_string()
-                    .contains(".dgplot")
-            );
-            assert!(
-                run_with(args.into_iter().chain(["--index", "1"]).collect())
-                    .unwrap_err()
-                    .to_string()
-                    .contains("member zero")
-            );
-        }
+        let error = run(&args.map(std::ffi::OsString::from)).unwrap_err();
+        assert!(error.to_string().contains("member zero"));
     }
 
     #[test]

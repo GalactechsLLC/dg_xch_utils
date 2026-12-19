@@ -1,8 +1,8 @@
 //! Transpose member-major ranked data into standard region order. Each pass
 //! keeps its maps resident. Only members outside the final pass need scratch.
-use super::{Directory, directory, ranked_reader_bytes};
+use super::{Directory, directory, layered_reader_bytes};
 use crate::{
-    PlotInfo, PlotMetadata, PreparedGroup, group, invalid,
+    PlotInfo, PreparedGroup, group, invalid,
     packed::codec as golomb,
     reader::{GroupDirectory, PlotReader},
 };
@@ -12,9 +12,6 @@ use std::io::{BufReader, BufWriter, Error, Read, Result, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-
-// Enough for 32 k28 member maps, their directories and reader workspace.
-const READER_BYTES: u64 = 1072 << 20;
 
 struct Source<'a> {
     file: File,
@@ -44,12 +41,12 @@ impl Source<'_> {
             // Target 32 MiB of decoded values, with at least one whole region.
             let max_values =
                 (self.cap * 2).min(members.len().saturating_mul(super::codec::MAX_COUNT));
-            let run = directory::run_size(self.info.is_layered());
+            let run = directory::MAX_RUN;
             let run_left = run - region % run;
             let mut amount = run_left.min(((4 << 20) / max_values).max(1));
             // When space permits, end on a bundle boundary to avoid
             // decoding the same weighted suffixes again in the next batch.
-            if self.info.is_layered() && amount >= super::codec::BUNDLE {
+            if amount >= super::codec::BUNDLE {
                 amount -= amount % super::codec::BUNDLE;
             }
             self.end = region + amount;
@@ -66,7 +63,7 @@ impl Source<'_> {
                 for (left, values) in room.iter_mut().zip(&part) {
                     *left = left
                         .checked_sub(values.len())
-                        .ok_or_else(|| invalid("ranked batch exceeds standard fragment limit"))?;
+                        .ok_or_else(|| invalid("DGXP batch exceeds standard fragment limit"))?;
                 }
                 self.batch.push(part);
             }
@@ -81,7 +78,7 @@ impl Source<'_> {
                 &values[mid..]
             };
             if !(1..=golomb::MAX_FRAGMENTS).contains(&list.len()) {
-                return Err(invalid("invalid ranked challenge set size"));
+                return Err(invalid("invalid DGXP challenge set size"));
             }
             emit(member, list)?;
         }
@@ -132,7 +129,7 @@ impl Stream<'_> {
             self.input.read_exact(&mut len)?;
             let len = usize::from(u16::from_le_bytes(len));
             if len == 0 || !golomb::valid_size(k, len) {
-                return Err(invalid("invalid ranked scratch list length"));
+                return Err(invalid("invalid DGXP scratch list length"));
             }
             bytes.resize(len, 0);
             self.input.read_exact(bytes)?;
@@ -143,7 +140,7 @@ impl Stream<'_> {
                 || values.len() > limit
                 || values[values.len() - 1] >> shift != u64::from(member)
             {
-                return Err(invalid("invalid ranked scratch list"));
+                return Err(invalid("invalid DGXP scratch list"));
             }
         }
         Ok(())
@@ -151,11 +148,11 @@ impl Stream<'_> {
 
     fn finish(self) -> Result<()> {
         if !self.input.buffer().is_empty() {
-            return Err(invalid("trailing ranked scratch bytes"));
+            return Err(invalid("trailing DGXP scratch bytes"));
         }
         let window = self.input.into_inner();
         if window.pos != window.end || window.crc.finalize() != self.crc {
-            return Err(invalid("incomplete or corrupt ranked scratch stream"));
+            return Err(invalid("incomplete or corrupt DGXP scratch stream"));
         }
         Ok(())
     }
@@ -221,74 +218,44 @@ fn spill<'a>(
     Ok(streams)
 }
 
-pub(in crate::packed) fn restore(
-    source: &Path,
-    target: &Path,
-    metadata: PlotMetadata,
-    cancelled: &AtomicBool,
-) -> Result<PlotInfo> {
-    restore_with_budget(source, target, metadata, cancelled, READER_BYTES)
-}
-
-/// Restore a DGXT ranked, DGXT rectangles or DGXP v1 group with a chosen
-/// reader cache budget in bytes.
-/// Allow at least [super::ranked_reader_bytes], [super::rectangle_reader_bytes]
-/// or [super::layered_reader_bytes] respectively for one member.
+/// Restore a DGXP v1 group with a chosen reader cache budget in bytes.
+/// Allow at least [super::layered_reader_bytes] for one member.
 /// Multiplying by the group size avoids spill files. Output
 /// encoding, buffers and the decoded batch use additional working memory.
-pub fn restore_ranked(
+pub fn restore_with_memory(
     source: &Path,
     target: &Path,
-    reader_bytes: u64,
-    cancelled: &AtomicBool,
-) -> Result<PlotInfo> {
-    check_cancelled(cancelled)?;
-    let metadata = crate::read_metadata(source)?;
-    if !metadata.info.is_ranked() {
-        return Err(invalid(
-            "reader cache budget requires a DGXT ranked, DGXT rectangles or DGXP v1 source",
-        ));
-    }
-    restore_with_budget(source, target, metadata, cancelled, reader_bytes)
-}
-
-fn restore_with_budget(
-    source: &Path,
-    target: &Path,
-    metadata: PlotMetadata,
-    cancelled: &AtomicBool,
     budget: u64,
+    cancelled: &AtomicBool,
 ) -> Result<PlotInfo> {
     check_cancelled(cancelled)?;
     if !target
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gplot"))
     {
-        return Err(invalid("restore ranked storage to a .gplot target"));
+        return Err(invalid("restore DGXP storage to a .gplot target"));
     }
+    let metadata = crate::read_metadata(source)?;
     let info = metadata.info;
+    if !info.is_packed() {
+        return Err(invalid("restore requires a DGXP v1 source"));
+    }
     // Charging the fixed directory overhead per member is conservative.
-    let per_member = if info.is_layered() {
-        super::layered_reader_bytes(info.k, info.group_size)
-    } else if info.is_rectangular() {
-        super::rectangle_reader_bytes(info.k, info.group_size)
-    } else {
-        ranked_reader_bytes(info.k, info.group_size)
-    };
+    let per_member = layered_reader_bytes(info.k, info.group_size);
     let width = (budget / per_member).min(u64::from(info.group_size)) as u16;
     if width == 0 {
-        return Err(invalid("ranked restore needs at least one member map"));
+        return Err(invalid("DGXP restore needs at least one member map"));
     }
     let reader = PlotReader::open(source, false, budget)?;
     if reader.info != info {
-        return Err(invalid("source changed before ranked restoration"));
+        return Err(invalid("source changed before DGXP restoration"));
     }
     let job = PreparedGroup {
         params: reader.params().clone(),
         memo: metadata.memo,
     };
-    let (input, GroupDirectory::Ranked(dir)) = reader.into_group()? else {
-        return Err(invalid("expected ranked group"));
+    let (input, GroupDirectory::Dgxp(dir)) = reader.into_group()? else {
+        return Err(invalid("expected DGXP group"));
     };
     job.publish(target, cancelled, |params, file, memo| {
         let cap = group::max_chunk_fragments(info.k, info.group_size);
@@ -332,7 +299,7 @@ fn restore_with_budget(
                 }
                 source.visit(spilled..info.group_size, chunk, |member, list| {
                     if values.len() + list.len() > limit {
-                        return Err(invalid("ranked region exceeds standard fragment limit"));
+                        return Err(invalid("DGXP region exceeds standard fragment limit"));
                     }
                     values.try_reserve(list.len()).map_err(Error::other)?;
                     let high = u64::from(member) << shift;
@@ -397,26 +364,26 @@ mod tests {
             },
         )
         .unwrap();
-        packed::transcode_ranked(&standard, &ranked, &cancelled).unwrap();
+        packed::transcode(&standard, &ranked, &cancelled).unwrap();
         packed::transcode(&ranked, &direct, &cancelled).unwrap();
-        let budget = ranked_reader_bytes(18, 3);
-        assert!(packed::restore_ranked(&standard, &failed, budget, &cancelled).is_err());
-        assert!(packed::restore_ranked(&ranked, &failed, budget - 1, &cancelled).is_err());
+        let budget = layered_reader_bytes(18, 3);
+        assert!(packed::restore_with_memory(&standard, &failed, budget, &cancelled).is_err());
+        assert!(packed::restore_with_memory(&ranked, &failed, budget - 1, &cancelled).is_err());
         assert!(!failed.exists());
         let one_at_a_time =
-            |target: &Path| packed::restore_ranked(&ranked, target, budget, &cancelled);
+            |target: &Path| packed::restore_with_memory(&ranked, target, budget, &cancelled);
         one_at_a_time(&spilled).unwrap();
         let expected = fs::read(&standard).unwrap();
         assert!(fs::read(&direct).unwrap() == expected);
         assert!(fs::read(&spilled).unwrap() == expected);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
 
-        // Damage only the final member's map. Both previous passes will have
+        // Damage only the final member's guide checksum. Both previous passes will have
         // completed before the final merge encounters this checksum error.
         let mut bytes = fs::read(&ranked).unwrap();
-        let offset = bytes.len() - 16;
+        let offset = group::HEADER_BYTES as usize + 112 + 8;
         let third = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
-        bytes[third as usize] ^= 1;
+        bytes[third as usize + 4 * 4] ^= 1;
         fs::write(&ranked, bytes).unwrap();
         let error = one_at_a_time(&failed).unwrap_err();
         assert!(error.to_string().contains("checksum"));

@@ -2,7 +2,7 @@
 //! within that pair. No suffix is excluded, including at two rare labels.
 use super::Fields;
 use crate::invalid;
-use crate::packed::indexed::range::{Decoder, Encoder};
+use crate::packed::range::{Decoder, Encoder};
 use std::io::Result;
 
 pub(in crate::packed::ranked) const LOW: u32 = 7;

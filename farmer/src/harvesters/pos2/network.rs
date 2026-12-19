@@ -823,28 +823,22 @@ fn discover(
         }
         match FarmingPlot::open(path.clone(), keys, constants) {
             Ok(plot) => {
-                // A ranked copy that cannot be opened must not hide a usable duplicate.
-                if plot.info.is_ranked() {
-                    let required = if plot.info.is_layered() {
-                        dg_xch_plotter::packed::layered_reader_bytes
-                    } else if plot.info.is_rectangular() {
-                        dg_xch_plotter::packed::rectangle_reader_bytes
-                    } else {
-                        dg_xch_plotter::packed::ranked_reader_bytes
-                    };
-                    let required = required(plot.info.k, plot.info.group_size);
+                // Check a DGXP copy before letting it hide a usable duplicate.
+                if plot.info.is_packed() {
+                    let required = dg_xch_plotter::packed::layered_reader_bytes(
+                        plot.info.k,
+                        plot.info.group_size,
+                    );
                     if memory_bytes < required {
                         warn!(
-                            "Skipping ranked PoS2 group {}. Set PoS2 memory_mib to at least {} (configured {}).",
+                            "Skipping DGXP group {}. Set PoS2 memory_mib to at least {} (configured {}).",
                             path.display(),
                             required.div_ceil(1 << 20),
                             memory_bytes >> 20
                         );
                         continue;
                     }
-                    // Header inspection alone cannot catch a corrupt member
-                    // trailer. Opening the reader checks all offsets and
-                    // leaves the individual bitmaps and rectangles on disk.
+                    // Verify all member offsets before loading any member data.
                     match dg_xch_plotter::reader::PlotReader::open_for_challenge(
                         path,
                         constants.is_testnet,
@@ -856,7 +850,7 @@ fn discover(
                             continue;
                         }
                         Err(error) => {
-                            warn!("Cannot open ranked PoS2 group {}: {error}", path.display());
+                            warn!("Cannot open DGXP group {}: {error}", path.display());
                             continue;
                         }
                     }
@@ -1492,77 +1486,35 @@ mod tests {
     }
 
     #[test]
-    fn discovery_checks_ranked_memory_before_deduplicating() {
-        check_ranked_discovery(GroupStorage::Ranked);
-    }
-
-    #[test]
-    fn discovery_checks_rectangle_memory_before_deduplicating() {
-        check_ranked_discovery(GroupStorage::Rectangles);
-    }
-
-    #[test]
-    fn discovery_checks_layered_memory_before_deduplicating() {
-        check_ranked_discovery(GroupStorage::Layered);
-    }
-
-    #[test]
-    fn damaged_ranked_trailer_cannot_hide_a_healthy_duplicate() {
+    fn damaged_dgxp_index_cannot_hide_a_healthy_duplicate() {
         let directory = tempfile::tempdir().unwrap();
         let (standard, keys, constants) = single_group(directory.path());
         let running = AtomicBool::new(true);
-        type Transcode = fn(
-            &std::path::Path,
-            &std::path::Path,
-            &AtomicBool,
-        ) -> std::io::Result<dg_xch_plotter::PlotInfo>;
-        for (name, convert) in [
-            (
-                "ranked",
-                dg_xch_plotter::packed::transcode_ranked as Transcode,
-            ),
-            ("rectangles", dg_xch_plotter::packed::transcode_rectangles),
-            ("layered", dg_xch_plotter::packed::transcode_layered),
-        ] {
-            let corrupt = directory.path().join(format!("corrupt-{name}.dgplot"));
-            convert(&standard, &corrupt, &AtomicBool::new(false)).unwrap();
-            let mut bytes = std::fs::read(&corrupt).unwrap();
-            let trailer = bytes.len() - 8;
-            bytes[trailer..].fill(0);
-            std::fs::write(&corrupt, bytes).unwrap();
-            let mut paths = [corrupt, standard.clone()];
-            for _ in 0..2 {
-                let plots = discover(&paths, &keys, &constants, 256 << 20, &running).unwrap();
-                assert_eq!(plots.len(), 1);
-                assert_eq!(plots.values().next().unwrap().path.path, standard);
-                paths.reverse();
-            }
+        let corrupt = directory.path().join("corrupt.dgplot");
+        dg_xch_plotter::packed::transcode(&standard, &corrupt, &AtomicBool::new(false)).unwrap();
+        let mut bytes = std::fs::read(&corrupt).unwrap();
+        let index = u64::from_le_bytes(bytes[42..50].try_into().unwrap()) as usize;
+        bytes[index..index + 8].fill(0);
+        std::fs::write(&corrupt, bytes).unwrap();
+        let mut paths = [corrupt, standard.clone()];
+        for _ in 0..2 {
+            let plots = discover(&paths, &keys, &constants, 256 << 20, &running).unwrap();
+            assert_eq!(plots.len(), 1);
+            assert_eq!(plots.values().next().unwrap().path.path, standard);
+            paths.reverse();
         }
     }
 
-    fn check_ranked_discovery(storage: GroupStorage) {
+    #[test]
+    fn discovery_checks_dgxp_memory_before_deduplicating() {
         let directory = tempfile::tempdir().unwrap();
         let (single, keys, constants) = single_group(directory.path());
-        let ranked = directory.path().join("ranked.dgplot");
-        let convert = if storage == GroupStorage::Layered {
-            dg_xch_plotter::packed::transcode_layered
-        } else if storage == GroupStorage::Rectangles {
-            dg_xch_plotter::packed::transcode_rectangles
-        } else {
-            dg_xch_plotter::packed::transcode_ranked
-        };
-        let info = convert(&single, &ranked, &AtomicBool::new(false)).unwrap();
-        assert!(info.is_ranked() && info.is_packed());
-        assert_eq!(info.is_rectangular(), storage != GroupStorage::Ranked);
-        assert_eq!(info.is_layered(), storage == GroupStorage::Layered);
-        let required = if storage == GroupStorage::Layered {
-            dg_xch_plotter::packed::layered_reader_bytes(info.k, info.group_size)
-        } else if storage == GroupStorage::Rectangles {
-            dg_xch_plotter::packed::rectangle_reader_bytes(info.k, info.group_size)
-        } else {
-            dg_xch_plotter::packed::ranked_reader_bytes(info.k, info.group_size)
-        };
-        let paths = [ranked, single];
+        let packed = directory.path().join("group.dgplot");
+        let info =
+            dg_xch_plotter::packed::transcode(&single, &packed, &AtomicBool::new(false)).unwrap();
+        assert!(info.is_packed());
+        let required = dg_xch_plotter::packed::layered_reader_bytes(info.k, info.group_size);
+        let paths = [packed, single];
         let running = AtomicBool::new(true);
         let scan = |paths: &[PathBuf], budget| {
             discover(paths, &keys, &constants, budget, &running).unwrap()
@@ -1581,19 +1533,23 @@ mod tests {
         let (single, keys, constants) = single_group(directory.path());
         let metadata = dg_xch_plotter::read_metadata(&single).unwrap();
         let group = metadata.info.group_id.unwrap().into();
-        let members = [0, 1].map(|index| {
-            synthetic_member(
-                ProofParams::for_group(group, index, 0, 18, metadata.info.strength).unwrap(),
-            )
-            .unwrap()
-        });
+        let first = ProofParams::for_group(group, 0, 0, 18, metadata.info.strength).unwrap();
         let larger = directory.path().join("larger.dgplot");
-        dg_xch_plotter::packed::write_indexed_compact(
+        let cancelled = AtomicBool::new(false);
+        dg_xch_plotter::packed::write_layered_group(
             &mut File::create(&larger).unwrap(),
-            &members,
+            &first,
             0,
+            2,
             &metadata.memo,
-            &AtomicBool::new(false),
+            &cancelled,
+            |params| {
+                dg_xch_plotter::packed::LayeredMember::from_plot(
+                    synthetic_member(params)?,
+                    256 << 20,
+                    &cancelled,
+                )
+            },
         )
         .unwrap();
         let mut paths = [single, larger.clone()];
@@ -1611,12 +1567,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum GroupStorage {
         Standard,
-        Packed,
-        Dense,
-        Indexed,
-        Ranked,
-        Rectangles,
-        Layered,
+        Dgxp,
     }
 
     #[tokio::test]
@@ -1626,45 +1577,15 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "creates and farms an experimental k18 packed group in release mode"]
-    async fn farms_packed_signage_point() {
-        farm_public_group(GroupStorage::Packed).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "creates and farms a dense k18 group in release mode"]
-    async fn farms_dense_signage_point() {
-        farm_public_group(GroupStorage::Dense).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "creates, indexes and farms a two-member k18 group in release mode"]
-    async fn farms_indexed_signage_point() {
-        farm_public_group(GroupStorage::Indexed).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "creates, ranks and farms a two-member k18 group in release mode"]
-    async fn farms_ranked_signage_point() {
-        farm_public_group(GroupStorage::Ranked).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "creates, converts and farms a two-member k18 rectangle test group in release mode"]
-    async fn farms_rectangles_signage_point() {
-        farm_public_group(GroupStorage::Rectangles).await;
-    }
-
-    #[tokio::test]
     #[ignore = "creates, converts and farms a two-member k18 DGXP v1 group in release mode"]
     async fn farms_layered_signage_point() {
-        farm_public_group(GroupStorage::Layered).await;
+        farm_public_group(GroupStorage::Dgxp).await;
     }
 
     #[tokio::test]
     #[ignore = "creates two k18 DGXP groups and exercises the serial proof cap across simulated drives"]
     async fn farms_parallel_layered_signage_point() {
-        farm_public_groups(GroupStorage::Layered, 2).await;
+        farm_public_groups(GroupStorage::Dgxp, 2).await;
     }
 
     async fn farm_public_group(storage: GroupStorage) {
@@ -1736,15 +1657,8 @@ mod tests {
             meta_group: 0,
             testnet: constants.is_testnet,
         };
-        let (name, members) = match storage {
-            GroupStorage::Packed | GroupStorage::Dense => ("fixture.gplot", 1),
-            GroupStorage::Standard
-            | GroupStorage::Indexed
-            | GroupStorage::Ranked
-            | GroupStorage::Rectangles
-            | GroupStorage::Layered => ("fixture.gplot", 2),
-        };
-        let source = directory.path().join(name);
+        let members = 2;
+        let source = directory.path().join("fixture.gplot");
         let cancelled = AtomicBool::new(false);
         let info = dg_xch_plotter::create_group_for_profile_with_engine(
             &request,
@@ -1757,27 +1671,10 @@ mod tests {
         )
         .unwrap();
         let info = match storage {
-            GroupStorage::Packed
-            | GroupStorage::Dense
-            | GroupStorage::Indexed
-            | GroupStorage::Ranked
-            | GroupStorage::Rectangles
-            | GroupStorage::Layered => {
+            GroupStorage::Dgxp => {
                 let target = directory.path().join("converted.dgplot");
-                let convert = if storage == GroupStorage::Layered {
-                    dg_xch_plotter::packed::transcode_layered
-                } else if storage == GroupStorage::Rectangles {
-                    dg_xch_plotter::packed::transcode_rectangles
-                } else if storage == GroupStorage::Ranked {
-                    dg_xch_plotter::packed::transcode_ranked
-                } else if storage == GroupStorage::Indexed {
-                    dg_xch_plotter::packed::transcode_indexed
-                } else if storage == GroupStorage::Packed {
-                    dg_xch_plotter::packed::transcode_golomb
-                } else {
-                    dg_xch_plotter::packed::transcode_dense
-                };
-                let converted = convert(&source, &target, &cancelled).unwrap();
+                let converted =
+                    dg_xch_plotter::packed::transcode(&source, &target, &cancelled).unwrap();
                 assert_eq!(converted.group_id, info.group_id);
                 // Only the converted plot should be available for discovery and recovery.
                 std::fs::remove_file(&source).unwrap();
@@ -1786,21 +1683,7 @@ mod tests {
             GroupStorage::Standard => info,
         };
         assert_eq!(info.group_size, members);
-        assert_eq!(info.is_packed(), storage != GroupStorage::Standard);
-        assert_eq!(info.is_dense(), storage == GroupStorage::Dense);
-        assert_eq!(info.is_indexed(), storage == GroupStorage::Indexed);
-        assert_eq!(
-            info.is_ranked(),
-            matches!(
-                storage,
-                GroupStorage::Ranked | GroupStorage::Rectangles | GroupStorage::Layered
-            )
-        );
-        assert_eq!(
-            info.is_rectangular(),
-            matches!(storage, GroupStorage::Rectangles | GroupStorage::Layered)
-        );
-        assert_eq!(info.is_layered(), storage == GroupStorage::Layered);
+        assert_eq!(info.is_packed(), storage == GroupStorage::Dgxp);
         if drives > 1 {
             let second = directory.path().join("second.dgplot");
             dg_xch_plotter::create_group_for_profile_with_engine(
@@ -1813,8 +1696,7 @@ mod tests {
                 dg_xch_pos::pos2::compact::CompactPlot::build,
             )
             .unwrap();
-            let other =
-                dg_xch_plotter::packed::transcode_layered(&source, &second, &cancelled).unwrap();
+            let other = dg_xch_plotter::packed::transcode(&source, &second, &cancelled).unwrap();
             assert_ne!(other.group_id, info.group_id);
             std::fs::remove_file(&source).unwrap();
         }

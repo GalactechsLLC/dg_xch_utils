@@ -47,10 +47,8 @@ fn reconstructed_plot_rejects_payload_corruption_and_cancellation() {
 }
 
 #[test]
-fn reconstructed_group_reads_every_list_in_pages_and_runs() {
-    use dg_xch_plotter::{PlotInfo, create_group, packed, proving::ReconstructedPlot};
-    use std::path::Path;
-    type Transcode = fn(&Path, &Path, &AtomicBool) -> std::io::Result<PlotInfo>;
+fn reconstructed_group_reads_every_dgxp_run() {
+    use dg_xch_plotter::{create_group, packed, proving::ReconstructedPlot};
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("original.gplot");
     let limits = PlotLimits::default();
@@ -58,17 +56,10 @@ fn reconstructed_group_reads_every_list_in_pages_and_runs() {
     let mut request = request(true, false);
     request.index = 0;
     create_group(&request, &source, 1, limits, &cancelled).unwrap();
-    for (name, transcode) in [
-        ("pages", packed::transcode_indexed as Transcode),
-        ("lists", packed::transcode_ranked),
-        ("runs", packed::transcode_rectangles),
-        ("v1", packed::transcode),
-    ] {
-        let path = directory.path().join(format!("{name}.dgplot"));
-        let info = transcode(&source, &path, &cancelled).unwrap();
-        let plot = ReconstructedPlot::open(&path, false, limits, &cancelled).unwrap();
-        assert_eq!(plot.info, info);
-    }
+    let path = directory.path().join("v1.dgplot");
+    let info = packed::transcode(&source, &path, &cancelled).unwrap();
+    let plot = ReconstructedPlot::open(&path, false, limits, &cancelled).unwrap();
+    assert_eq!(plot.info, info);
 }
 
 #[test]

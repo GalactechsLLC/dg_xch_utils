@@ -424,7 +424,15 @@ fn walk<'a>(
 }
 
 pub(super) fn count(k: u32, bytes: &[u8], ranked: bool) -> Result<usize> {
-    walk(k, bytes, ranked, |_, _, _| Ok(()))
+    let mut patterns = 0;
+    let edges = walk(k, bytes, ranked, |group, _, _| {
+        patterns += group.count;
+        Ok(())
+    })?;
+    if ranked != (k == 28 && patterns >= 8) {
+        return Err(invalid("invalid DGXP rectangle pattern coding"));
+    }
+    Ok(edges)
 }
 
 type Key = (u64, [u32; 10], u32);
@@ -628,8 +636,8 @@ mod tests {
                     let shape = Shape { left, right, edges };
                     let joint = Joint::new(shape).unwrap();
                     let group = Group::new(28, shape, 1, true);
-                    let old = Group::new(28, shape, 1, false);
-                    assert!(group.width < old.width);
+                    let literal = Group::new(28, shape, 1, false);
+                    assert!(group.width < literal.width);
                     for &mask in joint.masks {
                         let mask = u32::from(mask);
                         assert!(shape.accepts(mask));
@@ -672,15 +680,14 @@ mod tests {
             }
         }
         let edges: usize = patterns.iter().map(|p| Shape::of(p).edges).sum();
-        let mut expected = Vec::with_capacity(edges);
+        let expected = super::super::tests::expected_edges(&codec, &Default::default(), &patterns);
         let mut actual = Vec::with_capacity(edges);
-        let original = encode(28, &mut patterns, false, &RUN).unwrap();
         let ranked = encode(28, &mut patterns, true, &RUN).unwrap();
         assert_eq!(count(28, &ranked, true).unwrap(), edges);
-        expand(&codec, &original, false, &[], None, &mut expected, &RUN).unwrap();
+        let wrong_mode = encode(28, &mut patterns, false, &RUN).unwrap();
+        assert!(count(28, &wrong_mode, false).is_err());
         let marks = super::super::super::hints(1 << 25).unwrap();
         expand(&codec, &ranked, true, &marks, None, &mut actual, &RUN).unwrap();
-        expected.sort_unstable();
         actual.sort_unstable();
         assert_eq!(actual, expected);
         for p in patterns {

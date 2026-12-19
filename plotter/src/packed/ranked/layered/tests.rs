@@ -180,7 +180,7 @@ fn count_and_shape_guide_ignore_repeated_fragments_and_saturate() {
 // Sort by number of rare endpoints, then class sum, then literal suffix.
 // This avoids relying on the production masks or their iteration order.
 fn check_intervals(codec: &Fields, map: &[u8], prefix: u64) {
-    use crate::packed::indexed::range::{Decoder, Encoder};
+    use crate::packed::range::{Decoder, Encoder};
 
     let class = |x: u64| usize::from((map[(x / 4) as usize] >> (2 * (x % 4))) & 3);
     let weights = [1u64, 137, 342];
@@ -214,10 +214,10 @@ fn check_intervals(codec: &Fields, map: &[u8], prefix: u64) {
         let mut code = Encoder::default();
         code.start_directory();
         choices.encode(&mut code, prefix | suffix).unwrap();
-        assert_eq!(code.finish_directory(), expected);
+        assert_eq!(code.lower_bound_bytes(), expected);
         for point in [lo, hi - 1] {
             let bytes = point.to_be_bytes();
-            let mut decoder = Decoder::directory(&bytes).unwrap();
+            let mut decoder = Decoder::short(&bytes).unwrap();
             assert_eq!(choices.decode(&mut decoder).unwrap(), suffix);
         }
     }
@@ -283,8 +283,7 @@ fn bundled_intervals_match_scalar_ranks_and_reject_invalid_device_output() {
         })
         .collect();
     let mut cpu = Region::default();
-    cpu.encode(k, index, &values, Some(dict), true, &RUN)
-        .unwrap();
+    cpu.encode(k, index, &values, dict, &RUN).unwrap();
     let mut device = Region::default();
     device
         .encode_device_bundle(k, index, &values, &intervals, &RUN)
@@ -296,10 +295,7 @@ fn bundled_intervals_match_scalar_ranks_and_reject_invalid_device_output() {
         values
     );
     let n = values.len() - 1;
-    assert!(
-        cpu.encode(k, index, &values[..n], Some(dict), true, &RUN)
-            .is_err()
-    );
+    assert!(cpu.encode(k, index, &values[..n], dict, &RUN).is_err());
     assert!(
         device
             .encode_device_bundle(k, index, &values, &intervals[..n], &RUN)
@@ -348,10 +344,7 @@ fn weighted_suffixes_are_exact_for_every_class_and_both_size_escapes() {
                 values.extend(last + 1 - n.div_ceil(2)..=last);
                 assert_eq!(values.len(), n as usize);
                 let mut region = Region::default();
-                region
-                    .encode(k, index, &values, Some(dict), true, &RUN)
-                    .unwrap();
-                region.validate_halves(k, true).unwrap();
+                region.encode(k, index, &values, dict, &RUN).unwrap();
                 assert_eq!(region.count, values.len());
                 let terminal = if n <= 2048 { region.bytes.pop() } else { None };
                 let exact =

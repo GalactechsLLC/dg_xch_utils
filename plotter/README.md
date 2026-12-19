@@ -11,7 +11,6 @@ Create, inspect, convert and prove plots without a synchronized node. For PoS2, 
 | Standard grouped PoS2 | `dgx plotter create --output group.gplot` | Chia-compatible grouped storage (`chia-pos2 1.0.1`). Use this for interchange with Chia tools. |
 | DGXP v1 grouped PoS2 | `dgx plotter create --output group.dgplot` | Lossless compression for a compatible DGX farmer. Export to `.gplot` for Chia tools. |
 | Legacy DGX PoS2 | `dgx plotter create --output legacy.plot` | One member on a chain using legacy PoS2 rules. The `.plot` extension is also used by unrelated PoS1 formats. |
-| [DGXT comparison layouts](#dgxt-comparison-layouts) | `.dgplot` plus an explicit test flag | Compare experimental encodings against DGXP v1. |
 | [Gigahorse 3.0 PoS1](#gigahorse-30-pos1) | `dgx plotter create-gh3 --level 30` | CUDA creation of k32 OG plots at levels C29–C33. |
 
 The [network parameters in this checkout](../core/src/consensus/constants.rs) specify k28 for Chia, a testnet11 PoS2 activation height of 5,086,000 and a mainnet placeholder of `0xFFFFFFFA`. The maximum eligible strength is 17 minus the current base filter width. At activation the configured ranges are 2–8 for mainnet and 2–9 for testnet11. Check activation and eligibility on your network before replacing existing plots.
@@ -39,7 +38,7 @@ dgx plotter create --output k28.dgplot \
 dgx plotter inspect k28.dgplot
 ```
 
-- For **DGXP v1**, look for `layout=layered-v1` in the inspection output. The optional `--layered` flag selects the same layout. The writer encodes one member at a time.
+- For **DGXP v1**, look for `layout=dgxp-v1` in the inspection output. The writer encodes one member at a time.
 - For a **standard group**, change the output to `k28.gplot`. The standard writer retains fragments from previous members, so increase the memory budget for larger groups.
 - For a **legacy DGX plot**, change the output to `k28.plot` and keep the group size at one. Use `--testnet` for the legacy testnet hash domain on creation, proving and verification. The file does not record that choice.
 
@@ -49,13 +48,13 @@ For sizes other than k28, add `--experimental-size`. Grouped plots support even 
 
 PoS2 creation sorts in RAM. Checkpoint/resume, disk sorting and format-2 Benes plots are unsupported. Full k32 PoS2 creation remains unvalidated.
 
-## Experimental packed plots
+## DGXP v1 compression
 
 DGXP v1 preserves the group identity, memo and exact fragments. Each member encodes repeated pairs of fields as rectangles and uses a three-level guide to compress the remaining fragments. At k28 strength 2, it can also store six-edge cycles using the same endpoint and mask format. The guide lives in the plot. No sidecar is needed.
 
-**Upgrade the farmer, plotter and CUDA helper together before plotting.** Earlier builds reject the new layout. This reader also accepts earlier v1 files with a trailing index, separate directory streams or individual regions.
+Use a DGXP v1 build of the farmer, plotter and CUDA helper. The member index follows the farming memo. Each member starts with its run table, rectangle endpoints and guide. Each run keeps its directory beside its data so a cold reader can fetch both in one operation.
 
-At k28, the member index follows the farming memo. The writer packs sorted rectangle endpoints and normally codes eight adjacent regions together with nine weighted suffix bits. Each bundled member starts with its run table, rectangles and guide. Each run keeps its directory beside its data so a cold reader can fetch both in one operation. Strengths 2–4 use four-byte table rows. A member with more than 2,048 residual fragments in any bundle uses individual regions and seven weighted bits throughout.
+The encoder normally groups eight adjacent regions and uses nine weighted suffix bits. If any bundle would contain more than 2,048 residual fragments, the whole member uses individual regions with seven weighted bits.
 
 To compare space savings, **convert the same group**. Two independent BLS creations generate different plot identities. Work outside watched directories and keep the source until the restored file and proof checks pass.
 
@@ -77,19 +76,7 @@ cargo run --release -p dg_xch_plotter --example packed -- \
   compare original.gplot packed.dgplot --lookups 64 --passes 2
 ```
 
-For one member, add `--exhaustive` to compare every fragment. For multiple members, use the byte comparison above. To move between packed layouts, restore to `.gplot` first. Renaming a file does not convert it.
-
-### DGXT comparison layouts
-
-These test files use the `.dgplot` extension with a distinct DGXT header. Select one flag from the table. For example, `dgx plotter transcode --ranked original.gplot ranked.dgplot` writes the ranked test layout. Use `dgx plotter inspect` to identify the layout and `dgx plotter transcode ranked.dgplot restored.gplot` to export it.
-
-| Test layout | DGX CLI | Standalone CUDA helper | Members |
-| --- | --- | --- | --- |
-| Golomb (`DGXTG`) | Use the helper or Rust `packed::transcode_golomb` | `--packed` | One |
-| Dense (`DGXTD`) | `transcode --dense` | `--dense` | One |
-| Indexed (`DGXTI`) | `create` or `transcode` with `--indexed` | `--indexed` | One or more |
-| Ranked (`DGXTR`) | `create` or `transcode` with `--ranked` | `--ranked` | One or more |
-| Rectangles (`DGXTX`) | `create` or `transcode` with `--rectangles` | `--rectangles` | One or more |
+For one member, add `--exhaustive` to compare every fragment. For multiple members, use the byte comparison above.
 
 ## GPUs and proof checks
 
@@ -99,13 +86,13 @@ These test files use the `.dgplot` extension with a distinct DGXT header. Select
 
 ```sh
 dg_xch_plotter_cuda --probe-device --device 0
-dg_xch_plotter_cuda --output group.dgplot --layered --group-members 3 \
+dg_xch_plotter_cuda --output group.dgplot --group-members 3 \
   --device 0 --k 28 --strength 2 \
   --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH" \
   --memory-mib 12288 --max-entries 310000000 --max-work 10000000000
 ```
 
-For one member, omit `--layered --group-members 3`. Keep `--count` at its default of one for DGXP v1. Larger counts create independent files in an existing directory and default to standard `.gplot` storage.
+For one member, omit `--group-members 3`. Keep `--count` at its default of one for DGXP v1. Larger counts create independent files in an existing directory and default to standard `.gplot` storage.
 
 For a slower disk, try a single member with `--strength 3 --max-work 20000000000` or `--strength 4 --max-work 40000000000` on the CUDA helper. These are **plotting** work limits. In our k28 trials strength 2 produced the smallest files. Strengths 3 and 4 needed more plotting work but had smaller cold reads and fewer passing groups. Check the network's filter schedule and test proof recovery on the intended farmer.
 

@@ -70,10 +70,6 @@ fn memory_plan(max_entries: usize) -> Result<MemoryPlan, Error> {
     })
 }
 
-pub(super) fn managed_bytes(max_entries: usize) -> Result<u64, Error> {
-    Ok(memory_plan(max_entries)?.managed_bytes)
-}
-
 fn fits(plan: &MemoryPlan, limits: PlotLimits, available: u64) -> Result<bool, Error> {
     let required = plan
         .device_bytes

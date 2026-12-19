@@ -1,28 +1,20 @@
-//! DGXP v1 stores rectangle endpoints and a fixed-size guide per member.
-//! DGXT ranked stores a bitmap. DGXT rectangles stores endpoints and a raw
-//! or compressed bitmap. Count and length streams either follow all region
-//! bodies or immediately precede their own run of bundles.
-//! A row covers 512 regions in DGXP v1 or 256 in these DGXT layouts.
-//! A CRC covers the fixed table and the bitmap or encoded guide. The group
-//! index stores one absolute end per member after the memo or at EOF.
-//! In six-byte rows the high stream-length bit signals coding the terminal
-//! byte and body length. All rows in a member agree. DGXP v1 requires this
-//! mode, DGXT rectangles allows it, and DGXT ranked keeps byte alignment.
-//! Bit 14 of that length selects 64 bundles of eight regions in a v1 row.
-//! Bit 13 places each bundled directory stream immediately before its
-//! payload. Earlier readers reject these flags as oversized streams.
-//! A set high bit in the first word of a DGXP member puts the fixed table
-//! and CRC before the endpoints. Bit 30 on that word additionally selects
-//! four-byte rows, each holding 20 payload-length and 10 stream-length
-//! bits. These rows always use inline bundles and joint terminal coding.
+//! Each DGXP v1 group places one absolute end offset per member after
+//! the memo. Each member starts with a run table and a CRC covering the
+//! table and guide. Next come the rectangle endpoints, the fixed-size
+//! guide, and the runs. Each run has a short count and length stream
+//! followed immediately by its payload.
+//!
+//! A row describes 512 regions. A bundled row packs 20 payload-length
+//! bits and 10 stream-length bits in one word. If any bundle exceeds the
+//! arithmetic model's capacity, the whole member uses individual regions
+//! with a 32-bit payload length and 16-bit stream length per row. The high
+//! two bits of the first word are 11 for bundles or 10 for individual regions.
 use super::codec::{self, Alphabet, MAX_COUNT};
 use super::{layered, rectangles};
 use crate::packed::{
     RANKED_BITS,
-    indexed::{
-        model::{MAX, MODEL, Row},
-        range::{Decoder, Encoder},
-    },
+    model::{MAX, MODEL, Row},
+    range::{Decoder, Encoder},
 };
 use crate::{PlotInfo, group::HEADER_BYTES, invalid, read_u64};
 use dg_xch_pos2::{
@@ -34,54 +26,30 @@ use rayon::prelude::*;
 use std::io::{Read, Result, Seek, SeekFrom, Write};
 use std::sync::{LazyLock, atomic::AtomicBool};
 
-pub(super) const RUN: usize = 256;
 const ROW: usize = 6;
 const CHECKSUM: u64 = 4;
-// The original member starts with an endpoint length of at most 64 MiB.
 const FRONT: u32 = 1 << 31;
-// Bit 30 of the first front row selects four-byte rows with a strength-
-// specific length and count model. Older rows use six bytes.
-const FITTED: u32 = 1 << 30;
+const BUNDLED: u32 = 1 << 30;
 const SHORT_ROW: usize = 4;
 const SIZE_BITS: u32 = 20;
 const MAX_BODY: usize = 8 * MAX_COUNT;
 pub(super) const MAX_RUN: usize = 512;
 const MAX_STREAM: usize = 4 + MAX_RUN * 8;
-const JOINT: u16 = 1 << 15;
-const BUNDLED: u16 = 1 << 14;
-const INLINE: u16 = 1 << 13;
-const FLAGS: u16 = JOINT | BUNDLED | INLINE;
 const BUNDLE_RUN: usize = MAX_RUN / codec::BUNDLE;
 // Each bundle contributes at most 8*MAX bytes minus one terminal.
 // The stream needs ten bits and both high bits are reserved for flags.
 const _: () = assert!(BUNDLE_RUN * (8 * MAX - 1) < 1 << SIZE_BITS);
 const _: () = assert!(4 + 8 * BUNDLE_RUN < 1 << (30 - SIZE_BITS));
-const _: () = assert!(MAX_STREAM < INLINE as usize);
+const _: () = assert!(MAX_STREAM <= u16::MAX as usize);
 const WORK: u64 = 1 << 19;
 // A normal k28 run occupies about 212 KiB. Keep the window and all four
 // selected bodies within WORK, even when the table is malformed.
 const WINDOW: usize = 256 << 10;
 const _: () = assert!(WINDOW + NUM_CHALLENGE_SETS * MAX_BODY <= WORK as usize);
-static COUNTS: LazyLock<Row> = LazyLock::new(|| Row::poisson(128));
 static RESIDUAL_COUNTS: LazyLock<Row> = LazyLock::new(|| Row::poisson(122));
 static BUNDLE_COUNTS: LazyLock<Row> = LazyLock::new(|| Row::poisson(970));
 static S3_COUNTS: LazyLock<Row> = LazyLock::new(|| Row::poisson(1010));
 static S4_COUNTS: LazyLock<Row> = LazyLock::new(|| Row::poisson(1020));
-static LENGTHS: LazyLock<Row> = LazyLock::new(|| Row::new(&[1, 5, 80, 165, 36, 2, 1]));
-
-// An aligned terminal byte has s trailing zero bits. Its other bits apart
-// from the first one are nearly uniform. Model the byte length relative to
-// the prediction in half-bit units, conditioned on s. These fixed masses
-// and centers were fitted to k28 strength-2 residuals. They cost no bytes
-// per member. The integer curve is round(100000 * exp(-i² / 72)), so the
-// wire format never depends on floating point or a runtime training file.
-static TERMINALS: LazyLock<[Row; 8]> = LazyLock::new(|| {
-    const CURVE: [u64; 30] = [
-        100000, 98621, 94596, 88250, 80074, 70665, 60653, 50634, 41111, 32465, 24935, 18627, 13534,
-        9563, 6573, 4394, 2857, 1806, 1111, 665, 387, 219, 120, 64, 34, 17, 8, 4, 2, 1,
-    ];
-    terminal_rows(3, 2, [-18, -17, -16, -14, -12, -11, -9, -7, -6], &CURVE)
-});
 // Weighted suffixes have longer tails. Model the distance in bits with
 // round(100000 * exp(-i² / (2 * 11.5²))) and a literal escape at +/-10.
 const WEIGHTED_CURVE: [u64; 57] = [
@@ -91,27 +59,22 @@ const WEIGHTED_CURVE: [u64; 57] = [
     47, 34, 24, 16, 11, 8, 5, 4, 2, 2, 1, 1,
 ];
 static WEIGHTED: LazyLock<[Row; 8]> =
-    LazyLock::new(|| terminal_rows(10, 1, [-8, -7, -6, -5, -5, -4, -3, -2, -1], &WEIGHTED_CURVE));
+    LazyLock::new(|| terminal_rows(10, [-8, -7, -6, -5, -5, -4, -3, -2, -1], &WEIGHTED_CURVE));
 // The length error for eight regions is about sqrt(8) times wider.
 const BUNDLE_RADIUS: usize = 22;
 static BUNDLE_TERMINALS: LazyLock<[Row; 8]> = LazyLock::new(|| {
     let curve: [u64; 169] = std::array::from_fn(|i| WEIGHTED_CURVE[(i + 1) / 3]);
-    terminal_rows(
-        BUNDLE_RADIUS,
-        1,
-        [-8, -7, -6, -5, -5, -4, -3, -2, -1],
-        &curve,
-    )
+    terminal_rows(BUNDLE_RADIUS, [-8, -7, -6, -5, -5, -4, -3, -2, -1], &curve)
 });
 
-fn terminal_rows(radius: usize, scale: i32, centers: [i32; 9], curve: &[u64]) -> [Row; 8] {
+fn terminal_rows(radius: usize, centers: [i32; 9], curve: &[u64]) -> [Row; 8] {
     const MASS: [u64; 9] = [35, 80, 103, 114, 119, 122, 123, 124, 180];
     std::array::from_fn(|phase| {
         let mut weights = vec![0; (2 * radius + 1) * 256];
         for (symbol, w) in weights.iter_mut().enumerate() {
             let s = (symbol as u8).trailing_zeros() as usize;
             let delta = (symbol >> 8) as i32 - radius as i32;
-            let distance = (scale * (8 * delta - phase as i32)).abs_diff(centers[s]);
+            let distance = (8 * delta - phase as i32).abs_diff(centers[s]);
             let density = curve.get(distance as usize).copied().unwrap_or(0);
             *w = (MASS[s] * density) << s.min(7);
         }
@@ -124,140 +87,85 @@ fn terminal_rows(radius: usize, scale: i32, centers: [i32; 9], curve: &[u64]) ->
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) enum Coding {
     #[default]
-    Aligned,
-    Joint,
-    Layered,
-    Bundled(Option<u8>),
+    Individual,
+    Bundled(u8),
 }
 
 impl Coding {
-    fn from_flags(flags: u16, rectangular: bool, layered: bool) -> Result<Self> {
-        match flags {
-            0 if !layered => Ok(Self::Aligned),
-            JOINT if layered => Ok(Self::Layered),
-            JOINT if rectangular => Ok(Self::Joint),
-            f if f & !INLINE == JOINT | BUNDLED && layered => Ok(Self::Bundled(None)),
-            _ => Err(invalid("unexpected ranked terminal coding")),
+    fn new(k: u8, strength: u8, bundled: bool) -> Self {
+        if bundled {
+            // Only k28 has strength-specific models.
+            Self::Bundled(if k == 28 { strength } else { 0 })
+        } else {
+            Self::Individual
         }
-    }
-    fn flags(self) -> u16 {
-        match self {
-            Self::Aligned => 0,
-            Self::Joint | Self::Layered => JOINT,
-            Self::Bundled(_) => FLAGS,
-        }
-    }
-    pub(super) fn joint(self) -> bool {
-        self != Self::Aligned
-    }
-    fn layered(self) -> bool {
-        matches!(self, Self::Layered | Self::Bundled(_))
     }
     pub(super) fn bundled(self) -> bool {
         matches!(self, Self::Bundled(_))
     }
     fn row_bytes(self) -> usize {
-        if matches!(self, Self::Bundled(Some(_))) {
-            SHORT_ROW
-        } else {
-            ROW
-        }
+        if self.bundled() { SHORT_ROW } else { ROW }
     }
     fn width(self) -> usize {
         if self.bundled() { codec::BUNDLE } else { 1 }
     }
     fn run(self) -> usize {
-        run_size(self.layered()) / self.width()
+        MAX_RUN / self.width()
     }
     fn counts(self) -> &'static Row {
         match self {
-            Self::Aligned => &COUNTS,
-            Self::Joint | Self::Layered => &RESIDUAL_COUNTS,
-            Self::Bundled(Some(3)) => &S3_COUNTS,
-            Self::Bundled(Some(4)) => &S4_COUNTS,
+            Self::Individual => &RESIDUAL_COUNTS,
+            Self::Bundled(3) => &S3_COUNTS,
+            Self::Bundled(4) => &S4_COUNTS,
             Self::Bundled(_) => &BUNDLE_COUNTS,
         }
     }
     fn radius(self) -> i32 {
         match self {
             Self::Bundled(_) => BUNDLE_RADIUS as i32,
-            Self::Layered => 10,
-            _ => 3,
+            Self::Individual => 10,
         }
     }
     fn terminals(self, phase: usize) -> &'static Row {
         match self {
             Self::Bundled(_) => &BUNDLE_TERMINALS[phase],
-            Self::Layered => &WEIGHTED[phase],
-            _ => &TERMINALS[phase],
+            Self::Individual => &WEIGHTED[phase],
         }
     }
 }
 
-pub(super) fn run_size(layered: bool) -> usize {
-    if layered { MAX_RUN } else { RUN }
+fn runs(k: u8) -> usize {
+    (1usize << (k - RANKED_BITS)) / MAX_RUN
 }
-fn runs(k: u8, layered: bool) -> usize {
-    (1usize << (k - RANKED_BITS)) / run_size(layered)
-}
-fn size_range(k: u8, rectangular: bool, layered: bool) -> (u64, u64) {
-    let map = codec::bitmap_len(k) as u64;
-    let (least, most) = if layered {
-        let wire = layered::wire_bytes(k) as u64;
-        (wire, wire)
-    } else if rectangular {
-        (map / 2, map)
-    } else {
-        (map, map)
-    };
-    let run = run_size(layered);
-    let n = runs(k, layered) as u64;
-    let min_row = if layered && k == 28 { SHORT_ROW } else { ROW };
+
+fn size_range(k: u8) -> (u64, u64) {
+    let fixed = layered::wire_bytes(k) as u64 + CHECKSUM + 8;
+    let n = runs(k) as u64;
     (
-        least
-            + CHECKSUM
-            + n * (min_row + 4 + if layered { BUNDLE_RUN } else { run }) as u64
-            + if rectangular { 36 } else { 0 },
-        most + CHECKSUM
-            + n * (ROW + 4 + run * 8 + run * MAX_BODY) as u64
-            + if rectangular {
-                8 + (1u64 << (k - 2))
-            } else {
-                0
-            },
+        fixed + 28 + n * (SHORT_ROW + 4 + BUNDLE_RUN) as u64,
+        fixed + (1u64 << (k - 2)) + n * (ROW + 4 + MAX_RUN * 8 + MAX_RUN * MAX_BODY) as u64,
     )
 }
 
-pub(crate) fn valid_index(
-    k: u8,
-    group_size: u16,
-    payload: u64,
-    index_bytes: u64,
-    rectangular: bool,
-    layered: bool,
-) -> bool {
-    if !(18..=28).contains(&k) || !k.is_multiple_of(2) || group_size == 0 || layered && !rectangular
-    {
+pub(crate) fn valid_payload(k: u8, group_size: u16, payload: u64) -> bool {
+    if !(18..=28).contains(&k) || !k.is_multiple_of(2) || group_size == 0 {
         return false;
     }
-    let (lo, hi) = size_range(k, rectangular, layered);
+    let (lo, hi) = size_range(k);
     let count = u64::from(group_size);
-    index_bytes == count * 8 && (count * lo..=count * hi).contains(&payload)
+    (count * lo..=count * hi).contains(&payload)
 }
 
-// A list spans twice as many addresses as a DGXT indexed list. At typical occupancy
-// the rank saves about 1.55 bits per value. A wrong estimate only changes
-// the length code. Both tails have a literal escape.
+// A wrong estimate only changes the length code. Both tails have a literal escape.
 fn estimate_bits(k: u8, n: usize, coding: Coding) -> usize {
     let shape = MODEL.list(k, n);
     // Residual counts and mean encoded lengths change with the number of
     // rectangles removed. Use integer fits to complete k28 bundle streams.
     let factor = match coding {
-        Coding::Bundled(Some(2)) => 283,
-        Coding::Bundled(Some(3)) => 269,
-        Coding::Bundled(Some(4)) => 265,
-        Coding::Layered | Coding::Bundled(_) => 256,
-        _ => 284,
+        Coding::Bundled(2) => 283,
+        Coding::Bundled(3) => 269,
+        Coding::Bundled(4) => 265,
+        _ => 256,
     };
     let delta = (factor * n + 256) / 512;
     8 * shape.bytes + shape.radix.ilog2() as usize + 8 - delta
@@ -276,50 +184,38 @@ pub(super) struct Writer {
     table: Vec<u8>,
     bytes: u32,
     count: usize,
-    front: Option<u64>,
+    front: u64,
 }
-impl Writer {
-    pub fn new(joint: bool) -> Self {
-        Self {
-            coding: if joint {
-                Coding::Joint
-            } else {
-                Coding::Aligned
-            },
-            ..Self::default()
-        }
-    }
 
-    pub(super) fn start_bundled(
-        &mut self,
+impl Writer {
+    pub(super) fn start(
         output: &mut (impl Write + Seek),
         k: u8,
         strength: u8,
-    ) -> Result<()> {
-        let fitted = k == 28 && (2..=4).contains(&strength);
-        self.coding = Coding::Bundled(fitted.then_some(strength));
-        if k == 28 {
-            // Reserve the fixed table in the existing encoder allocation.
-            // Only this small block needs a backpatch after all runs finish.
-            self.front = Some(output.stream_position()?);
-            self.table.resize(
-                self.coding.row_bytes() * runs(k, true) + CHECKSUM as usize,
-                0,
-            );
-            output.write_all(&self.table)?;
-            self.table.clear();
-        }
-        Ok(())
+        bundled: bool,
+    ) -> Result<Self> {
+        let coding = Coding::new(k, strength, bundled);
+        let front = output.stream_position()?;
+        // Reserve space in the encoder allocation and backpatch after the last run.
+        let mut table = vec![0; coding.row_bytes() * runs(k) + CHECKSUM as usize];
+        output.write_all(&table)?;
+        table.clear();
+        Ok(Self {
+            coding,
+            table,
+            front,
+            ..Self::default()
+        })
     }
 
     pub fn push(&mut self, k: u8, n: usize, stored: usize, terminal: Option<u8>) -> Result<()> {
         let len = stored + usize::from(terminal.is_some());
         if stored == 0
             || (self.coding.bundled() && !(2 * codec::BUNDLE..=MAX).contains(&n))
-            || (self.coding.joint() && n <= MAX) != terminal.is_some()
+            || (n <= MAX) != terminal.is_some()
             || !codec::valid_region(n, len)
         {
-            return Err(invalid("invalid ranked descriptor"));
+            return Err(invalid("invalid DGXP descriptor"));
         }
         let run = self.coding.run();
         if self.count.is_multiple_of(run) {
@@ -332,14 +228,11 @@ impl Writer {
             let bits = estimate_bits(k, n, self.coding);
             let radius = self.coding.radius();
             let symbol = (len as i32 - (bits / 8) as i32 + radius).clamp(0, 2 * radius) as usize;
-            if let Some(byte) = terminal {
-                self.code.put(
-                    self.coding.terminals(bits & 7),
-                    (symbol << 8) | byte as usize,
-                );
-            } else {
-                self.code.put(&LENGTHS, symbol);
-            }
+            let byte = terminal.ok_or_else(|| invalid("missing DGXP terminal"))?;
+            self.code.put(
+                self.coding.terminals(bits & 7),
+                (symbol << 8) | byte as usize,
+            );
             if symbol == 0 || symbol == 2 * radius as usize {
                 self.code.uniform((len - 1) as u16, (MAX * 8) as u32);
             }
@@ -347,13 +240,9 @@ impl Writer {
         self.bytes += stored as u32;
         self.count += 1;
         if self.count.is_multiple_of(run) {
-            let bytes = if self.coding.joint() {
-                self.code.finish_short()
-            } else {
-                self.code.finish_directory()
-            };
+            let bytes = self.code.finish_short();
             if bytes.len() > 4 + 8 * run {
-                return Err(invalid("oversized ranked index stream"));
+                return Err(invalid("oversized DGXP index stream"));
             }
             self.streams.extend_from_slice(bytes);
             if self.coding.row_bytes() == SHORT_ROW {
@@ -361,7 +250,7 @@ impl Writer {
                 self.table.extend_from_slice(&word.to_le_bytes());
             } else {
                 self.table.extend_from_slice(&self.bytes.to_le_bytes());
-                let size = bytes.len() as u16 | self.coding.flags();
+                let size = bytes.len() as u16;
                 self.table.extend_from_slice(&size.to_le_bytes());
             }
             self.bytes = 0;
@@ -375,19 +264,18 @@ impl Writer {
         k: u8,
         regions: &mut [codec::Region],
     ) -> Result<()> {
-        let inline = self.coding.bundled();
         let run = self.coding.run();
-        if inline && !regions.len().is_multiple_of(run) {
-            return Err(invalid("partial bundled directory run"));
+        if !regions.len().is_multiple_of(run) {
+            return Err(invalid("partial directory run"));
         }
         for group in regions.chunks_mut(run) {
             for region in &mut *group {
-                let terminal = if self.coding.joint() && region.count <= MAX {
+                let terminal = if region.count <= MAX {
                     Some(
                         region
                             .bytes
                             .pop()
-                            .ok_or_else(|| invalid("missing ranked terminal"))?,
+                            .ok_or_else(|| invalid("missing DGXP terminal"))?,
                     )
                 } else {
                     None
@@ -396,13 +284,11 @@ impl Writer {
             }
             // All bodies are already in the encoder batch. Flush one short
             // stream ahead of them without copying or staging the payload.
-            if inline {
-                output.write_all(&self.streams)?;
-                self.streams.clear();
-            }
+            output.write_all(&self.streams)?;
+            self.streams.clear();
             for region in group {
                 output.write_all(&region.bytes)?;
-                if region.count > 512 && !inline {
+                if region.count > 512 && !self.coding.bundled() {
                     *region = codec::Region::default();
                 }
             }
@@ -414,40 +300,24 @@ impl Writer {
         mut self,
         output: &mut (impl Write + Seek),
         k: u8,
-        bitmap: &[u8],
+        guide: &[u8],
         cancelled: &AtomicBool,
     ) -> Result<()> {
         check_cancelled(cancelled)?;
-        let size = if self.coding.layered() {
-            layered::wire_bytes(k)
-        } else {
-            codec::bitmap_len(k)
-        };
-        let regions = self.count * self.coding.width();
-        if regions != 1usize << (k - RANKED_BITS)
-            || bitmap.len() != size
-            || self.table.len() != self.coding.row_bytes() * runs(k, self.coding.layered())
-            || self.coding.bundled() && !self.streams.is_empty()
+        if self.count * self.coding.width() != 1usize << (k - RANKED_BITS)
+            || guide.len() != layered::wire_bytes(k)
+            || self.table.len() != self.coding.row_bytes() * runs(k)
+            || !self.streams.is_empty()
         {
-            return Err(invalid("incomplete ranked member"));
+            return Err(invalid("incomplete DGXP member"));
         }
-        let end = if let Some(start) = self.front {
-            self.table[3] |= (FRONT >> 24) as u8;
-            if matches!(self.coding, Coding::Bundled(Some(_))) {
-                self.table[3] |= (FITTED >> 24) as u8;
-            }
-            let end = output.stream_position()?;
-            output.seek(SeekFrom::Start(start))?;
-            Some(end)
-        } else {
-            output.write_all(&self.streams)?;
-            None
-        };
+        let marker = FRONT | if self.coding.bundled() { BUNDLED } else { 0 };
+        self.table[3] |= (marker >> 24) as u8;
+        let end = output.stream_position()?;
+        output.seek(SeekFrom::Start(self.front))?;
         output.write_all(&self.table)?;
-        output.write_all(&checksum(bitmap, &self.table).to_le_bytes())?;
-        if let Some(end) = end {
-            output.seek(SeekFrom::Start(end))?;
-        }
+        output.write_all(&checksum(guide, &self.table).to_le_bytes())?;
+        output.seek(SeekFrom::Start(end))?;
         Ok(())
     }
 }
@@ -488,13 +358,8 @@ fn decode_stream(
     regions: &mut [Region],
     coding: Coding,
 ) -> Result<()> {
-    let joint = coding.joint();
     let radius = coding.radius();
-    let mut code = if joint {
-        Decoder::short(stream)?
-    } else {
-        Decoder::directory(stream)?
-    };
+    let mut code = Decoder::short(stream)?;
     let counts = coding.counts();
     let mut offset = 0;
     for region in regions {
@@ -506,26 +371,22 @@ fn decode_stream(
         let (count, len) = if n > MAX {
             let count = usize::from(code.uniform(MAX_COUNT as u32)) + 1;
             if count <= MAX {
-                return Err(invalid("invalid ranked count escape"));
+                return Err(invalid("invalid DGXP count escape"));
             }
             (count, count * 8)
         } else {
             if n == 0 {
-                return Err(invalid("empty ranked region"));
+                return Err(invalid("empty DGXP region"));
             }
             let bits = estimate_bits(k, n, coding);
-            let symbol = if joint {
-                let both = code.get(coding.terminals(bits & 7));
-                terminal = Some(both as u8);
-                both >> 8
-            } else {
-                code.get(&LENGTHS)
-            };
+            let both = code.get(coding.terminals(bits & 7));
+            terminal = Some(both as u8);
+            let symbol = both >> 8;
             let pred = (bits / 8) as i32;
             let len = if symbol == 0 || symbol == 2 * radius as usize {
                 let len = usize::from(code.uniform((MAX * 8) as u32)) + 1;
                 if (len as i32 - pred + radius).clamp(0, 2 * radius) as usize != symbol {
-                    return Err(invalid("invalid ranked length escape"));
+                    return Err(invalid("invalid DGXP length escape"));
                 }
                 len
             } else {
@@ -534,7 +395,7 @@ fn decode_stream(
             (n, len)
         };
         if !codec::valid_region(count, len) || (terminal.is_some() && len < 2) {
-            return Err(invalid("ranked region length out of bounds"));
+            return Err(invalid("DGXP region length out of bounds"));
         }
         let stored = len as u32 - u32::from(terminal.is_some());
         *region = Region {
@@ -546,13 +407,9 @@ fn decode_stream(
         offset += stored;
     }
     if u64::from(offset) != payload {
-        return Err(invalid("ranked region sizes do not cover run"));
+        return Err(invalid("DGXP region sizes do not cover run"));
     }
-    if joint {
-        code.finish_short()
-    } else {
-        code.finish_directory()
-    }
+    code.finish_short()
 }
 
 #[derive(Clone, Copy)]
@@ -583,15 +440,13 @@ struct MapSource {
 }
 
 impl MapSource {
-    // The rectangle and raw bitmap streams carry checksums over the exact
-    // bytes we read. A coded bitmap is checked only after expansion. In that
-    // case skip hashing the compressed bytes and return the empty CRC.
+    // Hash the endpoint bytes directly. For the guide include the run table.
     fn read(
         &self,
         input: &mut (impl Read + Seek),
         start: u64,
         map: &mut [u8],
-        table: Option<&[u8]>,
+        table: &[u8],
         cancelled: &AtomicBool,
     ) -> Result<u32> {
         const BLOCK: usize = 2 << 20;
@@ -607,10 +462,6 @@ impl MapSource {
                 file.read_exact_at(block, start + (i * BLOCK) as u64)
             };
             let blocks = map.par_chunks_mut(BLOCK).enumerate();
-            let Some(table) = table else {
-                blocks.try_for_each(read_block)?;
-                return Ok(0);
-            };
             let parts: Vec<Result<crc32fast::Hasher>> = blocks
                 .map(|(i, block)| {
                     read_block((i, block))?;
@@ -631,7 +482,7 @@ impl MapSource {
             check_cancelled(cancelled)?;
             input.read_exact(block)?;
         }
-        Ok(table.map_or(0, |rows| checksum(map, rows)))
+        Ok(checksum(map, table))
     }
 }
 
@@ -659,7 +510,6 @@ pub struct ChallengeBuffers {
 struct Member {
     index: u16,
     coding: Coding,
-    inline: bool,
     focus: Option<rectangles::Regions>,
     codec: codec::Fields,
     buffers: Buffers,
@@ -691,134 +541,77 @@ impl Member {
         } = buffers;
         let id = info
             .group_id
-            .ok_or_else(|| invalid("missing ranked group ID"))?;
+            .ok_or_else(|| invalid("missing DGXP group ID"))?;
         let params =
             ProofParams::for_group(id.into(), index, info.meta_group, info.k, info.strength)?;
         let codec = codec::Fields::new(params)?;
-        let layered = info.is_layered();
-        let n = runs(info.k, layered);
-        let mut table = allocate(ROW * n)?;
-        table.resize(ROW * n, 0);
-        let front = if layered {
-            input.seek(SeekFrom::Start(span.start))?;
-            input.read_exact(&mut table[..4])?;
-            table[3] & (FRONT >> 24) as u8 != 0
-        } else {
-            false
-        };
-        let short = front && table[3] & (FITTED >> 24) as u8 != 0;
-        if short {
-            if info.k != 28 || !(2..=4).contains(&info.strength) {
-                return Err(invalid("invalid k28 bundle predictor"));
-            }
-            table.truncate(SHORT_ROW * n);
+        let n = runs(info.k);
+        input.seek(SeekFrom::Start(span.start))?;
+        let mut first = [0u8; 4];
+        input.read_exact(&mut first)?;
+        let marker = u32::from_le_bytes(first);
+        if marker & FRONT == 0 {
+            return Err(invalid("missing DGXP run table marker"));
         }
-        let table_bytes = table.len() as u64 + CHECKSUM;
-        // Exclude the fixed table from the span. For front tables the next
-        // read after the CRC is the adjacent rectangle header.
-        if front {
-            span.start += table_bytes;
-            input.read_exact(&mut table[4..])?;
-        } else {
-            span.end -= table_bytes;
-            input.seek(SeekFrom::Start(span.end))?;
-            input.read_exact(&mut table)?;
-        }
+        let coding = Coding::new(info.k, info.strength, marker & BUNDLED != 0);
+        let mut table = allocate(coding.row_bytes() * n)?;
+        table.resize(coding.row_bytes() * n, 0);
+        table[..4].copy_from_slice(&first);
+        input.read_exact(&mut table[4..])?;
         let mut check = [0; 4];
         input.read_exact(&mut check)?;
+        span.start += table.len() as u64 + CHECKSUM;
         let mut positions = allocate(n + 1)?;
         let mut payload = 0u64;
         let mut stream = 0;
-        let flags = if short {
-            FLAGS
-        } else {
-            u16::from(table[5]) << 8 & FLAGS
-        };
-        let coding = if short {
-            Coding::Bundled(Some(info.strength))
-        } else {
-            Coding::from_flags(flags, info.is_rectangular(), layered)?
-        };
-        let inline = flags & INLINE != 0;
-        if front && !inline {
-            return Err(invalid("front table requires inline bundled runs"));
-        }
         let run = coding.run();
         for (i, row) in table.chunks_exact(coding.row_bytes()).enumerate() {
             positions.push(Position { payload, stream });
             let raw_size = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
-            let size = if front && i == 0 {
-                raw_size & !(FRONT | FITTED)
+            let size = if i == 0 {
+                raw_size & !(FRONT | BUNDLED)
             } else {
                 raw_size
             } as usize;
-            let (size, len) = if short {
+            let (size, len) = if coding.bundled() {
                 (size & ((1 << SIZE_BITS) - 1), size >> SIZE_BITS)
             } else {
-                let raw = u16::from_le_bytes([row[4], row[5]]);
-                if raw & FLAGS != flags {
-                    return Err(invalid("inconsistent ranked terminal coding"));
-                }
-                (size, (raw & !FLAGS) as usize)
+                (size, usize::from(u16::from_le_bytes([row[4], row[5]])))
             };
             if !(run..=run * MAX_BODY).contains(&size) || !(4..=4 + run * 8).contains(&len) {
-                return Err(invalid("invalid ranked run length"));
+                return Err(invalid("invalid DGXP run length"));
             }
             payload += size as u64;
             stream += len as u64;
         }
         positions.push(Position { payload, stream });
         // Counts and byte lengths determine where the first region starts.
-        // Subtracting the endpoint section then gives the exact bitmap size.
         let start = span
             .end
             .checked_sub(payload + stream)
             .filter(|pos| *pos >= span.start)
-            .ok_or_else(|| invalid("ranked runs exceed member length"))?;
-        // For inline rows keep stream offsets relative. Adding them to the
-        // cumulative payload position accounts for every preceding stream.
+            .ok_or_else(|| invalid("DGXP runs exceed member length"))?;
+        // Cumulative payload and relative stream offsets jointly locate each run.
         for pos in &mut positions {
             pos.payload += start;
-            if !inline {
-                pos.stream += start + payload;
-            }
         }
-        let size = codec::bitmap_len(info.k) * if layered { 2 } else { 1 };
-        let overlap = single_challenge && layered && info.k == 28 && focus.is_some();
-        let prefix = if info.is_rectangular() {
-            // A full expansion may use the entire scratch allowance. The
-            // smaller streamed scan leaves space to recycle these buffers.
-            if focus.is_none() || info.k < 26 {
-                map = Vec::new();
-                scratch = rectangles::Scratch::default();
-            }
-            if !front {
-                input.seek(SeekFrom::Start(span.start))?;
-            }
-            rectangles::read(
-                input,
-                &codec,
-                start - span.start,
-                &mut scratch,
-                focus,
-                overlap,
-                |input, bytes| {
-                    let crc = source.read(input, span.start + 8, bytes, Some(&[]), cancelled)?;
-                    if !layered && rectangles::requires_layered(bytes) {
-                        return Err(invalid("compressed rectangle sections require DGXP v1"));
-                    }
-                    Ok(crc)
-                },
-            )?
-        } else {
-            if start - span.start != size as u64 {
-                return Err(invalid("ranked runs do not cover member"));
-            }
-            rectangles::Prefix::plain(info.k)
-        };
-        if layered && prefix.stored != layered::wire_bytes(info.k) {
-            return Err(invalid("wrong layered guide length"));
+        let size = codec::bitmap_len(info.k) * 2;
+        let overlap = single_challenge && info.k == 28 && focus.is_some();
+        // A full expansion may use the entire scratch allowance. The
+        // smaller streamed scan leaves space to recycle these buffers.
+        if focus.is_none() || info.k < 26 {
+            map = Vec::new();
+            scratch = rectangles::Scratch::default();
         }
+        let prefix = rectangles::read(
+            input,
+            &codec,
+            start - span.start,
+            &mut scratch,
+            focus,
+            overlap,
+            |input, bytes| source.read(input, span.start + 8, bytes, &[], cancelled),
+        )?;
         let map_start = start - prefix.stored as u64;
         // A full scan must release its endpoint bytes before allocating
         // the map. A focused k28 scan can retain both 64 MiB buffers,
@@ -840,48 +633,35 @@ impl Member {
                 map.resize(size, 0);
             }
         }
-        let actual = if layered {
-            let crc = if overlap {
-                // Only the verified endpoint bytes go to Rayon. Keep the
-                // possibly non-Send reader on this thread. The map holds
-                // the encoded guide until the scan frees its output space.
-                let mut scanned = Ok(Vec::new());
-                let guide = rayon::in_place_scope(|scope| {
-                    scope.spawn(|_| {
-                        scanned = scratch.scan(&codec, &prefix, focus, cancelled);
-                    });
-                    source.read(
-                        input,
-                        map_start,
-                        &mut map[..prefix.stored],
-                        Some(&table),
-                        cancelled,
-                    )
+        let crc = if overlap {
+            // Only the verified endpoint bytes go to Rayon. Keep the
+            // possibly non-Send reader on this thread. The map holds
+            // the encoded guide until the scan frees its output space.
+            let mut scanned = Ok(Vec::new());
+            let guide = rayon::in_place_scope(|scope| {
+                scope.spawn(|_| {
+                    scanned = scratch.scan(&codec, &prefix, focus, cancelled);
                 });
-                extra = scanned?;
-                let crc = guide?;
-                scratch.swap_guide(&mut map);
-                crc
-            } else {
-                let bytes = scratch.coded(prefix.stored)?;
-                source.read(input, map_start, bytes, Some(&table), cancelled)?
-            };
-            if crc != u32::from_le_bytes(check) {
-                return Err(invalid("layered guide or run table checksum mismatch"));
-            }
-            scratch.decode_layered(info.k, &mut map, cancelled)?;
+                source.read(
+                    input,
+                    map_start,
+                    &mut map[..prefix.stored],
+                    &table,
+                    cancelled,
+                )
+            });
+            extra = scanned?;
+            let crc = guide?;
+            scratch.swap_guide(&mut map);
             crc
-        } else if prefix.stored == size {
-            source.read(input, map_start, &mut map, Some(&table), cancelled)?
         } else {
             let bytes = scratch.coded(prefix.stored)?;
-            source.read(input, map_start, bytes, None, cancelled)?;
-            scratch.decode_map(&mut map, cancelled)?;
-            checksum(&map, &table)
+            source.read(input, map_start, bytes, &table, cancelled)?
         };
-        if actual != u32::from_le_bytes(check) {
-            return Err(invalid("ranked bitmap or run table checksum mismatch"));
+        if crc != u32::from_le_bytes(check) {
+            return Err(invalid("layered guide or run table checksum mismatch"));
         }
+        scratch.decode_layered(info.k, &mut map, cancelled)?;
         if focus.is_none() || info.k < 26 {
             scratch = rectangles::Scratch::default();
         }
@@ -890,7 +670,6 @@ impl Member {
         Ok(Self {
             index,
             coding,
-            inline,
             focus,
             codec,
             buffers: Buffers { map, scratch },
@@ -911,19 +690,16 @@ impl Member {
             .positions
             .get(run..)
             .and_then(|p| p.first_chunk::<2>())
-            .ok_or_else(|| invalid("ranked run outside member"))?;
+            .ok_or_else(|| invalid("DGXP run outside member"))?;
         let [a, b] = *pair;
-        let (stream, payload) = if self.inline {
-            (a.payload + a.stream, a.payload + b.stream)
-        } else {
-            (a.stream, a.payload)
-        };
+        let stream = a.payload + a.stream;
+        let payload = a.payload + b.stream;
         if self.cached != Some(run) {
             let stream_len = (b.stream - a.stream) as usize;
             let size = b.payload - a.payload;
             let total = stream_len + size as usize;
             let mut buf = [0; MAX_STREAM];
-            let bytes = if let Some(w) = window.filter(|_| self.inline && total <= WINDOW) {
+            let bytes = if let Some(w) = window.filter(|_| total <= WINDOW) {
                 if w.bytes.is_empty() {
                     w.bytes = allocate(WINDOW)?;
                 }
@@ -1004,38 +780,18 @@ pub(crate) struct Directory {
     spare: Buffers,
     source: MapSource,
     k: u8,
-    rectangular: bool,
-    layered: bool,
 }
 
-fn member_bytes(k: u8, layered: bool) -> u64 {
-    (codec::bitmap_len(k) * if layered { 2 } else { 1 }
-        + (runs(k, layered) + 1) * size_of::<Position>()
-        + run_size(layered) * size_of::<Region>()
+fn member_bytes(k: u8) -> u64 {
+    (2 * codec::bitmap_len(k)
+        + (runs(k) + 1) * size_of::<Position>()
+        + MAX_RUN * size_of::<Region>()
         + size_of::<Member>()) as u64
+        + (1u64 << (k - 1))
 }
 
 fn fixed_bytes(group_size: u16) -> u64 {
     WORK + (u64::from(group_size) + 1) * 8
-}
-
-/// Minimum reader budget for one active member and a ranked group directory.
-/// Returns `u64::MAX` for an unsupported k or an empty group.
-pub fn ranked_reader_bytes(k: u8, group_size: u16) -> u64 {
-    if !(18..=28).contains(&k) || !k.is_multiple_of(2) || group_size == 0 {
-        return u64::MAX;
-    }
-    (fixed_bytes(group_size) + member_bytes(k, false)).max(1 << 20)
-}
-
-/// DGXT rectangles reserves an expanded edge array per resident member and one
-/// temporary compressed endpoint stream while loading a new member.
-pub fn rectangle_reader_bytes(k: u8, group_size: u16) -> u64 {
-    if ranked_reader_bytes(k, group_size) == u64::MAX {
-        return u64::MAX;
-    }
-    (fixed_bytes(group_size) + member_bytes(k, false) + (1u64 << (k - 1)) + (1u64 << (k - 2)))
-        .max(1 << 20)
 }
 
 // During expansion the map is released to leave room for the compressed
@@ -1048,16 +804,15 @@ fn guide_scratch(k: u8) -> u64 {
 
 /// Minimum DGXP v1 reader budget for one active member and its group directory.
 pub fn layered_reader_bytes(k: u8, group_size: u16) -> u64 {
-    if ranked_reader_bytes(k, group_size) == u64::MAX {
+    if !(18..=28).contains(&k) || !k.is_multiple_of(2) || group_size == 0 {
         return u64::MAX;
     }
-    (fixed_bytes(group_size) + member_bytes(k, true) + (1u64 << (k - 1)) + guide_scratch(k))
-        .max(1 << 20)
+    (fixed_bytes(group_size) + member_bytes(k) + guide_scratch(k)).max(1 << 20)
 }
 
 impl Directory {
     pub(crate) fn into_challenge_buffers(mut self) -> ChallengeBuffers {
-        if self.single_challenge && self.layered && self.k >= 26 {
+        if self.single_challenge && self.k >= 26 {
             ChallengeBuffers {
                 k: self.k,
                 buffers: self.loaded.pop().map_or(self.spare, |m| m.buffers),
@@ -1068,7 +823,7 @@ impl Directory {
     }
 
     pub(crate) fn reuse(&mut self, spare: ChallengeBuffers) {
-        if self.single_challenge && self.layered && self.k == spare.k {
+        if self.single_challenge && self.k == spare.k {
             self.spare = spare.buffers;
         }
     }
@@ -1085,8 +840,8 @@ impl Directory {
         // A one-shot DGXP scan reads adjacent endpoints and guide data.
         // Keep these requests in disk order. Parallel preads across 2 MiB
         // blocks can force the head to shuttle across the entire prefix.
-        if self.k >= 26 && !(self.single_challenge && self.layered) {
-            // Running out of descriptors only disables parallel bitmap reads.
+        if self.k >= 26 && !self.single_challenge {
+            // Running out of descriptors only disables parallel guide reads.
             self.source.file = file.try_clone().ok();
         }
     }
@@ -1096,60 +851,42 @@ impl Directory {
         budget: u64,
         single_challenge: bool,
     ) -> Result<Self> {
-        if !info.is_ranked() {
-            return Err(invalid("expected a ranked group"));
+        if !info.is_packed() {
+            return Err(invalid("expected a DGXP group"));
         }
         let memo_end = HEADER_BYTES + if info.portable { 112 } else { 128 };
         let count = usize::from(info.group_size);
-        let index_bytes = count as u64 * 8;
-        let tail = info
-            .file_bytes
-            .checked_sub(index_bytes)
-            .filter(|&offset| offset > memo_end)
-            .ok_or_else(|| invalid("invalid ranked file size"))?;
+        let first = memo_end + count as u64 * 8;
+        let end = info.file_bytes;
+        // Reject a displaced index even if the header changed after inspection.
         input.seek(SeekFrom::Start(42))?;
-        let table = read_u64(input)?;
-        let rectangular = info.is_rectangular();
-        let layered = info.is_layered();
-        let (first, end) = if layered && info.k == 28 && table == memo_end {
-            (memo_end + index_bytes, info.file_bytes)
-        } else if table == tail {
-            (memo_end, tail)
-        } else {
-            return Err(invalid("invalid ranked table start"));
-        };
-        let bytes =
-            member_bytes(info.k, layered) + if rectangular { 1u64 << (info.k - 1) } else { 0 };
-        let fixed = fixed_bytes(info.group_size)
-            + if layered {
-                guide_scratch(info.k)
-            } else if rectangular {
-                1u64 << (info.k - 2)
-            } else {
-                0
-            };
+        if read_u64(input)? != memo_end || first >= end {
+            return Err(invalid("invalid DGXP index offset or file size"));
+        }
+        let bytes = member_bytes(info.k);
+        let fixed = fixed_bytes(info.group_size) + guide_scratch(info.k);
         let max = if single_challenge { 1 } else { count };
         let capacity = (budget.saturating_sub(fixed) / bytes).min(max as u64) as usize;
         if capacity == 0 || budget < 1 << 20 {
             return Err(invalid(
-                "ranked reader needs enough memory for one member bitmap and directory",
+                "DGXP reader needs enough memory for one member guide and directory",
             ));
         }
         let mut ends = allocate(count + 1)?;
-        input.seek(SeekFrom::Start(table))?;
-        let (lo, hi) = size_range(info.k, rectangular, layered);
+        input.seek(SeekFrom::Start(memo_end))?;
+        let (lo, hi) = size_range(info.k);
         let mut prev = first;
         ends.push(prev);
         for _ in 0..count {
             let next = read_u64(input)?;
             if next > end || !(lo..=hi).contains(&next.saturating_sub(prev)) {
-                return Err(invalid("invalid ranked member length"));
+                return Err(invalid("invalid DGXP member length"));
             }
             ends.push(next);
             prev = next;
         }
         if prev != end {
-            return Err(invalid("ranked members do not cover plot"));
+            return Err(invalid("DGXP members do not cover plot"));
         }
         Ok(Self {
             ends,
@@ -1159,8 +896,6 @@ impl Directory {
             spare: Buffers::default(),
             source: MapSource::default(),
             k: info.k,
-            rectangular,
-            layered,
         })
     }
 
@@ -1174,19 +909,15 @@ impl Directory {
     ) -> Result<&mut Member> {
         check_cancelled(cancelled)?;
         let i = usize::from(index);
-        if i + 1 >= self.ends.len()
-            || self.k != info.k
-            || self.rectangular != info.is_rectangular()
-            || self.layered != info.is_layered()
-        {
-            return Err(invalid("ranked member out of range"));
+        if i + 1 >= self.ends.len() || self.k != info.k || !info.is_packed() {
+            return Err(invalid("DGXP member out of range"));
         }
         // A one-shot scan only needs the four regions of this challenge.
         // Reuse those same regions to check the chain before solving. On a
         // different request for the same member upgrade to a full table.
         let stream_slot =
             self.capacity < usize::from(info.group_size) && self.loaded.len() + 1 >= self.capacity;
-        let mut focus = if self.rectangular && (self.single_challenge || stream_slot) {
+        let mut focus = if self.single_challenge || stream_slot {
             requested
         } else {
             None
@@ -1246,7 +977,7 @@ impl Directory {
     }
 
     /// Read the four lists in order. Inline rows normally need one read
-    /// per run. Older layouts and oversized rows read bodies separately.
+    /// per run. Oversized rows read bodies separately.
     pub(crate) fn challenge_sets(
         &mut self,
         input: &mut (impl Read + Seek),
@@ -1369,7 +1100,7 @@ impl Directory {
             .collect::<Result<Vec<_>>>()?;
         let out: Vec<_> = blocks.into_iter().flatten().collect();
         if out.len() != amount {
-            return Err(invalid("incomplete ranked batch"));
+            return Err(invalid("incomplete DGXP batch"));
         }
         Ok(out)
     }
@@ -1378,16 +1109,11 @@ impl Directory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{group, packed};
+    use crate::group;
 
     // Exercise the actual header, reservation and backpatch without
     // encoding hundreds of MiB. Only the group index is read here.
-    fn sparse_group(
-        magic: &[u8; 5],
-        k: u8,
-        count: u16,
-        memo_bytes: usize,
-    ) -> Result<(std::fs::File, PlotInfo)> {
+    fn sparse_group(k: u8, count: u16, memo_bytes: usize) -> Result<(std::fs::File, PlotInfo)> {
         use super::super::{Header, write_group};
         let mut memo = vec![0; memo_bytes];
         memo[..8].copy_from_slice(b"DGXFAL02");
@@ -1396,7 +1122,6 @@ mod tests {
         let mut file = tempfile::tempfile()?;
         write_group(
             &mut file,
-            magic,
             Header {
                 first: &first,
                 meta_group: 3,
@@ -1416,9 +1141,9 @@ mod tests {
     }
 
     #[test]
-    fn k28_group_index_is_local_and_has_the_same_size_as_the_trailer() -> Result<()> {
-        for (count, memo) in [(1, 112), (3, 128)] {
-            let (mut file, info) = sparse_group(packed::MAGIC, 28, count, memo)?;
+    fn group_index_is_always_adjacent_to_the_memo() -> Result<()> {
+        for (k, count, memo) in [(18, 1, 112), (22, 3, 128), (28, 1, 112), (28, 3, 128)] {
+            let (mut file, info) = sparse_group(k, count, memo)?;
             let head = HEADER_BYTES + memo as u64;
             let width = 8 * u64::from(count);
             let mut ends = vec![head + width];
@@ -1426,7 +1151,7 @@ mod tests {
                 ends.push(ends[i as usize] + (1 << 26) + u64::from(i) + 1);
             }
             assert_eq!(*ends.last().unwrap(), info.file_bytes);
-            let budget = layered_reader_bytes(28, count);
+            let budget = layered_reader_bytes(k, count);
             // Only the header and index must be accessible, even for a
             // group with several members. No tail seek is needed.
             file.rewind()?;
@@ -1437,33 +1162,18 @@ mod tests {
             assert_eq!(dir.ends, ends);
             assert_eq!(input.position(), ends[0]);
 
-            // Recreate the legacy order with unchanged zero-filled
-            // payloads. Every absolute end shifts by exactly the index size.
-            let tail = info.file_bytes - width;
+            // A valid length alone cannot authorize a displaced index.
             file.seek(SeekFrom::Start(42))?;
-            file.write_all(&tail.to_le_bytes())?;
-            file.seek(SeekFrom::Start(head))?;
-            file.write_all(&vec![0; width as usize])?;
-            file.seek(SeekFrom::Start(tail))?;
-            for end in &mut ends {
-                *end -= width;
-            }
-            for end in &ends[1..] {
-                file.write_all(&end.to_le_bytes())?;
-            }
-            assert_eq!(file.metadata()?.len(), info.file_bytes);
-            let legacy = group::inspect(&mut file, info.file_bytes)?;
-            assert_eq!(
-                Directory::load(&mut file, &legacy, budget, false)?.ends,
-                ends
-            );
+            file.write_all(&(info.file_bytes - width).to_le_bytes())?;
+            assert!(group::inspect(&mut file, info.file_bytes).is_err());
+            assert!(Directory::load(&mut file, &info, budget, false).is_err());
         }
         Ok(())
     }
 
     #[test]
     fn k28_front_index_requires_exact_offset_bounds_and_coverage() -> Result<()> {
-        let (mut file, info) = sparse_group(packed::MAGIC, 28, 2, 112)?;
+        let (mut file, info) = sparse_group(28, 2, 112)?;
         let head = (HEADER_BYTES + 112) as usize;
         file.rewind()?;
         let mut prefix = vec![0; head + 16];
@@ -1491,27 +1201,6 @@ mod tests {
             if offset == 42 {
                 assert!(group::inspect(&mut std::io::Cursor::new(bad), info.file_bytes).is_err());
             }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn smaller_dgxp_and_dgxt_groups_still_require_trailing_indexes() -> Result<()> {
-        for (magic, k) in [
-            (packed::MAGIC, 26),
-            (packed::RANKED_MAGIC, 28),
-            (packed::RECTANGLE_MAGIC, 28),
-        ] {
-            let (mut file, info) = sparse_group(magic, k, 1, 112)?;
-            let head = HEADER_BYTES + 112;
-            let dir = Directory::load(&mut file, &info, u64::MAX, true)?;
-            assert_eq!(dir.ends, [head, info.file_bytes - 8]);
-            file.seek(SeekFrom::Start(42))?;
-            file.write_all(&head.to_le_bytes())?;
-            file.seek(SeekFrom::Start(head))?;
-            file.write_all(&info.file_bytes.to_le_bytes())?;
-            assert!(group::inspect(&mut file, info.file_bytes).is_err());
-            assert!(Directory::load(&mut file, &info, u64::MAX, true).is_err());
         }
         Ok(())
     }
@@ -1548,29 +1237,26 @@ mod tests {
         // Only the prefix and row table are consulted by Member::load.
         let k = 28;
         let params = ProofParams::for_group([9; 32].into(), 0, 0, k, 2).unwrap();
-        let table = RectangleTable::from_layered_candidates(
-            &params,
-            vec![[1, 2, 3, 4]],
-            &AtomicBool::new(false),
-        )
-        .unwrap();
+        let table =
+            RectangleTable::from_candidates(&params, vec![[1, 2, 3, 4]], &AtomicBool::new(false))
+                .unwrap();
         let edges: [u64; 4] = table.fragments().try_into().unwrap();
-        let mut file = Vec::new();
+        let rows = runs(k);
+        let header = rows * SHORT_ROW + CHECKSUM as usize;
+        let mut file = vec![0; header];
+        let word = MAX_RUN as u32 | (4 << SIZE_BITS);
+        for row in file[..header - 4].as_chunks_mut::<SHORT_ROW>().0 {
+            *row = word.to_le_bytes();
+        }
+        file[..4].copy_from_slice(&(word | FRONT | BUNDLED).to_le_bytes());
         let wire = vec![0xa5; layered::wire_bytes(k)];
+        let crc = checksum(&wire, &file[..header - 4]);
+        file[header - 4..header].copy_from_slice(&crc.to_le_bytes());
         table.write_layered(&mut file, &params, &wire).unwrap();
         let guide = file.len() - wire.len();
-        let rows = runs(k, true);
-        let mut index = Vec::new();
-        for _ in 0..rows {
-            index.extend_from_slice(&(MAX_RUN as u32).to_le_bytes());
-            index.extend_from_slice(&(JOINT | 4).to_le_bytes());
-        }
-        let crc = checksum(&wire, &index);
         drop(wire);
-        let expected_bytes = 4 + file.len() + index.len() + 4;
+        let expected_bytes = file.len();
         file.resize(file.len() + rows * (MAX_RUN + 4), 0);
-        file.extend_from_slice(&index);
-        file.extend_from_slice(&crc.to_le_bytes());
         let info = PlotInfo {
             signature_profile: crate::SignatureProfile::Bls12381Aug,
             group_id: Some([9; 32]),
@@ -1612,6 +1298,9 @@ mod tests {
         let reference = load(&file, false, Buffers::default(), None).unwrap();
         assert_eq!(transferred.get(), expected_bytes);
         assert_eq!(reference.extra, edges);
+        assert_eq!(reference.coding, Coding::Bundled(2));
+        assert_eq!(reference.positions[0].payload, expected_bytes as u64);
+        assert_eq!(reference.positions[rows].stream, 4 * rows as u64);
         let hash = crc32fast::hash(&reference.buffers.map);
         let first = reference.buffers.map.as_ptr();
         let mut buffers = reference.buffers;
@@ -1632,42 +1321,21 @@ mod tests {
         assert!(load(&file, true, Buffers::default(), None).is_err());
         assert_eq!(transferred.get(), expected_bytes);
         file[guide] ^= 1;
-        file[8] ^= 1;
+        file[header + 8] ^= 1;
         assert!(load(&file, true, Buffers::default(), None).is_err());
         assert_eq!(transferred.get(), expected_bytes - layered::wire_bytes(k));
-        file[8] ^= 1;
+        file[header + 8] ^= 1;
 
-        // Move the directory to the front. Assign the two saved bytes
-        // per row to the payload so the same member span stays valid.
-        let prefix = guide + layered::wire_bytes(k);
-        let header = rows * SHORT_ROW + CHECKSUM as usize;
-        file.copy_within(..prefix, header);
-        let size = MAX_RUN as u32 + 2;
-        let word = size | (4 << SIZE_BITS);
-        for row in file[..header - 4].as_chunks_mut::<SHORT_ROW>().0 {
-            *row = word.to_le_bytes();
-        }
-        file[..4].copy_from_slice(&(word | FRONT | FITTED).to_le_bytes());
-        let crc = checksum(&file[header + guide..header + prefix], &file[..header - 4]);
-        file[header - 4..header].copy_from_slice(&crc.to_le_bytes());
-        let compact = load(&file, true, Buffers::default(), None).unwrap();
-        assert_eq!(transferred.get(), header + prefix);
-        assert!(compact.coding == Coding::Bundled(Some(2)));
-        assert_eq!(compact.extra, edges);
-        assert_eq!(crc32fast::hash(&compact.buffers.map), hash);
-        assert_eq!(compact.positions[0].payload, (header + prefix) as u64);
-        assert_eq!(compact.positions[rows].stream, 4 * rows as u64);
-        let buffers = compact.buffers;
         // Markers are forbidden in later rows, even if the CRC is repaired.
-        file[7] |= (FITTED >> 24) as u8;
-        let crc = checksum(&file[header + guide..header + prefix], &file[..header - 4]);
+        file[7] |= (BUNDLED >> 24) as u8;
+        let crc = checksum(&file[guide..expected_bytes], &file[..header - 4]);
         file[header - 4..header].copy_from_slice(&crc.to_le_bytes());
-        assert!(load(&file, true, buffers, None).is_err());
+        assert!(load(&file, true, Buffers::default(), None).is_err());
         assert_eq!(transferred.get(), header);
     }
 
     #[test]
-    fn inline_bundles_need_one_seek_per_distinct_run_and_match_legacy_reads() {
+    fn inline_bundles_need_one_forward_seek_per_distinct_run() {
         use super::super::{LayeredMember, RectangleTable, write_layered_group};
         use dg_xch_pos2::compact::CompactPlot;
         use std::io::Cursor;
@@ -1696,7 +1364,7 @@ mod tests {
         let fragment = |i: u32| (u64::from(i) << (k + 6)) + u64::from(i);
         let mut file = Cursor::new(Vec::new());
         write_layered_group(&mut file, &p, 2, 1, &[0; 112], &cancelled, |params| {
-            let table = RectangleTable::from_layered_candidates(&params, vec![], &cancelled)?;
+            let table = RectangleTable::from_candidates(&params, vec![], &cancelled)?;
             let plot = CompactPlot::from_sorted_fragments(
                 params,
                 (0..4096).map(fragment).collect(),
@@ -1706,7 +1374,7 @@ mod tests {
             Ok(LayeredMember::Compact { table, plot })
         })
         .unwrap();
-        let bytes = file.into_inner();
+        let mut bytes = file.into_inner();
         let info = PlotInfo {
             signature_profile: crate::SignatureProfile::Bls12381Aug,
             group_id: Some([17; 32]),
@@ -1720,12 +1388,13 @@ mod tests {
             chunks: 4,
             file_bytes: bytes.len() as u64,
         };
-        let member = HEADER_BYTES as usize + 112;
-        let guide =
-            member + 8 + u32::from_le_bytes(bytes[member..member + 4].try_into().unwrap()) as usize;
+        let member = HEADER_BYTES as usize + 112 + 8;
+        let crc = member + 4 * SHORT_ROW;
+        let endpoint = crc + CHECKSUM as usize;
+        let guide = endpoint
+            + 8
+            + u32::from_le_bytes(bytes[endpoint..endpoint + 4].try_into().unwrap()) as usize;
         let start = guide + layered::wire_bytes(k);
-        let crc = bytes.len() - 8 - CHECKSUM as usize;
-        let table = crc - 4 * ROW;
         let scan = |data: &[u8], indexes: [u32; 4]| -> Result<usize> {
             let mut input = Trace {
                 file: Cursor::new(data),
@@ -1735,17 +1404,8 @@ mod tests {
             input.seeks.clear();
             let sets = dir.challenge_sets(&mut input, &info, indexes, &cancelled)?;
             assert_eq!(sets, indexes.map(|i| vec![fragment(i)]));
-            let shift = if data[member + 3] & (FRONT >> 24) as u8 != 0 {
-                assert!(input.seeks.is_sorted(), "unexpected backwards seek");
-                crc + 4 - table
-            } else {
-                0
-            };
-            let seeks = input
-                .seeks
-                .iter()
-                .filter(|p| (start + shift..table + shift).contains(p))
-                .count();
+            assert!(input.seeks.is_sorted(), "unexpected backwards seek");
+            let seeks = input.seeks.iter().filter(|&&p| p >= start).count();
             // Restoring a partial run can cross bundle boundaries.
             let last = dir.batch(&mut input, &info, 0, 2039, 9, &cancelled)?;
             assert_eq!(
@@ -1758,75 +1418,20 @@ mod tests {
         assert_eq!(scan(&bytes, indexes).unwrap(), 4);
         assert_eq!(scan(&bytes, [1023, 0, 15, 16]).unwrap(), 1);
 
-        // Apply the k28 backpatch to a small fixture. The first word is
-        // covered by the CRC and every member read now goes forward.
-        let mut front = Cursor::new(bytes[..member].to_vec());
-        front.set_position(member as u64);
-        front.write_all(&bytes[table..crc + 4]).unwrap();
-        front.write_all(&bytes[member..table]).unwrap();
-        let mut writer = Writer::new(true);
-        writer.coding = Coding::Bundled(None);
-        writer.count = 4 * BUNDLE_RUN;
-        writer.front = Some(member as u64);
-        writer.table = bytes[table..crc].to_vec();
-        writer
-            .finish(&mut front, k, &bytes[guide..start], &cancelled)
-            .unwrap();
-        assert_eq!(front.position() as usize, crc + 4);
-        front.write_all(&bytes[crc + 4..]).unwrap();
-        let mut front = front.into_inner();
-        assert_eq!(front.len(), bytes.len());
-        assert_ne!(front[member + 3] & (FRONT >> 24) as u8, 0);
-        assert_eq!(scan(&front, indexes).unwrap(), 4);
-        for offset in [
-            member + 3,
-            member + 5,
-            member + 4 * ROW,
-            member + 4 * ROW + 4,
-        ] {
-            front[offset] ^= 128;
-            assert!(scan(&front, indexes).is_err());
-            front[offset] ^= 128;
+        for offset in [member + 3, member + 5, crc, endpoint, guide] {
+            bytes[offset] ^= 128;
+            assert!(scan(&bytes, indexes).is_err());
+            bytes[offset] ^= 128;
         }
-
-        // Reconstruct the original DGXP bundled wire order, fixing the
-        // checksum after the only change to the directory, its layout bit.
-        let mut old = bytes.clone();
-        let mut cursor = start;
-        let mut dest = start;
-        let mut streams = Vec::new();
-        let (payload, rows) = old[..crc].split_at_mut(table);
-        for row in rows.as_chunks_mut::<ROW>().0 {
-            let len = u16::from_le_bytes([row[4], row[5]]);
-            assert_eq!(len & FLAGS, FLAGS);
-            row[4..].copy_from_slice(&(len & !INLINE).to_le_bytes());
-            let data = cursor + usize::from(len & !FLAGS);
-            streams.extend_from_slice(&bytes[cursor..data]);
-            let n = u32::from_le_bytes(row[..4].try_into().unwrap()) as usize;
-            cursor = data + n;
-            payload[dest..dest + n].copy_from_slice(&bytes[data..cursor]);
-            dest += n;
-        }
-        assert_eq!(cursor, table);
-        old[dest..table].copy_from_slice(&streams);
-        let hash = checksum(&old[guide..start], &old[table..crc]);
-        old[crc..crc + 4].copy_from_slice(&hash.to_le_bytes());
-        assert_eq!(scan(&old, indexes).unwrap(), 8);
-
-        old[table + 5] |= (INLINE >> 8) as u8;
-        let hash = checksum(&old[guide..start], &old[table..crc]);
-        old[crc..crc + 4].copy_from_slice(&hash.to_le_bytes());
-        assert!(scan(&old, indexes).is_err());
     }
 
     #[test]
     fn k28_reserves_exactly_one_front_table_and_bounds_large_run_reads() {
         let mut file = std::io::Cursor::new(Vec::new());
-        let mut writer = Writer::new(true);
-        writer.start_bundled(&mut file, 28, 2).unwrap();
+        let mut writer = Writer::start(&mut file, 28, 2, true).unwrap();
         let start = file.position();
         assert_eq!(start, (4096 * SHORT_ROW) as u64 + CHECKSUM);
-        assert_eq!(writer.front, Some(0));
+        assert_eq!(writer.front, 0);
         for _ in 0..BUNDLE_RUN {
             writer.push(28, 1024, WINDOW / BUNDLE_RUN, Some(0)).unwrap();
         }
@@ -1837,7 +1442,6 @@ mod tests {
         let mut member = Member {
             index: 0,
             coding: writer.coding,
-            inline: true,
             focus: None,
             codec: codec::Fields::new(params).unwrap(),
             buffers: Buffers::default(),
@@ -1868,28 +1472,11 @@ mod tests {
     }
 
     #[test]
-    fn bundled_marker_is_only_valid_for_joint_layered_rows() {
-        for (rectangles, layered) in [(false, false), (true, false), (true, true)] {
-            let mode = |bits| Coding::from_flags(bits, rectangles, layered);
-            assert!(mode(BUNDLED).is_err());
-            assert!(mode(INLINE).is_err());
-            assert!(mode(JOINT | INLINE).is_err());
-            assert!(mode(BUNDLED | INLINE).is_err());
-            assert_eq!(mode(FLAGS).ok(), layered.then_some(Coding::Bundled(None)));
-            assert_eq!(
-                mode(JOINT | BUNDLED).ok(),
-                layered.then_some(Coding::Bundled(None))
-            );
-            assert_eq!(mode(0).ok(), (!layered).then_some(Coding::Aligned));
-            let joint = if layered {
-                Coding::Layered
-            } else {
-                Coding::Joint
-            };
-            assert_eq!(mode(JOINT).ok(), rectangles.then_some(joint));
-        }
-        let mut writer = Writer::new(true);
-        writer.coding = Coding::Bundled(None);
+    fn bundles_require_complete_coverage_and_model_capacity() {
+        let mut writer = Writer {
+            coding: Coding::Bundled(2),
+            ..Default::default()
+        };
         assert!(writer.push(28, 2 * codec::BUNDLE - 1, 10, Some(0)).is_err());
         assert!(writer.push(28, MAX + 1, (MAX + 1) * 8, None).is_err());
     }
@@ -1905,17 +1492,16 @@ mod tests {
         ];
         for k in (18..=28).step_by(2) {
             for coding in [
-                Coding::Aligned,
-                Coding::Joint,
-                Coding::Layered,
-                Coding::Bundled(None),
-                Coding::Bundled(Some(2)),
-                Coding::Bundled(Some(3)),
-                Coding::Bundled(Some(4)),
+                Coding::Individual,
+                Coding::Bundled(0),
+                Coding::Bundled(2),
+                Coding::Bundled(3),
+                Coding::Bundled(4),
             ] {
-                let joint = coding.joint();
-                let mut writer = Writer::new(joint);
-                writer.coding = coding;
+                let mut writer = Writer {
+                    coding,
+                    ..Default::default()
+                };
                 let run = coding.run();
                 let radius = coding.radius() as usize;
                 let deltas = 2 * radius + 1;
@@ -1935,7 +1521,7 @@ mod tests {
                                 tails[case - deltas]
                             }
                         };
-                        let terminal = (joint && n <= MAX).then_some(i as u8);
+                        let terminal = (n <= MAX).then_some(i as u8);
                         let stored = len - usize::from(terminal.is_some());
                         writer.push(k, n, stored, terminal).unwrap();
                         expected.push((payload, stored, n, terminal));
@@ -1948,8 +1534,7 @@ mod tests {
                         assert_eq!(word, payload | stream.len() << SIZE_BITS);
                     } else {
                         let size = u16::from_le_bytes([row[4], row[5]]);
-                        assert_eq!(size & FLAGS, coding.flags());
-                        assert_eq!(usize::from(size & !FLAGS), stream.len());
+                        assert_eq!(usize::from(size), stream.len());
                     }
                     let mut regions = vec![Region::default(); run];
                     decode_stream(k, stream, payload as u64, &mut regions, coding).unwrap();
@@ -1966,14 +1551,19 @@ mod tests {
                     // shorter stream can itself be a different valid code.
                     let shorter = &stream[..stream.len() - 1];
                     if decode_stream(k, shorter, payload as u64, &mut regions, coding).is_ok() {
-                        let mut check = Writer::new(joint);
-                        check.coding = coding;
+                        let mut check = Writer {
+                            coding,
+                            ..Default::default()
+                        };
                         for r in &regions {
                             check
                                 .push(k, r.count, r.bytes as usize, r.terminal)
                                 .unwrap();
                         }
-                        assert_eq!(check.streams, shorter, "k={k} joint={joint} case={case}");
+                        assert_eq!(
+                            check.streams, shorter,
+                            "k={k} coding={coding:?} case={case}"
+                        );
                     }
                     let mut longer = stream.to_vec();
                     longer.push(0);
@@ -1987,18 +1577,21 @@ mod tests {
     }
 
     #[test]
-    fn terminal_mode_is_mandatory_only_for_coded_joint_regions() {
-        let mut joint = Writer::new(true);
-        assert!(joint.push(28, 1, 0, Some(0)).is_err());
-        assert!(joint.push(28, 1, 8, Some(0)).is_err());
-        assert!(joint.push(28, MAX, 255, None).is_err());
-        assert!(joint.push(28, MAX + 1, (MAX + 1) * 8 - 1, Some(0)).is_err());
-        assert!(Writer::new(false).push(28, 1, 2, Some(0)).is_err());
+    fn terminal_byte_is_mandatory_only_for_coded_regions() {
+        let mut writer = Writer::default();
+        assert!(writer.push(28, 1, 0, Some(0)).is_err());
+        assert!(writer.push(28, 1, 8, Some(0)).is_err());
+        assert!(writer.push(28, MAX, 255, None).is_err());
+        assert!(
+            writer
+                .push(28, MAX + 1, (MAX + 1) * 8 - 1, Some(0))
+                .is_err()
+        );
     }
 
     #[test]
     fn challenge_handoff_reuses_storage_without_copying_member_state() {
-        let directory = |k, single_challenge, layered| Directory {
+        let directory = |k, single_challenge| Directory {
             ends: vec![],
             capacity: 1,
             single_challenge,
@@ -2006,16 +1599,13 @@ mod tests {
             spare: Buffers::default(),
             source: MapSource::default(),
             k,
-            rectangular: true,
-            layered,
         };
         let previous = || {
-            let mut dir = directory(28, true, true);
+            let mut dir = directory(28, true);
             let params = ProofParams::for_group([22; 32].into(), 0, 0, 28, 2).unwrap();
             dir.loaded.push(Member {
                 index: 0,
-                coding: Coding::Bundled(None),
-                inline: true,
+                coding: Coding::Bundled(2),
                 focus: Some([0; NUM_CHALLENGE_SETS]),
                 codec: codec::Fields::new(params).unwrap(),
                 buffers: Buffers {
@@ -2031,17 +1621,13 @@ mod tests {
         };
         let old = previous();
         let address = old.loaded[0].buffers.map.as_ptr();
-        let mut next = directory(28, true, true);
+        let mut next = directory(28, true);
         next.reuse(old.into_challenge_buffers());
         assert!(next.loaded.is_empty());
         assert_eq!(next.spare.map.as_ptr(), address);
         next.release_challenge_buffers();
         assert_eq!(next.spare.map.capacity(), 0);
-        for mut other in [
-            directory(26, true, true),
-            directory(28, false, true),
-            directory(28, true, false),
-        ] {
+        for mut other in [directory(26, true), directory(28, false)] {
             other.reuse(previous().into_challenge_buffers());
             assert_eq!(other.spare.map.capacity(), 0);
         }

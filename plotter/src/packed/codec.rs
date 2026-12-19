@@ -1,9 +1,9 @@
-//! LSB-first Golomb codes for one byte-aligned region. Each delta has a
+//! Private scratch blocks for memory-bounded import and export. Each delta has a
 //! zero run terminated by one, a truncated binary bucket, then k-4 low bits.
-use super::REGION_BITS;
 use crate::invalid;
 use std::io::{Error, Result};
 
+const REGION_BITS: u8 = 8;
 pub(super) const MAX_FRAGMENTS: usize = 4096;
 // The sum of all deltas is smaller than the span. Dividing the largest
 // possible sum by 11 * 2^(k-4) also bounds the combined unary length.

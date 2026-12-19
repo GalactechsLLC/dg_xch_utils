@@ -76,44 +76,12 @@ pub struct PlotInfo {
 }
 
 impl PlotInfo {
-    fn has_packed_regions(&self, bits: u8) -> bool {
+    /// DGXP v1 has one directory entry per 512 ranked regions.
+    pub fn is_packed(&self) -> bool {
         self.group_id.is_some()
             && self.group_size != 0
             && (18..=28).contains(&self.k)
-            && self.chunks == 1u64 << (self.k - bits)
-    }
-
-    /// Packed plots use larger logical regions than standard groups.
-    pub fn is_packed(&self) -> bool {
-        (self.group_size == 1 && self.has_packed_regions(packed::REGION_BITS))
-            || self.is_dense()
-            || self.is_indexed()
-            || self.is_ranked()
-    }
-
-    /// The dense test layout groups 32 standard regions into each dense region.
-    pub fn is_dense(&self) -> bool {
-        self.group_size == 1 && self.has_packed_regions(packed::DENSE_BITS)
-    }
-
-    /// In the indexed test layout each logical region spans sixteen standard regions of all members.
-    pub fn is_indexed(&self) -> bool {
-        self.has_packed_regions(packed::INDEXED_BITS)
-    }
-
-    /// All ranked layouts code two standard regions per body.
-    pub fn is_ranked(&self) -> bool {
-        self.has_packed_regions(packed::RANKED_BITS) || self.is_rectangular()
-    }
-
-    /// Both rectangle layouts store complete rectangles and index residual lists by run.
-    pub fn is_rectangular(&self) -> bool {
-        self.has_packed_regions(packed::RECTANGLE_BITS) || self.is_layered()
-    }
-
-    /// DGXP v1 weights every suffix with a three-level member guide.
-    pub fn is_layered(&self) -> bool {
-        self.has_packed_regions(packed::LAYERED_BITS)
+            && self.chunks == 1u64 << (self.k - packed::LAYERED_BITS)
     }
 
     pub(crate) fn ranked_regions(&self) -> u64 {
@@ -288,7 +256,7 @@ pub fn inspect_reader(file: &mut (impl Read + Seek)) -> Result<PlotInfo, Error> 
     file.rewind()?;
     let mut header = [0; 43];
     file.read_exact(&mut header)?;
-    if &header[..4] == b"PoS2" || packed::known_magic(&header[..5]) {
+    if &header[..4] == b"PoS2" || &header[..4] == b"DGXP" {
         return group::inspect(file, file_bytes);
     }
     if &header[..4] != b"pos2" || !matches!(header[4], 1 | 2) {
