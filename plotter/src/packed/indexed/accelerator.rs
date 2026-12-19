@@ -359,10 +359,11 @@ mod tests {
             assert_eq!(packed >> 16, shape.radix);
             assert_eq!(packed as u16 as usize, shape.bytes);
         }
-        for n in 0..=MAX {
+        assert_eq!(MODEL.splits.len(), MAX + 1);
+        for (n, split) in MODEL.splits.iter().enumerate() {
             let start = n * (n + 3) / 2;
             for i in 0..=n + 1 {
-                assert_eq!(cuts[start + i], MODEL.splits[n].cut(i));
+                assert_eq!(cuts[start + i], split.cut(i));
             }
         }
     }
