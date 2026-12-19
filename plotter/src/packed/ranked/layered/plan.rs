@@ -138,12 +138,12 @@ pub(super) fn butterfly(mut x: u64) -> u64 {
     x
 }
 
-// A mixed mask is uncommon. Fast paths for zero and full masks avoid
-// making the format depend on a CPU with a fast parallel deposit opcode.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn has_bit_ops() -> bool {
+    std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("popcnt")
+}
+
 fn deposit(mut x: u64, mut mask: u64) -> u64 {
-    if mask == u64::MAX {
-        return x;
-    }
     let mut bits = 0;
     while mask != 0 {
         bits |= 0u64.wrapping_sub(x & 1) & mask & mask.wrapping_neg();
@@ -156,7 +156,13 @@ fn deposit(mut x: u64, mut mask: u64) -> u64 {
 // Allocate no additional decoding buffers. Each 16-byte lane contains
 // two bit planes for 64 labels. One plane is left intact on each pass.
 impl Plane {
-    pub fn expand<const START: usize>(&self, wire: &[u8], dst: &mut [[u8; 16]]) {
+    #[inline(always)]
+    fn scatter<const START: usize>(
+        &self,
+        wire: &[u8],
+        dst: &mut [[u8; 16]],
+        put: impl Fn(u64, u64) -> u64,
+    ) {
         let words = wire.as_chunks::<8>().0;
         let mut bit = 0;
         for (slot, word) in dst.iter_mut().zip(&self.words) {
@@ -169,12 +175,39 @@ impl Plane {
                 if shift + count > 64 {
                     bits |= u64::from_le_bytes(words[offset + 1]) << (64 - shift);
                 }
-                x |= deposit(bits, word.mask);
+                // Most masks are empty or full. Keep these cheap even on
+                // processors with a slow implementation of PDEP.
+                x |= if word.mask == u64::MAX {
+                    bits
+                } else {
+                    put(bits, word.mask)
+                };
                 bit += count;
             }
             slot[START..START + 8].copy_from_slice(&butterfly(x).to_le_bytes());
         }
         debug_assert_eq!(bit, wire.len() * 8);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi2,popcnt")]
+    fn scatter_bmi2<const START: usize>(&self, wire: &[u8], dst: &mut [[u8; 16]]) {
+        self.scatter::<START>(wire, dst, |bits, mask| {
+            std::arch::x86_64::_pdep_u64(bits, mask)
+        });
+    }
+
+    fn load<const START: usize>(&self, wire: &[u8], dst: &mut [[u8; 16]]) {
+        #[cfg(target_arch = "x86_64")]
+        if has_bit_ops() {
+            // SAFETY: Both target features were checked once for this plane.
+            return unsafe { self.scatter_bmi2::<START>(wire, dst) };
+        }
+        self.scatter::<START>(wire, dst, deposit);
+    }
+
+    pub fn expand<const START: usize>(&self, wire: &[u8], dst: &mut [[u8; 16]]) {
+        self.load::<START>(wire, dst);
         let mut step = 1;
         while step < dst.len() {
             for pair in dst.chunks_exact_mut(2 * step) {
@@ -186,6 +219,25 @@ impl Plane {
                 }
             }
             step *= 2;
+        }
+    }
+}
+
+#[test]
+fn dispatched_plane_load_matches_portable_in_both_lanes() {
+    for k in [18, 28] {
+        for plane in &plan(k).planes {
+            let wire: Vec<_> = (0..plane.bytes)
+                .map(|j| (j as u32).wrapping_mul(0x9e37_79b9).to_be_bytes()[0])
+                .collect();
+            let mut expected = vec![[0xa5; 16]; plane.words.len()];
+            let mut actual = expected.clone();
+            plane.scatter::<0>(&wire, &mut expected, deposit);
+            plane.load::<0>(&wire, &mut actual);
+            assert_eq!(actual, expected);
+            plane.scatter::<8>(&wire, &mut expected, deposit);
+            plane.load::<8>(&wire, &mut actual);
+            assert_eq!(actual, expected);
         }
     }
 }

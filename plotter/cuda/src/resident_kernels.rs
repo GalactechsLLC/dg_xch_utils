@@ -12,6 +12,95 @@ const PAIR_CONFIG: Config = Config {
     fragment_keys: [[0; 4]; 4],
 };
 
+// Each dispatch handles four consecutive match keys. Parameter 31 stores
+// the first key (a multiple of four) and the strength offset in its low
+// bits. Zero preserves the original strength-2 single-dispatch behavior,
+// including the host-sorted resident pipeline.
+#[derive(Clone, Copy)]
+pub(super) struct MatchPass(pub u32);
+
+impl MatchPass {
+    #[inline(always)]
+    fn config(self) -> Config {
+        Config {
+            strength: 2 + (self.0 & 3),
+            ..PAIR_CONFIG
+        }
+    }
+
+    #[inline(always)]
+    pub fn units(self, number: u32) -> u32 {
+        if number == 1 { 1 << (self.0 & 3) } else { 1 }
+    }
+
+    // Table one always has four keys. Its prescribed round count is
+    // 16, 32 or 64. Use the existing 16-round routine for all but the
+    // final unit, which the original target and pair paths handle below.
+    #[inline(always)]
+    fn prepare<const REPLICAS: usize>(
+        self,
+        number: u32,
+        keys: [[u32; 4]; 2],
+        mut words: [u32; 4],
+        table: &[[u32; REPLICAS]; 256],
+        replica: usize,
+    ) -> [u32; 4] {
+        for _ in 1..self.units(number) {
+            words = resident_hash::<REPLICAS, 16>(keys, words, table, replica);
+        }
+        words
+    }
+
+    #[inline(always)]
+    fn target<const REPLICAS: usize, const COMPACT: bool>(
+        self,
+        number: u32,
+        left: Record,
+        slot: u32,
+        keys: [[u32; 4]; 2],
+        table: &[[u32; REPLICAS]; 256],
+        replica: usize,
+    ) -> u32 {
+        let key = (self.0 & !3) | slot;
+        let input = [number, key, left.meta as u32, (left.meta >> 32) as u32];
+        let words = self.prepare(number, keys, input, table, replica);
+        let word = if COMPACT {
+            target_word(keys, words, table, replica)
+        } else {
+            resident_hash::<REPLICAS, 16>(keys, words, table, replica)[0]
+        };
+        device::target_from_hash(self.config(), number, left, key, word)
+    }
+
+    #[inline(always)]
+    fn pair<const REPLICAS: usize>(
+        self,
+        number: u32,
+        left: Record,
+        right: Record,
+        keys: [[u32; 4]; 2],
+        table: &[[u32; REPLICAS]; 256],
+        replica: usize,
+    ) -> Record {
+        let input = [
+            left.meta as u32,
+            (left.meta >> 32) as u32,
+            right.meta as u32,
+            (right.meta >> 32) as u32,
+        ];
+        let words = self.prepare(number, keys, input, table, replica);
+        let lanes = resident_hash::<REPLICAS, 16>(keys, words, table, replica);
+        // The final fragment is assembled separately from the member keys.
+        device::pair_fields_from_hash(
+            self.config(),
+            if number == 3 { 2 } else { number },
+            left,
+            right,
+            lanes,
+        )
+    }
+}
+
 #[inline]
 fn hash_keys(configuration: &[u32; 32]) -> [[u32; 4]; 2] {
     [
@@ -220,6 +309,90 @@ fn fragment(configuration: &[u32; 32], left: u32, right: u32) -> u64 {
         [configuration[20], configuration[21], configuration[22], 0],
     );
     (u64::from(left) << 28) | u64::from(right)
+}
+
+#[test]
+fn k28_match_passes_cover_the_standard_targets_and_pairs() {
+    use crate::full_resident::match_passes;
+    use dg_xch_pos2::{ProofParams, compute, device as reference};
+
+    let table = device::AES_TABLE.map(|word| [word]);
+    for strength in 2..=4 {
+        let params = ProofParams::for_group([91; 32].into(), 2, 5, 28, strength).unwrap();
+        let config = compute::config(&params);
+        let mut words = [0u32; 32];
+        for (dst, bytes) in words[..8].iter_mut().zip(config.plot_id.as_chunks::<4>().0) {
+            *dst = u32::from_le_bytes(*bytes);
+        }
+        words[8..24].copy_from_slice(config.fragment_keys.as_flattened());
+        let keys = hash_keys(&words);
+        let mut cost = 1u64;
+        for number in 1..=3 {
+            let bits = params.num_meta_bits(number as usize);
+            let left = Record {
+                meta: 0x007b_1245_6712_3456 & ((1u64 << bits) - 1),
+                info: 0x0f01_2345,
+                x_bits: 0x0abc_def0,
+                valid: 1,
+                ..Record::default()
+            };
+            let public = |v: Record| reference::Record {
+                meta: v.meta,
+                info: v.info,
+                x_bits: v.x_bits,
+                valid: 1,
+                ..reference::Record::default()
+            };
+            let mut key = 0;
+            let mut accepted = 0;
+            for pass in match_passes(&params, number) {
+                if strength == 2 {
+                    assert_eq!(pass.0, 0);
+                }
+                // Four target hashes plus four pairs for a uniform table.
+                cost += u64::from(pass.units(number)) * 8;
+                for slot in 0..4 {
+                    let info = reference::target(config, number, public(left), key);
+                    assert_eq!(
+                        pass.target::<1, true>(number, left, slot, keys, &table, 0),
+                        info
+                    );
+                    assert_eq!(
+                        pass.target::<1, false>(number, left, slot, keys, &table, 0),
+                        info
+                    );
+                    for i in 0..32 {
+                        let right = Record {
+                            meta: u64::from(key * 32 + i),
+                            info,
+                            x_bits: 257 * i,
+                            valid: 1,
+                            ..Record::default()
+                        };
+                        let expected = reference::pair(config, number, public(left), public(right));
+                        let got = pass.pair(number, left, right, keys, &table, 0);
+                        assert_eq!(got.valid, expected.valid);
+                        if expected.valid != 0 {
+                            accepted += 1;
+                            assert_eq!(got.info, expected.info);
+                            assert_eq!(got.meta, expected.meta);
+                            assert_eq!(got.x_bits, expected.x_bits);
+                            if number == 3 {
+                                assert_eq!(
+                                    fragment(&words, left.x_bits, right.x_bits),
+                                    expected.fragment
+                                );
+                            }
+                        }
+                    }
+                    key += 1;
+                }
+            }
+            assert_eq!(u64::from(key), params.num_match_keys(number as usize));
+            assert!(accepted > 0);
+        }
+        assert_eq!(cost, 1 + 6 * (1 << strength));
+    }
 }
 
 #[inline]
@@ -506,6 +679,7 @@ pub mod kernels {
         let position = configuration[26].wrapping_add(offset as u32);
         let is_active = offset < configuration[27] as usize;
         let number = configuration[24];
+        let pass = MatchPass(configuration[31]);
         let mut left = record([0; 4]);
         let mut ranges = [[0u32; 2]; 4];
         let mut match_infos = [0u32; 4];
@@ -521,14 +695,14 @@ pub mod kernels {
             } else {
                 left = record(input[position as usize]);
                 for target in 0..4 {
-                    let key = target as u32;
-                    let words = [number, key, left.meta as u32, (left.meta >> 32) as u32];
-                    let word = if COMPACT {
-                        target_word(keys, words, table, replica)
-                    } else {
-                        resident_hash::<REPLICAS, 16>(keys, words, table, replica)[0]
-                    };
-                    let wanted = device::target_from_hash(PAIR_CONFIG, number, left, key, word);
+                    let wanted = pass.target::<REPLICAS, COMPACT>(
+                        number,
+                        left,
+                        target as u32,
+                        keys,
+                        table,
+                        replica,
+                    );
                     let first = index[wanted as usize];
                     let last = index[wanted as usize + 1];
                     if first > last || last > configuration[28] || last as usize > input.len() {
@@ -597,24 +771,7 @@ pub mod kernels {
                         errors.fetch_or(4, AtomicOrdering::Relaxed);
                         continue;
                     }
-                    let lanes = resident_hash::<REPLICAS, 16>(
-                        keys,
-                        [
-                            left.meta as u32,
-                            (left.meta >> 32) as u32,
-                            right.meta as u32,
-                            (right.meta >> 32) as u32,
-                        ],
-                        table,
-                        replica,
-                    );
-                    let paired = device::pair_fields_from_hash(
-                        PAIR_CONFIG,
-                        if number == 3 { 2 } else { number },
-                        left,
-                        right,
-                        lanes,
-                    );
+                    let paired = pass.pair(number, left, right, keys, table, replica);
                     if paired.valid == 0 {
                         continue;
                     }

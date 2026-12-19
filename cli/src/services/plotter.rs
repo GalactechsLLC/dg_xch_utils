@@ -58,9 +58,7 @@ impl Engine {
         cancelled: &AtomicBool,
     ) -> Result<dg_xch_plotter::PlotInfo, Error> {
         #[cfg(feature = "vulkan")]
-        if matches!(self.backend, Backend::Vulkan)
-            && !dg_xch_plotter::packed::destination(destination)
-        {
+        if matches!(self.backend, Backend::Vulkan) {
             return dg_xch_plotter::vulkan::create(
                 request,
                 destination,
@@ -387,6 +385,28 @@ fn bytes<const SIZE: usize>(value: &str) -> Result<[u8; SIZE], Error> {
         .map_err(|_| Error::new(ErrorKind::InvalidInput, format!("expected {SIZE} bytes")))
 }
 
+fn prove_plot(
+    plot: &mut dg_xch_plotter::reader::PlotReader,
+    challenge: dg_xch_core::blockchain::sized_bytes::Bytes32,
+    limits: PlotLimits,
+    cancelled: &AtomicBool,
+    hasher: &mut impl dg_xch_pos2::compute::HashEngine,
+) -> Result<(), Error> {
+    let search = SearchLimits {
+        max_hashes: limits.max_work,
+        max_results: 1024,
+    };
+    for chain in plot.qualities(challenge, search, cancelled)? {
+        let proof = plot.prove_with_engine(&chain, challenge, limits, cancelled, hasher)?;
+        println!(
+            "quality={} proof={}",
+            dg_xch_pos2::quality::quality_hash(&chain.fragments, plot.info.strength),
+            hex::encode(proof)
+        );
+    }
+    Ok(())
+}
+
 pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
     let cancelled = AtomicBool::new(false);
     match Cli::parse_from(
@@ -523,28 +543,17 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             if let Some(index) = index {
                 plot.select_group_member(index)?;
             }
-            let mut hasher = engine.hasher(plot.params())?;
             let challenge = bytes::<32>(&challenge)?.into();
-            for chain in plot.qualities(
-                challenge,
-                SearchLimits {
-                    max_hashes: resources.max_work,
-                    max_results: 1024,
-                },
-                &cancelled,
-            )? {
-                println!(
-                    "quality={} proof={}",
-                    dg_xch_pos2::quality::quality_hash(&chain.fragments, plot.info.strength),
-                    hex::encode(plot.prove_with_engine(
-                        &chain,
-                        challenge,
-                        resources.limits()?,
-                        &cancelled,
-                        &mut hasher
-                    )?)
-                );
+            let limits = resources.limits()?;
+            // The scan callback needs a concrete engine to hash pairing batches.
+            #[cfg(feature = "vulkan")]
+            if matches!(engine.backend, Backend::Vulkan) {
+                let mut gpu =
+                    dg_xch_pos2::vulkan::Hasher::for_params(plot.params(), engine.device)?;
+                return prove_plot(&mut plot, challenge, limits, &cancelled, &mut gpu);
             }
+            let mut hasher = engine.hasher(plot.params())?;
+            prove_plot(&mut plot, challenge, limits, &cancelled, &mut hasher)?;
         }
         Command::Create {
             group_size,
@@ -594,6 +603,18 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             let build_group = |request: &PlotRequest, profile| {
                 let build = if layered {
                     eprintln!("{LAYERED_NOTICE}");
+                    #[cfg(feature = "vulkan")]
+                    if matches!(engine.backend, Backend::Vulkan) {
+                        return dg_xch_plotter::vulkan::create_layered(
+                            request,
+                            profile,
+                            &output,
+                            group_size,
+                            resources.limits()?,
+                            &cancelled,
+                            engine.device,
+                        );
+                    }
                     dg_xch_plotter::packed::create_layered_with_engine
                 } else if rectangles {
                     eprintln!("{RECTANGLES_NOTICE}");

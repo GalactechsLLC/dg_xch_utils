@@ -3,13 +3,13 @@
 //! two, followed by right minus three and left minus two (3 bits each).
 //! Each group has its own byte-aligned Elias–Fano upper vector and body.
 use super::super::{Pattern, Regions, codec::MAX_COUNT};
-use super::{Fields, get, pair, put, unpair};
+use super::{Fields, get, pair, put, tops, unpair};
 use crate::invalid;
 use dg_xch_pos2::compute::{allocate, check_cancelled};
 use rayon::prelude::*;
 use std::io::{Error, Result};
 use std::sync::{
-    Mutex,
+    LazyLock, Mutex,
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
@@ -113,6 +113,89 @@ const SMALL: [[u32; 18]; 3] = {
     masks
 };
 
+// For k28 groups up to 4x4, the sorted key is just the low 24 bits of
+// the first right label. That suffices for even the largest possible
+// high vector. Encode the two nibble ranks and incidence mask together
+// to avoid rounding each field up to a separate whole bit.
+#[derive(Clone, Copy)]
+struct Joint {
+    masks: &'static [u16],
+    bits: u32,
+}
+
+impl Joint {
+    fn new(s: Shape) -> Option<Self> {
+        if s.left > 4 || s.right > 4 {
+            return None;
+        }
+        // Increasing mask order within each shape, including complete
+        // rectangles. Build once, independently of file-provided counts.
+        type Table = [Vec<u16>; 17];
+        static TABLES: LazyLock<[Table; 6]> = LazyLock::new(|| {
+            std::array::from_fn(|i| {
+                let left = 2 + i / 2;
+                let right = 3 + i % 2;
+                let mut table = Table::default();
+                for mask in 0u32..1 << (left * right) {
+                    let edges = mask.count_ones() as usize;
+                    let shape = Shape { left, right, edges };
+                    if shape.accepts(mask) {
+                        table[edges].push(mask as u16);
+                    }
+                }
+                table
+            })
+        });
+        let masks = &TABLES[2 * (s.left - 2) + s.right - 3][s.edges];
+        let choices = tops::count(s.right) * tops::count(s.left) * masks.len() as u64;
+        Some(Self {
+            masks,
+            bits: (choices - 1).ilog2() + 1,
+        })
+    }
+
+    fn write(self, s: Shape, p: &Pattern, body: &mut [u8], pos: &mut usize) -> Result<()> {
+        let (right, left) = p.labels[..s.right + s.left].split_at(s.right);
+        let mut rank = tops::rank(right);
+        if s.left != 2 {
+            rank = rank * tops::count(s.left) + tops::rank(left);
+        }
+        let mask = self
+            .masks
+            .binary_search(&(p.mask as u16))
+            .map_err(|_| invalid("invalid ranked rectangle mask"))?;
+        put(
+            body,
+            pos,
+            rank * self.masks.len() as u64 + mask as u64,
+            self.bits,
+        );
+        tops::write(body, pos, &right[1..]);
+        if s.left == 2 {
+            put(body, pos, pair(28, left[0], left[1]), 55);
+        } else {
+            tops::write(body, pos, left);
+        }
+        Ok(())
+    }
+
+    fn read(self, s: Shape, key: u64, body: &[u8], pos: &mut usize) -> Result<([u32; 10], u32)> {
+        let mut labels = [0; 10];
+        let (right, left) = labels[..s.right + s.left].split_at_mut(s.right);
+        let value = get(body, pos, self.bits);
+        let mask = self.masks[(value % self.masks.len() as u64) as usize];
+        let rank = value / self.masks.len() as u64;
+        let radix = tops::count(s.left);
+        tops::read(body, pos, right, rank / radix, Some(key as u32))?;
+        if s.left == 2 {
+            left.copy_from_slice(&unpair(28, get(body, pos, 55))?);
+        } else {
+            tops::read(body, pos, left, rank % radix, None)?;
+        }
+        Ok((labels, u32::from(mask)))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Group {
     shape: Shape,
@@ -120,22 +203,34 @@ struct Group {
     low: u32,
     width: usize,
     upper_bits: usize,
+    joint: Option<Joint>,
 }
 
 impl Group {
     // Call only after checking the shape and total edge bound. Even the
     // smallest shape has six edges, so its count fits in 22 bits at k28.
-    fn new(k: u32, shape: Shape, count: usize) -> Self {
+    fn new(k: u32, shape: Shape, count: usize, ranked: bool) -> Self {
         let high = count.ilog2();
-        let low = 2 * k - 1 - high;
-        let width = (low + 2 * k - 1 + shape.mask_bits()) as usize
-            + (shape.left + shape.right - 4) * k as usize;
+        let joint = if ranked { Joint::new(shape) } else { None };
+        let (low, width) = if let Some(j) = joint {
+            let left = if shape.left == 2 { 55 } else { shape.left * 24 };
+            (
+                tops::LOW - high,
+                j.bits as usize + shape.right * 24 + left - high as usize,
+            )
+        } else {
+            let low = 2 * k - 1 - high;
+            let width = (low + 2 * k - 1 + shape.mask_bits()) as usize
+                + (shape.left + shape.right - 4) * k as usize;
+            (low, width)
+        };
         Self {
             shape,
             count,
             low,
             width,
             upper_bits: count + (1usize << high) - 1,
+            joint,
         }
     }
 
@@ -145,6 +240,9 @@ impl Group {
 
     fn write(self, k: u32, p: &Pattern, body: &mut [u8], pos: &mut usize) -> Result<()> {
         let s = self.shape;
+        if let Some(joint) = self.joint {
+            return joint.write(s, p, body, pos);
+        }
         let r = s.right;
         let labels = &p.labels;
         put(body, pos, pair(k, labels[r], labels[r + 1]), 2 * k - 1);
@@ -168,6 +266,9 @@ impl Group {
 
     fn read(self, k: u32, key: u64, body: &[u8], pos: &mut usize) -> Result<([u32; 10], u32)> {
         let s = self.shape;
+        if let Some(joint) = self.joint {
+            return joint.read(s, key, body, pos);
+        }
         let r = s.right;
         let mut labels = [0; 10];
         labels[..2].copy_from_slice(&unpair(k, key)?);
@@ -200,7 +301,12 @@ impl Group {
     }
 }
 
-pub(super) fn encode(k: u8, patterns: &mut [Pattern], cancelled: &AtomicBool) -> Result<Vec<u8>> {
+pub(super) fn encode(
+    k: u8,
+    patterns: &mut [Pattern],
+    ranked: bool,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>> {
     check_cancelled(cancelled)?;
     let k = u32::from(k);
     let mut remaining = limit(k)?;
@@ -214,7 +320,13 @@ pub(super) fn encode(k: u8, patterns: &mut [Pattern], cancelled: &AtomicBool) ->
             remaining -= s.edges;
         }
     }
-    let key = |p: &Pattern| pair(k, p.labels[0], p.labels[1]);
+    let key = |p: &Pattern| {
+        if ranked && p.left <= 4 && p.right <= 4 {
+            u64::from(p.labels[0] & tops::MASK)
+        } else {
+            pair(k, p.labels[0], p.labels[1])
+        }
+    };
     patterns.par_sort_unstable_by(|a, b| {
         Shape::of(a)
             .cmp(&Shape::of(b))
@@ -227,7 +339,7 @@ pub(super) fn encode(k: u8, patterns: &mut [Pattern], cancelled: &AtomicBool) ->
     let groups = || patterns.chunk_by(|a, b| Shape::of(a) == Shape::of(b));
     let mut size = 0;
     for rows in groups() {
-        let group = Group::new(k, Shape::of(&rows[0]), rows.len());
+        let group = Group::new(k, Shape::of(&rows[0]), rows.len(), ranked);
         size += 4 + group.upper_bits.div_ceil(8) + group.body_bits().div_ceil(8);
     }
     if size > 1usize << (k - 2) {
@@ -237,7 +349,7 @@ pub(super) fn encode(k: u8, patterns: &mut [Pattern], cancelled: &AtomicBool) ->
     bytes.resize(size, 0u8);
     let mut rest = bytes.as_mut_slice();
     for rows in groups() {
-        let group = Group::new(k, Shape::of(&rows[0]), rows.len());
+        let group = Group::new(k, Shape::of(&rows[0]), rows.len(), ranked);
         rest[..4].copy_from_slice(&group.shape.header(group.count));
         let (upper, tail) = rest[4..].split_at_mut(group.upper_bits.div_ceil(8));
         let (body, tail) = tail.split_at_mut(group.body_bits().div_ceil(8));
@@ -274,6 +386,7 @@ fn take(bytes: &[u8], bits: usize) -> Result<(&[u8], &[u8])> {
 fn walk<'a>(
     k: u32,
     mut bytes: &'a [u8],
+    ranked: bool,
     mut visit: impl FnMut(Group, &'a [u8], &'a [u8]) -> Result<()>,
 ) -> Result<usize> {
     let cap = limit(k)?;
@@ -301,7 +414,7 @@ fn walk<'a>(
         }
         previous = Some(shape);
         total += count * edges;
-        let group = Group::new(k, shape, count);
+        let group = Group::new(k, shape, count, ranked);
         let (upper, tail) = take(tail, group.upper_bits)?;
         let (body, tail) = take(tail, group.body_bits())?;
         visit(group, upper, body)?;
@@ -310,8 +423,8 @@ fn walk<'a>(
     Ok(total)
 }
 
-pub(super) fn count(k: u32, bytes: &[u8]) -> Result<usize> {
-    walk(k, bytes, |_, _, _| Ok(()))
+pub(super) fn count(k: u32, bytes: &[u8], ranked: bool) -> Result<usize> {
+    walk(k, bytes, ranked, |_, _, _| Ok(()))
 }
 
 type Key = (u64, [u32; 10], u32);
@@ -396,6 +509,7 @@ impl Block<'_> {
 pub(super) fn expand(
     codec: &Fields,
     bytes: &[u8],
+    ranked: bool,
     marks: &[AtomicU8],
     focus: Option<Regions>,
     output: &mut Vec<u64>,
@@ -439,7 +553,7 @@ pub(super) fn expand(
     const BLOCK: usize = 512;
     let mut sections = Vec::new();
     let mut blocks = 0;
-    walk(k, bytes, |group, upper, body| {
+    walk(k, bytes, ranked, |group, upper, body| {
         check_cancelled(cancelled)?;
         blocks += upper.len().div_ceil(BLOCK);
         sections.try_reserve(1).map_err(Error::other)?;
@@ -507,6 +621,79 @@ mod tests {
     }
 
     #[test]
+    fn joint_codes_cover_every_mask_and_reject_unused_ranks() {
+        for left in 2..=4 {
+            for right in 3..=4 {
+                for edges in 2 * left.max(right)..=left * right {
+                    let shape = Shape { left, right, edges };
+                    let joint = Joint::new(shape).unwrap();
+                    let group = Group::new(28, shape, 1, true);
+                    let old = Group::new(28, shape, 1, false);
+                    assert!(group.width < old.width);
+                    for &mask in joint.masks {
+                        let mask = u32::from(mask);
+                        assert!(shape.accepts(mask));
+                        let mut p = pattern(left as u8, right as u8, 0, mask);
+                        for (i, v) in p.labels[..left + right].iter_mut().enumerate() {
+                            *v = ((i as u32 * 3 % 16) << tops::LOW) | (tops::MASK - i as u32);
+                        }
+                        p.labels[..right].sort_unstable();
+                        p.labels[right..left + right].sort_unstable();
+                        let key = u64::from(p.labels[0] & tops::MASK);
+                        let mut body = [0; 32];
+                        let mut pos = 5;
+                        group.write(28, &p, &mut body, &mut pos).unwrap();
+                        assert_eq!(pos, group.width - group.low as usize + 5);
+                        let mut cursor = 5;
+                        assert_eq!(
+                            group.read(28, key, &body, &mut cursor).unwrap(),
+                            (p.labels, mask)
+                        );
+                        assert_eq!(cursor, pos);
+                    }
+                    let unused = tops::count(left) * tops::count(right) * joint.masks.len() as u64;
+                    assert!(unused < 1 << joint.bits);
+                    let mut body = [0; 32];
+                    put(&mut body, &mut 0, unused, joint.bits);
+                    assert!(group.read(28, 0, &body, &mut 0).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ranked_pattern_groups_preserve_larger_literal_shapes_and_marks() {
+        let codec = fields(28);
+        let mut patterns = Vec::new();
+        for left in 2..=7 {
+            for right in 3..=10 - left {
+                let mask = (1 << (left * right)) - 1;
+                patterns.push(pattern(left, right, 16 * patterns.len() as u32, mask));
+            }
+        }
+        let edges: usize = patterns.iter().map(|p| Shape::of(p).edges).sum();
+        let mut expected = Vec::with_capacity(edges);
+        let mut actual = Vec::with_capacity(edges);
+        let original = encode(28, &mut patterns, false, &RUN).unwrap();
+        let ranked = encode(28, &mut patterns, true, &RUN).unwrap();
+        assert_eq!(count(28, &ranked, true).unwrap(), edges);
+        expand(&codec, &original, false, &[], None, &mut expected, &RUN).unwrap();
+        let marks = super::super::super::hints(1 << 25).unwrap();
+        expand(&codec, &ranked, true, &marks, None, &mut actual, &RUN).unwrap();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        for p in patterns {
+            for &x in &p.labels[..usize::from(p.left + p.right)] {
+                assert_ne!(
+                    marks[x as usize / 8].load(Ordering::Relaxed) & (1 << (x % 8)),
+                    0
+                );
+            }
+        }
+    }
+
+    #[test]
     fn all_shapes_and_small_masks_preserve_edges_and_mark_unselected_labels() {
         let codec = fields(18);
         let mut rows = Vec::new();
@@ -544,16 +731,16 @@ mod tests {
             }
         }
         expected.sort_unstable();
-        let bytes = encode(18, &mut rows, &RUN).unwrap();
-        assert_eq!(count(18, &bytes).unwrap(), expected.len());
+        let bytes = encode(18, &mut rows, false, &RUN).unwrap();
+        assert_eq!(count(18, &bytes, false).unwrap(), expected.len());
         rows.reverse();
-        assert_eq!(encode(18, &mut rows, &RUN).unwrap(), bytes);
+        assert_eq!(encode(18, &mut rows, false, &RUN).unwrap(), bytes);
         let focus = [0usize, 1, 2, 3].map(|i| (expected[i] >> 25) as u32);
         for selected in [None, Some(focus)] {
             let mut output = Vec::with_capacity(expected.len() + 1);
             output.push(u64::MAX);
             let marks: Vec<_> = bitmap.iter().map(|_| AtomicU8::new(0)).collect();
-            expand(&codec, &bytes, &marks, selected, &mut output, &RUN).unwrap();
+            expand(&codec, &bytes, false, &marks, selected, &mut output, &RUN).unwrap();
             assert_eq!(output[0], u64::MAX);
             output[1..].sort_unstable();
             assert!(
@@ -570,54 +757,54 @@ mod tests {
         }
         let mut full = vec![0; MAX_COUNT * focus.len()];
         full.reserve(expected.len());
-        assert!(expand(&codec, &bytes, &[], Some(focus), &mut full, &RUN).is_err());
+        assert!(expand(&codec, &bytes, false, &[], Some(focus), &mut full, &RUN).is_err());
     }
 
     #[test]
     fn rejects_invalid_shapes_masks_padding_and_unbounded_counts() {
         let codec = fields(18);
         let row = pattern(3, 3, 0, 511 ^ 1 ^ 16);
-        let bytes = encode(18, &mut [row], &RUN).unwrap();
+        let bytes = encode(18, &mut [row], false, &RUN).unwrap();
         assert_eq!(bytes.len(), 4 + 1 + 14);
-        assert_eq!(count(18, &bytes).unwrap(), 7);
-        let complete = encode(18, &mut [pattern(2, 3, 0, 63)], &RUN).unwrap();
+        assert_eq!(count(18, &bytes, false).unwrap(), 7);
+        let complete = encode(18, &mut [pattern(2, 3, 0, 63)], false, &RUN).unwrap();
         assert_eq!(complete.len(), 4 + 1 + 11);
         for end in 1..bytes.len() {
-            assert!(count(18, &bytes[..end]).is_err());
+            assert!(count(18, &bytes[..end], false).is_err());
         }
-        assert!(count(18, &[bytes.as_slice(), bytes.as_slice()].concat()).is_err());
-        assert!(count(18, &Shape::of(&row).header((1 << 22) - 1)).is_err());
-        assert!(count(17, &bytes).is_err());
+        assert!(count(18, &[bytes.as_slice(), bytes.as_slice()].concat(), false).is_err());
+        assert!(count(18, &Shape::of(&row).header((1 << 22) - 1), false).is_err());
+        assert!(count(17, &bytes, false).is_err());
         let mut out = Vec::with_capacity(8);
         for (i, v) in [(3, 255), (4, 0), (4, 3), (18, 0x7c), (18, 0x80)] {
             let mut bad = bytes.clone();
             bad[i] = v;
-            assert!(expand(&codec, &bad, &[], None, &mut out, &RUN).is_err());
+            assert!(expand(&codec, &bad, false, &[], None, &mut out, &RUN).is_err());
             out.clear();
         }
         // After the two 35-bit pairs, set the third right label to zero.
         let mut unordered = complete;
         unordered[5 + 8] &= 0x3f;
         unordered[5 + 9..].fill(0);
-        assert!(expand(&codec, &unordered, &[], None, &mut out, &RUN).is_err());
+        assert!(expand(&codec, &unordered, false, &[], None, &mut out, &RUN).is_err());
         // Preserve the literal mask's popcount but leave two empty rows.
-        let mut literal = encode(18, &mut [pattern(4, 4, 0, 0xc639)], &RUN).unwrap();
+        let mut literal = encode(18, &mut [pattern(4, 4, 0, 0xc639)], false, &RUN).unwrap();
         let mut pos = 70 + 4 * 18;
         put(&mut literal[5..], &mut pos, 0xff, 16);
-        assert!(expand(&codec, &literal, &[], None, &mut out, &RUN).is_err());
+        assert!(expand(&codec, &literal, false, &[], None, &mut out, &RUN).is_err());
         for mask in [511 ^ 3, 511 ^ 9, 512 | row.mask] {
-            assert!(encode(18, &mut [Pattern { mask, ..row }], &RUN).is_err());
+            assert!(encode(18, &mut [Pattern { mask, ..row }], false, &RUN).is_err());
         }
         for (i, value) in [(1, 0), (4, 3), (5, 1 << 18), (9, 1)] {
             let mut bad = row;
             bad.labels[i] = value;
-            assert!(encode(18, &mut [bad], &RUN).is_err());
+            assert!(encode(18, &mut [bad], false, &RUN).is_err());
         }
-        assert!(encode(18, &mut [row, row], &RUN).is_err());
-        assert!(expand(&codec, &bytes, &[], None, &mut Vec::new(), &RUN).is_err());
+        assert!(encode(18, &mut [row, row], false, &RUN).is_err());
+        assert!(expand(&codec, &bytes, false, &[], None, &mut Vec::new(), &RUN).is_err());
         let stop = AtomicBool::new(true);
-        assert!(encode(18, &mut [row], &stop).is_err());
-        assert!(expand(&codec, &bytes, &[], None, &mut out, &stop).is_err());
+        assert!(encode(18, &mut [row], false, &stop).is_err());
+        assert!(expand(&codec, &bytes, false, &[], None, &mut out, &stop).is_err());
     }
 
     #[test]
@@ -630,19 +817,19 @@ mod tests {
             p.labels[4] += 2 * i;
             rows.push(p);
         }
-        let mut bytes = encode(20, &mut rows, &RUN).unwrap();
+        let mut bytes = encode(20, &mut rows, false, &RUN).unwrap();
         let mut out = Vec::with_capacity(6 * rows.len());
-        expand(&codec, &bytes, &[], None, &mut out, &RUN).unwrap();
+        expand(&codec, &bytes, false, &[], None, &mut out, &RUN).unwrap();
         assert_eq!(out.len(), 6 * rows.len());
         out.clear();
         // The 4097th one begins a new block. Replace its body with row
         // zero, including the next row's two zero low bits as padding.
-        let group = Group::new(20, Shape::of(&rows[0]), rows.len());
+        let group = Group::new(20, Shape::of(&rows[0]), rows.len(), false);
         let body = 4 + group.upper_bits.div_ceil(8);
         let last = body + 4096 * group.width / 8;
         bytes.copy_within(body..body + group.width.div_ceil(8), last);
-        assert_eq!(count(20, &bytes).unwrap(), 6 * rows.len());
+        assert_eq!(count(20, &bytes, false).unwrap(), 6 * rows.len());
         let focus = Some([u32::MAX; 4]);
-        assert!(expand(&codec, &bytes, &[], focus, &mut out, &RUN).is_err());
+        assert!(expand(&codec, &bytes, false, &[], focus, &mut out, &RUN).is_err());
     }
 }

@@ -126,6 +126,31 @@ fn packed_expansion_matches_scalar_with_marked_and_unmarked_labels() {
 }
 
 #[test]
+fn adjusted_k28_scores_use_the_existing_guide_decoder() {
+    // A k28 block has the same plane layout as an entire k20 guide.
+    let rules = plan(28);
+    let marks = context(rules.labels / 8);
+    let mut state: Vec<_> = (0..rules.labels)
+        .map(|j| {
+            let mark = (marks[j / 8].load(Relaxed) >> (j % 8)) & 1;
+            (j % 28) as u8 | (mark << 7)
+        })
+        .collect();
+    let mut scratch = quantize::Scratch::new(rules.labels, 28, 3).unwrap();
+    let mut wire = vec![0; rules.bytes];
+    let mut rest = wire.as_mut_slice();
+    for (layer, plane) in rules.planes.iter().enumerate() {
+        let (chunk, next) = rest.split_at_mut(plane.bytes);
+        scratch.encode(plane, layer, &mut state, chunk);
+        rest = next;
+    }
+    assert!(rest.is_empty());
+    let mut map = vec![0; rules.labels / 4];
+    expand(rules, &wire, &marks, &mut map);
+    assert_eq!(map, reference(20, &wire, &marks));
+}
+
+#[test]
 fn count_and_shape_guide_ignore_repeated_fragments_and_saturate() {
     let k = 18;
     let params = ProofParams::for_group([37; 32].into(), 0, 1, k, 2).unwrap();
@@ -141,13 +166,13 @@ fn count_and_shape_guide_ignore_repeated_fragments_and_saturate() {
     assert!(counts[1..320].iter().all(|&x| x == 1));
     assert!(counts[320..].iter().all(|&x| x == 0));
     let marks = context(codec::bitmap_len(k));
-    let (wire, map) = shape(k, counts.clone(), &marks, &RUN).unwrap();
+    let (wire, map) = shape(k, 2, counts.clone(), &marks, &RUN).unwrap();
     assert_eq!(map, reference(k, &wire, &marks));
     let cancel = AtomicBool::new(false);
-    assert!(shape(k, counts.clone(), &marks[1..], &cancel).is_err());
-    assert!(shape(k, vec![], &marks, &cancel).is_err());
+    assert!(shape(k, 2, counts.clone(), &marks[1..], &cancel).is_err());
+    assert!(shape(k, 2, vec![], &marks, &cancel).is_err());
     cancel.store(true, Ordering::Relaxed);
-    assert!(shape(k, counts, &marks, &cancel).is_err());
+    assert!(shape(k, 2, counts, &marks, &cancel).is_err());
     assert!(degrees(&codec, &values, &cancel).is_err());
 }
 
@@ -200,6 +225,104 @@ fn check_intervals(codec: &Fields, map: &[u8], prefix: u64) {
 }
 
 #[test]
+fn bundled_intervals_match_scalar_ranks_and_reject_invalid_device_output() {
+    use super::super::codec::{Alphabet, Region};
+    let k = 18;
+    let codec = Fields::new(ProofParams::for_group([71; 32].into(), 0, 1, k, 2).unwrap()).unwrap();
+    let map: Vec<u8> = (0..2 * codec::bitmap_len(k))
+        .map(|i| [0x64, 0x19, 0x86, 0xaa][i % 4])
+        .collect();
+    let dict = Alphabet {
+        codec: &codec,
+        map: &map,
+        bundled: true,
+    };
+    let class = |label: u64| (map[label as usize / 4] >> ((label % 4) * 2)) & 3;
+    let rank = |v: u64| {
+        let labels = codec.reference.decode(v);
+        let a = class(labels >> k);
+        let b = class(labels & ((1 << k) - 1));
+        let kind = match (a.min(b), a.max(b)) {
+            (1, 1) => 0,
+            (1, 2) => 1,
+            (2, 2) => 2,
+            (0, 1) => 3,
+            (0, 2) => 4,
+            (0, 0) => 5,
+            _ => unreachable!(),
+        };
+        (kind, v & 127)
+    };
+    let weights = [18769u32, 46854, 116964, 137, 342, 1];
+    // All 512 suffixes of a high coordinate, then the far endpoint of
+    // each of the other fifteen challenge sets in the final bundle.
+    let index = 255;
+    let first = index << (k + 10);
+    let values: Vec<u64> = (first..first + 512)
+        .chain((2..=16).map(|i| first + (i << (k + 6)) - 1))
+        .collect();
+    let mut intervals: Vec<_> = values
+        .iter()
+        .map(|&v| {
+            let mut sums = [0u32; 4];
+            let mut start = 0;
+            let key = rank(v);
+            let band = (v as usize >> 7) & 3;
+            for i in 0..512 {
+                let other = rank(v & !511 | i);
+                let w = weights[other.0];
+                let j = (i >> 7) as usize;
+                sums[j] += w;
+                if band == j && other < key {
+                    start += w;
+                }
+            }
+            let widths = sums.map(|x| x.div_ceil(4));
+            let tag = widths[..band].iter().sum::<u32>() | (key.0 as u32) << 24;
+            [tag, widths.iter().sum(), start, sums[band]]
+        })
+        .collect();
+    let mut cpu = Region::default();
+    cpu.encode(k, index, &values, Some(dict), true, &RUN)
+        .unwrap();
+    let mut device = Region::default();
+    device
+        .encode_device_bundle(k, index, &values, &intervals, &RUN)
+        .unwrap();
+    assert_eq!(device.bytes, cpu.bytes);
+    let terminal = cpu.bytes.pop();
+    assert_eq!(
+        codec::decode(dict, index, values.len(), &cpu.bytes, terminal, &RUN).unwrap(),
+        values
+    );
+    let n = values.len() - 1;
+    assert!(
+        cpu.encode(k, index, &values[..n], Some(dict), true, &RUN)
+            .is_err()
+    );
+    assert!(
+        device
+            .encode_device_bundle(k, index, &values, &intervals[..n], &RUN)
+            .is_err()
+    );
+    assert!(
+        device
+            .encode_device_bundle(k, index - 1, &values, &intervals, &RUN)
+            .is_err()
+    );
+    for i in 0..4 {
+        let good = intervals[0][i];
+        intervals[0][i] = u32::MAX;
+        assert!(
+            device
+                .encode_device_bundle(k, index, &values, &intervals, &RUN)
+                .is_err()
+        );
+        intervals[0][i] = good;
+    }
+}
+
+#[test]
 fn weighted_suffixes_are_exact_for_every_class_and_both_size_escapes() {
     use super::super::codec::{Alphabet, Region};
     for k in [18, 28] {
@@ -215,6 +338,7 @@ fn weighted_suffixes_are_exact_for_every_class_and_both_size_escapes() {
                 check_intervals(&codec, &map, prefix);
             }
             let dict = Alphabet {
+                bundled: false,
                 codec: &codec,
                 map: &map,
             };

@@ -1,4 +1,7 @@
-use crate::{gpu_error, radix, resident_kernels::kernels};
+use crate::{
+    gpu_error, radix,
+    resident_kernels::{MatchPass, kernels},
+};
 use cuda_core::simt::LaunchConfig;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, IntoResult};
 use dg_xch_pos2::compact::resident::{INDEX_BYTES, OUTPUT_ENTRIES, TRANSFER_BYTES};
@@ -17,6 +20,14 @@ const INITIAL_ENTRIES: usize = 1 << 28;
 const GENERATION_BATCH: usize = 1 << 24;
 const MATCHING_BATCH: usize = 1 << 23;
 const WARP_MATCH_THREADS: u32 = 416;
+
+pub(super) fn match_passes(params: &ProofParams, table: u32) -> impl Iterator<Item = MatchPass> {
+    let keys = params.num_match_keys(table as usize) as u32;
+    let offset = u32::from(params.strength() - 2);
+    (0..keys)
+        .step_by(4)
+        .map(move |first| MatchPass(first | offset))
+}
 
 fn matching_launch(count: u32, warp_match: bool) -> LaunchConfig {
     if !warp_match {
@@ -327,7 +338,8 @@ pub(super) fn build_device(
     cancelled: &AtomicBool,
 ) -> Result<Option<DevicePlot>, Error> {
     check_cancelled(cancelled)?;
-    if params.k() != 28 || params.strength() != 2 || !cfg!(target_endian = "little") {
+    if params.k() != 28 || !(2..=4).contains(&params.strength()) || !cfg!(target_endian = "little")
+    {
         return Ok(None);
     }
     let plan = memory_plan(limits.max_entries)?;
@@ -446,39 +458,46 @@ pub(super) fn build_device(
         }
         let started = Instant::now();
         let mut output_count = 0usize;
-        for start in (0..count).step_by(MATCHING_BATCH) {
-            let length = MATCHING_BATCH.min(count - start);
-            charge(&mut remaining_work, length as u64 * 4, cancelled)?;
-            let capacity = plan.capacity - output_count;
-            gpu.configure(
-                table,
-                start..start + length,
-                count,
-                capacity,
-                remaining_work,
-                cancelled,
-            )?;
-            unsafe {
-                launch_match(
-                    &gpu.module,
-                    &gpu.stream,
-                    matching_launch(length as u32, warp_match),
-                    gpu.parameters,
-                    &gpu.input,
-                    &gpu.index,
-                    device_offset(&gpu.scratch, output_count)? as *mut [u32; 4],
-                    gpu.counters.cu_deviceptr() as *mut u32,
-                )
+        // Keep four ranges per lane at every strength. Later tables may
+        // need two or four disjoint key passes over the same sorted input.
+        for pass in match_passes(params, table) {
+            let units = u64::from(pass.units(table));
+            gpu.parameters[31] = pass.0;
+            for start in (0..count).step_by(MATCHING_BATCH) {
+                let length = MATCHING_BATCH.min(count - start);
+                charge(&mut remaining_work, length as u64 * 4 * units, cancelled)?;
+                let capacity = plan.capacity - output_count;
+                gpu.configure(
+                    table,
+                    start..start + length,
+                    count,
+                    capacity,
+                    remaining_work / units,
+                    cancelled,
+                )?;
+                unsafe {
+                    launch_match(
+                        &gpu.module,
+                        &gpu.stream,
+                        matching_launch(length as u32, warp_match),
+                        gpu.parameters,
+                        &gpu.input,
+                        &gpu.index,
+                        device_offset(&gpu.scratch, output_count)? as *mut [u32; 4],
+                        gpu.counters.cu_deviceptr() as *mut u32,
+                    )
+                }
+                .map_err(gpu_error)?;
+                let status = gpu.status(cancelled)?;
+                let pair_work = u64::from(status[1]) * units;
+                if status[0] as usize > capacity || pair_work > remaining_work {
+                    return Err(Error::other(
+                        "CUDA full-resident counters exceed the dispatch budget",
+                    ));
+                }
+                charge(&mut remaining_work, pair_work, cancelled)?;
+                output_count += status[0] as usize;
             }
-            .map_err(gpu_error)?;
-            let status = gpu.status(cancelled)?;
-            if status[0] as usize > capacity || u64::from(status[1]) > remaining_work {
-                return Err(Error::other(
-                    "CUDA full-resident counters exceed the dispatch budget",
-                ));
-            }
-            charge(&mut remaining_work, u64::from(status[1]), cancelled)?;
-            output_count += status[0] as usize;
         }
         count = output_count;
         table_counts[table as usize] = count;
@@ -566,19 +585,35 @@ mod tests {
     #[test]
     #[ignore = "requires an explicitly selected CUDA device"]
     fn warp_matching_handles_sparse_lanes_partial_blocks_and_pair_budget() -> Result<(), Error> {
-        use cuda_core::simt::memory;
-        use dg_xch_pos2::device::{self, Record};
-
         let ordinal = std::env::var("DGX_CUDA_TEST_DEVICE")
             .map_err(|_| Error::other("set DGX_CUDA_TEST_DEVICE explicitly for CUDA"))?
             .parse::<usize>()
             .map_err(|_| Error::other("invalid CUDA device ordinal"))?;
         let context = CudaContext::new(ordinal).map_err(gpu_error)?;
-        let params = ProofParams::new([37; 32].into(), 28, 2, false)?;
-        let config = dg_xch_pos2::compute::config(&params);
+        for strength in 2..=4 {
+            let params = ProofParams::new([37; 32].into(), 28, strength, false)?;
+            for number in 1..=3 {
+                for pass in match_passes(&params, number) {
+                    check_matching(context.clone(), &params, number, pass)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_matching(
+        context: Arc<CudaContext>,
+        params: &ProofParams,
+        number: u32,
+        pass: MatchPass,
+    ) -> Result<(), Error> {
+        use cuda_core::simt::memory;
+        use dg_xch_pos2::device::{self, Record};
+
+        let config = dg_xch_pos2::compute::config(params);
         let cancelled = AtomicBool::new(false);
         let left = Record {
-            meta: 0x007a_bcde_f012_3456,
+            meta: 0x007a_bcde_f012_3456 & ((1 << params.num_meta_bits(number as usize)) - 1),
             valid: 1,
             ..Record::default()
         };
@@ -592,8 +627,9 @@ mod tests {
         }
         let mut expected = Vec::new();
         let mut bounds = Vec::new();
-        for (key, width) in [64, 0, 3, 1].into_iter().enumerate() {
-            let info = device::target(config, 3, left, key as u32);
+        for (slot, width) in [64, 0, 16, 15].into_iter().enumerate() {
+            let key = pass.0 & !3 | slot as u32;
+            let info = device::target(config, number, left, key);
             let first = entries.len() as u32;
             for offset in 0..width {
                 let meta = first + offset;
@@ -610,14 +646,14 @@ mod tests {
                         x_bits: lane as u32,
                         ..left
                     };
-                    let pair = device::pair(config, 3, source, right);
+                    let pair = device::pair(config, number, source, right);
                     if pair.valid != 0 {
-                        expected.push([
-                            pair.fragment as u32,
-                            (pair.fragment >> 32) as u32,
-                            pair.info,
-                            pair.x_bits,
-                        ]);
+                        let meta = if number == 3 {
+                            pair.fragment
+                        } else {
+                            pair.meta
+                        };
+                        expected.push([meta as u32, (meta >> 32) as u32, pair.info, pair.x_bits]);
                     }
                 }
             }
@@ -625,7 +661,8 @@ mod tests {
         }
         assert!(!expected.is_empty());
         let pairs = ((entries.len() - length) * active.len()) as u32;
-        let mut gpu = Resident::new(context, &params, entries.len())?;
+        let mut gpu = Resident::new(context, params, entries.len())?;
+        gpu.parameters[31] = pass.0;
         gpu.input
             .copy_from_host(&gpu.stream, &entries)
             .map_err(gpu_error)?;
@@ -639,7 +676,7 @@ mod tests {
         }
         for budget in [pairs - 1, pairs] {
             gpu.configure(
-                3,
+                number,
                 0..length,
                 entries.len(),
                 entries.len(),

@@ -52,11 +52,14 @@ For PoS2, add this alongside `druid_garden` under `harvester_configs`:
     max_qualities: 32
     deadline_ms: 20000
     parallelism: 1
+    disk_parallelism: 1
 ```
 
 Choose `vulkan` for supported AMD/NVIDIA compute, or `cuda` with an absolute `cuda_helper` path to the [installed CUDA helper](../plotter/cuda/README.md). `auto` is the default: it prefers a working CUDA helper, then hardware Vulkan, then CPU if neither GPU backend is available. A helper installed beside `dgx` is discovered automatically. Explicit GPU selections fail rather than silently switching to CPU. Automatic fallback happens during backend selection; proof failures do not retry on CPU.
 
 Limits apply per recovery; parallel jobs multiply memory use. Device ordinals differ between backends. Proofs are independently verified before submission, but proof counters alone do not establish accepted blocks.
+
+For DGXP on separate Unix filesystem devices, `disk_parallelism` allows up to 16 simultaneous quality scans per signage point within `memory_mib`. Budget 256 MiB per k28 reader. Keep the default of one on a single spindle, including multiple partitions. See the [cold-read replay](../plotter/README.md#cold-reads-and-spinning-disks) before sizing a farm.
 
 ## Pool settings
 

@@ -16,6 +16,8 @@ mod full_resident;
 mod group_kernels;
 mod group_packing;
 mod indexed_group;
+mod layered;
+mod layered_kernels;
 mod packing;
 mod packing_kernels;
 mod quality_scan;
@@ -650,8 +652,9 @@ struct Arguments {
         conflicts_with_all = ["probe_device", "prove_plot", "packed", "dense", "indexed", "ranked", "full_gpu_tables", "index"]
     )]
     rectangles: bool,
-    /// Write DGXP v1, the default for one .dgplot file. CUDA computes the
-    /// fragments and the CPU encodes them. Requires --count 1.
+    /// Write DGXP v1, the default for one .dgplot file. At k28 strengths 2–4
+    /// CUDA can also detect rectangles and compute the suffix intervals.
+    /// Requires --count 1.
     #[arg(
         long,
         group = "member_layout",
@@ -910,7 +913,7 @@ fn main() -> Result<(), Error> {
         .as_deref()
         .ok_or_else(|| Error::other("output required"))?;
     let cancelled = AtomicBool::new(false);
-    if args.ranked || args.rectangles {
+    if args.ranked || args.rectangles || args.uses_layered() {
         return ranked_group::create(&args, &request, output, limits, &cancelled);
     }
     let layout = args.layout();
@@ -930,30 +933,6 @@ fn main() -> Result<(), Error> {
     } else {
         dg_xch_plotter::SignatureProfile::Bls12381Aug
     };
-    if args.uses_layered() {
-        eprintln!(
-            "DGXP v1 uses CUDA for plot construction and CPU storage encoding. Allow 256 MiB per active k28 reader."
-        );
-        let info = dg_xch_plotter::packed::create_layered_with_engine(
-            &request,
-            profile,
-            output,
-            args.group_members,
-            limits,
-            &cancelled,
-            |params, limits, stop| {
-                let mut engine = CudaHasher::new(&params, args.device)?;
-                dg_xch_pos2::compact::CompactPlot::build_with_engine(
-                    params,
-                    limits,
-                    stop,
-                    &mut engine,
-                )
-            },
-        )?;
-        println!("{info:?}");
-        return Ok(());
-    }
     if args.indexed && args.group_members > 1 {
         let info = indexed_group::create(
             &request,

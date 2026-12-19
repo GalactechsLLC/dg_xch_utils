@@ -21,6 +21,7 @@ use dg_xch_pos2::{
     compute::{allocate, check_cancelled},
     plotting::PlotLimits,
 };
+pub use directory::ChallengeBuffers;
 pub(crate) use directory::{Directory, valid_index};
 pub use directory::{layered_reader_bytes, ranked_reader_bytes, rectangle_reader_bytes};
 pub use layered::LayeredGuide;
@@ -90,10 +91,10 @@ impl Batch {
             if i.is_multiple_of(4096) {
                 check_cancelled(cancelled)?;
             }
-            if word == u32::MAX || self.directory.joint != (word >> 31 != 0) {
+            if word == u32::MAX || self.directory.coding.joint() != (word >> 31 != 0) {
                 return Err(invalid("inconsistent ranked device token"));
             }
-            let (n, len, terminal) = if self.directory.joint {
+            let (n, len, terminal) = if self.directory.coding.joint() {
                 (
                     ((word >> 12) & 2047) as usize,
                     (word & 4095) as usize,
@@ -118,19 +119,41 @@ impl Batch {
         mut values: &[u64],
         amount: usize,
         dict: Option<Alphabet<'_>>,
+        intervals: Option<&[[u32; 4]]>,
         cancelled: &AtomicBool,
     ) -> Result<()> {
-        let shift = self.k + RANKED_BITS + if dict.is_some() { 0 } else { 6 };
+        let bundled = self.directory.coding.bundled();
+        if intervals.is_some_and(|v| !bundled || v.len() != values.len()) {
+            return Err(invalid("wrong number of layered intervals"));
+        }
+        let shift = self.k
+            + RANKED_BITS
+            + if bundled {
+                codec::BUNDLE_BITS
+            } else if dict.is_some() {
+                0
+            } else {
+                6
+            };
+        let window = if bundled {
+            BATCH / codec::BUNDLE
+        } else {
+            BATCH
+        };
         // Chunks are consecutive in both the full-value and device-word forms.
-        let mut spans = allocate(BATCH)?;
-        for start in (0..amount).step_by(BATCH) {
+        let mut spans = allocate(window)?;
+        for start in (0..amount).step_by(window) {
             check_cancelled(cancelled)?;
-            let count = (amount - start).min(BATCH);
+            let count = (amount - start).min(window);
             spans.clear();
             for i in self.next..self.next + count {
                 let n = values.partition_point(|&v| v >> shift <= i as u64);
                 let (here, rest) = values.split_at(n);
-                spans.push(here);
+                let device = intervals.map(|all| {
+                    let begin = all.len() - values.len();
+                    &all[begin..begin + n]
+                });
+                spans.push((here, device));
                 values = rest;
             }
             if self.regions.len() < count {
@@ -141,34 +164,30 @@ impl Batch {
                 .par_iter_mut()
                 .enumerate()
                 .try_for_each(|(i, region)| {
+                    let (words, device) = spans[i];
+                    if let Some(intervals) = device {
+                        return region.encode_device_bundle(
+                            self.k,
+                            (self.next + i) as u64,
+                            words,
+                            intervals,
+                            cancelled,
+                        );
+                    }
                     region.encode(
                         self.k,
                         (self.next + i) as u64,
-                        spans[i],
+                        words,
                         dict,
-                        self.directory.joint,
+                        self.directory.coding.joint(),
                         cancelled,
                     )?;
-                    region.validate_halves(self.k, dict.is_some_and(Alphabet::layered))
+                    if !bundled {
+                        region.validate_halves(self.k, dict.is_some_and(Alphabet::layered))?;
+                    }
+                    Ok::<_, std::io::Error>(())
                 })?;
-            for region in batch {
-                let (body, terminal) =
-                    if self.directory.joint && region.count <= super::indexed::model::MAX {
-                        let (&end, body) = region
-                            .bytes
-                            .split_last()
-                            .ok_or_else(|| invalid("missing ranked terminal"))?;
-                        (body, Some(end))
-                    } else {
-                        (&region.bytes[..], None)
-                    };
-                self.directory
-                    .push(self.k, region.count, body.len(), terminal)?;
-                output.write_all(body)?;
-                if region.count > 512 {
-                    *region = Region::default();
-                }
-            }
+            self.directory.write_batch(output, self.k, batch)?;
             self.next += count;
         }
         if !values.is_empty() {
@@ -210,9 +229,22 @@ fn write_group<W: Write + Seek>(
     let group_id = first
         .group_id()
         .ok_or_else(|| invalid("missing ranked group ID"))?;
-    group::write_header(output, magic, first, meta_group, group_size, memo, 0)?;
+    // Keep the member index on the same disk read as the header. The
+    // offset immediately after the memo distinguishes it from a trailer.
+    let front = magic == super::LAYERED_MAGIC && first.k() == 28;
+    let index = if front {
+        group::HEADER_BYTES + memo.len() as u64
+    } else {
+        0
+    };
+    group::write_header(output, magic, first, meta_group, group_size, memo, index)?;
     let mut output = BufWriter::with_capacity(256 << 10, output);
     let mut ends = allocate(usize::from(group_size))?;
+    if front {
+        for _ in 0..group_size {
+            output.write_all(&[0; 8])?;
+        }
+    }
     for i in 0..group_size {
         check_cancelled(cancelled)?;
         let params = ProofParams::for_group(group_id, i, meta_group, first.k(), first.strength())?;
@@ -220,13 +252,21 @@ fn write_group<W: Write + Seek>(
         ends.push(output.stream_position()?);
     }
     check_cancelled(cancelled)?;
-    let trailer = output.stream_position()?;
+    let payload_end = output.stream_position()?;
+    if front {
+        output.seek(SeekFrom::Start(index))?;
+    }
     for end in ends {
         output.write_all(&end.to_le_bytes())?;
     }
-    let end = output.stream_position()?;
-    output.seek(SeekFrom::Start(42))?;
-    output.write_all(&trailer.to_le_bytes())?;
+    let end = if front {
+        payload_end
+    } else {
+        let end = output.stream_position()?;
+        output.seek(SeekFrom::Start(42))?;
+        output.write_all(&payload_end.to_le_bytes())?;
+        end
+    };
     output.seek(SeekFrom::Start(end))?;
     output.flush()
 }
@@ -259,7 +299,7 @@ pub fn write_ranked_group(
     )
 }
 
-fn write_member<W: Write>(
+fn write_member<W: Write + Seek>(
     out: &mut W,
     params: ProofParams,
     member: RankedMember,
@@ -308,7 +348,7 @@ fn write_member<W: Write>(
             }
             check_cancelled(cancelled)?;
             write_map(out, &params, &bitmap)?;
-            batch.append(out, &words, count, None, cancelled)?;
+            batch.append(out, &words, count, None, None, cancelled)?;
             batch.directory.finish(out, k, &bitmap, cancelled)
         }
         RankedMember::Compact(plot) => {
@@ -325,9 +365,11 @@ fn write_member<W: Write>(
                 plot.fragments(),
                 count,
                 Some(Alphabet {
+                    bundled: false,
                     codec: &codec,
                     map: &map,
                 }),
+                None,
                 cancelled,
             )?;
             batch.directory.finish(out, k, &map, cancelled)
@@ -363,13 +405,22 @@ pub fn write_rectangle_group(
     )
 }
 
-/// DGXP v1 accepts compact residuals or accelerated region bodies produced
-/// with this member's exact guide. Device tokens use the same joint terminal
-/// layout as DGXT rectangles.
+/// DGXP v1 accepts compact residuals, precomputed intervals or region
+/// bodies produced with this member's exact guide. Device region tokens
+/// use the same joint terminal layout as DGXT rectangles.
 pub enum LayeredMember {
     Compact {
         table: RectangleTable,
         plot: CompactPlot,
+    },
+    /// A trusted accelerator supplies the strictly increasing residuals
+    /// and one interval record per value. The four words are the band
+    /// start with the weight index in its high byte, band total, suffix
+    /// start and suffix total. Band width is ceil(suffix total / 4).
+    Bundled {
+        guide: LayeredGuide,
+        values: Vec<u64>,
+        intervals: Vec<[u32; 4]>,
     },
     Regions {
         guide: LayeredGuide,
@@ -379,18 +430,14 @@ pub enum LayeredMember {
 }
 
 impl LayeredMember {
-    pub(super) fn from_plot(
-        plot: CompactPlot,
-        memory_bytes: u64,
-        cancelled: &AtomicBool,
-    ) -> Result<Self> {
-        let (table, plot) = RectangleTable::split(plot, memory_bytes, cancelled)?;
+    pub fn from_plot(plot: CompactPlot, memory_bytes: u64, cancelled: &AtomicBool) -> Result<Self> {
+        let (table, plot) = RectangleTable::split(plot, memory_bytes, true, cancelled)?;
         Ok(Self::Compact { table, plot })
     }
 }
 
 fn write_layered_member(
-    out: &mut impl Write,
+    out: &mut (impl Write + Seek),
     params: ProofParams,
     member: LayeredMember,
     cancelled: &AtomicBool,
@@ -398,11 +445,23 @@ fn write_layered_member(
     check_cancelled(cancelled)?;
     let k = params.k();
     let mut batch = Batch::new(k, true);
-    batch.directory.layered = true;
+    batch.directory.coding = directory::Coding::Layered;
     match member {
         LayeredMember::Compact { table, plot } => {
             if plot.params() != &params {
                 return Err(invalid("incorrect layered plot member"));
+            }
+            // A dense or unusual member may need individual raw regions.
+            // Check before writing any bundle and keep the marker uniform
+            // across all rows of this member.
+            let shift = k + RANKED_BITS + codec::BUNDLE_BITS;
+            let values = plot.fragments();
+            let bundled = !values
+                .par_iter()
+                .zip(values.par_iter().skip(super::indexed::model::MAX))
+                .any(|(first, last)| first >> shift == last >> shift);
+            if bundled {
+                batch.directory.start_bundled(out, k, params.strength())?;
             }
             let fields = codec::Fields::new(params.clone())?;
             let degrees = layered::degrees(&fields, plot.fragments(), cancelled)?;
@@ -411,11 +470,30 @@ fn write_layered_member(
             batch.append(
                 out,
                 plot.fragments(),
-                1usize << (k - RANKED_BITS),
+                (1usize << (k - RANKED_BITS)) / if bundled { codec::BUNDLE } else { 1 },
                 Some(Alphabet {
+                    bundled,
                     codec: &fields,
                     map: &guide.map,
                 }),
+                None,
+                cancelled,
+            )?;
+            batch.directory.finish(out, k, &guide.wire, cancelled)
+        }
+        LayeredMember::Bundled {
+            guide,
+            values,
+            intervals,
+        } => {
+            batch.directory.start_bundled(out, k, params.strength())?;
+            guide.table.write_layered(out, &params, &guide.wire)?;
+            batch.append(
+                out,
+                &values,
+                1usize << (k - RANKED_BITS - codec::BUNDLE_BITS),
+                None,
+                Some(&intervals),
                 cancelled,
             )?;
             batch.directory.finish(out, k, &guide.wire, cancelled)

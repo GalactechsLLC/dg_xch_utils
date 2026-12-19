@@ -64,6 +64,32 @@ impl Plot {
     }
 }
 
+/// Create a DGXP v1 group one member at a time. The resident pipeline
+/// downloads only sorted fragments and frees the GPU tables before the
+/// shared host encoder builds the guide and residuals.
+pub fn create_layered(
+    request: &PlotRequest,
+    profile: crate::SignatureProfile,
+    destination: &Path,
+    group_size: u16,
+    limits: PlotLimits,
+    cancelled: &AtomicBool,
+    ordinal: usize,
+) -> Result<PlotInfo, Error> {
+    crate::packed::create_layered_with_engine(
+        request,
+        profile,
+        destination,
+        group_size,
+        limits,
+        cancelled,
+        |params, limits, cancelled| match Plot::build(params, ordinal, limits, cancelled)? {
+            Plot::Device(plot) => plot.download(cancelled),
+            Plot::Host(plot) => Ok(plot),
+        },
+    )
+}
+
 pub fn create(
     request: &PlotRequest,
     destination: &Path,
@@ -90,10 +116,7 @@ pub fn create_for_profile(
     ordinal: usize,
 ) -> Result<PlotInfo, Error> {
     if crate::packed::destination(destination) {
-        return Err(Error::new(
-            std::io::ErrorKind::Unsupported,
-            "the Vulkan resident writer requires .gplot or .plot output",
-        ));
+        return create_layered(request, profile, destination, 1, limits, cancelled, ordinal);
     }
     create_with_writer_for_profile(
         request,

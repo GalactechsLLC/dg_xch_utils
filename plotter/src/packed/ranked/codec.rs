@@ -1,5 +1,6 @@
 //! A fragment's high bits stay in challenge order. DGXT ranked and rectangles
-//! rank six low bits. DGXP v1 uses a weighted seven-bit alphabet. Both ends
+//! rank six low bits. DGXP v1 uses a weighted seven-bit alphabet, with
+//! two more weighted bits for bundled regions. Both ends
 //! derive the alphabet from the public fragment codec and the same member-local map.
 //! This is a lossless code, including when many values share a high prefix.
 use super::layered::alphabet::{self, Choices};
@@ -18,6 +19,13 @@ use std::io::Result;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub(super) const MAX_COUNT: usize = 8192;
+// A DGXP bundle shares one arithmetic interval across eight adjacent
+// ranked regions. The challenge set boundaries stay the same.
+pub(super) const BUNDLE_BITS: u8 = 3;
+pub(super) const BUNDLE: usize = 1 << BUNDLE_BITS;
+const BAND_BITS: u32 = 2;
+const BANDS: usize = 1 << BAND_BITS;
+const BUNDLE_LOW: u32 = alphabet::LOW + BAND_BITS;
 const LOW: u32 = 6;
 const MASK: u64 = (1 << LOW) - 1;
 
@@ -133,11 +141,78 @@ impl MapBuilder {
 
 #[derive(Clone, Copy)]
 pub(super) struct Alphabet<'a> {
+    pub bundled: bool,
     pub codec: &'a Fields,
     pub map: &'a [u8],
 }
 
 impl Alphabet<'_> {
+    fn coordinate_bits(self) -> u32 {
+        self.codec.k()
+            + if self.bundled {
+                u32::from(BUNDLE_BITS)
+            } else {
+                0
+            }
+    }
+    // Code the upper suffix bits by the total weight of each 128-symbol
+    // band. Round up after dividing by four so even an all-high alphabet
+    // fits the 24-bit normalized interval, with no zero-width band.
+    fn bands(self, prefix: u64) -> ([Choices; BANDS], [u32; BANDS], u32) {
+        let bands = std::array::from_fn(|j| {
+            Choices::new(self.codec, self.map, prefix | ((j as u64) << alphabet::LOW))
+        });
+        let widths = bands.each_ref().map(|b| b.total().div_ceil(BANDS as u32));
+        let total = widths.iter().sum();
+        (bands, widths, total)
+    }
+
+    fn encode_layered(
+        self,
+        code: &mut Encoder,
+        words: &[u64],
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        if self.bundled {
+            encode_high::<BUNDLE_LOW>(code, words, self.coordinate_bits() - BAND_BITS);
+            for (i, &v) in words.iter().enumerate() {
+                if i.is_multiple_of(64) {
+                    check_cancelled(cancelled)?;
+                }
+                let prefix = v >> BUNDLE_LOW << BUNDLE_LOW;
+                let selected = (v >> alphabet::LOW) as usize & (BANDS - 1);
+                let (bands, widths, total) = self.bands(prefix);
+                code.interval(widths[..selected].iter().sum(), widths[selected], total);
+                bands[selected].encode(code, v)?;
+            }
+        } else {
+            encode_high::<{ alphabet::LOW }>(code, words, self.coordinate_bits());
+            for &v in words {
+                Choices::new(self.codec, self.map, v & !127).encode(code, v)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_suffix(self, code: &mut Decoder<'_>, high: u64) -> Result<u64> {
+        if !self.bundled {
+            let prefix = high << alphabet::LOW;
+            return Ok(prefix | Choices::new(self.codec, self.map, prefix).decode(code)?);
+        }
+        let prefix = high << BUNDLE_LOW;
+        let (bands, widths, total) = self.bands(prefix);
+        let point = code.point(total);
+        let mut start = 0;
+        for (j, width) in widths.into_iter().enumerate() {
+            if point < start + width {
+                code.interval(start, width, total);
+                return Ok(prefix | (j as u64) << alphabet::LOW | bands[j].decode(code)?);
+            }
+            start += width;
+        }
+        Err(invalid("invalid layered suffix band"))
+    }
+
     // The layout determines the decoded map size before constructing an
     // alphabet. DGXT ranked and rectangles use one bit per label, DGXP v1 two.
     pub(super) fn layered(self) -> bool {
@@ -277,6 +352,57 @@ pub(super) struct Region {
 }
 
 impl Region {
+    pub fn encode_device_bundle(
+        &mut self,
+        k: u8,
+        index: u64,
+        words: &[u64],
+        intervals: &[[u32; 4]],
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        check_cancelled(cancelled)?;
+        let bits = u32::from(k + BUNDLE_BITS) - BAND_BITS;
+        validate_bundle(words, k)?;
+        if words.len() != intervals.len()
+            || words.windows(2).any(|v| v[0] >= v[1])
+            || words.iter().any(|v| v >> (bits + BUNDLE_LOW) != index)
+        {
+            return Err(invalid("invalid layered device values"));
+        }
+        self.count = words.len();
+        self.bytes.clear();
+        self.code.start_directory();
+        encode_high::<BUNDLE_LOW>(&mut self.code, words, bits);
+        for (&value, &[tag, total, start, sum]) in words.iter().zip(intervals) {
+            let Some(&weight) = alphabet::WEIGHTS.get((tag >> 24) as usize) else {
+                return Err(invalid("invalid layered device weight"));
+            };
+            let band = tag & 0xff_ffff;
+            let width = sum.div_ceil(BANDS as u32);
+            let selected = (value >> alphabet::LOW) as usize & (BANDS - 1);
+            // Validate bounds before the range encoder multiplies or adds
+            // device-provided coordinates. Unselected bands have positive mass.
+            if !(128..=1 << 24).contains(&sum)
+                || start > sum
+                || weight > sum - start
+                || total > 1 << 24
+                || band > total
+                || width > total - band
+                || (selected == 0) != (band == 0)
+                || (selected + 1 == BANDS) != (band + width == total)
+            {
+                return Err(invalid("invalid layered device interval"));
+            }
+            self.code.interval(band, width, total);
+            self.code.interval(start, weight, sum);
+        }
+        self.bytes.extend_from_slice(self.code.finish_aligned());
+        if !valid_region(self.count, self.bytes.len()) {
+            return Err(invalid("invalid layered device bundle length"));
+        }
+        Ok(())
+    }
+
     pub fn validate_halves(&self, k: u8, layered: bool) -> Result<()> {
         // A DGXT ranked or rectangles device word has six extra low bits.
         validate_halves(&self.words, k + if layered { 6 } else { 12 })
@@ -308,7 +434,7 @@ impl Region {
             }
             prev = Some(v);
             let word = if let Some(dict) = alphabet {
-                if v >> (k + 7) != index {
+                if v >> (dict.coordinate_bits() + alphabet::LOW) != index {
                     return Err(invalid("fragment outside ranked region"));
                 }
                 if layered.is_some() {
@@ -331,6 +457,9 @@ impl Region {
             self.words.push(word);
         }
         self.count = self.words.len();
+        if layered.is_some_and(|a| a.bundled) {
+            validate_bundle(&self.words, k)?;
+        }
         if self.count > MAX {
             for &word in &self.words {
                 self.bytes.extend_from_slice(&word.to_le_bytes());
@@ -338,10 +467,7 @@ impl Region {
         } else {
             self.code.start_directory();
             if let Some(dict) = layered {
-                encode_high::<{ alphabet::LOW }>(&mut self.code, &self.words, u32::from(k));
-                for &v in &self.words {
-                    Choices::new(dict.codec, dict.map, v & !127).encode(&mut self.code, v)?;
-                }
+                dict.encode_layered(&mut self.code, &self.words, cancelled)?;
             } else {
                 encode_high::<12>(&mut self.code, &self.words, u32::from(k) + 1);
                 for &word in &self.words {
@@ -369,6 +495,17 @@ pub(super) fn validate_halves(sorted: &[u64], bit: u8) -> Result<()> {
     let mid = sorted.partition_point(|&x| (x >> bit) & 1 == 0);
     if !(1..=4096).contains(&mid) || !(1..=4096).contains(&(sorted.len() - mid)) {
         return Err(invalid("invalid ranked challenge set size"));
+    }
+    Ok(())
+}
+
+// Bundles use only the coded path. Every original challenge set must
+// still be present. The total cap also bounds each set below 4096.
+fn validate_bundle(sorted: &[u64], k: u8) -> Result<()> {
+    if sorted.len() > MAX
+        || sorted.chunk_by(|a, b| a >> (k + 6) == b >> (k + 6)).count() != 2 * BUNDLE
+    {
+        return Err(invalid("invalid layered bundle coverage"));
     }
     Ok(())
 }
@@ -448,7 +585,7 @@ fn decode_layered(
     terminal: Option<u8>,
     cancelled: &AtomicBool,
 ) -> Result<Vec<u64>> {
-    let k = dict.codec.k();
+    let k = dict.coordinate_bits();
     let mut out = allocate(n)?;
     if n > MAX {
         for word in bytes.as_chunks::<8>().0 {
@@ -464,18 +601,21 @@ fn decode_layered(
         }
         let mut code = Decoder::ranked(bytes, terminal)?;
         out.resize(n, 0);
-        decode_high(&mut code, &mut out, index << k, k);
+        let bits = if dict.bundled { k - BAND_BITS } else { k };
+        decode_high(&mut code, &mut out, index << bits, bits);
         for (i, v) in out.iter_mut().enumerate() {
             if i.is_multiple_of(64) {
                 check_cancelled(cancelled)?;
             }
-            let prefix = *v << alphabet::LOW;
-            *v = prefix | Choices::new(dict.codec, dict.map, prefix).decode(&mut code)?;
+            *v = dict.decode_suffix(&mut code, *v)?;
         }
         code.finish_short()?;
     }
     if out.windows(2).any(|w| w[0] >= w[1]) {
         return Err(invalid("unordered layered fragments"));
+    }
+    if dict.bundled {
+        validate_bundle(&out, dict.codec.k() as u8)?;
     }
     Ok(out)
 }
@@ -506,6 +646,7 @@ mod tests {
             for i in [a, b] {
                 map[i >> 3] |= 1 << (i & 7);
                 let dict = Alphabet {
+                    bundled: false,
                     codec: &codec,
                     map: &map,
                 };
@@ -519,6 +660,7 @@ mod tests {
                 assert_eq!(dict.symbols(prefix), expected);
             }
             let dict = Alphabet {
+                bundled: false,
                 codec: &codec,
                 map: &map,
             };

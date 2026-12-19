@@ -1,3 +1,4 @@
+pub use crate::packed::ranked::ChallengeBuffers;
 use crate::{PlotInfo, group::GroupChunk, inspect_reader, invalid, read_u64};
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_pos_common::finite_state_entropy::{
@@ -43,7 +44,7 @@ pub struct PlotReader<R = File> {
 
 impl PlotReader<File> {
     pub fn open(path: &Path, testnet: bool, memory_bytes: u64) -> Result<Self, Error> {
-        Self::open_file(path, testnet, memory_bytes, false)
+        Self::open_file(path, testnet, memory_bytes, None)
     }
 
     /// Open a short-lived farming reader. For indexed files only the run
@@ -55,16 +56,32 @@ impl PlotReader<File> {
         testnet: bool,
         memory_bytes: u64,
     ) -> Result<Self, Error> {
-        Self::open_file(path, testnet, memory_bytes, true)
+        Self::open_for_challenge_with_buffers(
+            path,
+            testnet,
+            memory_bytes,
+            ChallengeBuffers::default(),
+        )
+    }
+
+    /// As [Self::open_for_challenge], with the previous reader's allocations
+    /// available for reuse. No file, directory entries or decoded results carry over.
+    pub fn open_for_challenge_with_buffers(
+        path: &Path,
+        testnet: bool,
+        memory_bytes: u64,
+        buffers: ChallengeBuffers,
+    ) -> Result<Self, Error> {
+        Self::open_file(path, testnet, memory_bytes, Some(buffers))
     }
 
     fn open_file(
         path: &Path,
         testnet: bool,
         memory_bytes: u64,
-        single_challenge: bool,
+        buffers: Option<ChallengeBuffers>,
     ) -> Result<Self, Error> {
-        let reader = Self::open_reader(File::open(path)?, testnet, memory_bytes, single_challenge)?;
+        let reader = Self::open_reader(File::open(path)?, testnet, memory_bytes, buffers)?;
         #[cfg(unix)]
         let reader = {
             let mut reader = reader;
@@ -78,30 +95,55 @@ impl PlotReader<File> {
 }
 
 impl<R: Read + Seek> PlotReader<R> {
+    /// One-shot reader over an existing source, e.g. a metered file. Only
+    /// scratch allocations can be reused between independent plot groups.
+    pub fn from_reader_for_challenge(
+        input: R,
+        testnet: bool,
+        memory_bytes: u64,
+        buffers: ChallengeBuffers,
+    ) -> Result<Self, Error> {
+        Self::open_reader(input, testnet, memory_bytes, Some(buffers))
+    }
+
+    /// Close this reader and retain at most one DGXP member's scratch space.
+    pub fn into_challenge_buffers(self) -> ChallengeBuffers {
+        match self.group {
+            Some(GroupDirectory::Ranked(dir)) => dir.into_challenge_buffers(),
+            _ => ChallengeBuffers::default(),
+        }
+    }
+
     pub fn from_reader(input: R, testnet: bool, memory_bytes: u64) -> Result<Self, Error> {
-        Self::open_reader(input, testnet, memory_bytes, false)
+        Self::open_reader(input, testnet, memory_bytes, None)
     }
 
     fn open_reader(
         mut input: R,
         testnet: bool,
         memory_bytes: u64,
-        single_challenge: bool,
+        buffers: Option<ChallengeBuffers>,
     ) -> Result<Self, Error> {
         if memory_bytes < 1024 * 1024 {
             return Err(invalid("plot reader needs at least 1 MiB"));
         }
         let info = inspect_reader(&mut input)?;
+        let single_challenge = buffers.is_some();
+        let buffers = buffers.filter(|_| info.is_layered());
         if let Some(id) = info.group_id {
             let params =
                 ProofParams::for_group(id.into(), 0, info.meta_group, info.k, info.strength)?;
             let group = if info.is_ranked() {
-                GroupDirectory::Ranked(crate::packed::ranked::Directory::load(
+                let mut dir = crate::packed::ranked::Directory::load(
                     &mut input,
                     &info,
                     memory_bytes,
                     single_challenge,
-                )?)
+                )?;
+                if let Some(spare) = buffers {
+                    dir.reuse(spare);
+                }
+                GroupDirectory::Ranked(dir)
             } else if info.is_indexed() {
                 GroupDirectory::Indexed(crate::packed::indexed::Directory::load(
                     &mut input,

@@ -66,6 +66,7 @@ fn short_termination_and_duplicate_high_bits_roundtrip() {
                 }
             }
             let dict = Alphabet {
+                bundled: false,
                 codec: &codec,
                 map: &map,
             };
@@ -178,6 +179,7 @@ fn invalid_device_words_and_empty_alphabets_are_rejected() {
     let codec = codec::Fields::new(p).unwrap();
     let map = MapBuilder::new(18).unwrap().finish(&RUNNING).unwrap();
     let dict = Alphabet {
+        bundled: false,
         codec: &codec,
         map: &map,
     };

@@ -111,7 +111,7 @@ impl PlotInfo {
         self.has_packed_regions(packed::RECTANGLE_BITS) || self.is_layered()
     }
 
-    /// DGXP v1 weights all 128 suffixes with a three-level member guide.
+    /// DGXP v1 weights every suffix with a three-level member guide.
     pub fn is_layered(&self) -> bool {
         self.has_packed_regions(packed::LAYERED_BITS)
     }

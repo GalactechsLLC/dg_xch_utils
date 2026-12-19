@@ -5,8 +5,8 @@ use crate::{
     packing::wait,
     radix_kernels::kernels as radix,
     rectangle_kernels::{
-        BAD_SELECTION, BINS, CANDIDATE_LIMIT, CHUNK, CHUNKS, DEGREE, DEGREE_LIMIT, EMPTY_HALF,
-        FULL, HALVES, INVALID, LABELS, MISSING, PER_BIN, kernels,
+        BAD_SELECTION, BINS, CANDIDATE_LIMIT, CHUNK, CHUNKS, CYCLE_LIMIT, DEGREE, DEGREE_LIMIT,
+        EMPTY_HALF, FULL, HALVES, INVALID, LABELS, MARKED, MISSING, PER_BIN, kernels,
     },
 };
 use cuda_core::simt::LaunchConfig;
@@ -21,6 +21,8 @@ use std::sync::{Arc, atomic::AtomicBool};
 const BATCH: usize = 1 << 23;
 const _: () = assert!(LABELS.is_multiple_of(BATCH));
 const _: () = assert!(LABELS + CANDIDATE_LIMIT as usize <= u32::MAX as usize);
+const _: () = assert!(CYCLE_LIMIT <= CANDIDATE_LIMIT);
+type Candidates = (Vec<[u32; 4]>, Vec<[u32; 6]>);
 
 fn grid(x: u32, y: u32) -> LaunchConfig {
     LaunchConfig {
@@ -142,6 +144,50 @@ pub(super) fn detect(
     memory_bytes: u64,
     cancelled: &AtomicBool,
 ) -> Result<Option<Vec<[u32; 4]>>> {
+    Ok(detect_impl::<false>(
+        context,
+        stream,
+        entries,
+        count,
+        params,
+        memory_bytes,
+        cancelled,
+    )?
+    .map(|(rectangles, _)| rectangles))
+}
+
+/// DGXP k28 strength 2 additionally returns chordless [a,c,e,b,d,f]
+/// cycles, ordered by b < d < f. If the optional search hits a limit,
+/// keep the complete rectangle result and discard all cycle candidates.
+pub(super) fn detect_layered(
+    context: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    entries: &DeviceBuffer<[u32; 4]>,
+    count: usize,
+    params: &ProofParams,
+    memory_bytes: u64,
+    cancelled: &AtomicBool,
+) -> Result<Option<Candidates>> {
+    detect_impl::<true>(
+        context,
+        stream,
+        entries,
+        count,
+        params,
+        memory_bytes,
+        cancelled,
+    )
+}
+
+fn detect_impl<const LAYERED: bool>(
+    context: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    entries: &DeviceBuffer<[u32; 4]>,
+    count: usize,
+    params: &ProofParams,
+    memory_bytes: u64,
+    cancelled: &AtomicBool,
+) -> Result<Option<Candidates>> {
     check_cancelled(cancelled)?;
     if params.k() != 28
         || params.group_id().is_none()
@@ -274,13 +320,17 @@ pub(super) fn detect(
         };
         found = state.count as usize;
     }
-    drop((rows, columns, row_edges, column_edges, counters));
+    // The original path drops the graph immediately. The optional pass can
+    // tag a spare high bit in each cursor and reuse the candidate buffer.
+    let cycles = LAYERED && params.strength() == 2 && (6..MARKED).contains(&count);
+    let graph = cycles.then_some((rows, columns, row_edges, column_edges, counters));
     context.check_err().map_err(gpu_error)?;
     if found > output.len() {
         return Err(Error::other("invalid CUDA rectangle count"));
     }
     let mut rectangles = allocate::<[u32; 4]>(found)?;
-    if rectangles.capacity() as u64 * size_of::<[u32; 4]>() as u64 > remaining - device_bytes {
+    let host_bytes = rectangles.capacity() as u64 * size_of::<[u32; 4]>() as u64;
+    if host_bytes > remaining - device_bytes {
         return Ok(None);
     }
     if found != 0 {
@@ -297,10 +347,84 @@ pub(super) fn detect(
         .result()
         .map_err(gpu_error)?;
     }
+    let mut cycles = Vec::new();
+    if let Some((rows, columns, row_edges, column_edges, mut counters)) = graph {
+        check_cancelled(cancelled)?;
+        counters
+            .copy_from_host(stream, &[0; 2])
+            .map_err(gpu_error)?;
+        if found != 0 {
+            // Both column labels are validated by rectangle_columns and
+            // rectangle_find. The stream finishes marking before overwriting
+            // the now copied rectangle candidates with six-word cycles.
+            unsafe {
+                module.rectangle_mark_columns(
+                    stream,
+                    grid((found as u32).div_ceil(256), 1),
+                    &output,
+                    found as u32,
+                    columns.cu_deviceptr() as *mut u32,
+                )
+            }
+            .map_err(gpu_error)?;
+        }
+        let width = size_of::<[u32; 6]>();
+        let capacity = CYCLE_LIMIT.min((output.num_bytes() / width) as u32);
+        let mut total = 0;
+        for start in (0..LABELS).step_by(BATCH) {
+            check_cancelled(cancelled)?;
+            unsafe {
+                module.rectangle_find_cycles(
+                    stream,
+                    grid(BATCH as u32 / 256, 1),
+                    start as u32,
+                    &rows,
+                    &columns,
+                    &row_edges,
+                    &column_edges,
+                    output.cu_deviceptr() as *mut [u32; 6],
+                    capacity,
+                    flags,
+                )
+            }
+            .map_err(gpu_error)?;
+            if (start + BATCH).is_multiple_of(4 * BATCH) || start + BATCH == LABELS {
+                let Some(state) = status(context, stream, &counters, cancelled)? else {
+                    return Ok(Some((rectangles, Vec::new())));
+                };
+                total = state.count;
+            }
+        }
+        if total > capacity {
+            return Err(Error::other("invalid CUDA cycle count"));
+        }
+        drop((rows, columns, row_edges, column_edges, counters));
+        context.check_err().map_err(gpu_error)?;
+        // Only the resident entries, output and host rectangles remain.
+        let available = remaining - output.num_bytes() as u64 - host_bytes;
+        if total != 0
+            && u64::from(total) * width as u64 <= available
+            && cycles.try_reserve_exact(total as usize).is_ok()
+            && cycles.capacity() as u64 * width as u64 <= available
+        {
+            cycles.resize(total as usize, [0; 6]);
+            unsafe {
+                cuda_core::sys::cuMemcpyDtoH_v2(
+                    cycles.as_mut_ptr().cast(),
+                    output.cu_deviceptr(),
+                    size_of_val(cycles.as_slice()),
+                )
+            }
+            .result()
+            .map_err(gpu_error)?;
+        } else {
+            cycles = Vec::new();
+        }
+    }
     drop(output);
     context.check_err().map_err(gpu_error)?;
     check_cancelled(cancelled)?;
-    Ok(Some(rectangles))
+    Ok(Some((rectangles, cycles)))
 }
 
 /// Remove every selected value after checking membership. Retain the whole
@@ -498,6 +622,103 @@ pub(super) fn residual(
 mod tests {
     use super::*;
     use dg_xch_pos2::ProofCore;
+
+    #[test]
+    #[ignore = "requires DGX_CUDA_TEST_DEVICE and a hardware CUDA GPU"]
+    fn cuda_cycles_skip_rectangle_columns_and_enforce_capacity() -> Result<()> {
+        let device = std::env::var("DGX_CUDA_TEST_DEVICE")
+            .map_err(Error::other)?
+            .parse::<usize>()
+            .map_err(Error::other)?;
+        let context = CudaContext::new(device).map_err(gpu_error)?;
+        let stream = context.default_stream();
+        let module = kernels::load(&context).map_err(gpu_error)?;
+        let cancelled = AtomicBool::new(false);
+        // A tiny graph with three cycles. The middle cycle touches the
+        // rectangle in rows 6,7 at column 7. Its mark must not interfere
+        // with the third cycle, anchored on the next column.
+        let edges = [
+            [2u32, 0],
+            [1, 2],
+            [0, 1],
+            [5, 7],
+            [6, 5],
+            [7, 6],
+            [4, 7],
+            [4, 7],
+            [8, 9],
+            [8, 10],
+            [10, 9],
+        ];
+        let mut rows = [0u32; 257];
+        let mut columns = [0u32; 257];
+        for (i, pair) in edges.iter().enumerate() {
+            rows[i + 1] = 2 * (i as u32 + 1);
+            for &b in pair {
+                columns[b as usize + 1] += 1;
+            }
+        }
+        rows[edges.len() + 1..].fill(edges.as_flattened().len() as u32);
+        let mut sum = 0;
+        for degree in &mut columns[1..] {
+            sum += std::mem::replace(degree, sum);
+        }
+        let rows = DeviceBuffer::from_host(&stream, &rows).map_err(gpu_error)?;
+        let columns = DeviceBuffer::from_host(&stream, &columns).map_err(gpu_error)?;
+        let row_edges =
+            DeviceBuffer::from_host(&stream, edges.as_flattened()).map_err(gpu_error)?;
+        let column_edges =
+            DeviceBuffer::<u32>::zeroed(&stream, row_edges.len()).map_err(gpu_error)?;
+        let rectangles = DeviceBuffer::from_host(&stream, &[[6u32, 7, 4, 7]]).map_err(gpu_error)?;
+        let output = DeviceBuffer::<[u32; 6]>::zeroed(&stream, 2).map_err(gpu_error)?;
+        let mut counters = DeviceBuffer::<u32>::zeroed(&stream, 2).map_err(gpu_error)?;
+        let flags = counters.cu_deviceptr() as *mut u32;
+        let cols = columns.cu_deviceptr() as *mut u32;
+        unsafe {
+            module.rectangle_columns(
+                &stream,
+                grid(1, 1),
+                &rows,
+                &row_edges,
+                cols,
+                column_edges.cu_deviceptr() as *mut u32,
+                flags,
+            )
+        }
+        .map_err(gpu_error)?;
+        assert!(status(&context, &stream, &counters, &cancelled)?.is_some());
+        unsafe { module.rectangle_mark_columns(&stream, grid(1, 1), &rectangles, 1, cols) }
+            .map_err(gpu_error)?;
+        for capacity in [1, 2] {
+            counters
+                .copy_from_host(&stream, &[0; 2])
+                .map_err(gpu_error)?;
+            unsafe {
+                module.rectangle_find_cycles(
+                    &stream,
+                    grid(1, 1),
+                    0,
+                    &rows,
+                    &columns,
+                    &row_edges,
+                    &column_edges,
+                    output.cu_deviceptr() as *mut [u32; 6],
+                    capacity,
+                    flags,
+                )
+            }
+            .map_err(gpu_error)?;
+            let state = status(&context, &stream, &counters, &cancelled)?;
+            assert_eq!(state.map(|s| s.count), (capacity == 2).then_some(2));
+        }
+        let mut actual = [[0; 6]; 2];
+        output
+            .copy_to_host(&stream, &mut actual)
+            .map_err(gpu_error)?;
+        actual.sort_unstable();
+        assert_eq!(actual, [[2, 0, 1, 0, 1, 2], [8, 9, 10, 8, 9, 10]]);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires DGX_CUDA_TEST_DEVICE and a hardware CUDA GPU"]

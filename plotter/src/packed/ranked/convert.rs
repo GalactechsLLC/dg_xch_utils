@@ -352,6 +352,7 @@ fn convert(
                     let (table, member) = super::RectangleTable::split(
                         plot,
                         (12 << 30) - CONVERSION_MEMORY,
+                        layered,
                         cancelled,
                     )?;
                     return if layered {
@@ -376,6 +377,7 @@ fn convert(
                 };
                 let map = builder.finish(cancelled)?;
                 let dict = Alphabet {
+                    bundled: false,
                     codec: &codec,
                     map: &map,
                 };
@@ -388,11 +390,11 @@ fn convert(
                             return Err(invalid("out-of-order ranked staging block"));
                         }
                         let n = (block.end - block.first) / 2;
-                        batch.append(out, &block.values, n, Some(dict), cancelled)?;
+                        batch.append(out, &block.values, n, Some(dict), None, cancelled)?;
                     }
                 } else {
                     visit_single(&mut input, &dir, &info, cancelled, |values, n| {
-                        batch.append(out, values, n, Some(dict), cancelled)
+                        batch.append(out, values, n, Some(dict), None, cancelled)
                     })?;
                 }
                 batch.directory.finish(out, info.k, &map, cancelled)

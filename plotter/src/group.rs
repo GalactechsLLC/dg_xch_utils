@@ -203,16 +203,26 @@ pub(crate) fn inspect(input: &mut (impl Read + Seek), file_bytes: u64) -> Result
         6
     };
     let chunks = 1u64 << (k - region_bits);
-    let payload_start = HEADER_BYTES + memo_len as u64;
-    if index_offset <= payload_start || index_offset >= file_bytes {
-        return Err(invalid("invalid group index offset"));
-    }
-    let index_bytes = file_bytes - index_offset;
+    let memo_end = HEADER_BYTES + memo_len as u64;
+    let (payload_bytes, index_bytes) = if layered && k == 28 && index_offset == memo_end {
+        // New DGXP k28 files put the same absolute member ends before
+        // the payload. All other layouts still require a trailing index.
+        let bytes = u64::from(group_size) * 8;
+        let payload = file_bytes
+            .checked_sub(memo_end + bytes)
+            .ok_or_else(|| invalid("truncated group index"))?;
+        (payload, bytes)
+    } else {
+        if index_offset <= memo_end || index_offset >= file_bytes {
+            return Err(invalid("invalid group index offset"));
+        }
+        (index_offset - memo_end, file_bytes - index_offset)
+    };
     let valid = if ranked {
         crate::packed::ranked::valid_index(
             k,
             group_size,
-            index_offset - payload_start,
+            payload_bytes,
             index_bytes,
             rectangular,
             layered,

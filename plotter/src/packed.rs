@@ -2,8 +2,9 @@
 //! fragment space, challenge selection and proof format are unchanged.
 //!
 //! DGXP v1 follows a grouped plot header. Each member stores complete
-//! rectangles and a three-level guide for coding seven suffix bits of
-//! every residual fragment. Only the probabilities are approximate.
+//! rectangles and a three-level guide for coding residual suffixes. Bundled
+//! rows use nine weighted bits, individual regions use seven. Only the
+//! probabilities are approximate.
 //!
 //! The separate DGXT namespace keeps the earlier experiments available
 //! for comparisons without assigning them published DGXP versions.
@@ -37,10 +38,11 @@ use std::io::{BufWriter, Read, Result, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-/// DGXP v1 uses an eight-byte trailer entry per member. A private
-/// Golomb test build used this same signature but required at least
-/// 1,024 index bytes for exactly one member. The length checks in
-/// group inspection reject that layout before opening any regions.
+/// DGXP v1 stores one eight-byte absolute end per member. New k28 groups
+/// put this index immediately after the memo. Older groups and smaller
+/// sizes put it at EOF. A private Golomb test build used this signature
+/// with at least 1,024 trailer bytes for exactly one member. Group
+/// inspection rejects that layout before opening any regions.
 pub const MAGIC: &[u8; 5] = b"DGXP\x01";
 pub const LAYERED_MAGIC: &[u8; 5] = MAGIC;
 pub const GOLOMB_MAGIC: &[u8; 5] = b"DGXTG";

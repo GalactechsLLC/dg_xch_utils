@@ -8,10 +8,12 @@
 //! Here the two sides come from the public fragment codec. The same endpoints
 //! also predict which labels occur in the residual bitmap.
 mod components;
+mod cycles;
 mod detect;
 mod predict;
 mod select;
 mod wire;
+pub(super) use wire::requires_layered;
 
 use super::{codec, invalid};
 use dg_xch_pos2::{
@@ -64,11 +66,45 @@ impl RectangleTable {
         candidates: Vec<[u32; 4]>,
         cancelled: &AtomicBool,
     ) -> Result<Self> {
+        Self::build(params, candidates, Vec::new(), false, cancelled)
+    }
+
+    /// As [Self::from_candidates], enabling DGXP v1 Rice sections.
+    /// Feed this table to [Self::into_layered_guide].
+    pub fn from_layered_candidates(
+        params: &ProofParams,
+        candidates: Vec<[u32; 4]>,
+        cancelled: &AtomicBool,
+    ) -> Result<Self> {
+        Self::build(params, candidates, Vec::new(), true, cancelled)
+    }
+
+    /// Supplement a k28 strength-2 member's rectangle candidates with
+    /// [a, c, e, b, d, f] cycles. The producer checks that the rows a,c,e
+    /// contain the pairs (b,d), (b,f), (d,f) respectively, with b < d < f.
+    pub fn from_layered_cycles(
+        params: &ProofParams,
+        candidates: Vec<[u32; 4]>,
+        cycles: Vec<[u32; 6]>,
+        cancelled: &AtomicBool,
+    ) -> Result<Self> {
+        Self::build(params, candidates, cycles, true, cancelled)
+    }
+
+    fn build(
+        params: &ProofParams,
+        candidates: Vec<[u32; 4]>,
+        cycles: Vec<[u32; 6]>,
+        layered: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<Self> {
         check_cancelled(cancelled)?;
         let codec = codec::Fields::new(params.clone())?;
         let k = checked_k(&codec.reference)?;
         let cardinality = 1u32 << k;
         if params.group_id().is_none()
+            || (!cycles.is_empty() && (!layered || k != 28 || params.strength() != 2))
+            || cycles.len() > 1 << 20
             || candidates.len() > 1usize << (k - 5)
             || candidates
                 .par_iter()
@@ -76,7 +112,7 @@ impl RectangleTable {
         {
             return Err(invalid("invalid rectangle candidates"));
         }
-        let (bytes, count) = Self::pack(k, candidates, cancelled)?;
+        let (bytes, count) = Self::pack(k, candidates, cycles, layered, cancelled)?;
         // Use the public decoder even for a freshly created table. The exact
         // set removed from the input must be the one readers will recover.
         // DGXT bitmap prediction and the DGXP v1 guide use the decoded endpoints.
@@ -94,19 +130,30 @@ impl RectangleTable {
         })
     }
 
-    fn pack(k: u8, candidates: Vec<[u32; 4]>, cancelled: &AtomicBool) -> Result<(Vec<u8>, usize)> {
+    fn pack(
+        k: u8,
+        candidates: Vec<[u32; 4]>,
+        cycles: Vec<[u32; 6]>,
+        layered: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<(Vec<u8>, usize)> {
         // The hard cap is common to both layouts. If a dense set exceeds
         // it, replay the original, capped greedy selection.
-        if !candidates.is_empty()
-            && let Some((mut rows, mut other, count)) =
+        if (!candidates.is_empty() || !cycles.is_empty())
+            && let Some((mut rows, mut other, mut count)) =
                 components::collect(k, &candidates, cancelled)?
-            && !other.is_empty()
-            && let Some(bytes) = wire::union(k, &mut rows, &mut other, cancelled)?
         {
-            return Ok((bytes, count));
+            if !cycles.is_empty() {
+                cycles::append(k, &candidates, cycles, &mut other, &mut count, cancelled)?;
+            }
+            if !other.is_empty()
+                && let Some(bytes) = wire::union(k, &mut rows, &mut other, layered, cancelled)?
+            {
+                return Ok((bytes, count));
+            }
         }
         let (mut rows, count) = select::rows(k, candidates, cancelled)?;
-        Ok((wire::encode(k, &mut rows, cancelled)?, count))
+        Ok((wire::encode(k, &mut rows, layered, cancelled)?, count))
     }
 
     /// Complete sorted fragments covered by the endpoint table.
@@ -126,13 +173,14 @@ impl RectangleTable {
         memory: u64,
         cancelled: &AtomicBool,
     ) -> Result<(Self, super::RankedMember)> {
-        let (table, compact) = Self::split(plot, memory, cancelled)?;
+        let (table, compact) = Self::split(plot, memory, false, cancelled)?;
         Ok((table, super::RankedMember::Compact(compact)))
     }
 
     pub(super) fn split(
         plot: dg_xch_pos2::compact::CompactPlot,
         memory: u64,
+        layered: bool,
         cancelled: &AtomicBool,
     ) -> Result<(Self, dg_xch_pos2::compact::CompactPlot)> {
         let params = plot.params();
@@ -151,8 +199,15 @@ impl RectangleTable {
             return Err(invalid("insufficient memory for rectangle selection"));
         }
         let codec = ProofCore::new(params.clone())?.fragment_codec;
-        let candidates = detect::detect(&codec, values, memory, cancelled)?;
-        let table = Self::from_candidates(params, candidates, cancelled)?;
+        let (candidates, cycles) = if layered && k == 28 && params.strength() == 2 {
+            detect::detect_layered(&codec, values, memory, cancelled)?
+        } else {
+            (
+                detect::detect(&codec, values, memory, cancelled)?,
+                Vec::new(),
+            )
+        };
+        let table = Self::build(params, candidates, cycles, layered, cancelled)?;
         if table.fragments.is_empty() {
             return Ok((table, plot));
         }
@@ -228,7 +283,8 @@ impl RectangleTable {
         if self.marks.is_empty() {
             self.marks = hints(codec::bitmap_len(k))?;
         }
-        let (wire, map) = super::layered::shape(k, counts, &self.marks, cancelled)?;
+        let (wire, map) =
+            super::layered::shape(k, self.params.strength(), counts, &self.marks, cancelled)?;
         self.marks = Vec::new();
         Ok(super::LayeredGuide {
             table: self,
@@ -264,7 +320,10 @@ impl RectangleTable {
         bitmap: &[u8],
         cancelled: &AtomicBool,
     ) -> Result<()> {
-        if &self.params != params || bitmap.len() != codec::bitmap_len(params.k()) {
+        if &self.params != params
+            || bitmap.len() != codec::bitmap_len(params.k())
+            || wire::requires_layered(&self.bytes)
+        {
             return Err(invalid("incorrect rectangle member identity or bitmap"));
         }
         self.write_table(out)?;
@@ -283,9 +342,10 @@ impl RectangleTable {
 // The directory gives the exact size of each member prefix. Subtracting
 // the endpoint table leaves the bitmap length. A full-sized bitmap is raw.
 // This also handles DGXT rectangles files with uncompressed bitmaps.
-// Reuse these allocations only in the streamed member slot. The bytes
-// first hold the endpoint table and then the encoded member bitmap. Marks
-// are rebuilt for each member, even on a same-size cache replacement.
+// Reuse these allocations only in the streamed member slot. The bytes hold
+// the endpoint table, then the encoded bitmap or guide. A pipelined reader
+// swaps in the guide buffer once the scan completes. Marks are rebuilt for
+// each member, even on a same-size cache replacement.
 #[derive(Default)]
 pub(super) struct Scratch {
     bytes: Vec<u8>,
@@ -309,24 +369,53 @@ impl Scratch {
         self.storage(len, len)
     }
 
+    pub fn scan(
+        &mut self,
+        codec: &codec::Fields,
+        prefix: &Prefix,
+        focus: Option<Regions>,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<u64>> {
+        if prefix.endpoints == 0 {
+            return Ok(Vec::new());
+        }
+        let extra = wire::scan(
+            codec,
+            &self.bytes[..prefix.endpoints],
+            focus,
+            &self.marks,
+            cancelled,
+        )?;
+        if focus.is_none() || codec.k() < 26 {
+            self.bytes = Vec::new();
+        }
+        Ok(extra)
+    }
+
+    pub fn swap_guide(&mut self, map: &mut Vec<u8>) {
+        debug_assert_eq!(self.bytes.len(), map.len());
+        std::mem::swap(&mut self.bytes, map);
+    }
+
     pub fn decode_map(&self, map: &mut [u8], cancelled: &AtomicBool) -> Result<()> {
         predict::decode(&self.bytes, &self.marks, map, cancelled)
     }
 
     pub fn decode_layered(&self, k: u8, map: &mut [u8], cancelled: &AtomicBool) -> Result<()> {
-        super::layered::decode(k, &self.bytes, &self.marks, map, cancelled)
+        let guide = &self.bytes[..super::layered::wire_bytes(k)];
+        super::layered::decode(k, guide, &self.marks, map, cancelled)
     }
 }
 
 pub(super) struct Prefix {
-    pub extra: Vec<u64>,
+    endpoints: usize,
     pub stored: usize,
 }
 
 impl Prefix {
     pub fn plain(k: u8) -> Self {
         Self {
-            extra: Vec::new(),
+            endpoints: 0,
             stored: codec::bitmap_len(k),
         }
     }
@@ -348,7 +437,7 @@ pub(super) fn read<R: Read>(
     available: u64,
     scratch: &mut Scratch,
     focus: Option<Regions>,
-    cancelled: &AtomicBool,
+    overlap: bool,
     fetch: impl FnOnce(&mut R, &mut [u8]) -> Result<u32>,
 ) -> Result<Prefix> {
     let k = checked_k(&codec.reference)?;
@@ -366,8 +455,9 @@ pub(super) fn read<R: Read>(
     input.read_exact(&mut raw)?;
     let crc = u32::from_le_bytes(raw);
     let stream = focus.is_some() && k >= 26;
-    let bytes = scratch.storage(len, if stream { size * 2 } else { len })?;
-    if fetch(input, bytes)? != crc {
+    let reserve = if stream { size * 2 } else { len };
+    let bytes = scratch.storage(if overlap { reserve } else { len }, reserve)?;
+    if fetch(input, &mut bytes[..len])? != crc {
         return Err(invalid("rectangle checksum mismatch"));
     }
     if stored < size as u64 {
@@ -383,12 +473,8 @@ pub(super) fn read<R: Read>(
     } else {
         scratch.marks = Vec::new();
     }
-    let extra = wire::scan(codec, &scratch.bytes, focus, &scratch.marks, cancelled)?;
-    if !stream {
-        scratch.bytes = Vec::new();
-    }
     Ok(Prefix {
-        extra,
+        endpoints: len,
         stored: stored as usize,
     })
 }

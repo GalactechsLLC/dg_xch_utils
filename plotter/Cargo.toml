@@ -29,3 +29,6 @@ hex = "0.4.3"
 rand = "0.10.3"
 tempfile = "3"
 zeroize = "1.9.1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1.1", features = ["fs"] }

@@ -46,7 +46,12 @@ impl Source<'_> {
                 (self.cap * 2).min(members.len().saturating_mul(super::codec::MAX_COUNT));
             let run = directory::run_size(self.info.is_layered());
             let run_left = run - region % run;
-            let amount = run_left.min(((4 << 20) / max_values).max(1));
+            let mut amount = run_left.min(((4 << 20) / max_values).max(1));
+            // When space permits, end on a bundle boundary to avoid
+            // decoding the same weighted suffixes again in the next batch.
+            if self.info.is_layered() && amount >= super::codec::BUNDLE {
+                amount -= amount % super::codec::BUNDLE;
+            }
             self.end = region + amount;
             let mut room = [self.cap * 2; directory::MAX_RUN];
             for member in members.clone() {

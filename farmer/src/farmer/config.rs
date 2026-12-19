@@ -183,6 +183,9 @@ pub struct Pos2HarvesterConfig {
     pub max_proofs_per_signage_point: Option<usize>,
     pub deadline_ms: u64,
     pub parallelism: usize,
+    /// Maximum concurrent DGXP quality readers per signage point. Each
+    /// needs a distinct filesystem device and a share of memory_mib.
+    pub disk_parallelism: usize,
 }
 
 impl Default for Pos2HarvesterConfig {
@@ -200,6 +203,7 @@ impl Default for Pos2HarvesterConfig {
             max_proofs_per_signage_point: None,
             deadline_ms: 20_000,
             parallelism: 1,
+            disk_parallelism: 1,
         }
     }
 }
@@ -217,6 +221,7 @@ impl Pos2HarvesterConfig {
                 .is_some_and(|limit| !(1..=1024).contains(&limit))
             || !(1..=120_000).contains(&self.deadline_ms)
             || !(1..=32).contains(&self.parallelism)
+            || !(1..=16).contains(&self.disk_parallelism)
             || (self.backend == Pos2Backend::Cpu && self.device != 0)
         {
             return Err(Error::other(
@@ -570,6 +575,18 @@ fn default_signage_point_timeout_seconds() -> u64 {
 #[cfg(test)]
 mod harvester_config_tests {
     use super::*;
+
+    #[test]
+    fn pos2_disk_parallelism_is_opt_in_and_bounded_independently() {
+        let old: Pos2HarvesterConfig = serde_yaml::from_str("parallelism: 2").unwrap();
+        assert_eq!(old.disk_parallelism, 1);
+        for lanes in [0, 1, 2, 16, 17] {
+            let config: Pos2HarvesterConfig =
+                serde_yaml::from_str(&format!("disk_parallelism: {lanes}")).unwrap();
+            assert_eq!(config.parallelism, 1);
+            assert_eq!(config.validate().is_ok(), (1..=16).contains(&lanes));
+        }
+    }
 
     #[test]
     fn common_and_legacy_directories_merge_without_changing_compute_settings() {

@@ -34,6 +34,7 @@ impl LayeredGuide {
 
 pub(super) fn shape(
     k: u8,
+    strength: u8,
     mut counts: Vec<u8>,
     marks: &[AtomicU8],
     cancelled: &AtomicBool,
@@ -58,7 +59,7 @@ pub(super) fn shape(
         .zip(wire.par_chunks_mut(stride * rules.bytes))
         .try_for_each(|((src, context), dest)| -> Result<()> {
             check_cancelled(cancelled)?;
-            let mut scratch = quantize::Scratch::new(rules.labels)?;
+            let mut scratch = quantize::Scratch::new(rules.labels, k, strength)?;
             for ((state, mark), chunk) in src
                 .chunks_exact_mut(rules.labels)
                 .zip(context.chunks_exact(rules.labels / 8))
@@ -94,7 +95,7 @@ pub(super) fn wire_bytes(k: u8) -> usize {
 }
 
 // Count each distinct residual, including the two incidences of a loop.
-// No degree beyond 27 can affect any of the integer quantizer scores.
+// Both encoder tables use the last row for degrees of 27 and above.
 pub(super) fn degrees(codec: &Fields, values: &[u64], cancelled: &AtomicBool) -> Result<Vec<u8>> {
     check_cancelled(cancelled)?;
     let labels = 1usize << codec.k();
