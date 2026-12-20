@@ -26,6 +26,21 @@ Linux defaults to `~/.dgx/config` and `~/.dgx/data`. macOS and Windows use their
 
 The default `hint` feature includes wallet coin indexes. Optional `postgres` and `mmap` features add node storage backends. CUDA needs a [separate helper](../plotter/cuda/README.md). See the [root installation guide](../readme.md#install) for system prerequisites.
 
+## Plot formats
+
+For standard Chia PoS2, use BLS keys and pass `--output k28.gplot` to `dgx plotter create`. The CLI uses the output extension to choose the format. Add `--group-size N` for multiple members. Existing single-member DGX PoS2 plots use `.plot`.
+
+**DGXP v1 is experimental.** Opt in with a `.dgplot` output. To compare a standard group with its compressed copy and restore it for Chia tools, use new destination paths outside the farmer's watched directories.
+
+```sh
+dgx plotter transcode k28.gplot k28.dgplot
+dgx plotter inspect k28.dgplot
+dgx plotter transcode k28.dgplot restored.gplot
+cmp k28.gplot restored.gplot
+```
+
+All three PoS2 formats support BLS and Falcon. Falcon requires a build with `--features falcon` and a compatible development chain. Chia does not yet support Falcon. Gigahorse PoS1 creation uses BLS. See the [plotter guide](../plotter/README.md) for key options, hardware requirements and complete creation commands.
+
 ## Commands and integration
 
 ```sh

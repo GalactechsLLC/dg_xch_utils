@@ -6,7 +6,7 @@ This is a low-level library, not a plot inspector or farmer. Callers remain resp
 
 ## Usage
 
-Import `finite_state_entropy` through this package instead of copying codec implementations into PoS1, PoS2, or the plotter. Version-specific plot layouts and proof rules stay in their own packages.
+Import `finite_state_entropy` through this package to share codec implementations across PoS1, PoS2 and the plotter. The [plotter](../../plotter/README.md#choose-a-format) handles file formats, including standard Chia `.gplot` groups and experimental, opt-in DGXP v1 `.dgplot` compression.
 
 From another top-level workspace crate, add a local dependency:
 

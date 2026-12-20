@@ -23,11 +23,11 @@ This directory pins `nightly-2026-08-28`. Choose your card's architecture (`sm_8
 
 For the farmer, set `backend: cuda`, the CUDA device ordinal, and the same absolute `cuda_helper` path. No private farming keys are passed to the helper.
 
-## Pipeline and limits
+## Standard Chia plots
 
-At k28 strength 2, the full-resident path performs generation, radix sorting, matching, filtering, and output packing on the GPU. For single-member `.gplot` files, CUDA also compresses the regions and compacts them in order. The CPU writes the Rice directory and publishes the file. If the encoding buffers exceed the memory budget or a region outgrows its slot, the streaming writer compresses the sorted fragments on the CPU.
+Use BLS keys for Chia. For one standard grouped PoS2 file, pass `--output group.gplot` and leave `--count` at one. For a single plot on a chain using earlier PoS2 rules, use `--output single.plot`.
 
-Use `--count` above one with the CUDA helper to create independent BLS plots in an existing directory. Each file gets a fresh identity and member index zero. A reusable 1 GiB pinned host buffer lets the next plot start while the previous file is written and synced. The example assumes the farmer public key and pool contract hash are available as hex strings.
+**CUDA batches always write standard `.gplot` files.** Use `--count` above one with an existing output directory, BLS keys, k28, strength 2 and index zero. Each file gets a fresh identity. This example reads the farmer public key and pool contract hash as hex strings.
 
 ```sh
 dg_xch_plotter_cuda --k 28 --strength 2 --count 11 --output "$PLOT_DIRECTORY" \
@@ -35,7 +35,17 @@ dg_xch_plotter_cuda --k 28 --strength 2 --count 11 --output "$PLOT_DIRECTORY" \
   --memory-mib 12288 --max-entries 310000000 --max-work 10000000000
 ```
 
-Batch output uses standard `.gplot` files. For [DGXP v1](../README.md#dgxp-v1-compression), use a `.dgplot` output path and leave `--count` at one. Add `--group-members N` to store multiple members in a single file. The helper processes one member at a time. [Falcon](../README.md#falcon-development-chains) is not yet supported on Chia.
+## Experimental DGXP v1 compression
+
+[DGXP v1](../README.md#dgxp-v1-compression) is opt-in. Use `--output group.dgplot` with `--count 1` and index zero. Leave `--full-gpu-tables` off. Add `--group-members N` to store multiple members in one file. The helper processes one member at a time. Use a compatible DGX farmer or export to standard `.gplot` for Chia tools.
+
+## Falcon development chains
+
+The PoS2 writers for `.gplot`, `.dgplot` and `.plot` support BLS and Falcon. **Chia does not yet support Falcon.** On a [Falcon development chain](../README.md#falcon-development-chains), use `--falcon` with `--count 1` and supply the public plot key ID as `--farmer-key`. Supply the public pool key ID as `--pool-key` or use `--contract`.
+
+## Pipeline and limits
+
+At k28 strength 2, the full-resident path performs generation, radix sorting, matching, filtering, and output packing on the GPU. For single-member `.gplot` files, CUDA also compresses the regions and compacts them in order. The CPU writes the Rice directory and publishes the file. If the encoding buffers exceed the memory budget or a region outgrows its slot, the streaming writer compresses the sorted fragments on the CPU. A reusable 1 GiB pinned host buffer lets the next plot in a batch start while the previous file is written and synced.
 
 For k28 DGXP at strengths 2–4, the CUDA path finds rectangle candidates, removes the selected fragments and counts the remaining labels. Strength 2 also looks for six-edge cycles within a fixed work and memory budget. The CPU selects disjoint patterns and builds the three-level guide. The GPU then computes the weighted suffix intervals in batches of up to 4,194,304 fragments. The CPU range-encodes the result and writes the directory. Allow a 12 GiB managed memory budget plus driver and process overhead. The budget covers host and device buffers, including 24 bytes of host data per residual fragment (about 6 GiB for 2²⁸ fragments).
 

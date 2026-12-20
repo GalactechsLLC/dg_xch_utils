@@ -74,7 +74,11 @@ Open **Plots**, load public keys from an account, and choose an output directory
 
 ![Plotting controls](gui/screenshots/plots-garden-controls.png)
 
-The PoS2 plotter defaults to k28, strength 2. Use grouped `.gplot` files for Chia 3.0. Portable plots require your pool-contract puzzle hash and a separate pool setup.
+**For Chia, use standard grouped PoS2 files (`.gplot`) and BLS keys.** The desktop creates this format on chains using Chia's grouped proof rules. The plotter defaults to k28, strength 2. Portable plots require your pool-contract puzzle hash and a separate pool setup.
+
+[DGXP v1](plotter/README.md#dgxp-v1-compression) is experimental and opt-in. Choose a `.dgplot` output explicitly with the CLI or CUDA helper to try lossless compression. The DGX farmer can read it directly. Export to `.gplot` for Chia tools. Existing PoS1 and single-member DGX PoS2 `.plot` files keep their original formats.
+
+All three PoS2 formats can use BLS or Falcon on chains configured for the corresponding signature and proof rules. **Chia does not yet support Falcon.** See [Falcon development chains](plotter/README.md#falcon-development-chains).
 
 **Do not replace an existing farm yet.** Chia has scheduled Hard Fork 2 for testnet11 at height 5,086,000. Its mainnet activation height is still a placeholder. Successful plotting alone does not establish network eligibility. See [plotter formats and requirements](plotter/README.md).
 

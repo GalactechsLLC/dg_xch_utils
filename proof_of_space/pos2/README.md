@@ -2,6 +2,12 @@
 
 Native Rust PoS2 hashing, fragments, quality chains, verification, and RAM plotting. Chia's implementation is not a runtime dependency.
 
+## Plot formats
+
+Use standard `.gplot` for Chia-compatible groups. To opt into **experimental DGXP v1** compression, give the [plotter](../../plotter/README.md) a `.dgplot` destination. Converting between the two formats preserves the group identity and proof rules. Export to `.gplot` for Chia tools. Legacy single-member `.plot` files remain supported.
+
+Use BLS on Chia. All three PoS2 formats also support Falcon on DGX development chains configured for the corresponding proof rules. Chia does not yet support Falcon.
+
 ## Use in Rust
 
 From a top-level workspace package:
@@ -18,7 +24,7 @@ use dg_xch_pos2::{compact::CompactPlot, params::ProofParams, plotting::PlotLimit
 use std::sync::atomic::AtomicBool;
 
 fn main() -> Result<(), std::io::Error> {
-    let params = ProofParams::new([42; 32].into(), 18, 2, false)?;
+    let params = ProofParams::for_group([42; 32].into(), 0, 0, 18, 2)?;
     let cancelled = AtomicBool::new(false);
     let plot = CompactPlot::build(params, PlotLimits::default(), &cancelled)?;
     println!("table entries: {:?}", plot.table_counts);
@@ -26,7 +32,7 @@ fn main() -> Result<(), std::io::Error> {
 }
 ```
 
-This example uses a legacy k18 plot for development. Use `ProofParams::for_group(group_id, index, meta_group, k, strength)` for a Chia 3.0 plot group.
+This example builds the first member of a k18 test group in memory using a sample group ID. Use `ProofParams::for_group(group_id, index, meta_group, k, strength)` for either grouped format and `ProofParams::new(plot_id, k, strength, testnet)` for a legacy plot.
 
 ## Main interfaces
 

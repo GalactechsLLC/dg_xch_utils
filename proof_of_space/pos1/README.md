@@ -2,7 +2,9 @@
 
 Native PoS1 verification, plot reading, decompression, and plotting primitives.
 
-The original v1 plotting pipeline is not a finished standalone plotter; later plotting phases remain incomplete. Plot parsers and compressed-plot paths still need continued malformed-input testing. This package does not contain PoS2 algorithms.
+The later phases of the original PoS1 plotting pipeline remain incomplete. Plot parsers and compressed-plot paths need continued malformed-input testing.
+
+The farmer supports classic, BladeBit and [Gigahorse](../../plotter/README.md#gigahorse-30-pos1) PoS1 `.plot` files with BLS keys. Experimental DGXP v1 compression and Falcon development keys apply only to PoS2.
 
 ## Usage
 

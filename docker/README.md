@@ -23,6 +23,8 @@ docker compose run --rm --no-deps check-stack --min-height 100 --require-farmer 
 
 Arrange directory ownership for UID 1000 before preparation. The initializer creates test identities and databases; preparation makes matching k28 strength-2 plots. Existing matching plots are retained. Do not reuse a directory containing unrelated files.
 
+The Compose stack prepares single-member DGX PoS2 `.plot` fixtures for its private chain. For standard Chia `.gplot` files or an opt-in trial of experimental DGXP v1 `.dgplot` compression, follow the [plotter guide](../plotter/README.md#choose-a-format) in a separate directory.
+
 Services run through `dgx` inside the image. The separate preparation/check tools are developer utilities. The bridge is internal with no host ports published by default.
 
 The checker requires accepted blocks and matching history, not just healthy containers. Its default timeout is 30 minutes; use `--timeout-seconds` for longer runs.

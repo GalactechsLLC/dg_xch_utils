@@ -1,17 +1,19 @@
 # dg_xch_plotter
 
-Create, inspect, convert and prove plots without a synchronized node. For PoS2, the output extension selects the format.
+Create, inspect, convert and prove plots without a synchronized node. **For Chia PoS2, choose standard `.gplot` output and BLS keys.** The desktop uses this format for grouped plots, and CUDA batches write standard groups. In the CLI, the output extension selects the format.
 
-**Falcon is not yet supported on Chia.** Use BLS keys for Chia. [Falcon](#falcon-development-chains) is a signature option for DGX development chains.
+**DGXP v1 is experimental and opt-in.** Select `.dgplot` explicitly to try compression. Installing or upgrading DGX leaves existing plots in their original formats.
 
 ## Choose a format
 
-| Format | How to create it | When to use it |
-| --- | --- | --- |
-| Standard grouped PoS2 | `dgx plotter create --output group.gplot` | Chia-compatible grouped storage (`chia-pos2 1.0.1`). Use this for interchange with Chia tools. |
-| DGXP v1 grouped PoS2 | `dgx plotter create --output group.dgplot` | Lossless compression for a compatible DGX farmer. Export to `.gplot` for Chia tools. |
-| Legacy DGX PoS2 | `dgx plotter create --output legacy.plot` | One member on a chain using legacy PoS2 rules. The `.plot` extension is also used by unrelated PoS1 formats. |
-| [Gigahorse 3.0 PoS1](#gigahorse-30-pos1) | `dgx plotter create-gh3 --level 30` | CUDA creation of k32 OG plots at levels C29–C33. |
+| Format | Output or command | Key profiles | When to use it |
+| --- | --- | --- | --- |
+| Standard grouped PoS2 | `--output group.gplot` | BLS or Falcon | Use BLS for Chia-compatible grouped storage (`chia-pos2 1.0.1`). |
+| [Experimental DGXP v1](#dgxp-v1-compression) | `--output group.dgplot` | BLS or Falcon | Try lossless compression with a compatible DGX farmer. Export to `.gplot` for Chia tools. |
+| Legacy DGX PoS2 | `--output legacy.plot` | BLS or Falcon | Store one member on a chain using legacy PoS2 rules. |
+| [Gigahorse 3.0 PoS1](#gigahorse-30-pos1) | `dgx plotter create-gh3 --level 30` | BLS | Create k32 OG plots at levels C29–C33 with CUDA. |
+
+**Chia does not yet support Falcon.** All three PoS2 formats support [Falcon on development chains](#falcon-development-chains) configured for the corresponding proof rules. Converting a group preserves its signature profile. Existing PoS1 formats also use the `.plot` extension and have their own readers.
 
 The [network parameters in this checkout](../core/src/consensus/constants.rs) specify k28 for Chia, a testnet11 PoS2 activation height of 5,086,000 and a mainnet placeholder of `0xFFFFFFFA`. The maximum eligible strength is 17 minus the current base filter width. At activation the configured ranges are 2–8 for mainnet and 2–9 for testnet11. Check activation and eligibility on your network before replacing existing plots.
 
@@ -22,24 +24,24 @@ Run from the repository root. Use `dgx init` for first-time local setup.
 ```sh
 cargo install --path cli --locked
 dgx init
-dgx plotter --help
+dgx plotter -- --help
 ```
 
 Set `FARMER_PUBLIC_KEY` to your 48-byte BLS farmer public key and `POOL_CONTRACT_HASH` to your 32-byte pool-contract puzzle hash, both as hex without `0x`. For a pool-public-key memo, replace `--contract "$POOL_CONTRACT_HASH"` with `--pool-key "$POOL_PUBLIC_KEY"` using a 48-byte public key. Supply exactly one binding. Pool farming also needs an on-chain PlotNFT and [pool setup](../farmer/README.md#pool-settings).
 
-This example makes one DGXP v1 member on the CPU. Use an existing, private output directory. The writer refuses to overwrite an existing file.
+This example makes a standard Chia PoS2 group with one member on the CPU. Use an existing, private output directory. The writer refuses to overwrite an existing file.
 
 ```sh
-dgx plotter create --output k28.dgplot \
+dgx plotter create --output k28.gplot \
   --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH" \
   --k 28 --strength 2 \
   --memory-mib 12288 --max-entries 310000000 --max-work 10000000000
 
-dgx plotter inspect k28.dgplot
+dgx plotter inspect k28.gplot
 ```
 
-- For **DGXP v1**, look for `layout=dgxp-v1` in the inspection output. The writer encodes one member at a time.
-- For a **standard group**, change the output to `k28.gplot`. The standard writer retains fragments from previous members, so increase the memory budget for larger groups.
+- For **standard groups**, increase the memory budget for larger groups. The writer retains fragments from previous members.
+- To opt into **experimental DGXP v1**, change the output to `k28.dgplot`. The writer encodes one member at a time. Run `dgx plotter inspect k28.dgplot` and look for `layout=dgxp-v1`.
 - For a **legacy DGX plot**, change the output to `k28.plot` and keep the group size at one. Use `--testnet` for the legacy testnet hash domain on creation, proving and verification. The file does not record that choice.
 
 For either grouped format, add `--group-size 3` to write three members in one file. Members start at index zero. Grouped plots use the same hashing rules across networks.
@@ -50,19 +52,21 @@ PoS2 creation sorts in RAM. Checkpoint/resume, disk sorting and format-2 Benes p
 
 ## DGXP v1 compression
 
+**Experimental.** Use a separate test directory and keep your original group until you have checked restoration and proof recovery. The DGX farmer reads `.dgplot` files directly. Chia tools need a standard `.gplot` export.
+
 DGXP v1 preserves the group identity, memo and exact fragments. Each member encodes repeated pairs of fields as rectangles and uses a three-level guide to compress the remaining fragments. At k28 strength 2, it can also store six-edge cycles using the same endpoint and mask format. The guide lives in the plot. No sidecar is needed.
 
 Use a DGXP v1 build of the farmer, plotter and CUDA helper. The member index follows the farming memo. Each member starts with its run table, rectangle endpoints and guide. Each run keeps its directory beside its data so a cold reader can fetch both in one operation.
 
 The encoder normally groups eight adjacent regions and uses nine weighted suffix bits. If any bundle would contain more than 2,048 residual fragments, the whole member uses individual regions with seven weighted bits.
 
-To compare space savings, **convert the same group**. Two independent BLS creations generate different plot identities. Work outside watched directories and keep the source until the restored file and proof checks pass.
+To compare space savings, **convert the same group**. Two independent BLS creations generate different plot identities. Run the following commands outside watched directories using the standard group created above.
 
 ```sh
-dgx plotter transcode original.gplot packed.dgplot
-dgx plotter inspect packed.dgplot
-dgx plotter transcode packed.dgplot restored.gplot
-cmp original.gplot restored.gplot
+dgx plotter transcode k28.gplot k28.dgplot
+dgx plotter inspect k28.dgplot
+dgx plotter transcode k28.dgplot restored.gplot
+cmp k28.gplot restored.gplot
 ```
 
 The converter preserves the source and requires a new destination. Budget up to 12 GiB of managed RAM for DGXP encoding. For multiple members, allow temporary space beside the output roughly equal to the input size, in addition to the output.
@@ -73,7 +77,7 @@ From the repository root, compare whole-file sizes, random ranges and challenge 
 
 ```sh
 cargo run --release -p dg_xch_plotter --example packed -- \
-  compare original.gplot packed.dgplot --lookups 64 --passes 2
+  compare k28.gplot k28.dgplot --lookups 64 --passes 2
 ```
 
 For one member, add `--exhaustive` to compare every fragment. For multiple members, use the byte comparison above.
@@ -82,17 +86,17 @@ For one member, add `--exhaustive` to compare every fragment. For multiple membe
 
 **Vulkan** is included in the default CLI build. Run `dgx plotter devices` and add `--backend vulkan --device 0` to the PoS2 creation or proving command, replacing `0` with the listed device ordinal. Software adapters are excluded.
 
-**CUDA** uses the separate [NVIDIA helper](cuda/README.md). After building it for your GPU, put the executable on your path or invoke it by absolute path. This example probes device zero and creates a three-member DGXP group.
+**CUDA** uses the separate [NVIDIA helper](cuda/README.md). After building it for your GPU, put the executable on your path or invoke it by absolute path. This example probes device zero and creates a standard Chia group.
 
 ```sh
 dg_xch_plotter_cuda --probe-device --device 0
-dg_xch_plotter_cuda --output group.dgplot --group-members 3 \
+dg_xch_plotter_cuda --output gpu.gplot \
   --device 0 --k 28 --strength 2 \
   --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH" \
   --memory-mib 12288 --max-entries 310000000 --max-work 10000000000
 ```
 
-For one member, omit `--group-members 3`. Keep `--count` at its default of one for DGXP v1. Larger counts create independent files in an existing directory and default to standard `.gplot` storage.
+For a batch of independent standard BLS groups, set `--count` above one and pass an existing directory to `--output`. To try experimental DGXP v1 instead, use `--output group.dgplot` with the default `--count 1`. Add `--group-members 3` to store three members in that file.
 
 For a slower disk, try a single member with `--strength 3 --max-work 20000000000` or `--strength 4 --max-work 40000000000` on the CUDA helper. These are **plotting** work limits. In our k28 trials strength 2 produced the smallest files. Strengths 3 and 4 needed more plotting work but had smaller cold reads and fewer passing groups. Check the network's filter schedule and test proof recovery on the intended farmer.
 
@@ -101,11 +105,11 @@ Both backends can keep k28 strength-2 table generation, sorting and matching on 
 To recover proofs, set `CHALLENGE_HEX` to a 32-byte challenge in hex. Use `--index` for a group member, defaulting to the first. An arbitrary challenge can return no proofs.
 
 ```sh
-dgx plotter prove-plot k28.dgplot --index 0 --challenge "$CHALLENGE_HEX" \
+dgx plotter prove-plot k28.gplot --index 0 --challenge "$CHALLENGE_HEX" \
   --memory-mib 1024 --max-entries 4194304 --max-work 2000000000
 ```
 
-Inspection checks file structure. Proving verifies each recovered proof. To check one separately, encode the 32 bytes of `group_id` from `inspect` in order as hex and use the proof hex from `prove-plot`. Match the member index, meta group, size and strength.
+To test the compressed copy, repeat the command with `k28.dgplot` and the same challenge. Inspection checks file structure. Proving verifies each recovered proof. To check one separately, encode the 32 bytes of `group_id` from `inspect` in order as hex and use the proof hex from `prove-plot`. Match the member index, meta group, size and strength.
 
 ```sh
 dgx plotter verify --group-id "$GROUP_ID_HEX" --index 0 --meta-group 0 \
@@ -197,7 +201,7 @@ Choose `--level` from 29 through 33. The default cache uses up to 38 GiB of RAM 
 
 ## Library use
 
-Use `create` or `create_group` with a `.dgplot` destination for DGXP v1, and `packed::transcode` to convert or restore a group. The `vulkan` feature enables `vulkan::create` for one member and `vulkan::create_layered` for a DGXP v1 group. The shared writer consumes compact fragments from [dg_xch_pos2](../proof_of_space/pos2/README.md).
+Use `create` or `create_group` with a `.gplot` destination for standard grouped PoS2. Choose `.dgplot` to opt into experimental DGXP v1. Use `packed::transcode` to convert or restore a group. The `vulkan` feature enables `vulkan::create` for one member and `vulkan::create_layered` for a DGXP v1 group. The shared writer consumes compact fragments from [dg_xch_pos2](../proof_of_space/pos2/README.md).
 
 `create_in_memory` and `create_in_memory_with_engine` return bounded legacy plot bytes. `reader::PlotReader::from_reader` accepts a cursor or other seekable reader. Set explicit memory, entry, work and cancellation limits. Managed budgets exclude driver allocations and total process RSS.
 
