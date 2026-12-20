@@ -31,15 +31,38 @@ impl DiskHarvester {
         limits: PlotLimits,
         cancelled: &AtomicBool,
     ) -> Result<Self, Error> {
+        Self::open_with_buffers(path, testnet, limits, cancelled, Default::default())
+    }
+
+    fn open_with_buffers(
+        path: &Path,
+        testnet: bool,
+        limits: PlotLimits,
+        cancelled: &AtomicBool,
+        buffers: dg_xch_plotter::reader::ChallengeBuffers,
+    ) -> Result<Self, Error> {
         dg_xch_pos::pos2::compute::check_cancelled(cancelled)?;
         Ok(Self {
-            plot: dg_xch_plotter::reader::PlotReader::open(path, testnet, limits.memory_bytes)?,
+            plot: dg_xch_plotter::reader::PlotReader::open_for_challenge_with_buffers(
+                path,
+                testnet,
+                limits.memory_bytes,
+                buffers,
+            )?,
             limits,
         })
     }
 
     pub fn select_group_member(&mut self, index: u16) -> Result<(), Error> {
         self.plot.select_group_member(index)
+    }
+
+    fn prepare_group_challenge(
+        &mut self,
+        challenge: Bytes32,
+        cancelled: &AtomicBool,
+    ) -> Result<(), Error> {
+        self.plot.prepare_group_challenge(challenge, cancelled)
     }
 
     pub fn params(&self) -> &ProofParams {

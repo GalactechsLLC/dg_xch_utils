@@ -2,6 +2,7 @@ use dg_xch_pos2::plotting::NativePlot;
 use std::io::{Error, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub use crate::group::{group_encoding_tables, write_encoded_group};
 pub use dg_xch_pos2::compact::PackedChunk;
 
 pub fn write_plot(

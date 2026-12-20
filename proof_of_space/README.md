@@ -2,7 +2,9 @@
 
 Compatibility facade and consensus dispatch for PoS1 and PoS2.
 
-Proof versions follow Chia's activation and phase-out rules. Shared entropy code lives in `pos_common`; version-specific algorithms stay in their own packages.
+Proof versions follow Chia's activation and phase-out rules. Shared entropy code lives in `pos_common`. Version-specific algorithms stay in their own packages.
+
+Standard Chia `.gplot` files and experimental DGXP v1 `.dgplot` files use the same grouped PoS2 proof rules. The [plotter](../plotter/README.md) selects DGXP only when you request a `.dgplot` output. Existing PoS1 and legacy PoS2 `.plot` files keep their original proof rules.
 
 ## Usage
 

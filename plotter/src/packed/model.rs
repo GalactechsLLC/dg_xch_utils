@@ -1,0 +1,159 @@
+//! Integer probability tables for the DGXP v1 encoder and reader.
+use std::sync::LazyLock;
+
+pub(super) const MAX: usize = 2048;
+pub(super) const LOG: u32 = 22;
+pub(super) const SCALE: u32 = 1 << LOG;
+pub(super) static MODEL: LazyLock<Model> = LazyLock::new(Model::new);
+
+/// Cumulative counts. Far tails have frequency two and need no table entries.
+pub(super) struct Row {
+    first: usize,
+    cuts: Box<[u32]>,
+    pub(super) symbols: usize,
+    pub(super) hints: Box<[u16]>,
+}
+
+impl Row {
+    pub(super) fn poisson(mean: usize) -> Self {
+        let mut weights = vec![0; MAX + 2];
+        weights[mean] = 1u64 << 52;
+        for i in (1..=mean).rev() {
+            weights[i - 1] = weights[i] * i as u64 / mean as u64;
+        }
+        for i in mean + 1..=MAX {
+            weights[i] = weights[i - 1] * mean as u64 / i as u64;
+        }
+        Self::new(&weights)
+    }
+
+    pub(super) fn new(weights: &[u64]) -> Self {
+        let symbols = weights.len();
+        let first = weights.iter().position(|&w| w != 0).unwrap_or(0);
+        let last = weights.iter().rposition(|&w| w != 0).unwrap_or(0);
+        let sum: u128 = weights.iter().copied().map(u128::from).sum();
+        // Reserving two units keeps every subdivision nonempty after
+        // rounding both the cumulative frequencies and the range.
+        let mass = u128::from(SCALE - 2 * symbols as u32);
+        let mut acc = 0u128;
+        let mut cuts = Vec::with_capacity(last - first + 2);
+        cuts.push(2 * first as u32);
+        for (j, &w) in weights.iter().enumerate().take(last + 1).skip(first) {
+            acc += u128::from(w);
+            cuts.push(2 * (j as u32 + 1) + ((mass * acc + sum / 2) / sum) as u32);
+        }
+        let mut row = Self {
+            first,
+            cuts: cuts.into_boxed_slice(),
+            symbols,
+            hints: Box::default(),
+        };
+        if symbols >= 5 {
+            let mut n = 0;
+            row.hints = (0..256)
+                .map(|x| {
+                    while row.cut(n + 1) <= x << (LOG - 8) {
+                        n += 1;
+                    }
+                    n as u16
+                })
+                .collect();
+        }
+        row
+    }
+
+    #[inline]
+    pub(super) fn cut(&self, j: usize) -> u32 {
+        if let Some(c) = self.cuts.get(j.wrapping_sub(self.first)) {
+            *c
+        } else if j < self.first {
+            2 * j as u32
+        } else {
+            SCALE - 2 * (self.symbols - j) as u32
+        }
+    }
+}
+
+/// Reference length for predicting the size of a coded region.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Shape {
+    pub(super) bytes: usize,
+    pub(super) radix: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Factorial {
+    exponent: usize,
+    mantissa: u64,
+}
+
+impl Factorial {
+    fn shape(self, bits: u32, n: usize) -> Shape {
+        if n == 0 {
+            return Shape { bytes: 0, radix: 1 };
+        }
+        // The binary splits telescope to probability n! / 2^(bits*n).
+        // Keep the parent radix in [256, 65535]. This makes the initial
+        // range at least 2^24 and bounds both rounding and interval losses.
+        let full = n * bits as usize - self.exponent;
+        let mut bytes = (full - 9) / 8;
+        let scaled = (30000 + n as u128) << (63 + full - 8 * bytes);
+        let mut radix = scaled.div_ceil(30000 * u128::from(self.mantissa)) as u32;
+        if radix > u32::from(u16::MAX) {
+            bytes += 1;
+            radix = radix.div_ceil(256);
+        }
+        Shape { bytes, radix }
+    }
+}
+
+pub(super) struct Model {
+    pub(super) splits: Vec<Row>,
+    shapes: [Vec<Shape>; 11],
+}
+
+impl Model {
+    fn new() -> Self {
+        let mut splits = Vec::with_capacity(MAX + 1);
+        let mut factorials = Vec::with_capacity(MAX + 1);
+        let mut factorial = Factorial {
+            exponent: 0,
+            mantissa: 1 << 63,
+        };
+        for n in 0..=MAX {
+            // Binomial(n, 1/2), normalized from the mode outwards. All
+            // rounding, including the factorial representation, is fixed.
+            let mut weights = vec![0; n + 1];
+            let mut w = 1u64 << 52;
+            for i in (0..=n / 2).rev() {
+                weights[i] = w;
+                weights[n - i] = w;
+                w = w * i as u64 / (n - i + 1) as u64;
+            }
+            splits.push(Row::new(&weights));
+            if n > 0 {
+                let product = u128::from(factorial.mantissa) * n as u128;
+                let shift = 64 - product.leading_zeros();
+                factorial.mantissa = (product >> shift) as u64;
+                factorial.exponent += shift as usize;
+            }
+            factorials.push(factorial);
+        }
+        // Hoist integer factorial division out of random reads. The same
+        // small tables serve every open plot, including different groups.
+        let shapes = std::array::from_fn(|i| {
+            let k = 18 + i as u32;
+            factorials
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(n, f)| f.shape(k + 6, n))
+                .collect()
+        });
+        Self { splits, shapes }
+    }
+
+    pub(super) fn list(&self, k: u8, n: usize) -> Shape {
+        self.shapes[usize::from(k - 18)][n]
+    }
+}

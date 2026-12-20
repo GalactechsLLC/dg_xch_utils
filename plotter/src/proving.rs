@@ -47,7 +47,7 @@ impl ReconstructedPlot {
             let mut reader =
                 crate::reader::PlotReader::from_reader(input, testnet, limits.memory_bytes)?;
             let mut remaining = plot.witnesses();
-            for i in 0..info.chunks {
+            for i in 0..reader.region_count() {
                 let entries = reader.chunk(i as usize, cancelled)?;
                 for fragment in entries {
                     let count = remaining.partition_point(|w| w.fragment <= fragment);

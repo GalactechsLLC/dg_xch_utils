@@ -819,6 +819,7 @@ version = "3.0.0"
 dependencies = [
  "blst",
  "clap",
+ "crc32fast",
  "dg_xch_core",
  "dg_xch_keys",
  "dg_xch_pos1",
@@ -843,6 +844,7 @@ dependencies = [
  "dg_xch_plotter",
  "dg_xch_pos2",
  "hex",
+ "rayon",
  "tempfile",
 ]
 

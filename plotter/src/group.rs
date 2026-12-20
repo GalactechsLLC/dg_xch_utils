@@ -1,19 +1,28 @@
 //! Chia 3.0.0-b1 PoS2 plot groups. Index and chunk suffix bits are little endian.
 use crate::{PlotInfo, invalid};
 use dg_xch_pos_common::finite_state_entropy::{
-    compress::{CTable, build_ctable, compress_using_ctable},
+    compress::{CTable, build_ctable, compress_using_ctable_into},
     decompress::{DTable, build_dtable, decompress_using_dtable},
 };
 use dg_xch_pos2::{
     compute::{allocate, check_cancelled},
     params::ProofParams,
 };
-use std::io::{Error, Read, Seek, SeekFrom, Write};
+use rayon::prelude::*;
+use std::io::{BufWriter, Error, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, atomic::AtomicBool};
 
-const HEADER_BYTES: u64 = 51;
+pub(crate) const HEADER_BYTES: u64 = 51;
+const MAGIC: &[u8; 5] = b"PoS2\x02";
 const LOG: u32 = 11;
 const MAX_SYMBOL: u32 = 177;
+
+// At 64 fragments per region, stage about 2 MiB of input per batch. Stop
+// after a complete region even for large groups or a skewed distribution.
+const BATCH_VALUES: usize = 262_144;
+const BATCH_REGIONS: usize = 4096;
+const MAX_ENCODERS: usize = 32;
+const OUTPUT_BUFFER_BYTES: usize = 256 * 1024;
 
 fn normalized_counts() -> [i16; 256] {
     // The plot format specifies round(2048 * exp(-i/256) / sum(weights)),
@@ -31,22 +40,33 @@ fn normalized_counts() -> [i16; 256] {
 #[derive(Default)]
 struct Writer {
     bytes: Vec<u8>,
-    position: usize,
+    word: u64,
+    pending: u32,
 }
 
 impl Writer {
-    fn put(&mut self, mut value: u64, mut count: u32) {
-        while count > 0 {
-            let shift = self.position % 8;
-            if shift == 0 {
-                self.bytes.push(0);
-            }
-            let n = count.min(8 - shift as u32);
-            self.bytes[self.position / 8] |= ((value & ((1 << n) - 1)) as u8) << shift;
-            self.position += n as usize;
-            value >>= n;
-            count -= n;
+    fn put(&mut self, value: u64, count: u32) {
+        debug_assert!((1..=64).contains(&count));
+        let value = value & (u64::MAX >> (64 - count));
+        self.word |= value << self.pending;
+        self.pending += count;
+        if self.pending >= 64 {
+            self.bytes.extend_from_slice(&self.word.to_le_bytes());
+            self.pending -= 64;
+            self.word = if self.pending == 0 {
+                0
+            } else {
+                value >> (count - self.pending)
+            };
         }
+    }
+
+    fn finish(&mut self) {
+        let len = self.pending.div_ceil(8) as usize;
+        self.bytes
+            .extend_from_slice(&self.word.to_le_bytes()[..len]);
+        self.word = 0;
+        self.pending = 0;
     }
 
     fn unary(&mut self, q: u64) -> Result<(), Error> {
@@ -95,6 +115,26 @@ impl<'a> Bits<'a> {
         Err(invalid("invalid plot group unary quotient"))
     }
 
+    /// A fixed-width field followed by the unary quotient. Both the group
+    /// directory and fragment tails use this order. Most pairs fit in one
+    /// word. Longer runs and the final bytes use the checked bit reader.
+    #[inline]
+    fn field_and_unary(&mut self, width: u32) -> Result<(u64, u64), Error> {
+        debug_assert!((1..=20).contains(&width));
+        let byte = self.position / 8;
+        if let Some(&word) = self.bytes[byte..].first_chunk::<8>() {
+            let shift = (self.position & 7) as u32;
+            let bits = u64::from_le_bytes(word) >> shift;
+            let q = (bits >> width).trailing_ones();
+            let used = width + q + 1;
+            if used + shift <= 64 {
+                self.position += used as usize;
+                return Ok((bits & ((1 << width) - 1), u64::from(q)));
+            }
+        }
+        Ok((self.take(width)?, self.unary()?))
+    }
+
     fn finish(&mut self) -> Result<(), Error> {
         let padding = (8 - self.position % 8) % 8;
         if self.take(padding as u32)? != 0 || self.position / 8 != self.bytes.len() {
@@ -110,6 +150,14 @@ fn index_params(group_size: u16) -> (u64, u32) {
     let floor = median.ilog2();
     let rice = floor + u32::from(median * median >= 1 << (2 * floor + 1));
     ((g * 60301) >> 8, rice)
+}
+
+/// A standard chunk's size delta has a unary quotient of at most 63.
+/// Each fragment needs at least k-8 low bits and one unary stop bit.
+pub(crate) fn max_chunk_fragments(k: u8, group_size: u16) -> usize {
+    let (expected, rice) = index_params(group_size);
+    let max_bytes = expected + (64 << rice) - 1;
+    (max_bytes * 8 / u64::from(k - 7)) as usize
 }
 
 pub(crate) fn inspect(input: &mut (impl Read + Seek), file_bytes: u64) -> Result<PlotInfo, Error> {
@@ -129,19 +177,37 @@ pub(crate) fn inspect(input: &mut (impl Read + Seek), file_bytes: u64) -> Result
             .map_err(|_| invalid("invalid group index offset"))?,
     );
     let memo_len = header[50] as usize;
-    if &header[..5] != b"PoS2\x02" || group_size == 0 || ![112, 128].contains(&memo_len) {
+    let packed = &header[..5] == crate::packed::MAGIC;
+    if (!packed && &header[..5] != MAGIC) || group_size == 0 || ![112, 128].contains(&memo_len) {
         return Err(invalid("invalid PoS2 group header or farming memo length"));
     }
     let params = ProofParams::for_group(group_id.into(), 0, meta_group, k, strength)?;
-    let chunks = 1u64 << (k - 6);
-    if index_offset <= HEADER_BYTES + memo_len as u64 || index_offset >= file_bytes {
-        return Err(invalid("invalid group index offset"));
-    }
-    let (_, rice) = index_params(group_size);
-    let index_bytes = file_bytes - index_offset;
-    if !((chunks * u64::from(rice + 2)).div_ceil(8)..=(chunks * u64::from(rice + 65)).div_ceil(8))
-        .contains(&index_bytes)
-    {
+    let region_bits = if packed {
+        crate::packed::LAYERED_BITS
+    } else {
+        6
+    };
+    let chunks = 1u64 << (k - region_bits);
+    let memo_end = HEADER_BYTES + memo_len as u64;
+    let valid = if packed {
+        if index_offset != memo_end {
+            return Err(invalid("DGXP member index must follow the memo"));
+        }
+        let index_bytes = u64::from(group_size) * 8;
+        let payload_bytes = file_bytes
+            .checked_sub(memo_end + index_bytes)
+            .ok_or_else(|| invalid("truncated DGXP member index"))?;
+        crate::packed::ranked::valid_payload(k, group_size, payload_bytes)
+    } else {
+        if index_offset <= memo_end || index_offset >= file_bytes {
+            return Err(invalid("invalid group index offset"));
+        }
+        let index_bytes = file_bytes - index_offset;
+        let (_, rice) = index_params(group_size);
+        ((chunks * u64::from(rice + 2)).div_ceil(8)..=(chunks * u64::from(rice + 65)).div_ceil(8))
+            .contains(&index_bytes)
+    };
+    if !valid {
         return Err(invalid("invalid group index length"));
     }
     let mut memo = zeroize::Zeroizing::new(vec![0; memo_len]);
@@ -176,6 +242,29 @@ pub(crate) struct Directory {
     table: Arc<DTable>,
 }
 
+/// Absolute fragment values, grouped by member in the order stored on disk.
+#[derive(Default)]
+pub(crate) struct GroupChunk {
+    pub(crate) fragments: Vec<u64>,
+    pub(crate) bounds: Vec<usize>,
+}
+
+impl GroupChunk {
+    pub(crate) fn member(&self, index: u16) -> Result<&[u64], Error> {
+        let bounds = self
+            .bounds
+            .get(usize::from(index)..)
+            .and_then(|tail| tail.first_chunk::<2>())
+            .ok_or_else(|| invalid("group chunk member out of range"))?;
+        Ok(&self.fragments[bounds[0]..bounds[1]])
+    }
+
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        self.fragments.capacity() as u64 * 8
+            + self.bounds.capacity() as u64 * size_of::<usize>() as u64
+    }
+}
+
 impl Directory {
     pub(crate) fn load(
         input: &mut (impl Read + Seek),
@@ -203,10 +292,9 @@ impl Directory {
         let mut offset = HEADER_BYTES + if info.portable { 112 } else { 128 };
         offsets.push(offset);
         for _ in 0..info.chunks {
-            let negative = bits.take(1)? != 0;
-            let low = bits.take(rice)?;
-            let magnitude = (bits.unary()? << rice) | low;
-            let size = if negative {
+            let (field, quotient) = bits.field_and_unary(rice + 1)?;
+            let magnitude = (quotient << rice) | (field >> 1);
+            let size = if field & 1 != 0 {
                 expected.checked_sub(magnitude)
             } else {
                 expected.checked_add(magnitude)
@@ -227,6 +315,58 @@ impl Directory {
         Ok(Self { offsets, table })
     }
 
+    /// Sequential conversion can decode many adjacent regions from one read.
+    /// Bound both the contiguous input and the number of independently allocated lists.
+    pub(crate) fn read_batch(
+        &self,
+        input: &mut (impl Read + Seek),
+        info: &PlotInfo,
+        first: usize,
+        budget: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<GroupChunk>, Error> {
+        check_cancelled(cancelled)?;
+        let offsets = self
+            .offsets
+            .get(first..)
+            .filter(|s| s.len() >= 2)
+            .ok_or_else(|| invalid("standard batch starts outside plot"))?;
+        let origin = offsets[0];
+        let limit = 8192usize
+            .div_ceil(info.group_size as usize)
+            .min(offsets.len() - 1);
+        let count = offsets[1..=limit]
+            .partition_point(|&end| end - origin <= 4 << 20)
+            .max(1);
+        let size = offsets[count] - origin;
+        let scratch = budget.saturating_sub(65536 + self.offsets.len() as u64 * 8);
+        let bounds = count as u64 * (u64::from(info.group_size) + 1) * size_of::<usize>() as u64;
+        if size.saturating_mul(10).saturating_add(bounds) > scratch {
+            return Err(invalid("standard input exceeds conversion memory"));
+        }
+        let mut buf = allocate(usize::try_from(size).map_err(Error::other)?)?;
+        buf.resize(size as usize, 0);
+        input.seek(SeekFrom::Start(origin))?;
+        input.read_exact(&mut buf)?;
+        let table = &self.table;
+        offsets[..=count]
+            .par_windows(2)
+            .enumerate()
+            .map(|(i, pair)| {
+                check_cancelled(cancelled)?;
+                let span = (pair[0] - origin) as usize..(pair[1] - origin) as usize;
+                decode_chunk(
+                    &buf[span],
+                    info.k,
+                    info.group_size,
+                    None,
+                    (first + i) as u64,
+                    table.clone(),
+                )
+            })
+            .collect()
+    }
+
     pub(crate) fn read(
         &self,
         input: &mut (impl Read + Seek),
@@ -234,6 +374,21 @@ impl Directory {
         chunk: usize,
         budget: u64,
     ) -> Result<Vec<u64>, Error> {
+        self.read_chunk(input, info, chunk, Some(info.index), budget)?
+            .map(|decoded| decoded.fragments)
+            .ok_or_else(|| invalid("group chunk exceeds memory budget"))
+    }
+
+    /// With no member filter retain the whole chunk. Insufficient scratch space
+    /// is a cache miss, while any malformed data is always an error.
+    pub(crate) fn read_chunk(
+        &self,
+        input: &mut (impl Read + Seek),
+        info: &PlotInfo,
+        chunk: usize,
+        member: Option<u16>,
+        budget: u64,
+    ) -> Result<Option<GroupChunk>, Error> {
         let pair = self
             .offsets
             .get(chunk..)
@@ -243,8 +398,13 @@ impl Directory {
         let scratch_budget = budget.saturating_sub(65536 + self.offsets.len() as u64 * 8);
         // A decoded high byte requires at least k-7 suffix bits; the two
         // decoded vectors together use at most nine bytes per high byte.
-        if size.saturating_mul(10) > scratch_budget {
-            return Err(invalid("group chunk exceeds memory budget"));
+        let bounds = if member.is_none() {
+            (u64::from(info.group_size) + 1) * size_of::<usize>() as u64
+        } else {
+            0
+        };
+        if size.saturating_mul(10).saturating_add(bounds) > scratch_budget {
+            return Ok(None);
         }
         input.seek(SeekFrom::Start(pair[0]))?;
         let size = usize::try_from(size).map_err(Error::other)?;
@@ -255,10 +415,11 @@ impl Directory {
             &buf,
             info.k,
             info.group_size,
-            info.index,
+            member,
             chunk as u64,
             self.table.clone(),
         )
+        .map(Some)
     }
 }
 
@@ -266,10 +427,10 @@ fn decode_chunk(
     bytes: &[u8],
     k: u8,
     group_size: u16,
-    member: u16,
+    member: Option<u16>,
     chunk: u64,
     table: Arc<DTable>,
-) -> Result<Vec<u64>, Error> {
+) -> Result<GroupChunk, Error> {
     let mut ans_size = 0u64;
     let mut cursor = 0;
     loop {
@@ -305,10 +466,22 @@ fn decode_chunk(
     let span = 1u64 << (k + 6);
     let mut prev = 0u64;
     let mut last_member = 0;
-    let mut fragments = Vec::new();
+    let mut fragments = allocate(if member.is_none() || group_size == 1 {
+        count
+    } else {
+        count.min(64)
+    })?;
+    let mut bounds = if member.is_none() {
+        let mut bounds = allocate(usize::from(group_size) + 1)?;
+        bounds.push(0);
+        bounds
+    } else {
+        Vec::new()
+    };
     for (i, h) in high[..count].iter().enumerate() {
-        let remainder = (u64::from(*h) << low_bits) | bits.take(low_bits)?;
-        let delta = bits.unary()? * threshold + remainder;
+        let (low, quotient) = bits.field_and_unary(low_bits)?;
+        let remainder = (u64::from(*h) << low_bits) | low;
+        let delta = quotient * threshold + remainder;
         prev = prev
             .checked_add(delta)
             .ok_or_else(|| invalid("group fragment overflow"))?;
@@ -320,8 +493,11 @@ fn decode_chunk(
         {
             return Err(invalid("invalid grouped fragment sequence"));
         }
+        if member.is_none() && plot != last_member {
+            bounds.push(fragments.len());
+        }
         last_member = plot;
-        if plot == u64::from(member) {
+        if member.is_none_or(|selected| plot == u64::from(selected)) {
             fragments.push(chunk * span + (prev % span));
         }
     }
@@ -329,53 +505,187 @@ fn decode_chunk(
     if count == 0 || last_member + 1 != u64::from(group_size) {
         return Err(invalid("group chunk missing member fragments"));
     }
-    Ok(fragments)
+    if member.is_none() {
+        bounds.push(fragments.len());
+    }
+    Ok(GroupChunk { fragments, bounds })
 }
 
-fn encode_chunk(
+#[derive(Default)]
+struct Encoder {
+    high: Vec<u8>,
+    low: Writer,
+    ans: Vec<u8>,
+    payload: Vec<u8>,
+    sizes: Vec<u64>,
+}
+
+impl Encoder {
+    fn encode(
+        &mut self,
+        values: &[u64],
+        bounds: &[usize],
+        k: u8,
+        table: &CTable,
+        cancelled: &AtomicBool,
+    ) -> Result<(), Error> {
+        self.payload.clear();
+        self.sizes.clear();
+        let low_bits = u32::from(k - 8);
+        for range in bounds.windows(2) {
+            check_cancelled(cancelled)?;
+            self.high.clear();
+            self.low.bytes.clear();
+            let mut prev = 0;
+            for (i, &v) in values[range[0]..range[1]].iter().enumerate() {
+                if i > 0 && v == prev {
+                    continue;
+                }
+                let delta = v
+                    .checked_sub(prev)
+                    .ok_or_else(|| invalid("unsorted group fragments"))?;
+                prev = v;
+                let upper = delta >> low_bits;
+                self.high.push((upper % 178) as u8);
+                self.low.put(delta, low_bits);
+                self.low.unary(upper / 178)?;
+            }
+            self.low.finish();
+            compress_using_ctable_into(&self.high, table, &mut self.ans)?;
+            if self.ans.is_empty() {
+                return Err(invalid("group chunk has too few fragments for FSE"));
+            }
+            let start = self.payload.len();
+            let mut len = self.ans.len();
+            while len >= 128 {
+                self.payload.push((len as u8) | 128);
+                len >>= 7;
+            }
+            self.payload.push(len as u8);
+            self.payload.extend_from_slice(&self.ans);
+            self.payload.extend_from_slice(&self.low.bytes);
+            self.sizes.push((self.payload.len() - start) as u64);
+        }
+        Ok(())
+    }
+}
+
+/// Device-friendly FSE transforms and state transitions, respectively.
+pub type GroupEncodingTables = (Vec<[u32; 4]>, Vec<u32>);
+
+/// Build the same FSE tables used by the grouped plot writer.
+/// The third transform word is the initial state for that symbol.
+pub fn group_encoding_tables() -> Result<GroupEncodingTables, Error> {
+    encoding_tables(&normalized_counts(), MAX_SYMBOL)
+}
+
+pub(crate) fn encoding_tables(
+    counts: &[i16],
+    max_symbol: u32,
+) -> Result<GroupEncodingTables, Error> {
+    let table = build_ctable(counts, max_symbol, LOG)?;
+    let mut transforms = Vec::with_capacity(table.symbol_tt.len());
+    for symbol in table.symbol_tt {
+        let bits = symbol.delta_nb_bits.wrapping_add(1 << 15) >> 16;
+        let value = (bits << 16).wrapping_sub(symbol.delta_nb_bits);
+        let slot = (value >> bits).wrapping_add_signed(symbol.delta_find_state);
+        let initial = table
+            .state_table
+            .get(slot as usize)
+            .ok_or_else(|| invalid("invalid group FSE state"))?;
+        transforms.push([
+            symbol.delta_nb_bits,
+            symbol.delta_find_state as u32,
+            u32::from(*initial),
+            0,
+        ]);
+    }
+    Ok((
+        transforms,
+        table.state_table.into_iter().map(u32::from).collect(),
+    ))
+}
+
+pub(crate) fn write_header(
     output: &mut impl Write,
-    values: &[u64],
-    k: u8,
-    table: &CTable,
-) -> Result<u64, Error> {
-    let low_bits = u32::from(k - 8);
-    let threshold = 178u64 << low_bits;
-    let mut low = Writer::default();
-    let mut high = Vec::with_capacity(values.len());
-    let mut prev = 0;
-    for (i, &v) in values.iter().enumerate() {
-        if i > 0 && v == prev {
-            continue;
-        }
-        let delta = v
-            .checked_sub(prev)
-            .ok_or_else(|| invalid("unsorted group fragments"))?;
-        prev = v;
-        let rem = delta % threshold;
-        high.push((rem >> low_bits) as u8);
-        low.put(rem, low_bits);
-        low.unary(delta / threshold)?;
+    magic: &[u8; 5],
+    params: &ProofParams,
+    meta_group: u8,
+    group_size: u16,
+    memo: &[u8],
+    index_offset: u64,
+) -> Result<(), Error> {
+    let group = params
+        .group_id()
+        .ok_or_else(|| invalid("missing plot group ID"))?;
+    if params.plot_id() != crate::plot_id_from_group(group, 0, meta_group) {
+        return Err(invalid(
+            "group header requires member zero and matching meta group",
+        ));
     }
-    let ans = compress_using_ctable(&high, table)?;
-    if ans.is_empty() {
-        return Err(invalid("group chunk has too few fragments for FSE"));
+    if group_size == 0 || ![112, 128].contains(&memo.len()) {
+        return Err(invalid("invalid plot group size or memo"));
     }
-    let mut len = ans.len();
-    let mut prefix = Vec::new();
-    loop {
-        let value = (len & 127) as u8;
-        len >>= 7;
-        prefix.push(if len == 0 { value } else { value | 128 });
-        if len == 0 {
-            break;
-        }
-    }
-    output.write_all(&prefix)?;
-    output.write_all(&ans)?;
-    output.write_all(&low.bytes)?;
-    Ok((prefix.len() + ans.len() + low.bytes.len()) as u64)
+    output.write_all(magic)?;
+    output.write_all(group.as_ref())?;
+    output.write_all(&[params.k(), params.strength()])?;
+    output.write_all(&group_size.to_le_bytes())?;
+    output.write_all(&[meta_group])?;
+    output.write_all(&index_offset.to_le_bytes())?;
+    output.write_all(&[memo.len() as u8])?;
+    output.write_all(memo)
 }
 
+fn index_size(index: &mut Writer, size: u64, expected: u64, rice: u32) -> Result<(), Error> {
+    index.put(u64::from(size < expected), 1);
+    let magnitude = size.abs_diff(expected);
+    index.put(magnitude, rice);
+    index.unary(magnitude >> rice)
+}
+
+/// Publish pre-encoded regions of one grouped plot in canonical order. Offsets
+/// are relative to the start of the payload, including an end sentinel.
+pub fn write_encoded_group<W: Write + Seek>(
+    output: &mut W,
+    params: &ProofParams,
+    meta_group: u8,
+    memo: &[u8],
+    offsets: &[u32],
+    cancelled: &AtomicBool,
+    payload: impl FnOnce(&mut W) -> Result<(), Error>,
+) -> Result<(), Error> {
+    check_cancelled(cancelled)?;
+    if offsets.len() != (1usize << (params.k() - 6)) + 1 || offsets[0] != 0 {
+        return Err(invalid("invalid encoded group directory"));
+    }
+    let (expected, rice) = index_params(1);
+    let mut index = Writer::default();
+    index
+        .bytes
+        .try_reserve(offsets.len())
+        .map_err(Error::other)?;
+    for (i, pair) in offsets.windows(2).enumerate() {
+        if i % 65536 == 0 {
+            check_cancelled(cancelled)?;
+        }
+        if pair[0] >= pair[1] {
+            return Err(invalid("empty or reversed encoded group region"));
+        }
+        index_size(&mut index, u64::from(pair[1] - pair[0]), expected, rice)?;
+    }
+    index.finish();
+    let offset = HEADER_BYTES + memo.len() as u64 + u64::from(offsets[offsets.len() - 1]);
+    write_header(output, MAGIC, params, meta_group, 1, memo, offset)?;
+    payload(output)?;
+    check_cancelled(cancelled)?;
+    if output.stream_position()? != offset {
+        return Err(invalid("encoded group payload length mismatch"));
+    }
+    output.write_all(&index.bytes)
+}
+
+/// `fill` appends one region to the batch in increasing chunk order. It must
+/// leave any fragments already in the vector intact.
 pub(crate) fn write(
     output: &mut (impl Write + Seek),
     params: &ProofParams,
@@ -385,44 +695,62 @@ pub(crate) fn write(
     cancelled: &AtomicBool,
     mut fill: impl FnMut(u64, &mut Vec<u64>) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let group = params
-        .group_id()
-        .ok_or_else(|| invalid("missing plot group ID"))?;
-    if group_size == 0 || ![112, 128].contains(&memo.len()) {
-        return Err(invalid("invalid plot group size or memo"));
-    }
-    output.write_all(b"PoS2\x02")?;
-    output.write_all(group.as_ref())?;
-    output.write_all(&[params.k(), params.strength()])?;
-    output.write_all(&group_size.to_le_bytes())?;
-    output.write_all(&[meta_group])?;
-    output.write_all(&0u64.to_le_bytes())?;
-    output.write_all(&[memo.len() as u8])?;
-    output.write_all(memo)?;
+    check_cancelled(cancelled)?;
+    // Keep the plot-local master key out of the payload buffer, including
+    // when cancellation or an early error prevents the first full batch.
+    write_header(output, MAGIC, params, meta_group, group_size, memo, 0)?;
+    let mut output = BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, output);
     let mut offset = HEADER_BYTES + memo.len() as u64;
     let table = build_ctable(&normalized_counts(), MAX_SYMBOL, LOG)?;
     let chunks = 1u64 << (params.k() - 6);
     let (expected, rice) = index_params(group_size);
     let mut index = Writer::default();
-    let mut values = Vec::new();
-    for chunk in 0..chunks {
-        check_cancelled(cancelled)?;
+    let mut values = allocate(BATCH_VALUES)?;
+    let mut bounds = allocate(BATCH_REGIONS + 1)?;
+    let mut encoders: [Encoder; MAX_ENCODERS] = std::array::from_fn(|_| Encoder::default());
+    let mut chunk = 0;
+    while chunk < chunks {
         values.clear();
-        fill(chunk, &mut values)?;
-        let size = encode_chunk(output, &values, params.k(), &table)?;
-        offset = offset
-            .checked_add(size)
-            .ok_or_else(|| invalid("group index offset overflow"))?;
-        index.put(u64::from(size < expected), 1);
-        let magnitude = size.abs_diff(expected);
-        index.put(magnitude, rice);
-        index.unary(magnitude >> rice)?;
+        bounds.clear();
+        bounds.push(0);
+        while chunk < chunks && bounds.len() <= BATCH_REGIONS && values.len() < BATCH_VALUES {
+            check_cancelled(cancelled)?;
+            fill(chunk, &mut values)?;
+            bounds.push(values.len());
+            chunk += 1;
+        }
+
+        // Each encoder owns a contiguous run. Only the caller writes the
+        // payload and the continuous Rice bitstream, both in original order.
+        let regions = bounds.len() - 1;
+        let jobs = MAX_ENCODERS.min(regions);
+        let active = &mut encoders[..jobs];
+        active
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(i, encoder)| {
+                let first = i * regions / jobs;
+                let end = (i + 1) * regions / jobs;
+                encoder.encode(&values, &bounds[first..=end], params.k(), &table, cancelled)
+            })?;
+        for encoder in active {
+            check_cancelled(cancelled)?;
+            output.write_all(&encoder.payload)?;
+            offset = offset
+                .checked_add(encoder.payload.len() as u64)
+                .ok_or_else(|| invalid("group index offset overflow"))?;
+            for &size in &encoder.sizes {
+                index_size(&mut index, size, expected, rice)?;
+            }
+        }
     }
+    check_cancelled(cancelled)?;
+    index.finish();
     output.write_all(&index.bytes)?;
     output.seek(SeekFrom::Start(42))?;
     output.write_all(&offset.to_le_bytes())?;
     output.seek(SeekFrom::Start(offset + index.bytes.len() as u64))?;
-    Ok(())
+    output.flush()
 }
 
 #[cfg(test)]
@@ -430,7 +758,8 @@ mod tests {
     use super::*;
     use crate::reader::PlotReader;
     use blst::min_pk::SecretKey;
-    use dg_xch_pos2::params::Range;
+    use dg_xch_pos2::{Chain, ProofCore, Range, chainer::SearchLimits, plotting::PlotLimits};
+    use std::cell::Cell;
     use std::io::Cursor;
 
     fn memo() -> Vec<u8> {
@@ -447,6 +776,66 @@ mod tests {
     fn fixture(size: u16) -> (Vec<u8>, Vec<u64>) {
         fixture_for_memo(size, memo(), crate::SignatureProfile::Bls12381Aug)
     }
+
+    #[test]
+    fn combined_group_fields_match_the_checked_bit_reader() {
+        for prefix in 0..8 {
+            for width in 1..=20 {
+                for quotient in 0..=63 {
+                    let mut writer = Writer::default();
+                    if prefix > 0 {
+                        writer.put(0, prefix);
+                    }
+                    writer.put(0x9df37, width);
+                    writer.unary(quotient).unwrap();
+                    writer.finish();
+                    for extra in [0, 8] {
+                        writer.bytes.extend(std::iter::repeat_n(0xff, extra));
+                        let mut fast = Bits::new(&writer.bytes);
+                        fast.take(prefix).unwrap();
+                        let mut reference = Bits::new(&writer.bytes);
+                        reference.take(prefix).unwrap();
+                        let expected = (reference.take(width).unwrap(), reference.unary().unwrap());
+                        assert_eq!(fast.field_and_unary(width).unwrap(), expected);
+                        assert_eq!(fast.position, reference.position);
+                    }
+                }
+            }
+        }
+        for len in 0..=12 {
+            assert!(Bits::new(&[0xff; 12][..len]).field_and_unary(12).is_err());
+        }
+    }
+
+    #[test]
+    fn dgxp_index_must_immediately_follow_the_memo() {
+        let memo = memo();
+        let id =
+            crate::group_id_for_profile(&memo, 2, crate::SignatureProfile::Bls12381Aug).unwrap();
+        let params = ProofParams::for_group(id, 0, 3, 18, 2).unwrap();
+        let mut header = Vec::new();
+        let index_offset = HEADER_BYTES + memo.len() as u64;
+        write_header(
+            &mut header,
+            crate::packed::MAGIC,
+            &params,
+            3,
+            1,
+            &memo,
+            index_offset,
+        )
+        .unwrap();
+        let file_bytes = index_offset + 8 + (1 << 20);
+        let info = inspect(&mut Cursor::new(&header), file_bytes).unwrap();
+        assert_eq!(info.chunks, 4);
+        assert!(info.is_packed());
+        assert!(inspect(&mut Cursor::new(&header), index_offset + 7).is_err());
+        for offset in [0, index_offset - 1, index_offset + 1, file_bytes - 8] {
+            header[42..50].copy_from_slice(&offset.to_le_bytes());
+            assert!(inspect(&mut Cursor::new(&header), file_bytes).is_err());
+        }
+    }
+
     fn fixture_for_memo(
         size: u16,
         memo: Vec<u8>,
@@ -478,6 +867,221 @@ mod tests {
         )
         .unwrap();
         (dest.into_inner(), values)
+    }
+
+    #[derive(Default)]
+    struct TestOutput {
+        inner: Cursor<Vec<u8>>,
+        writes: usize,
+        fail_flush: bool,
+    }
+
+    impl Write for TestOutput {
+        fn write(&mut self, bytes: &[u8]) -> Result<usize, Error> {
+            self.writes += 1;
+            self.inner.write(bytes)
+        }
+
+        fn flush(&mut self) -> Result<(), Error> {
+            if self.fail_flush {
+                return Err(Error::other("flush failed"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Seek for TestOutput {
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64, Error> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn grouped_batches_preserve_region_order_and_coalesce_writes() {
+        let memo = memo();
+        let id =
+            crate::group_id_for_profile(&memo, 2, crate::SignatureProfile::Bls12381Aug).unwrap();
+        let params = ProofParams::for_group(id, 0, 0, 18, 2).unwrap();
+        let mut dest = TestOutput::default();
+        let span = 1u64 << 24;
+        // Vary chunk lengths across multiple batches and both ANS prefix lengths.
+        let region = |chunk: u64| {
+            let count = 64 + chunk % 136;
+            (0..count).map(move |i| chunk + i * (span / count))
+        };
+        let mut next = 0;
+        write(
+            &mut dest,
+            &params,
+            0,
+            1,
+            &memo,
+            &AtomicBool::new(false),
+            |chunk, values| {
+                assert_eq!(chunk, next);
+                next += 1;
+                values.push(chunk); // Duplicate the first fragment.
+                values.extend(region(chunk));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(next, 4096);
+        // Eight direct header writes, then buffered payload and index writes.
+        assert!(dest.writes < 24);
+        let bytes = dest.inner.get_ref().len() as u64;
+        assert_eq!(dest.inner.position(), bytes);
+        let info = inspect(&mut dest.inner, bytes).unwrap();
+        let directory = Directory::load(&mut dest.inner, &info, 1 << 20).unwrap();
+        for chunk in 0..info.chunks {
+            let decoded = directory
+                .read(&mut dest.inner, &info, chunk as usize, 1 << 20)
+                .unwrap();
+            assert!(
+                decoded
+                    .into_iter()
+                    .eq(region(chunk).map(|v| v + chunk * span))
+            );
+        }
+    }
+
+    #[test]
+    fn k18_preencoded_group_matches_canonical_file() {
+        let (expected, _) = fixture(1);
+        let mut input = Cursor::new(&expected);
+        let info = inspect(&mut input, expected.len() as u64).unwrap();
+        let directory = Directory::load(&mut input, &info, 1 << 20).unwrap();
+        let start = directory.offsets[0];
+        let end = *directory.offsets.last().unwrap();
+        let offsets: Vec<u32> = directory
+            .offsets
+            .iter()
+            .map(|offset| u32::try_from(*offset - start).unwrap())
+            .collect();
+        let params = ProofParams::for_group(info.group_id.unwrap().into(), 0, 0, 18, 2).unwrap();
+        let mut dest = Cursor::new(Vec::new());
+        write_encoded_group(
+            &mut dest,
+            &params,
+            0,
+            &expected[HEADER_BYTES as usize..start as usize],
+            &offsets,
+            &AtomicBool::new(false),
+            |output| output.write_all(&expected[start as usize..end as usize]),
+        )
+        .unwrap();
+        assert_eq!(dest.position(), expected.len() as u64);
+        assert_eq!(dest.into_inner(), expected);
+    }
+
+    #[test]
+    fn k18_preencoded_group_rejects_bad_offsets_lengths_and_cancellation() {
+        let memo = memo();
+        let id =
+            crate::group_id_for_profile(&memo, 2, crate::SignatureProfile::Bls12381Aug).unwrap();
+        let params = ProofParams::for_group(id, 0, 0, 18, 2).unwrap();
+        let offsets: Vec<u32> = (0..=4096).map(|chunk| chunk * 235).collect();
+        let cancelled = AtomicBool::new(false);
+        let reject = |offsets: &[u32]| {
+            let mut dest = Cursor::new(Vec::new());
+            let error =
+                write_encoded_group(&mut dest, &params, 0, &memo, offsets, &cancelled, |_| {
+                    panic!("invalid directory reached the payload writer")
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(dest.get_ref().is_empty());
+        };
+        reject(&[]);
+        reject(&offsets[1..]);
+        reject(&offsets[..offsets.len() - 1]);
+        for (position, value) in [(0, 1), (2, offsets[1]), (2, offsets[1] - 1)] {
+            let mut invalid = offsets.clone();
+            invalid[position] = value;
+            reject(&invalid);
+        }
+        let mut dest = Cursor::new(Vec::new());
+        let error = write_encoded_group(
+            &mut dest,
+            &params,
+            0,
+            &memo,
+            &offsets,
+            &cancelled,
+            |output| output.write_all(&[0; 4]),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        let mut dest = Cursor::new(Vec::new());
+        let error = write_encoded_group(&mut dest, &params, 0, &memo, &offsets, &cancelled, |_| {
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(dest.position(), HEADER_BYTES + memo.len() as u64);
+    }
+
+    #[test]
+    fn grouped_writer_stops_on_cancellation_and_reports_flush_failure() {
+        let memo = memo();
+        let id =
+            crate::group_id_for_profile(&memo, 2, crate::SignatureProfile::Bls12381Aug).unwrap();
+        let params = ProofParams::for_group(id, 0, 0, 18, 2).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut dest = TestOutput::default();
+        let error = write(
+            &mut dest,
+            &params,
+            0,
+            1,
+            &memo,
+            &cancelled,
+            |chunk, values| {
+                assert!(chunk <= 17);
+                values.extend([0, 12, 34]);
+                if chunk == 17 {
+                    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        let mut dest = TestOutput {
+            fail_flush: true,
+            ..TestOutput::default()
+        };
+        let error = write(
+            &mut dest,
+            &params,
+            0,
+            1,
+            &memo,
+            &AtomicBool::new(false),
+            |_, values| {
+                values.extend([0, 12, 34]);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "flush failed");
+    }
+
+    #[test]
+    fn group_bit_writer_handles_full_width_unary_across_word_boundaries() {
+        let mut writer = Writer::default();
+        for prefix in 1..=64 {
+            writer.put(u64::MAX, prefix);
+            writer.unary(63).unwrap();
+        }
+        writer.finish();
+        let mut bits = Bits::new(&writer.bytes);
+        for prefix in 1..=64 {
+            assert_eq!(bits.take(prefix).unwrap(), u64::MAX >> (64 - prefix));
+            assert_eq!(bits.unary().unwrap(), 63);
+        }
+        bits.finish().unwrap();
     }
 
     #[test]
@@ -541,6 +1145,15 @@ mod tests {
     fn group_member_selection_returns_its_own_fragments_and_plot_id() {
         let (bytes, values) = fixture(2);
         let mut reader = PlotReader::from_reader(Cursor::new(bytes), true, 1 << 20).unwrap();
+        let cancelled = AtomicBool::new(false);
+        assert!(reader.group_chunk(0, 1024, &cancelled).unwrap().is_none());
+        let chunk = reader.group_chunk(0, 1 << 20, &cancelled).unwrap().unwrap();
+        assert_eq!(chunk.member(0).unwrap(), values);
+        assert_eq!(
+            chunk.member(1).unwrap(),
+            values.iter().map(|v| v + 13).collect::<Vec<_>>()
+        );
+        assert!(chunk.member(2).is_err());
         let first = reader.info.plot_id;
         let range = Range {
             start: 0,
@@ -562,5 +1175,123 @@ mod tests {
             values.iter().map(|v| v + 13).collect::<Vec<_>>()
         );
         assert!(reader.select_group_member(2).is_err());
+    }
+
+    struct LimitedReads<'a> {
+        input: Cursor<&'a [u8]>,
+        left: &'a Cell<usize>,
+    }
+
+    impl Read for LimitedReads<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+            let Some(left) = self.left.get().checked_sub(1) else {
+                return Err(Error::other("source unavailable"));
+            };
+            self.left.set(left);
+            self.input.read(buf)
+        }
+    }
+
+    impl Seek for LimitedReads<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64, Error> {
+            self.input.seek(pos)
+        }
+    }
+
+    fn limited_reader<'a>(bytes: &'a [u8], left: &'a Cell<usize>) -> PlotReader<LimitedReads<'a>> {
+        let input = LimitedReads {
+            input: Cursor::new(bytes),
+            left,
+        };
+        PlotReader::from_reader(input, false, 1 << 20).unwrap()
+    }
+
+    const SEARCH: SearchLimits = SearchLimits {
+        max_hashes: 10_000_000,
+        max_results: 1024,
+    };
+
+    #[test]
+    fn group_scan_reads_four_regions_and_matches_independent_member_lookups() {
+        let running = AtomicBool::new(false);
+        for size in [1, 3] {
+            let (bytes, _) = fixture(size);
+            let left = Cell::new(usize::MAX);
+            let mut reader = limited_reader(&bytes, &left);
+            let mut reference =
+                PlotReader::from_reader(Cursor::new(&bytes), false, 1 << 20).unwrap();
+            for nonce in 0..4 {
+                let challenge = [nonce; 32].into();
+                left.set(4);
+                reader.prepare_group_challenge(challenge, &running).unwrap();
+                assert_eq!(left.get(), if size == 1 { 4 } else { 0 });
+                for index in 0..size {
+                    reader.select_group_member(index).unwrap();
+                    reference.select_group_member(index).unwrap();
+                    assert_eq!(
+                        reader.qualities(challenge, SEARCH, &running).unwrap(),
+                        reference.qualities(challenge, SEARCH, &running).unwrap()
+                    );
+                }
+                assert_eq!(left.get(), 0);
+                reader.select_group_member(0).unwrap();
+                assert!(reader.qualities(challenge, SEARCH, &running).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn group_snapshot_is_discarded_on_errors_new_scans_and_proofs() {
+        let (bytes, values) = fixture(2);
+        let left = Cell::new(usize::MAX);
+        let mut reader = limited_reader(&bytes, &left);
+        let running = AtomicBool::new(false);
+        let challenge = [7; 32].into();
+        let prepare = |reader: &mut PlotReader<LimitedReads<'_>>| {
+            reader.select_group_member(0).unwrap();
+            left.set(4);
+            reader.prepare_group_challenge(challenge, &running).unwrap();
+            assert_eq!(left.get(), 0);
+        };
+
+        prepare(&mut reader);
+        assert!(reader.qualities([8; 32].into(), SEARCH, &running).is_err());
+        assert!(reader.qualities(challenge, SEARCH, &running).is_err());
+
+        prepare(&mut reader);
+        reader.select_group_member(1).unwrap();
+        assert!(reader.qualities(challenge, SEARCH, &running).is_err());
+
+        prepare(&mut reader);
+        let cancelled = AtomicBool::new(true);
+        assert!(reader.qualities(challenge, SEARCH, &cancelled).is_err());
+        assert!(reader.qualities(challenge, SEARCH, &running).is_err());
+
+        prepare(&mut reader);
+        let limited = SearchLimits {
+            max_hashes: 0,
+            ..SEARCH
+        };
+        assert!(reader.qualities(challenge, limited, &running).is_err());
+        reader.select_group_member(1).unwrap();
+        assert!(reader.qualities(challenge, SEARCH, &running).is_err());
+
+        prepare(&mut reader);
+        left.set(2);
+        assert!(reader.prepare_group_challenge(challenge, &running).is_err());
+        assert!(reader.qualities(challenge, SEARCH, &running).is_err());
+
+        prepare(&mut reader);
+        let core = ProofCore::new(reader.params().clone()).unwrap();
+        let range = core.select_challenge_sets(challenge).ranges[0];
+        let chain = Chain {
+            fragments: [range.start + values[0]; 16],
+        };
+        // Even an exact hit must check the fragment against the source again.
+        let error = reader
+            .prove(&chain, challenge, PlotLimits::default(), &running)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "source unavailable");
+        assert!(reader.qualities(challenge, SEARCH, &running).is_err());
     }
 }

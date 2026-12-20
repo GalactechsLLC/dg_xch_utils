@@ -9,6 +9,12 @@ pub const BATCH_SIZE: usize = 65_536;
 pub const GPU_BATCH_SIZE: usize = 262_144;
 pub const SCRATCH_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Receive consecutive batches of the standard full generation scan. Each
+/// `[right, info]` pair passed the same bitmap check as the CPU solver. The
+/// engine remains available for bounded pairing batches between transfers.
+pub type GenerationSink<'a, T> =
+    dyn FnMut(&mut T, std::ops::Range<u64>, &[[u32; 2]]) -> Result<(), Error> + 'a;
+
 pub trait HashEngine: Send {
     /// Expose the CPU kernel so recovery can fuse hashing and matching per worker.
     fn cpu_hasher(&self) -> Option<&CpuHasher> {
@@ -17,6 +23,25 @@ pub trait HashEngine: Send {
 
     fn is_accelerated(&self) -> bool {
         false
+    }
+
+    /// Optionally filter the ordinary generation output before transferring
+    /// it. Emit every covered range once in order, even with zero hits, and
+    /// its matching entries in strictly increasing input order. Return false
+    /// only before starting. The solver reserves the given scratch allowance
+    /// independently of its pairing batches and charges every generated row.
+    fn scan_generation(
+        &mut self,
+        _params: &ProofParams,
+        _bitmap: &[u8],
+        _memory_bytes: u64,
+        _cancelled: &AtomicBool,
+        _emit: &mut GenerationSink<'_, Self>,
+    ) -> Result<bool, Error>
+    where
+        Self: Sized,
+    {
+        Ok(false)
     }
 
     fn build_compact(

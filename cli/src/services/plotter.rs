@@ -10,6 +10,8 @@ use std::io::{Error, ErrorKind};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
+const DGXP_NOTICE: &str = "DGXP v1 requires a compatible DGX farmer. At k28 allow 256 MiB per active reader and up to 92 MiB of cold metadata reads per member. Use fast storage for large groups.";
+
 #[derive(Parser)]
 #[command(about = "Native PoS2 and CUDA Gigahorse 3 plotting (C29–C33)")]
 struct Cli {
@@ -203,12 +205,25 @@ enum Command {
     },
     #[command(about = "List hardware Vulkan devices; software adapters are excluded")]
     Devices,
+    /// Convert a standard .gplot group to DGXP v1 (.dgplot) or restore it to .gplot.
+    ///
+    /// DGXP encoding uses up to 12 GiB of managed memory. For multiple members,
+    /// allow temporary space beside the output roughly equal to the input size.
+    /// Restoring large groups may also need temporary space.
+    Transcode {
+        /// Set the .gplot restore cache in MiB (default 1072). At k28, allow 256 MiB
+        /// per member to avoid staging. The output encoder needs additional memory.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        restore_memory_mib: Option<u64>,
+        source: PathBuf,
+        destination: PathBuf,
+    },
     #[command(
         about = "Read challenge fragments and reconstruct independently verified proofs with bounded memory"
     )]
     ProvePlot {
         path: PathBuf,
-        /// Select a member of a .gplot group (defaults to its first member).
+        /// Select a member of a .gplot or .dgplot group (defaults to its first member).
         #[arg(env = "DGX_PLOTTER_INDEX", long)]
         index: Option<u16>,
         #[arg(env = "DGX_PLOTTER_CHALLENGE", long)]
@@ -221,10 +236,10 @@ enum Command {
         engine: Engine,
     },
     Create {
-        /// Number of plots in a public .gplot group.
+        /// Number of plots in a .gplot or .dgplot group.
         #[arg(long, default_value_t = 1)]
         group_size: u16,
-        /// Write a Chia beta group to .gplot or a native plot to .plot.
+        /// Write a Chia group (.gplot), DGXP v1 group (.dgplot), or legacy file (.plot).
         #[arg(env = "DGX_PLOTTER_OUTPUT", long)]
         output: PathBuf,
         #[arg(
@@ -328,6 +343,28 @@ fn bytes<const SIZE: usize>(value: &str) -> Result<[u8; SIZE], Error> {
         .map_err(|_| Error::new(ErrorKind::InvalidInput, format!("expected {SIZE} bytes")))
 }
 
+fn prove_plot(
+    plot: &mut dg_xch_plotter::reader::PlotReader,
+    challenge: dg_xch_core::blockchain::sized_bytes::Bytes32,
+    limits: PlotLimits,
+    cancelled: &AtomicBool,
+    hasher: &mut impl dg_xch_pos2::compute::HashEngine,
+) -> Result<(), Error> {
+    let search = SearchLimits {
+        max_hashes: limits.max_work,
+        max_results: 1024,
+    };
+    for chain in plot.qualities(challenge, search, cancelled)? {
+        let proof = plot.prove_with_engine(&chain, challenge, limits, cancelled, hasher)?;
+        println!(
+            "quality={} proof={}",
+            dg_xch_pos2::quality::quality_hash(&chain.fragments, plot.info.strength),
+            hex::encode(proof)
+        );
+    }
+    Ok(())
+}
+
 pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
     let cancelled = AtomicBool::new(false);
     match Cli::parse_from(
@@ -375,6 +412,35 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                 dg_xch_plotter::gh3::check(&path, device, challenges)?
             );
         }
+        Command::Transcode {
+            restore_memory_mib,
+            source,
+            destination,
+        } => {
+            let info = if let Some(mib) = restore_memory_mib {
+                let bytes = mib.checked_mul(1 << 20).ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InvalidInput,
+                        "restore reader budget overflows bytes",
+                    )
+                })?;
+                dg_xch_plotter::packed::restore_with_memory(
+                    &source,
+                    &destination,
+                    bytes,
+                    &cancelled,
+                )?
+            } else {
+                if dg_xch_plotter::packed::destination(&destination) {
+                    eprintln!("{DGXP_NOTICE} Conversion uses up to 12 GiB of managed memory.");
+                    eprintln!(
+                        "For multi-member groups allow temporary space beside the output roughly equal to the input size, in addition to the output."
+                    );
+                }
+                dg_xch_plotter::packed::transcode(&source, &destination, &cancelled)?
+            };
+            println!("{info:?}");
+        }
         Command::Devices => {
             #[cfg(feature = "vulkan")]
             {
@@ -401,7 +467,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             resources,
             engine,
         } => {
-            let mut plot = dg_xch_plotter::reader::PlotReader::open(
+            let mut plot = dg_xch_plotter::reader::PlotReader::open_for_challenge(
                 &path,
                 testnet,
                 resources.limits()?.memory_bytes,
@@ -409,28 +475,17 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             if let Some(index) = index {
                 plot.select_group_member(index)?;
             }
-            let mut hasher = engine.hasher(plot.params())?;
             let challenge = bytes::<32>(&challenge)?.into();
-            for chain in plot.qualities(
-                challenge,
-                SearchLimits {
-                    max_hashes: resources.max_work,
-                    max_results: 1024,
-                },
-                &cancelled,
-            )? {
-                println!(
-                    "quality={} proof={}",
-                    dg_xch_pos2::quality::quality_hash(&chain.fragments, plot.info.strength),
-                    hex::encode(plot.prove_with_engine(
-                        &chain,
-                        challenge,
-                        resources.limits()?,
-                        &cancelled,
-                        &mut hasher
-                    )?)
-                );
+            let limits = resources.limits()?;
+            // The scan callback needs a concrete engine to hash pairing batches.
+            #[cfg(feature = "vulkan")]
+            if matches!(engine.backend, Backend::Vulkan) {
+                let mut gpu =
+                    dg_xch_pos2::vulkan::Hasher::for_params(plot.params(), engine.device)?;
+                return prove_plot(&mut plot, challenge, limits, &cancelled, &mut gpu);
             }
+            let mut hasher = engine.hasher(plot.params())?;
+            prove_plot(&mut plot, challenge, limits, &cancelled, &mut hasher)?;
         }
         Command::Create {
             group_size,
@@ -449,11 +504,19 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             resources,
             engine,
         } => {
+            let packed_group = dg_xch_plotter::packed::destination(&output);
+            if packed_group && index != 0 {
+                return Err(Error::other("DGXP v1 groups must start at member zero"));
+            }
             if group_size == 0
-                || (group_size != 1 && !output.extension().is_some_and(|ext| ext == "gplot"))
+                || (!packed_group
+                    && group_size != 1
+                    && !output
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gplot")))
             {
                 return Err(Error::other(
-                    "group size must be positive; multiple members require .gplot output",
+                    "specify a positive group size and use .gplot or .dgplot for multiple members",
                 ));
             }
             if k != 28 && !experimental_size {
@@ -462,6 +525,32 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                     "non-k28 plots require --experimental-size",
                 ));
             }
+            let build_group = |request: &PlotRequest, profile| {
+                if packed_group {
+                    eprintln!("{DGXP_NOTICE}");
+                    #[cfg(feature = "vulkan")]
+                    if matches!(engine.backend, Backend::Vulkan) {
+                        return dg_xch_plotter::vulkan::create_layered(
+                            request,
+                            profile,
+                            &output,
+                            group_size,
+                            resources.limits()?,
+                            &cancelled,
+                            engine.device,
+                        );
+                    }
+                }
+                dg_xch_plotter::create_group_for_profile_with_engine(
+                    request,
+                    profile,
+                    &output,
+                    group_size,
+                    resources.limits()?,
+                    &cancelled,
+                    |params, limits, cancelled| engine.compact(params, limits, cancelled),
+                )
+            };
             if let Some(path) = falcon_key_file {
                 #[cfg(not(feature = "falcon"))]
                 {
@@ -492,7 +581,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                         meta_group,
                         testnet,
                     };
-                    let info = if group_size > 1 {
+                    let info = if group_size > 1 || packed_group {
                         let request = PlotRequest {
                             farmer_public_key: request.plot_public_key_id,
                             pool: request.pool,
@@ -502,15 +591,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                             meta_group,
                             testnet,
                         };
-                        dg_xch_plotter::create_group_for_profile_with_engine(
-                            &request,
-                            dg_xch_plotter::SignatureProfile::FnDsa512V2,
-                            &output,
-                            group_size,
-                            resources.limits()?,
-                            &cancelled,
-                            |params, limits, cancelled| engine.compact(params, limits, cancelled),
-                        )?
+                        build_group(&request, dg_xch_plotter::SignatureProfile::FnDsa512V2)?
                     } else {
                         dg_xch_plotter::falcon::create_with_engine(
                             &request,
@@ -548,21 +629,21 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                 meta_group,
                 testnet,
             };
-            let info = if group_size > 1 {
-                dg_xch_plotter::create_group_with_engine(
-                    &request,
-                    &output,
-                    group_size,
-                    resources.limits()?,
-                    &cancelled,
-                    |params, limits, cancelled| engine.compact(params, limits, cancelled),
-                )?
+            let info = if group_size > 1 || packed_group {
+                build_group(&request, dg_xch_plotter::SignatureProfile::Bls12381Aug)?
             } else {
                 engine.create(&request, &output, resources.limits()?, &cancelled)?
             };
             println!("{info:?}");
         }
-        Command::Inspect { path } => println!("{:?}", dg_xch_plotter::inspect(&path)?),
+        Command::Inspect { path } => {
+            let info = dg_xch_plotter::inspect(&path)?;
+            if info.is_packed() {
+                println!("layout=dgxp-v1 {info:?}");
+            } else {
+                println!("{info:?}");
+            }
+        }
         Command::SelfTest {
             plot_id,
             k,
@@ -641,6 +722,78 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcode_accepts_both_directions_and_an_optional_positive_restore_budget() {
+        for (source, destination) in [("in.gplot", "out.dgplot"), ("in.dgplot", "out.gplot")] {
+            assert!(matches!(
+                Cli::try_parse_from(["plotter", "transcode", source, destination])
+                    .unwrap()
+                    .command,
+                Command::Transcode {
+                    restore_memory_mib: None,
+                    ..
+                }
+            ));
+        }
+        let args = [
+            "plotter",
+            "transcode",
+            "in.dgplot",
+            "out.gplot",
+            "--restore-memory-mib",
+            "8192",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Command::Transcode {
+                restore_memory_mib: Some(8192),
+                ..
+            }
+        ));
+        let mut zero = args;
+        zero[5] = "0";
+        assert!(Cli::try_parse_from(zero).is_err());
+    }
+
+    #[test]
+    fn group_creation_accepts_mixed_case_extensions_without_layout_flags() {
+        for output in ["group.gplot", "group.GpLoT", "group.dgplot", "group.DgPlOt"] {
+            // Stop at key validation so neither invocation starts plotting.
+            let args = [
+                "create",
+                "--output",
+                output,
+                "--group-size",
+                "2",
+                "--farmer-key",
+                "ff",
+                "--pool-key",
+                "ff",
+            ];
+            let error = run(&args.map(std::ffi::OsString::from)).unwrap_err();
+            assert_eq!(error.to_string(), "expected 48 bytes");
+        }
+    }
+
+    #[test]
+    fn dgxp_creation_requires_member_zero() {
+        let args = [
+            "create",
+            "--output",
+            "group.dgplot",
+            "--group-size",
+            "3",
+            "--index",
+            "1",
+            "--farmer-key",
+            "ff",
+            "--pool-key",
+            "ff",
+        ];
+        let error = run(&args.map(std::ffi::OsString::from)).unwrap_err();
+        assert!(error.to_string().contains("member zero"));
+    }
 
     #[test]
     fn verify_accepts_a_chia_group_proof_only_for_its_member() {

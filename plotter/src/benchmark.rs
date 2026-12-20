@@ -71,6 +71,12 @@ fn identity() -> Result<BenchmarkIdentity, Error> {
     if let Some(input) = std::env::var_os("DGX_POS2_BENCHMARK_INPUT") {
         let path = Path::new(&input);
         let info = inspect(path)?;
+        if info.group_id.is_some() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "CPU and Vulkan plotting benchmarks require a legacy .plot input. Grouped .gplot and .dgplot inputs are unsupported.",
+            ));
+        }
         if info.k != 28 || info.strength != 2 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,

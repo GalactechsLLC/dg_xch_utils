@@ -36,7 +36,11 @@ Replace the keys, address, and paths before use. This YAML contains plaintext fa
 
 ## PoS2 and GPUs
 
-The farmer discovers PoS1 and PoS2 plots and checks proof eligibility against the selected network’s activation schedule. Chia mainnet still uses the reserved hard fork 2 height `0xFFFFFFFA`. Testnet11 activates PoS2 at transaction block height 5,086,000.
+The farmer discovers PoS1 and PoS2 plots and checks proof eligibility against the selected network’s activation schedule. This checkout uses the reserved Chia mainnet hard fork 2 height `0xFFFFFFFA` and a testnet11 activation height of 5,086,000.
+
+For Chia PoS2, use standard grouped `.gplot` files and BLS keys. The farmer also recognizes [experimental DGXP v1](../plotter/README.md#dgxp-v1-compression) files created by explicitly choosing `.dgplot`. It reads them directly and leaves existing files unchanged. Keep only one copy of a plot identity in watched directories. The farmer skips duplicates, including a standard group and its compressed copy.
+
+Existing PoS1 and single-member DGX PoS2 `.plot` files remain supported under their respective chain rules. All three PoS2 formats support BLS or Falcon. The farmer checks the plot's signature profile against the configured chain. **Chia does not yet support Falcon.** See [Falcon development chains](../plotter/README.md#falcon-development-chains).
 
 For PoS2, add this alongside `druid_garden` under `harvester_configs`:
 
@@ -52,11 +56,14 @@ For PoS2, add this alongside `druid_garden` under `harvester_configs`:
     max_qualities: 32
     deadline_ms: 20000
     parallelism: 1
+    disk_parallelism: 1
 ```
 
 Choose `vulkan` for supported AMD/NVIDIA compute, or `cuda` with an absolute `cuda_helper` path to the [installed CUDA helper](../plotter/cuda/README.md). `auto` is the default: it prefers a working CUDA helper, then hardware Vulkan, then CPU if neither GPU backend is available. A helper installed beside `dgx` is discovered automatically. Explicit GPU selections fail rather than silently switching to CPU. Automatic fallback happens during backend selection; proof failures do not retry on CPU.
 
 Limits apply per recovery; parallel jobs multiply memory use. Device ordinals differ between backends. Proofs are independently verified before submission, but proof counters alone do not establish accepted blocks.
+
+For DGXP on separate Unix filesystem devices, `disk_parallelism` allows up to 16 simultaneous quality scans per signage point within `memory_mib`. Budget 256 MiB per k28 reader. Keep the default of one on a single spindle, including multiple partitions. See the [cold-read replay](../plotter/README.md#cold-reads-and-spinning-disks) before sizing a farm.
 
 ## Pool settings
 

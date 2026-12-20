@@ -60,6 +60,8 @@ pub fn solve_with_engine(
     cancelled: &AtomicBool,
     engine: &mut impl HashEngine,
 ) -> Result<Vec<u8>, Error> {
+    let profile = std::env::var_os("DGX_POS2_PROFILE").is_some();
+    let started = std::time::Instant::now();
     let core = ProofCore::new(params.clone())?;
     if !crate::chainer::Chainer::new(&core, challenge)
         .validate(chain, &core.select_challenge_sets(challenge).ranges)
@@ -166,8 +168,7 @@ pub fn solve_with_engine(
     targets.par_sort_unstable_by_key(|target| (target.info, target.left));
     work.charge(0)?;
     let target_index = TargetIndex::new(&targets, params.k())?;
-    // max_entries is a safety ceiling, not a reservation. Grow only the recovered
-    // candidates, charging capacity (including reallocations) against live memory.
+    // Track the peak size of recovered candidates, including reallocations.
     let pair_bytes = limits.memory_bytes - required;
     let mut pairs = Vec::<Pair>::new();
     let mut pending = allocate::<(u32, u32)>(BATCH_SIZE)?;
@@ -210,10 +211,82 @@ pub fn solve_with_engine(
         Ok(())
     };
     let initial = 1u64 << params.k();
-    for start in (0..initial).step_by(scan_batch) {
+    // A smaller limit (including the farmer default) can use a single
+    // allocation after the device accepts the scan. This avoids charging
+    // two copies against a tight budget. Large ceilings still grow on demand
+    // with room for both buffers. A declined scan makes no reservation.
+    let max_pairs = (limits.max_entries as u64).saturating_mul(size_of::<Pair>() as u64);
+    let single_allocation = max_pairs <= 64 << 20;
+    let reserved = if single_allocation {
+        max_pairs
+    } else {
+        max_pairs.saturating_mul(2)
+    };
+    let available = pair_bytes.saturating_sub(reserved);
+    let scan_start = started.elapsed();
+    let mut next = 0u64;
+    let mut resolved = Vec::new();
+    let scanned = engine.is_accelerated()
+        && available != 0
+        && engine.scan_generation(
+            params,
+            &bitmap,
+            available,
+            cancelled,
+            &mut |engine, range, rows| {
+                // The initial table always costs 2^k, regardless of selectivity.
+                // Reserve it before charging the first pairing batch.
+                if next == 0 {
+                    work.charge(initial)?;
+                    if single_allocation {
+                        pairs = allocate(limits.max_entries)?;
+                        if capacity_bytes(&pairs)? > reserved {
+                            return Err(Error::other("solver memory budget exceeded"));
+                        }
+                    }
+                } else {
+                    work.charge(0)?;
+                }
+                validate_generation_batch(next, initial, &range, rows, &bitmap, cancelled)?;
+                for chunk in rows.chunks(BATCH_SIZE) {
+                    // Resolve independent target lookups in parallel, keeping
+                    // the original right order and every duplicate target.
+                    // Store at most one small descriptor per input so even
+                    // an unusually dense batch stays within scratch space.
+                    if resolved.capacity() < chunk.len() {
+                        resolved.clear();
+                        resolved
+                            .try_reserve_exact(chunk.len())
+                            .map_err(Error::other)?;
+                    }
+                    resolve_hits(chunk, &targets, &target_index, &mut resolved);
+                    for (&[right, _], hit) in chunk.iter().zip(&resolved) {
+                        for left in
+                            std::iter::once(hit.left).chain(hit.extra.iter().map(|t| t.left))
+                        {
+                            pending.push((left, right));
+                            if pending.len() == BATCH_SIZE {
+                                flush(&mut pending, &mut pairs, &mut work, engine)?;
+                            }
+                        }
+                    }
+                }
+                next = range.end;
+                Ok(())
+            },
+        )?;
+    drop(resolved);
+    let expected = if scanned { initial } else { 0 };
+    if next != expected {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "incomplete or inconsistent generation scan",
+        ));
+    }
+    for start in (next..initial).step_by(scan_batch) {
         let end = (start + scan_batch as u64).min(initial);
         // Fuse CPU generation, hashing and matching in worker-local buffers.
-        // Accelerated engines retain their ordinary batched hash path below.
+        // Other engines reach this path only if they declined the scan.
         let chunks = if let Some(cpu) = engine.cpu_hasher() {
             let count = (end - start) as usize;
             work.charge(count as u64)?;
@@ -325,6 +398,7 @@ pub fn solve_with_engine(
         }
     }
     flush(&mut pending, &mut pairs, &mut work, engine)?;
+    let scan_end = started.elapsed();
     drop(pairing_inputs);
     drop(targets);
     drop(bitmap);
@@ -336,6 +410,7 @@ pub fn solve_with_engine(
         .memory_bytes
         .checked_sub(SCRATCH_BYTES + capacity_bytes(&pairs)?)
         .ok_or_else(|| Error::other("solver memory budget exceeded"))?;
+    let recovered = started.elapsed();
     let mut proof = [0u32; 128];
     for (index, fragment) in chain.fragments.iter().copied().enumerate() {
         let prefixes = core.fragment_codec.x_bits(fragment);
@@ -409,6 +484,16 @@ pub fn solve_with_engine(
             ErrorKind::InvalidData,
             "solved proof failed independent verification",
         ));
+    }
+    if profile {
+        eprintln!(
+            "pos2_solver filtered_transfer={scanned} generated={initial} pairs={} targets_s={:.5} scan_s={:.5} sort_s={:.5} completion_s={:.5}",
+            pairs.len(),
+            scan_start.as_secs_f64(),
+            (scan_end - scan_start).as_secs_f64(),
+            (recovered - scan_end).as_secs_f64(),
+            (started.elapsed() - recovered).as_secs_f64()
+        );
     }
     Ok(compact_bits(&proof, params.k()))
 }
@@ -496,6 +581,81 @@ impl TargetIndex {
         let bucket = (info >> self.shift) as usize;
         &targets[self.offsets[bucket] as usize..self.offsets[bucket + 1] as usize]
     }
+}
+
+struct Resolved<'a> {
+    left: u32,
+    extra: &'a [Target],
+}
+
+fn resolve_hits<'a>(
+    hits: &[[u32; 2]],
+    targets: &'a [Target],
+    index: &TargetIndex,
+    out: &mut Vec<Resolved<'a>>,
+) {
+    hits.par_iter()
+        .with_min_len(256)
+        .map(|&[_, info]| {
+            let group = index.group(targets, info);
+            let start = group.partition_point(|target| target.info < info);
+            // The host checked the exact membership bitmap for every hit.
+            // Prefetch the common singleton here while this worker owns the row.
+            let first = &group[start];
+            debug_assert_eq!(first.info, info);
+            let tail = &group[start + 1..];
+            // A dense run can be shared by many hits. Bound lookup work even
+            // before a pairing batch gets to check cancellation and limits.
+            let extra = if tail.first().is_some_and(|next| next.info == info) {
+                tail.partition_point(|target| target.info == info)
+            } else {
+                0
+            };
+            Resolved {
+                left: first.left,
+                extra: &tail[..extra],
+            }
+        })
+        .collect_into_vec(out);
+}
+
+fn validate_generation_batch(
+    next: u64,
+    initial: u64,
+    range: &std::ops::Range<u64>,
+    rows: &[[u32; 2]],
+    bitmap: &[u8],
+    cancelled: &AtomicBool,
+) -> Result<(), Error> {
+    if range.start != next
+        || range.is_empty()
+        || range.end > initial
+        || rows.len() as u64 > range.end - range.start
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "invalid generation scan range",
+        ));
+    }
+    let mut cursor = next;
+    for part in rows.chunks(4096) {
+        crate::compute::check_cancelled(cancelled)?;
+        for &[right, info] in part {
+            let right = u64::from(right);
+            if right < cursor
+                || right >= range.end
+                || u64::from(info) >= initial
+                || bitmap[info as usize >> 3] & (1 << (info & 7)) == 0
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid filtered generation result",
+                ));
+            }
+            cursor = right + 1;
+        }
+    }
+    Ok(())
 }
 
 type MatchBatch = Vec<(u32, u32)>;
@@ -731,6 +891,77 @@ fn push_bounded<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtered_target_groups_preserve_every_match_in_input_order() {
+        let targets = [
+            Target { info: 0, left: 11 },
+            Target { info: 1, left: 7 },
+            Target { info: 1, left: 13 },
+            Target {
+                info: (1 << 28) - 1,
+                left: 42,
+            },
+        ];
+        let index = TargetIndex::new(&targets, 28).unwrap();
+        let mut out = Vec::new();
+        for len in [0, 1, 256, 4097, 313] {
+            let rows: Vec<_> = (0..len)
+                .map(|i| [i, targets[i as usize % 4].info])
+                .collect();
+            resolve_hits(&rows, &targets, &index, &mut out);
+            assert_eq!(out.len(), rows.len());
+            for (hit, &[_, info]) in out.iter().zip(&rows) {
+                let actual = std::iter::once(hit.left).chain(hit.extra.iter().map(|t| t.left));
+                assert!(actual.eq(targets.iter().filter(|t| t.info == info).map(|t| t.left)));
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_dense_hits_share_one_bounded_target_slice() {
+        let mut targets = (0..=BATCH_SIZE as u32)
+            .map(|left| Target { info: 11, left })
+            .collect::<Vec<_>>();
+        targets.push(Target { info: 12, left: 42 });
+        let index = TargetIndex::new(&targets, 28).unwrap();
+        let mut out = Vec::new();
+        let hits = (0..4096).map(|i| [i, 11]).collect::<Vec<_>>();
+        resolve_hits(&hits, &targets, &index, &mut out);
+        assert_eq!(out.len(), hits.len());
+        for hit in out {
+            assert_eq!(hit.left, 0);
+            assert!(std::ptr::eq(hit.extra, &targets[1..=BATCH_SIZE]));
+        }
+    }
+
+    #[test]
+    fn filtered_generation_checks_coverage_and_sorted_hits() {
+        let cancelled = AtomicBool::new(false);
+        let run = |range, rows: &[[u32; 2]]| {
+            validate_generation_batch(3, 16, &range, rows, &[1, 128], &cancelled)
+        };
+        run(3..16, &[[3, 15], [4, 0], [15, 0]]).unwrap();
+        run(3..12, &[]).unwrap();
+        for range in [2..8, 3..3, 4..7, 3..17] {
+            assert_eq!(run(range, &[]).unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+        for rows in [
+            &[[2, 0]][..],
+            &[[6, 0]],
+            &[[4, 16]],
+            &[[4, 1]],
+            &[[4, 0], [4, 15]],
+            &[[5, 15], [4, 0]],
+        ] {
+            assert_eq!(run(3..6, rows).unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            run(3..16, &[[3, 15]]).unwrap_err().kind(),
+            ErrorKind::Interrupted
+        );
+    }
 
     #[test]
     fn dispatched_bitmap_filter_matches_scalar_for_boundaries_and_tails() {

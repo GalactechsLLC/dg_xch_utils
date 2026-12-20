@@ -68,8 +68,7 @@ pub fn create_with_engine(
     cancelled: &AtomicBool,
     engine: impl FnOnce(ProofParams, PlotLimits, &AtomicBool) -> Result<CompactPlot, Error>,
 ) -> Result<PlotInfo, Error> {
-    let (params, memo) =
-        request.identity_for_format(destination.extension().is_some_and(|ext| ext == "gplot"))?;
+    let (params, memo) = request.identity_for_format(crate::grouped_destination(destination))?;
     publish_with_writer(
         params,
         &memo,
@@ -81,6 +80,16 @@ pub fn create_with_engine(
                 return Err(Error::other(
                     "plot engine returned different Falcon parameters",
                 ));
+            }
+            if crate::packed::destination(destination) {
+                return crate::packed::write_compact(
+                    output,
+                    plot,
+                    request.meta_group,
+                    memo,
+                    limits.memory_bytes,
+                    cancelled,
+                );
             }
             format::write_compact(
                 output,

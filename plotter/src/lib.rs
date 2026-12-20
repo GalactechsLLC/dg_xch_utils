@@ -18,6 +18,7 @@ pub mod falcon;
 pub mod format;
 pub mod gh3;
 mod group;
+pub mod packed;
 pub mod proving;
 pub mod reader;
 #[cfg(feature = "vulkan")]
@@ -72,6 +73,20 @@ pub struct PlotInfo {
     pub portable: bool,
     pub chunks: u64,
     pub file_bytes: u64,
+}
+
+impl PlotInfo {
+    /// DGXP v1 has one directory entry per 512 ranked regions.
+    pub fn is_packed(&self) -> bool {
+        self.group_id.is_some()
+            && self.group_size != 0
+            && (18..=28).contains(&self.k)
+            && self.chunks == 1u64 << (self.k - packed::LAYERED_BITS)
+    }
+
+    pub(crate) fn ranked_regions(&self) -> u64 {
+        1u64 << (self.k - packed::RANKED_BITS)
+    }
 }
 
 pub struct PlotMetadata {
@@ -241,7 +256,7 @@ pub fn inspect_reader(file: &mut (impl Read + Seek)) -> Result<PlotInfo, Error> 
     file.rewind()?;
     let mut header = [0; 43];
     file.read_exact(&mut header)?;
-    if &header[..4] == b"PoS2" {
+    if &header[..4] == b"PoS2" || &header[..4] == b"DGXP" {
         return group::inspect(file, file_bytes);
     }
     if &header[..4] != b"pos2" || !matches!(header[4], 1 | 2) {
@@ -389,7 +404,7 @@ pub fn create_group_for_profile_with_engine(
     group_size: u16,
     limits: PlotLimits,
     cancelled: &AtomicBool,
-    mut engine: impl FnMut(
+    engine: impl FnMut(
         ProofParams,
         PlotLimits,
         &AtomicBool,
@@ -398,31 +413,27 @@ pub fn create_group_for_profile_with_engine(
     if group_size == 0 {
         return Err(invalid("plot group cannot be empty"));
     }
+    if packed::destination(destination) {
+        return packed::create_layered_with_engine(
+            request,
+            profile,
+            destination,
+            group_size,
+            limits,
+            cancelled,
+            engine,
+        );
+    }
     let (first, memo) = identity_for_request(request, profile, true)?;
     publish_with_writer(first, &memo, destination, cancelled, |first, file, memo| {
-        let group = first
-            .group_id()
-            .ok_or_else(|| invalid("missing group ID"))?;
-        let mut plots = Vec::with_capacity(usize::from(group_size));
-        let mut remaining = limits;
-        for index in 0..group_size {
-            let params = ProofParams::for_group(
-                group,
-                index,
-                request.meta_group,
-                request.k,
-                request.strength,
-            )?;
-            let plot = engine(params.clone(), remaining, cancelled)?;
-            if plot.params() != &params {
-                return Err(invalid("plot engine returned different group parameters"));
-            }
-            remaining.memory_bytes = remaining
-                .memory_bytes
-                .checked_sub(plot.fragments().len() as u64 * 8)
-                .ok_or_else(|| invalid("group plots exceed memory budget"))?;
-            plots.push(plot);
-        }
+        let plots = build_group_plots(
+            &first,
+            request.meta_group,
+            group_size,
+            limits,
+            cancelled,
+            engine,
+        )?;
         let span = 1u64 << (request.k + 6);
         let mut positions = vec![0; plots.len()];
         group::write(
@@ -453,6 +464,38 @@ pub fn create_group_for_profile_with_engine(
     })
 }
 
+fn build_group_plots(
+    first: &ProofParams,
+    meta_group: u8,
+    group_size: u16,
+    mut remaining: PlotLimits,
+    cancelled: &AtomicBool,
+    mut engine: impl FnMut(
+        ProofParams,
+        PlotLimits,
+        &AtomicBool,
+    ) -> Result<dg_xch_pos2::compact::CompactPlot, Error>,
+) -> Result<Vec<dg_xch_pos2::compact::CompactPlot>, Error> {
+    let group = first
+        .group_id()
+        .ok_or_else(|| invalid("missing group ID"))?;
+    let mut plots = Vec::with_capacity(usize::from(group_size));
+    for index in 0..group_size {
+        dg_xch_pos2::compute::check_cancelled(cancelled)?;
+        let params = ProofParams::for_group(group, index, meta_group, first.k(), first.strength())?;
+        let plot = engine(params.clone(), remaining, cancelled)?;
+        if plot.params() != &params {
+            return Err(invalid("plot engine returned different group parameters"));
+        }
+        remaining.memory_bytes = remaining
+            .memory_bytes
+            .checked_sub(plot.fragments().len() as u64 * 8)
+            .ok_or_else(|| invalid("group plots exceed memory budget"))?;
+        plots.push(plot);
+    }
+    Ok(plots)
+}
+
 pub fn create_with_engine(
     request: &PlotRequest,
     destination: &Path,
@@ -460,6 +503,9 @@ pub fn create_with_engine(
     cancelled: &AtomicBool,
     engine: impl FnOnce(ProofParams, PlotLimits, &AtomicBool) -> Result<NativePlot, Error>,
 ) -> Result<PlotInfo, Error> {
+    if packed::destination(destination) {
+        return Err(invalid("use the compact engine for .dgplot output"));
+    }
     create_with_writer(request, destination, cancelled, |params, output, memo| {
         let plot = engine(params.clone(), limits, cancelled)?;
         if plot.params() != &params {
@@ -491,6 +537,16 @@ pub fn create_compact_with_engine(
         let plot = engine(params.clone(), limits, cancelled)?;
         if plot.params() != &params {
             return Err(invalid("plot engine returned different parameters"));
+        }
+        if packed::destination(destination) {
+            return packed::write_compact(
+                output,
+                plot,
+                request.meta_group,
+                memo,
+                limits.memory_bytes,
+                cancelled,
+            );
         }
         format::write_compact(
             output,
@@ -629,6 +685,13 @@ fn create_identity(
     Ok((params, memo))
 }
 
+fn grouped_destination(destination: &Path) -> bool {
+    destination
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gplot"))
+        || packed::destination(destination)
+}
+
 pub fn create_with_writer(
     request: &PlotRequest,
     destination: &Path,
@@ -636,10 +699,7 @@ pub fn create_with_writer(
     writer: impl FnOnce(ProofParams, &mut File, &[u8]) -> Result<(), Error>,
 ) -> Result<PlotInfo, Error> {
     ProofParams::new([0; 32].into(), request.k, request.strength, request.testnet)?;
-    let (params, memo) = create_identity(
-        request,
-        destination.extension().is_some_and(|ext| ext == "gplot"),
-    )?;
+    let (params, memo) = create_identity(request, grouped_destination(destination))?;
     publish_with_writer(params, &memo, destination, cancelled, writer)
 }
 
@@ -652,12 +712,35 @@ pub fn create_with_writer_for_profile(
     cancelled: &AtomicBool,
     writer: impl FnOnce(ProofParams, &mut File, &[u8]) -> Result<(), Error>,
 ) -> Result<PlotInfo, Error> {
-    let (params, memo) = identity_for_request(
-        request,
-        profile,
-        destination.extension().is_some_and(|ext| ext == "gplot"),
-    )?;
+    let (params, memo) = identity_for_request(request, profile, grouped_destination(destination))?;
     publish_with_writer(params, &memo, destination, cancelled, writer)
+}
+
+/// A plot identity awaiting grouped output. Keep the memo private
+/// while a device produces the payload, then use the normal atomic publisher.
+pub struct PreparedGroup {
+    params: ProofParams,
+    memo: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl PreparedGroup {
+    pub fn new(request: &PlotRequest, profile: SignatureProfile) -> Result<Self, Error> {
+        let (params, memo) = identity_for_request(request, profile, true)?;
+        Ok(Self { params, memo })
+    }
+
+    pub fn params(&self) -> &ProofParams {
+        &self.params
+    }
+
+    pub fn publish(
+        self,
+        destination: &Path,
+        cancelled: &AtomicBool,
+        writer: impl FnOnce(ProofParams, &mut File, &[u8]) -> Result<(), Error>,
+    ) -> Result<PlotInfo, Error> {
+        publish_with_writer(self.params, &self.memo, destination, cancelled, writer)
+    }
 }
 
 fn identity_for_request(
@@ -688,6 +771,9 @@ pub fn create_for_profile(
     limits: PlotLimits,
     cancelled: &AtomicBool,
 ) -> Result<PlotInfo, Error> {
+    if packed::destination(destination) {
+        return packed::create(request, profile, destination, limits, cancelled);
+    }
     create_with_writer_for_profile(
         request,
         profile,
@@ -734,6 +820,11 @@ fn publish_with_writer(
         .tempfile_in(parent)?;
     writer(params, temporary.as_file_mut(), memo)?;
     let info = inspect(temporary.path())?;
+    if info.is_packed() != packed::destination(destination) {
+        return Err(invalid(
+            "packed storage requires a matching .dgplot destination",
+        ));
+    }
     if Bytes32::from(info.plot_id) != plot_id || info.k != k || info.strength != strength {
         return Err(invalid("native writer produced unexpected plot metadata"));
     }

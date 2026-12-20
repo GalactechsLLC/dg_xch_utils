@@ -1712,6 +1712,7 @@ version = "3.0.0"
 dependencies = [
  "blst",
  "clap",
+ "crc32fast",
  "dg_xch_core",
  "dg_xch_keys",
  "dg_xch_pos1",
@@ -1720,6 +1721,7 @@ dependencies = [
  "hex",
  "rand 0.10.3",
  "rayon",
+ "rustix 1.1.6",
  "tempfile",
  "zeroize",
 ]

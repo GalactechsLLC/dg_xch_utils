@@ -970,8 +970,13 @@ mod tests {
             .unwrap();
         dispatch(&gpu, &resident.generate, &bindings, 257).unwrap();
         assert!(read_status(&gpu, &resident.counters, &cancelled).is_err());
-        for testnet in [false, true] {
-            let fixture_params = ProofParams::new([37; 32].into(), 28, 2, testnet).unwrap();
+        // DGXP and standard groups derive the fragment keys for each member.
+        // Check a nonzero member as well as both legacy hashing domains.
+        for fixture_params in [
+            params.clone(),
+            ProofParams::new([37; 32].into(), 28, 2, true).unwrap(),
+            ProofParams::for_group([37; 32].into(), 3, 11, 28, 2).unwrap(),
+        ] {
             let configuration = config(&fixture_params);
             resident.parameters = parameters(&fixture_params);
             for table in 1..=3 {
@@ -1077,7 +1082,7 @@ mod tests {
                         .collect();
                     actual.sort_unstable();
                     expected.sort_unstable();
-                    assert_eq!(actual, expected, "table {table}, testnet {testnet}");
+                    assert_eq!(actual, expected, "table {table}, {fixture_params:?}");
                 }
             }
         }

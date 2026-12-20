@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+mod scan;
+
 const BATCH_SIZE: usize = crate::compute::BATCH_SIZE;
 const GPU_BATCH_SIZE: usize = crate::compute::GPU_BATCH_SIZE;
 const BUFFER_BYTES: u64 = (GPU_BATCH_SIZE * size_of::<[u32; 4]>()) as u64;
@@ -109,6 +111,8 @@ pub struct Hasher {
     ordinal: usize,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    shader: wgpu::ShaderModule,
+    aes_table: wgpu::Buffer,
     pipeline: wgpu::ComputePipeline,
     bindings: wgpu::BindGroup,
     configuration: wgpu::Buffer,
@@ -200,7 +204,9 @@ impl Hasher {
         );
         let outputs = buffer(
             "PoS2 hash output",
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
         );
         let readback = buffer(
             "PoS2 hash readback",
@@ -253,6 +259,8 @@ impl Hasher {
             ordinal,
             device,
             queue,
+            shader,
+            aes_table,
             pipeline,
             bindings,
             configuration,
@@ -340,6 +348,29 @@ impl Hasher {
             pass.dispatch_workgroups((inputs.len() as u32).div_ceil(64), 1, 1);
         }
         let byte_count = std::mem::size_of_val(inputs) as u64;
+        self.read_output(encoder, byte_count, cancelled, |output| {
+            for bytes in output.as_chunks::<16>().0 {
+                values.push(std::array::from_fn(|index| {
+                    let offset = index * 4;
+                    u32::from_le_bytes([
+                        bytes[offset],
+                        bytes[offset + 1],
+                        bytes[offset + 2],
+                        bytes[offset + 3],
+                    ])
+                }));
+            }
+            Ok(values)
+        })
+    }
+
+    fn read_output<T>(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        byte_count: u64,
+        cancelled: &AtomicBool,
+        read: impl FnOnce(&[u8]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         encoder.copy_buffer_to_buffer(&self.outputs, 0, &self.readback, 0, byte_count);
         let submission_index = self.queue.submit([encoder.finish()]);
         self.check_error()?;
@@ -385,25 +416,26 @@ impl Hasher {
                 return Err(gpu_error(error));
             }
         };
-        for bytes in output.as_chunks::<16>().0 {
-            values.push(std::array::from_fn(|index| {
-                let offset = index * 4;
-                u32::from_le_bytes([
-                    bytes[offset],
-                    bytes[offset + 1],
-                    bytes[offset + 2],
-                    bytes[offset + 3],
-                ])
-            }));
-        }
+        let result = read(&output);
         drop(output);
         self.readback.unmap();
         self.check_error()?;
-        Ok(values)
+        result
     }
 }
 
 impl crate::compute::HashEngine for Hasher {
+    fn scan_generation(
+        &mut self,
+        params: &ProofParams,
+        bitmap: &[u8],
+        memory_bytes: u64,
+        cancelled: &AtomicBool,
+        emit: &mut crate::compute::GenerationSink<'_, Self>,
+    ) -> Result<bool, Error> {
+        scan::run(self, params, bitmap, memory_bytes, cancelled, emit)
+    }
+
     fn build_compact(
         &mut self,
         params: &ProofParams,
