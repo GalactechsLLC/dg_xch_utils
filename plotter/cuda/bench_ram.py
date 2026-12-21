@@ -46,15 +46,19 @@ def run(args, tool, work):
         cmd = [
             args.dgx, "--device", "0", "--k", "28", "--strength", "2",
             "--farmer-key", FARMER, "--contract", "44" * 32,
-            "--memory-mib", str(args.dgx_memory_mib), "--max-entries", "310000000",
+            "--memory-mib", str(args.dgx_memory_mib),
             "--max-work", "10000000000", "--count", str(count), "--output", output,
         ]
+        if args.dgx_max_entries is not None:
+            cmd.extend(["--max-entries", str(args.dgx_max_entries)])
     else:
         cmd = [
             args.xchplot2, "bench", "--devices", "gpu0", "--tier", "auto",
             "-k", "28", "-s", "2", "-n", str(args.plots), "--warmup", "1",
-            "--keep", "--json", "-o", output,
+            "--no-auto-spill", "--keep", "--json", "-o", output,
         ]
+        if args.max_vram_mib is not None:
+            cmd.extend(["--max-vram", f"{args.max_vram_mib}M"])
 
     before = counters()
     start = time.monotonic()
@@ -110,18 +114,29 @@ def main():
     parser.add_argument("--ram", type=Path, default=Path("/dev/shm"))
     parser.add_argument("--dgx-memory-mib", type=int, default=12288,
                         help="DGX managed memory budget in MiB")
+    parser.add_argument("--dgx-max-entries", type=int,
+                        help="override automatic CUDA table sizing")
+    parser.add_argument("--max-vram-mib", type=int,
+                        help="optional xchplot2 VRAM cap in MiB")
     args = parser.parse_args()
     if args.plots < 1:
         parser.error("--plots must be positive")
     if args.dgx_memory_mib < 1:
         parser.error("--dgx-memory-mib must be positive")
+    if args.dgx_max_entries is not None and args.dgx_max_entries < 1 << 28:
+        parser.error("--dgx-max-entries must allow at least 2^28 rows")
+    if args.max_vram_mib is not None and args.max_vram_mib < 1:
+        parser.error("--max-vram-mib must be positive")
     args.dgx = args.dgx.resolve(strict=True)
     args.xchplot2 = args.xchplot2.resolve(strict=True)
     ram = args.ram.resolve(strict=True)
     mount = subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE", "-T", ram], text=True)
     if mount.strip() != "tmpfs":
         parser.error("--ram must reside on a tmpfs mount")
-    print(f"DGX managed memory budget {args.dgx_memory_mib} MiB", flush=True)
+    cap = f"{args.max_vram_mib} MiB" if args.max_vram_mib is not None else "auto"
+    rows = f"{args.dgx_max_entries} rows" if args.dgx_max_entries is not None else "auto"
+    print(f"DGX managed memory budget {args.dgx_memory_mib} MiB, "
+          f"table limit {rows}, xchplot2 VRAM limit {cap}", flush=True)
 
     order = ["xchplot2", "dgx"]
     times = {tool: [] for tool in order}

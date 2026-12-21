@@ -3,7 +3,21 @@ use cuda_device::atomic::{AtomicOrdering, BlockAtomicU32, DeviceAtomicU32};
 use cuda_device::{SharedArray, cuda_module, kernel, thread, warp};
 
 const INFO_COUNT: u32 = 1 << 28;
+// configuration[25] flags. Other tables always use full four-word rows.
+pub(super) const TESTNET: u32 = 1;
+pub(super) const PACK_ENDPOINTS: u32 = 2;
+
+const SECTION_KEYS: u32 = INFO_COUNT / 4;
+const CHECKPOINT_SHIFT: u32 = 7;
+// One low byte per boundary, including the sentinel. Align the absolute
+// positions for groups of 128 keys to the next word.
+const CHECKPOINT_BASE: usize = SECTION_KEYS as usize / 4 + 1;
+pub(super) const SECTION_INDEX_WORDS: usize =
+    CHECKPOINT_BASE + (SECTION_KEYS >> CHECKPOINT_SHIFT) as usize;
 const LOCAL_OUTPUT_CAPACITY: usize = 512;
+const MAX_RANGE: u32 = 64;
+pub(super) const SECTION_WARP_ROWS: u32 = 16 * 32;
+pub(super) const MAX_MATCH_ROWS: u32 = u32::MAX / (4 * MAX_RANGE);
 const PAIR_CONFIG: Config = Config {
     plot_id: [0; 32],
     k: 28,
@@ -157,7 +171,7 @@ fn resident_hash<const REPLICAS: usize, const ROUNDS: usize>(
     replica: usize,
 ) -> [u32; 4] {
     let mut state = words;
-    for _ in 0..ROUNDS {
+    for _ in 0..ROUNDS as u32 {
         state = aes_round(state, keys[0], table, replica);
         state = aes_round(state, keys[1], table, replica);
     }
@@ -406,20 +420,137 @@ fn reserve(
     if amount == 0 {
         return Some(0);
     }
-    let mut observed = counter.load(AtomicOrdering::Relaxed);
-    loop {
-        if observed > limit || amount > limit - observed {
-            errors.fetch_or(flag, AtomicOrdering::Relaxed);
-            return None;
+    // Four bounded ranges per row and at most one output per pair keep
+    // even the sum of all attempted reservations within a u32.
+    let start = counter.fetch_add(amount, AtomicOrdering::Relaxed);
+    if start + amount <= limit {
+        return Some(start);
+    }
+    // Saturate a failed dispatch so a late block cannot reuse a live range.
+    counter.fetch_min(limit, AtomicOrdering::Relaxed);
+    errors.fetch_or(flag, AtomicOrdering::Relaxed);
+    None
+}
+
+#[inline(always)]
+unsafe fn section_range(index: &[u32], key: u32) -> (u32, u32, u32) {
+    let local = key & (SECTION_KEYS - 1);
+    // The launch checks SECTION_INDEX_WORDS. Masking the key bounds both
+    // the adjacent bytes (including the sentinel) and the checkpoint.
+    let (base, low, high) = unsafe {
+        let bytes = index.as_ptr().cast::<u8>().add(local as usize);
+        let block = CHECKPOINT_BASE + (local >> CHECKPOINT_SHIFT) as usize;
+        (
+            *index.get_unchecked(block),
+            bytes.read(),
+            bytes.add(1).read(),
+        )
+    };
+    // A group spans at most 255 rows, so subtraction modulo 256 recovers
+    // both offsets even if the low byte wraps within this group.
+    (
+        key,
+        base.wrapping_add(u32::from(low.wrapping_sub(base as u8))),
+        base.wrapping_add(u32::from(high.wrapping_sub(base as u8))),
+    )
+}
+
+#[test]
+#[ignore = "requires an explicitly selected CUDA device"]
+fn cuda_sections_index_wraps_bytes_and_rejects_checkpoint_overflow() {
+    use cuda_core::{CudaContext, DeviceBuffer, simt::LaunchConfig};
+
+    let ordinal = std::env::var("DGX_CUDA_TEST_DEVICE")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let context = CudaContext::new(ordinal).unwrap();
+    let stream = context.default_stream();
+    let module = kernels::load(&context).unwrap();
+    let index = DeviceBuffer::<u32>::zeroed(&stream, SECTION_INDEX_WORDS).unwrap();
+    let mut counters = DeviceBuffer::<u32>::zeroed(&stream, 4).unwrap();
+    let start = 253;
+    let origin = 3 * SECTION_KEYS;
+    let mut rows = vec![[0u32; 4]; start];
+    let mut build = |rows: &[[u32; 4]]| {
+        let input = DeviceBuffer::from_host(&stream, rows).unwrap();
+        let mut params = [0; 32];
+        params[26] = start as u32;
+        params[27] = (rows.len() - start) as u32;
+        params[28] = rows.len() as u32;
+        params[29] = 3;
+        counters.zero_async(&stream).unwrap();
+        unsafe {
+            module.resident_build_section(
+                &stream,
+                LaunchConfig::for_num_elems(params[27].max(65536)),
+                params,
+                &input,
+                index.cu_deviceptr() as *mut u32,
+                counters.cu_deviceptr() as *mut u32,
+            )
         }
-        match counter.compare_exchange(
-            observed,
-            observed + amount,
-            AtomicOrdering::Relaxed,
-            AtomicOrdering::Relaxed,
-        ) {
-            Ok(_) => return Some(observed),
-            Err(current) => observed = current,
+        .unwrap();
+        stream.synchronize().unwrap();
+        counters.to_host_vec(&stream).unwrap()[2]
+    };
+    let check = |rows: &[[u32; 4]]| {
+        let offsets = index.to_host_vec(&stream).unwrap();
+        for key in [0, 1, 63, 127, 128, 129, 2047, 2048, SECTION_KEYS - 1] {
+            let info = origin + key;
+            let first = rows.partition_point(|e| e[2] < info) as u32;
+            let last = rows.partition_point(|e| e[2] <= info) as u32;
+            assert_eq!(
+                unsafe { section_range(&offsets, info) },
+                (info, first, last)
+            );
+        }
+    };
+    assert_eq!(build(&rows), 0);
+    check(&rows);
+    // The first 128 keys span exactly 255 rows and wrap the low byte.
+    rows.extend((0..255).map(|i| [0, 0, origin + i / 2, 0]));
+    rows.extend(
+        (2048..SECTION_KEYS)
+            .step_by(2048)
+            .map(|i| [0, 0, origin + i, 0]),
+    );
+    rows.push([0, 0, origin + SECTION_KEYS - 1, 0]);
+    assert_eq!(build(&rows), 0);
+    check(&rows);
+    rows.insert(start, [0, 0, origin, 0]);
+    assert_eq!(build(&rows), 8);
+}
+
+// k28 rows have a 56-bit meta (or fragment) and two 28-bit fields.
+// The spill is temporary. Sorting and matching still use aligned u128 rows.
+#[inline(always)]
+fn pack_spill(row: u128) -> (u64, u32, u16) {
+    let info = (row >> 64) as u32;
+    let x = (row >> 96) as u32;
+    (
+        row as u64 | (u64::from(info) << 56),
+        (info >> 8) | (x << 20),
+        (x >> 12) as u16,
+    )
+}
+
+#[inline(always)]
+fn unpack_spill(low: u64, middle: u32, high: u16) -> u128 {
+    let meta = low & 0x00ff_ffff_ffff_ffff;
+    let info = (low >> 56) as u32 | ((middle & 0x000f_ffff) << 8);
+    let x = (middle >> 20) | (u32::from(high) << 12);
+    u128::from(meta) | (u128::from(info) << 64) | (u128::from(x) << 96)
+}
+
+#[test]
+fn section_spill_preserves_every_k28_bit() {
+    let mask = 0x0fff_ffff_0fff_ffff_00ff_ffff_ffff_ffff_u128;
+    for bit in 0..128 {
+        let single = mask & (1u128 << bit);
+        for row in [single, mask ^ single] {
+            let (low, middle, high) = pack_spill(row);
+            assert_eq!(unpack_spill(low, middle, high), row);
         }
     }
 }
@@ -427,6 +558,42 @@ fn reserve(
 #[cuda_module]
 pub mod kernels {
     use super::*;
+
+    #[kernel]
+    pub fn resident_save_spill(
+        rows: *const [u32; 4],
+        low: *mut u64,
+        middle: *mut u32,
+        high: *mut u16,
+        count: u32,
+    ) {
+        let i = thread::index_1d().get();
+        if i < count as usize {
+            unsafe {
+                let (a, b, c) = pack_spill(rows.cast::<u128>().add(i).read());
+                low.add(i).write(a);
+                middle.add(i).write(b);
+                high.add(i).write(c);
+            }
+        }
+    }
+
+    #[kernel]
+    pub fn resident_restore_spill(
+        rows: *mut [u32; 4],
+        low: *const u64,
+        middle: *const u32,
+        high: *const u16,
+        count: u32,
+    ) {
+        let i = thread::index_1d().get();
+        if i < count as usize {
+            unsafe {
+                let row = unpack_spill(low.add(i).read(), middle.add(i).read(), high.add(i).read());
+                rows.cast::<u128>().add(i).write(row);
+            }
+        }
+    }
 
     #[kernel]
     pub fn resident_extract_fragments(
@@ -458,17 +625,50 @@ pub mod kernels {
     pub fn resident_generate(configuration: [u32; 32], output: *mut [u32; 4], counters: *mut u32) {
         static mut AES: SharedArray<u32, 256> = SharedArray::UNINIT;
         let shared_aes = unsafe { SharedArray::as_raw_mut_ptr(&raw mut AES) };
+        generate::<1>(
+            configuration,
+            output,
+            counters,
+            shared_aes.cast(),
+            thread::index_1d().get(),
+        );
+    }
+
+    #[kernel]
+    pub fn resident_generate_sections(
+        configuration: [u32; 32],
+        output: *mut [u32; 4],
+        counters: *mut u32,
+    ) {
+        static mut AES: SharedArray<[u32; 16], 256> = SharedArray::UNINIT;
+        let shared_aes = unsafe { SharedArray::as_raw_mut_ptr(&raw mut AES) };
+        generate::<16>(
+            configuration,
+            output,
+            counters,
+            shared_aes,
+            thread::index_1d().get(),
+        );
+    }
+
+    #[inline(always)]
+    fn generate<const LANES: usize>(
+        configuration: [u32; 32],
+        output: *mut [u32; 4],
+        counters: *mut u32,
+        shared_aes: *mut [u32; LANES],
+        offset: usize,
+    ) {
         let mut table_index = thread::threadIdx_x() as usize;
         while table_index < 256 {
             unsafe {
                 shared_aes
                     .add(table_index)
-                    .write(device::AES_TABLE[table_index]);
+                    .write([device::AES_TABLE[table_index]; LANES]);
             }
             table_index += thread::blockDim_x() as usize;
         }
         thread::sync_threads();
-        let offset = thread::index_1d().get();
         if offset >= configuration[27] as usize {
             return;
         }
@@ -483,16 +683,28 @@ pub mod kernels {
             return;
         }
         let input = position
-            ^ if configuration[25] != 0 {
+            ^ if configuration[25] & TESTNET != 0 {
                 0xa3b1c4d7
             } else {
                 0
             };
-        let table = unsafe { &*shared_aes.cast::<[u32; 256]>() };
-        let lanes = device::hash_with_keys(hash_keys(&configuration), [input, 0, 0, 0], 16, table);
+        let table = unsafe { &*shared_aes.cast::<[[u32; LANES]; 256]>() };
+        let lanes = resident_hash::<LANES, 16>(
+            hash_keys(&configuration),
+            [input, 0, 0, 0],
+            table,
+            thread::threadIdx_x() as usize % LANES,
+        );
         let generated = device::generate_from_hash(PAIR_CONFIG, position, lanes);
         unsafe {
-            output.add(offset).write([position, 0, generated.info, 0]);
+            if configuration[25] & PACK_ENDPOINTS != 0 {
+                output
+                    .cast::<u64>()
+                    .add(offset)
+                    .write(u64::from(position) | (u64::from(generated.info) << 32));
+            } else {
+                output.add(offset).write([position, 0, generated.info, 0]);
+            }
         }
     }
 
@@ -550,6 +762,99 @@ pub mod kernels {
                 unsafe {
                     index.add(value as usize).write(configuration[28]);
                 }
+            }
+        }
+    }
+
+    #[kernel]
+    pub fn resident_build_section(
+        configuration: [u32; 32],
+        input: &[[u32; 4]],
+        index: *mut u32,
+        counters: *mut u32,
+    ) {
+        let offset = thread::index_1d().get();
+        let errors = unsafe { DeviceAtomicU32::from_ptr(counters.add(2)) };
+        let first = configuration[26];
+        let len = configuration[27];
+        let count = configuration[28];
+        let section = configuration[29];
+        if section >= 4 || count as usize > input.len() || first > count || len > count - first {
+            errors.fetch_or(4, AtomicOrdering::Relaxed);
+            return;
+        }
+        if len == 0 {
+            // There is no row to initialize the index. The host may launch
+            // just one block, so stride to cover every key and checkpoint.
+            let stride = thread::gridDim_x() as usize * thread::blockDim_x() as usize;
+            let repeated = (first & 255) * 0x01010101;
+            let mut i = offset;
+            while i < SECTION_INDEX_WORDS {
+                unsafe {
+                    index
+                        .add(i)
+                        .write(if i < CHECKPOINT_BASE { repeated } else { first })
+                };
+                i += stride;
+            }
+            return;
+        }
+        if offset >= len as usize {
+            return;
+        }
+        let position = first + offset as u32;
+        let origin = section * SECTION_KEYS;
+        let info = input[position as usize][2].wrapping_sub(origin);
+        if info >= SECTION_KEYS {
+            errors.fetch_or(4, AtomicOrdering::Relaxed);
+            return;
+        }
+        // Every boundary of a group must be representable relative to the
+        // first row. This also catches 256 copies of a single key.
+        if offset >= 255
+            && input[position as usize - 255][2] >> CHECKPOINT_SHIFT
+                == (origin + info) >> CHECKPOINT_SHIFT
+        {
+            errors.fetch_or(8, AtomicOrdering::Relaxed);
+            return;
+        }
+        let mut lower = 0;
+        if offset != 0 {
+            let previous = input[position as usize - 1][2].wrapping_sub(origin);
+            if previous > info {
+                errors.fetch_or(4, AtomicOrdering::Relaxed);
+                return;
+            }
+            lower = previous + 1;
+        }
+        let write = |value: u32, row: u32| unsafe {
+            index.cast::<u8>().add(value as usize).write(row as u8);
+            if value & ((1 << CHECKPOINT_SHIFT) - 1) == 0 {
+                let block = CHECKPOINT_BASE + (value >> CHECKPOINT_SHIFT) as usize;
+                index.add(block).write(row);
+            }
+        };
+        if info >= lower + 4096 {
+            errors.fetch_or(4, AtomicOrdering::Relaxed);
+            return;
+        }
+        for value in lower..=info {
+            write(value, position);
+        }
+        if offset + 1 == len as usize {
+            if SECTION_KEYS - info > 4096 {
+                errors.fetch_or(4, AtomicOrdering::Relaxed);
+                return;
+            }
+            for value in info + 1..SECTION_KEYS {
+                write(value, position + 1);
+            }
+            // The one-past-end byte has no checkpoint of its own.
+            unsafe {
+                index
+                    .cast::<u8>()
+                    .add(SECTION_KEYS as usize)
+                    .write((position + 1) as u8);
             }
         }
     }
@@ -637,6 +942,176 @@ pub mod kernels {
         );
     }
 
+    #[kernel]
+    pub fn resident_match_sections(
+        configuration: [u32; 32],
+        input: &[[u32; 4]],
+        index: &[u32],
+        output: *mut [u32; 4],
+        counters: *mut u32,
+    ) {
+        static mut AES: SharedArray<[u32; 32], 256> = SharedArray::UNINIT;
+        let shared_aes = unsafe { SharedArray::as_raw_mut_ptr(&raw mut AES) };
+        let errors = unsafe { DeviceAtomicU32::from_ptr(counters.add(2)) };
+        let bad_index = configuration[31] != 0 || index.len() < SECTION_INDEX_WORDS;
+        if thread::blockDim_x() & 31 != 0
+            || configuration[27] > MAX_MATCH_ROWS
+            || configuration[28] as usize > input.len()
+            || configuration[26] > configuration[28]
+            || configuration[27] > configuration[28] - configuration[26]
+            || bad_index
+            || !(1..=3).contains(&configuration[24])
+        {
+            errors.fetch_or(4, AtomicOrdering::Relaxed);
+            return;
+        }
+        let local = thread::threadIdx_x() as usize;
+        let mut idx = local;
+        while idx < 256 {
+            unsafe {
+                shared_aes.add(idx).write([device::AES_TABLE[idx]; 32]);
+            }
+            idx += thread::blockDim_x() as usize;
+        }
+        thread::sync_threads();
+        let table = unsafe { &*shared_aes.cast::<[[u32; 32]; 256]>() };
+        let output_count = unsafe { DeviceAtomicU32::from_ptr(counters) };
+        let pair_evaluations = unsafe { DeviceAtomicU32::from_ptr(counters.add(1)) };
+        let keys = hash_keys(&configuration);
+        let lane = (local & 31) as u32;
+        let replica = local % 32;
+        let number = configuration[24];
+        let pass = MatchPass(0);
+        let lookup = |key: u32| unsafe { section_range(index, key) };
+        // A warp owns several groups of consecutive inputs. All its lanes
+        // stay live for the shuffles, including the final partial group.
+        let warp = (thread::blockIdx_x() * thread::blockDim_x() + local as u32) >> 5;
+        let mut offset = warp * SECTION_WARP_ROWS;
+        let end = (offset + SECTION_WARP_ROWS).min(configuration[27]);
+        let mut pending = (0u32, 0u32, record([0; 4]));
+        let mut held = 0u32;
+        while offset < end {
+            let mut left = record([0; 4]);
+            let mut ranges = [[0u32; 2]; 4];
+            let mut match_infos = [0u32; 4];
+            let mut pair_count = 0u32;
+            if offset + lane < end {
+                left = record(input[(configuration[26] + offset + lane) as usize]);
+                // Expose the four independent index reads before checking
+                // their bounds. Dynamically indexed arrays spill to local memory.
+                let a = lookup(pass.target::<32, true>(number, left, 0, keys, table, replica));
+                let b = lookup(pass.target::<32, true>(number, left, 1, keys, table, replica));
+                let c = lookup(pass.target::<32, true>(number, left, 2, keys, table, replica));
+                let d = lookup(pass.target::<32, true>(number, left, 3, keys, table, replica));
+                let mut range = |(key, first, last): (u32, u32, u32)| {
+                    if first > last || last > configuration[28] {
+                        errors.fetch_or(4, AtomicOrdering::Relaxed);
+                    } else if last - first > MAX_RANGE {
+                        errors.fetch_or(8, AtomicOrdering::Relaxed);
+                    } else {
+                        let start = first.wrapping_sub(pair_count);
+                        pair_count += last - first;
+                        return ([start, pair_count], key);
+                    }
+                    ([0, pair_count], 0)
+                };
+                (ranges[0], match_infos[0]) = range(a);
+                (ranges[1], match_infos[1]) = range(b);
+                (ranges[2], match_infos[2]) = range(c);
+                (ranges[3], match_infos[3]) = range(d);
+            }
+            let (start, count) = warp_span(pair_count);
+            let mut allowed = 0;
+            if lane == 0 {
+                allowed = u32::from(
+                    reserve(pair_evaluations, count, configuration[30], errors, 2).is_some(),
+                );
+            }
+            if warp::shuffle_sync(u32::MAX, allowed, 0) == 0 {
+                return;
+            }
+            offset += 32;
+            let total = held + count;
+            for iter in 0..total.div_ceil(32) {
+                let i = (iter << 5) + lane;
+                let new = warp_candidate(i.saturating_sub(held), start, ranges, match_infos, left);
+                let (candidate, wanted, left) = if i < held { pending } else { new };
+                // Keep the trailing candidates in the low lanes. The next
+                // group fills the gaps before we evaluate another warp.
+                if (iter + 1) * 32 > total && offset < end {
+                    pending = (candidate, wanted, left);
+                    break;
+                }
+                let valid = i < total;
+                let right = if valid {
+                    // The checked index range bounds every live candidate.
+                    // CUDA allocations and the row stride are 16-byte aligned.
+                    let row =
+                        unsafe { input.as_ptr().add(candidate as usize).cast::<u128>().read() };
+                    record([
+                        row as u32,
+                        (row >> 32) as u32,
+                        (row >> 64) as u32,
+                        (row >> 96) as u32,
+                    ])
+                } else {
+                    record([0; 4])
+                };
+                if valid && right.info != wanted {
+                    errors.fetch_or(4, AtomicOrdering::Relaxed);
+                }
+                let pair = pass.pair(number, left, right, keys, table, replica);
+                let mask = warp::ballot_sync(u32::MAX, valid && pair.valid != 0);
+                if mask == 0 {
+                    continue;
+                }
+                // One reservation per warp. The set bits preceding this
+                // lane give its position in the contiguous output range.
+                let mut dst = u32::MAX;
+                if lane == 0 {
+                    dst = reserve(
+                        output_count,
+                        mask.count_ones(),
+                        configuration[29],
+                        errors,
+                        1,
+                    )
+                    .unwrap_or(u32::MAX);
+                }
+                let dst = warp::shuffle_sync(u32::MAX, dst, 0);
+                if (mask & (1 << lane)) != 0 && dst != u32::MAX {
+                    let meta = if number == 3 {
+                        fragment(&configuration, left.x_bits, right.x_bits)
+                    } else {
+                        pair.meta
+                    };
+                    let value = [meta as u32, (meta >> 32) as u32, pair.info, pair.x_bits];
+                    write_match(
+                        output,
+                        (dst + (mask & warp::lanemask_lt()).count_ones()) as usize,
+                        value,
+                        false,
+                    );
+                }
+            }
+            held = total & 31;
+        }
+    }
+
+    #[inline(always)]
+    fn write_match(output: *mut [u32; 4], index: usize, value: [u32; 4], packed: bool) {
+        unsafe {
+            if packed {
+                output
+                    .cast::<u64>()
+                    .add(index)
+                    .write(u64::from(value[0]) | (u64::from(value[1]) << 32));
+            } else {
+                output.add(index).write(value);
+            }
+        }
+    }
+
     #[inline(always)]
     #[allow(clippy::too_many_arguments)] // Shared kernel implementation carries separate buffers.
     fn match_table<const REPLICAS: usize, const COMPACT: bool>(
@@ -649,6 +1124,11 @@ pub mod kernels {
         shared_output: *mut [u32; 4],
         state: *mut u32,
     ) {
+        if configuration[27] > MAX_MATCH_ROWS {
+            let errors = unsafe { DeviceAtomicU32::from_ptr(counters.add(2)) };
+            errors.fetch_or(4, AtomicOrdering::Relaxed);
+            return;
+        }
         let local = thread::threadIdx_x() as usize;
         let replica = local % REPLICAS;
         let mut table_index = local;
@@ -679,6 +1159,7 @@ pub mod kernels {
         let position = configuration[26].wrapping_add(offset as u32);
         let is_active = offset < configuration[27] as usize;
         let number = configuration[24];
+        let packed = number == 3 && configuration[25] & PACK_ENDPOINTS != 0;
         let pass = MatchPass(configuration[31]);
         let mut left = record([0; 4]);
         let mut ranges = [[0u32; 2]; 4];
@@ -707,7 +1188,7 @@ pub mod kernels {
                     let last = index[wanted as usize + 1];
                     if first > last || last > configuration[28] || last as usize > input.len() {
                         errors.fetch_or(4, AtomicOrdering::Relaxed);
-                    } else if last - first > 64 {
+                    } else if last - first > MAX_RANGE {
                         errors.fetch_or(8, AtomicOrdering::Relaxed);
                     } else {
                         // Compact ranges store an offset and an exclusive cumulative end.
@@ -789,9 +1270,7 @@ pub mod kernels {
                     } else if let Some(destination) =
                         reserve(output_count, 1, configuration[29], errors, 1)
                     {
-                        unsafe {
-                            output.add(destination as usize).write(value);
-                        }
+                        write_match(output, destination as usize, value, packed);
                     }
                 }
             }
@@ -813,11 +1292,8 @@ pub mod kernels {
         let length = unsafe { state.add(4).read() } as usize;
         let mut position = local;
         while position < length {
-            unsafe {
-                output
-                    .add(start as usize + position)
-                    .write(shared_output.add(position).read());
-            }
+            let value = unsafe { shared_output.add(position).read() };
+            write_match(output, start as usize + position, value, packed);
             position += thread::blockDim_x() as usize;
         }
     }

@@ -12,12 +12,17 @@ const SYMBOLS: u32 = 178;
 const TABLE_SIZE: u32 = 1 << 11;
 
 #[inline(always)]
-fn fragment(entry: [u32; 4]) -> u64 {
+fn fragment<const WORDS: usize>(entry: [u32; WORDS]) -> u64 {
     u64::from(entry[0]) | (u64::from(entry[1]) << 32)
 }
 
 #[inline]
-fn lower_bound(entries: &[[u32; 4]], mut lo: usize, mut hi: usize, region: u32) -> usize {
+fn lower_bound<const WORDS: usize>(
+    entries: &[[u32; WORDS]],
+    mut lo: usize,
+    mut hi: usize,
+    region: u32,
+) -> usize {
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         if entries[mid][1] >> (SPAN_BITS - 32) < region {
@@ -30,7 +35,11 @@ fn lower_bound(entries: &[[u32; 4]], mut lo: usize, mut hi: usize, region: u32) 
 }
 
 #[inline]
-fn bounds(entries: &[[u32; 4]], count: usize, region: u32) -> (usize, usize) {
+fn bounds<const WORDS: usize>(
+    entries: &[[u32; WORDS]],
+    count: usize,
+    region: u32,
+) -> (usize, usize) {
     // Both binary searches take identical steps until the first hit. Split
     // there so adjacent lanes still compute exactly the same shared boundary.
     let mut lo = 0;
@@ -105,8 +114,8 @@ impl Stream {
 }
 
 #[inline]
-fn encode(
-    entries: &[[u32; 4]],
+fn encode<const WORDS: usize>(
+    entries: &[[u32; WORDS]],
     count: usize,
     region: usize,
     transforms: &[[u32; 4]],
@@ -240,29 +249,86 @@ pub mod kernels {
     }
 
     #[kernel]
+    #[allow(clippy::too_many_arguments)]
     pub fn group_encode(
         entries: &[[u32; 4]],
         count: u32,
+        window: [u32; 2],
         transforms: &[[u32; 4]],
         states: &[u32],
         output: *mut u32,
         sizes: *mut u32,
         errors: *mut u32,
     ) {
-        let region = thread::index_1d().get();
-        if region >= REGIONS {
+        encode_lane(
+            thread::index_1d().get(),
+            entries,
+            count,
+            window,
+            transforms,
+            states,
+            output,
+            sizes,
+            errors,
+        );
+    }
+
+    #[kernel]
+    #[allow(clippy::too_many_arguments)]
+    pub fn group_encode_packed(
+        input: *const [u32; 2],
+        count: u32,
+        window: [u32; 2],
+        transforms: &[[u32; 4]],
+        states: &[u32],
+        output: *mut u32,
+        sizes: *mut u32,
+        errors: *mut u32,
+    ) {
+        // Only borrow the checked fragment prefix. The slots starting at its
+        // end are writable and must stay outside the shared slice.
+        let entries = unsafe { core::slice::from_raw_parts(input, count as usize) };
+        encode_lane(
+            thread::index_1d().get(),
+            entries,
+            count,
+            window,
+            transforms,
+            states,
+            output,
+            sizes,
+            errors,
+        );
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn encode_lane<const WORDS: usize>(
+        local: usize,
+        entries: &[[u32; WORDS]],
+        count: u32,
+        window: [u32; 2],
+        transforms: &[[u32; 4]],
+        states: &[u32],
+        output: *mut u32,
+        sizes: *mut u32,
+        errors: *mut u32,
+    ) {
+        if local >= window[1] as usize {
             return;
         }
-        let size = if count as usize > entries.len()
+        let region = window[0] as usize + local;
+        let size = if region >= REGIONS
+            || count as usize > entries.len()
             || transforms.len() < SYMBOLS as usize
             || states.len() < TABLE_SIZE as usize
         {
             0
         } else {
-            let slot = unsafe { output.add(region * SLOT_WORDS) };
+            let slot = unsafe { output.add(local * SLOT_WORDS) };
             encode(entries, count as usize, region, transforms, states, slot)
         };
-        unsafe { sizes.add(region).write(size) };
+        unsafe { sizes.add(local).write(size) };
         if size == 0 {
             unsafe { DeviceAtomicU32::from_ptr(errors) }.fetch_or(1, AtomicOrdering::Relaxed);
         }
@@ -286,8 +352,8 @@ mod tests {
             .collect()
     }
 
-    fn region_bytes(
-        input: &[[u32; 4]],
+    fn region_bytes<const WORDS: usize>(
+        input: &[[u32; WORDS]],
         region: usize,
         transforms: &[[u32; 4]],
         states: &[u32],
@@ -309,6 +375,80 @@ mod tests {
             .flat_map(|word| word.to_le_bytes())
             .take(size)
             .collect()
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected CUDA device"]
+    fn group_transfer_packed_preserves_prefix_and_slot_guards() -> Result<(), std::io::Error> {
+        use crate::gpu_error;
+        use cuda_core::{CudaContext, DeviceBuffer, simt::LaunchConfig};
+        use std::io::Error;
+
+        let ordinal = std::env::var("DGX_CUDA_TEST_DEVICE")
+            .map_err(Error::other)?
+            .parse::<usize>()
+            .map_err(Error::other)?;
+        let context = CudaContext::new(ordinal).map_err(gpu_error)?;
+        let stream = context.default_stream();
+        let base = 1u64 << SPAN_BITS;
+        let fragments = [0, 1, 1, 5, 8, base, base + 1, base + 12, base + 17];
+        let prefix = fragments.len() * 2;
+        let mut words = vec![GUARD; prefix + 2 * SLOT_WORDS + 1];
+        words[..prefix].copy_from_slice(bytemuck::cast_slice(&fragments));
+        let input = DeviceBuffer::from_host(&stream, &words).map_err(gpu_error)?;
+        let slots = input.cu_deviceptr() + size_of_val(&fragments) as u64;
+        let sizes = DeviceBuffer::<u32>::zeroed(&stream, 2).map_err(gpu_error)?;
+        let errors = DeviceBuffer::<u32>::zeroed(&stream, 1).map_err(gpu_error)?;
+        let (transforms, states) = group_encoding_tables()?;
+        let tables = DeviceBuffer::from_host(&stream, &transforms).map_err(gpu_error)?;
+        let transitions = DeviceBuffer::from_host(&stream, &states).map_err(gpu_error)?;
+        let encoder = kernels::load(&context).map_err(gpu_error)?;
+        unsafe {
+            encoder.group_encode_packed(
+                &stream,
+                LaunchConfig::for_num_elems(2),
+                input.cu_deviceptr() as *const [u32; 2],
+                fragments.len() as u32,
+                [0, 2],
+                &tables,
+                &transitions,
+                slots as *mut u32,
+                sizes.cu_deviceptr() as *mut u32,
+                errors.cu_deviceptr() as *mut u32,
+            )
+        }
+        .map_err(gpu_error)?;
+        assert_eq!(errors.to_host_vec(&stream).map_err(gpu_error)?, [0]);
+        let sizes = sizes.to_host_vec(&stream).map_err(gpu_error)?;
+        let actual = input.to_host_vec(&stream).map_err(gpu_error)?;
+        assert_eq!(actual[..prefix], words[..prefix]);
+        assert_eq!(actual.last(), Some(&GUARD));
+        let expanded = entries(&fragments);
+        for (region, &size) in sizes.iter().enumerate() {
+            let expected = region_bytes(&expanded, region, &transforms, &states);
+            assert!(!expected.is_empty());
+            assert_eq!(size as usize, expected.len());
+            let start = prefix + region * SLOT_WORDS;
+            let slot = &actual[start..start + SLOT_WORDS];
+            assert_eq!(
+                &bytemuck::cast_slice::<_, u8>(slot)[..expected.len()],
+                expected
+            );
+            assert_eq!(slot.last(), Some(&GUARD));
+        }
+        context.check_err().map_err(gpu_error)
+    }
+
+    #[test]
+    fn compact_window_writes_at_absolute_offsets() {
+        let mut slots = [0u8; 2 * SLOT_BYTES];
+        slots[..2].copy_from_slice(&[1, 2]);
+        slots[SLOT_BYTES..SLOT_BYTES + 3].copy_from_slice(&[3, 4, 5]);
+        let mut output = [0xaa; 10];
+        for index in 0..64 {
+            compact(index, slots.as_ptr(), &[4, 6, 9], output.as_mut_ptr(), 9);
+        }
+        assert_eq!(output, [0xaa, 0xaa, 0xaa, 0xaa, 1, 2, 3, 4, 5, 0xaa]);
     }
 
     #[test]
@@ -378,6 +518,7 @@ mod tests {
         let mut payload = &cpu[51 + 112..];
         let (transforms, states) = group_encoding_tables().unwrap();
         let input = entries(plot.fragments());
+        let packed = input.iter().map(|v| [v[0], v[1]]).collect::<Vec<_>>();
         let mut first = 0;
         let mut saw_limit = false;
         let mut saw_overflow = false;
@@ -403,6 +544,11 @@ mod tests {
             };
             let size = prefix + ans + suffix_bits.div_ceil(8);
             let actual = region_bytes(&input, region, &transforms, &states);
+            assert_eq!(
+                region_bytes(&packed, region, &transforms, &states),
+                actual,
+                "packed region {region}"
+            );
             if ans <= 127 && size <= 512 {
                 saw_limit |= ans == 127;
                 assert_eq!(actual, payload[..size], "region {region}");

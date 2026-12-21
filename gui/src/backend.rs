@@ -798,7 +798,11 @@ async fn command_worker(
                         let mut args: Vec<OsString> = vec!["--output".into(), output.clone().into_os_string(), "--farmer-key".into(), hex::encode(request.farmer_public_key).into(),
                             "--k".into(), request.k.to_string().into(), "--strength".into(), request.strength.to_string().into(),
                             "--index".into(), request.index.to_string().into(), "--meta-group".into(), request.meta_group.to_string().into(),
-                            "--memory-mib".into(), (limits.memory_bytes / 1024 / 1024).to_string().into(), "--max-entries".into(), limits.max_entries.to_string().into(), "--max-work".into(), limits.max_work.to_string().into()];
+                            "--memory-mib".into(), (limits.memory_bytes / 1024 / 1024).to_string().into(), "--max-work".into(), limits.max_work.to_string().into()];
+                        // The helper can size k28 strength-2 tables after selecting the CUDA device.
+                        if request.k != 28 || request.strength != 2 {
+                            args.extend(["--max-entries".into(), limits.max_entries.to_string().into()]);
+                        }
                         match request.pool {
                             dg_xch_plotter::PoolBinding::Contract(hash) => args.extend(["--contract".into(), hex::encode(hash).into()]),
                             dg_xch_plotter::PoolBinding::PublicKey(key) => args.extend(["--pool-key".into(), hex::encode(key).into()]),

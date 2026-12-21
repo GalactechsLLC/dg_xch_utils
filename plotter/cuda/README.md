@@ -31,13 +31,18 @@ Use BLS keys for Chia. For one standard grouped PoS2 file, pass `--output group.
 
 ```sh
 dg_xch_plotter_cuda --k 28 --strength 2 --count 11 --output "$PLOT_DIRECTORY" \
-  --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH" \
-  --memory-mib 12288 --max-entries 310000000 --max-work 10000000000
+  --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH"
 ```
+
+**Automatic sizing** applies to compact k28 strength-2 creation, including single files, batches and DGXP v1. The helper checks free VRAM on the selected GPU and the managed memory budget before allocating tables. It normally allows 269,484,032 entries, leaving 1,048,576 rows above 2²⁸. With less space it can reduce that margin to 524,288 rows to keep a faster layout. A batch sizes its reusable buffers once.
+
+The default managed budget is 12 GiB across host and device buffers, and the work limit is 10 billion. Use `DGX_POS2_PROFILE=1` to see the entry limit and layout. An explicit `--max-entries` or `DGX_PLOTTER_MAX_ENTRIES` replaces automatic sizing. If a table exceeds the limit, increase it and start a new plot. You can also override `--memory-mib` and `--max-work` independently.
 
 ## Experimental DGXP v1 compression
 
 [DGXP v1](../README.md#dgxp-v1-compression) is opt-in. Use `--output group.dgplot` with `--count 1` and index zero. Leave `--full-gpu-tables` off. Add `--group-members N` to store multiple members in one file. The helper processes one member at a time. Use a compatible DGX farmer or export to standard `.gplot` for Chia tools.
+
+On an 8 GiB card, k28 strength-2 tables can fit on the GPU even when the DGXP pattern detector cannot. In that case the CPU selects patterns, then the helper checks free VRAM again. If the remaining fragments fit, it uploads them in batches and resumes GPU encoding. This path needs more host RAM and time than standard `.gplot` creation.
 
 ## Falcon development chains
 
@@ -49,11 +54,11 @@ At k28 strength 2, the full-resident path performs generation, radix sorting, ma
 
 For k28 DGXP at strengths 2–4, the CUDA path finds rectangle candidates, removes the selected fragments and counts the remaining labels. Strength 2 also looks for six-edge cycles within a fixed work and memory budget. The CPU selects disjoint patterns and builds the three-level guide. The GPU then computes the weighted suffix intervals in batches of up to 4,194,304 fragments. The CPU range-encodes the result and writes the directory. Allow a 12 GiB managed memory budget plus driver and process overhead. The budget covers host and device buffers, including 24 bytes of host data per residual fragment (about 6 GiB for 2²⁸ fragments).
 
-Use `--max-work 20000000000` for strength 3 or `--max-work 40000000000` for strength 4. Later tables use additional matching passes. Keep `--count 1` for these strengths. See [cold reads and spinning disks](../README.md#cold-reads-and-spinning-disks) for the farm replay.
+For k28 strength 3 or 4, pass `--memory-mib 12288 --max-entries 310000000` and keep `--count 1`. Use `--max-work 20000000000` for strength 3 or `--max-work 40000000000` for strength 4. Later tables use additional matching passes. For standard groups at these strengths, the GPU builds the tables and the CPU encodes the sorted fragments. See [cold reads and spinning disks](../README.md#cold-reads-and-spinning-disks) for the farm replay.
 
 For comparisons, `DGX_CUDA_WARP_MATCH=0` selects the previous matcher and `DGX_CUDA_GROUP_PACK=0` disables GPU encoding and the pinned batch buffer. If GPU encoding is disabled, lacks memory or cannot represent a member, DGXP can encode compact fragments on the CPU. A member with more than 2,048 residual fragments in a bundle uses individual regions. Set `DGX_POS2_PROFILE=1` to report CUDA phase timings. Batch elapsed times are cumulative and include file publication.
 
-The standard path needs roughly 10.2 GiB of managed VRAM plus driver overhead; allow a 12 GiB managed budget. Smaller budgets or other parameters use resident matching or GPU hashing with host work. Errors after execution starts do not retry on CPU.
+The helper prefers two full tables when VRAM permits. At k28 strength 2, it can also keep intermediate tables on the GPU by reusing sections after their last match and sorting in smaller partitions. Set `DGX_POS2_PROFILE=1` and look for `host_scratch=false split=true` to confirm this path. If neither layout fits, the helper can stage data in host memory. Errors after execution starts do not retry on CPU.
 
 The device probe checks a GPU hash against the CPU result before selection. It is not a benchmark. Proof recovery uses bounded work and independently verifies results. Cancellation waits for the current dispatch; it is not GPU preemption.
 
@@ -67,7 +72,7 @@ On an idle Linux GPU host, run the RAM-backed comparison from this directory wit
 python3 bench_ram.py /path/to/dg_xch_plotter_cuda /path/to/xchplot2 --plots 60
 ```
 
-The script checks each standard file's header and reports mean file size. To measure DGXP space savings, [compare the same group in both formats](../README.md#dgxp-v1-compression).
+The script checks each standard file's header and reports mean file size. For the [RTX 3070 Ti comparison](../README.md#standard-plot-throughput), use `--plots 4 --max-vram-mib 7000`. The cap applies to xchplot2. DGX uses automatic table sizing unless you set `--dgx-max-entries`. To measure DGXP space savings, [compare the same group in both formats](../README.md#dgxp-v1-compression).
 
 This uses GPU 0, disposable BLS identities, k28 strength 2 and `/dev/shm`. Allow 62 GiB of free tmpfs space for 60 measured plots and enough additional RAM for the plotters. The script reports elapsed time between completed plots and total process time separately. It rejects comparisons when either process incurs physical block I/O or the host swaps pages.
 

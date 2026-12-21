@@ -4,22 +4,22 @@ struct Configuration {
     chunks: u32,
     shift: u32,
     final_table: u32,
-    padding_first: u32,
-    padding_second: u32,
-    padding_third: u32,
+    source_start: u32,
+    target_start: u32,
+    histogram_stride: u32,
 }
 
 @group(0) @binding(0) var<uniform> configuration: Configuration;
-@group(0) @binding(1) var<storage, read> input_first: array<vec4<u32>>;
-@group(0) @binding(2) var<storage, read> input_second: array<vec4<u32>>;
-@group(0) @binding(3) var<storage, read> input_third: array<vec4<u32>>;
-@group(0) @binding(4) var<storage, read> input_fourth: array<vec4<u32>>;
-@group(0) @binding(5) var<storage, read> input_fifth: array<vec4<u32>>;
-@group(0) @binding(6) var<storage, read_write> output_first: array<vec4<u32>>;
-@group(0) @binding(7) var<storage, read_write> output_second: array<vec4<u32>>;
-@group(0) @binding(8) var<storage, read_write> output_third: array<vec4<u32>>;
-@group(0) @binding(9) var<storage, read_write> output_fourth: array<vec4<u32>>;
-@group(0) @binding(10) var<storage, read_write> output_fifth: array<vec4<u32>>;
+@group(0) @binding(1) var<storage, read> input_first: array<Row>;
+@group(0) @binding(2) var<storage, read> input_second: array<Row>;
+@group(0) @binding(3) var<storage, read> input_third: array<Row>;
+@group(0) @binding(4) var<storage, read> input_fourth: array<Row>;
+@group(0) @binding(5) var<storage, read> input_fifth: array<Row>;
+@group(0) @binding(6) var<storage, read_write> output_first: array<Row>;
+@group(0) @binding(7) var<storage, read_write> output_second: array<Row>;
+@group(0) @binding(8) var<storage, read_write> output_third: array<Row>;
+@group(0) @binding(9) var<storage, read_write> output_fourth: array<Row>;
+@group(0) @binding(10) var<storage, read_write> output_fifth: array<Row>;
 @group(0) @binding(11) var<storage, read_write> histogram: array<u32>;
 @group(0) @binding(12) var<storage, read_write> sums: array<u32>;
 @group(0) @binding(13) var<storage, read_write> bins: array<u32>;
@@ -30,15 +30,14 @@ var<workgroup> group_ranks: array<u32, 1024>;
 var<workgroup> global_bases: array<u32, 256>;
 var<workgroup> local_bases: array<u32, 256>;
 var<workgroup> scan_totals: array<u32, 8>;
-var<workgroup> sorted_entries: array<vec4<u32>, 1024>;
+var<workgroup> sorted_entries: array<Row, 1024>;
 
 const ITEMS: u32 = 1024u;
 const BINS: u32 = 256u;
 const SHARD_MASK: u32 = 0x03ffffffu;
 
-fn load_entry(position: u32) -> vec4<u32> {
-    let offset = position & SHARD_MASK;
-    switch position >> 26u {
+fn load_row(shard: u32, offset: u32) -> Row {
+    switch shard {
         case 0u: { return input_first[offset]; }
         case 1u: { return input_second[offset]; }
         case 2u: { return input_third[offset]; }
@@ -46,15 +45,14 @@ fn load_entry(position: u32) -> vec4<u32> {
         case 4u: { return input_fifth[offset]; }
         default: {
             atomicOr(&errors[0], 4u);
-            return vec4<u32>(0u);
+            return Row(0u);
         }
     }
-    return vec4<u32>(0u);
+    return Row(0u);
 }
 
-fn store_entry(position: u32, value: vec4<u32>) {
-    let offset = position & SHARD_MASK;
-    switch position >> 26u {
+fn store_row(shard: u32, offset: u32, value: Row) {
+    switch shard {
         case 0u: { output_first[offset] = value; }
         case 1u: { output_second[offset] = value; }
         case 2u: { output_third[offset] = value; }
@@ -64,9 +62,9 @@ fn store_entry(position: u32, value: vec4<u32>) {
     }
 }
 
-fn digit(entry: vec4<u32>) -> u32 {
+fn digit(entry: Row) -> u32 {
     if configuration.final_table == 0u {
-        return (entry.z >> configuration.shift) & 255u;
+        return (match_info(entry) >> configuration.shift) & 255u;
     }
     if configuration.shift < 32u {
         return (entry.x >> configuration.shift) & 255u;
@@ -153,14 +151,14 @@ fn radix_histogram(
     for (var iteration = 0u; iteration < 4u; iteration += 1u) {
         let position = block * ITEMS + subgroup * width * 4u + iteration * width + lane;
         let valid = position < configuration.count;
-        var entry = vec4<u32>(0u);
+        var entry = Row(0u);
         if valid { entry = load_entry(position); }
         let bucket = digit(entry);
         let matching = matching_lanes(bucket, valid);
         if valid && lane == first_lane(matching) {
             atomicAdd(&group_histogram[subgroup * BINS + bucket], lane_count(matching));
         }
-        if valid && ((configuration.final_table == 0u && entry.z >= 0x10000000u)
+        if valid && ((configuration.final_table == 0u && match_info(entry) >= 0x10000000u)
             || (configuration.final_table != 0u && entry.y >= 0x01000000u)) {
             atomicOr(&errors[0], 1u);
         }
@@ -170,7 +168,7 @@ fn radix_histogram(
     for (var index = 0u; index < subgroups; index += 1u) {
         total += atomicLoad(&group_histogram[index * BINS + local]);
     }
-    histogram[local * configuration.blocks + block] = total;
+    histogram[local * configuration.histogram_stride + block] = total;
 }
 
 @compute @workgroup_size(256)
@@ -183,7 +181,7 @@ fn radix_prefix_chunks(
 ) {
     let local = subgroup * width + lane;
     let first = group.x * 1024u + local * 4u;
-    let base = group.y * configuration.blocks;
+    let base = group.y * configuration.histogram_stride;
     var values = vec4<u32>(0u);
     for (var offset = 0u; offset < 4u; offset += 1u) {
         if first + offset < configuration.blocks {
@@ -261,13 +259,13 @@ fn radix_scatter(
     for (var index = local; index < subgroups * BINS; index += 256u) {
         atomicStore(&group_histogram[index], 0u);
     }
-    global_bases[local] = histogram[local * configuration.blocks + block]
+    global_bases[local] = histogram[local * configuration.histogram_stride + block]
         + sums[local * configuration.chunks + block / 1024u] + bins[local];
     workgroupBarrier();
     for (var iteration = 0u; iteration < 4u; iteration += 1u) {
         let position = subgroup * width * 4u + iteration * width + lane;
         let valid = position < tile_count;
-        var entry = vec4<u32>(0u);
+        var entry = Row(0u);
         if valid { entry = load_entry(block * ITEMS + position); }
         let bucket = digit(entry);
         let matching = matching_lanes(bucket, valid);

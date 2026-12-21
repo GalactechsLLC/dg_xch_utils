@@ -1,8 +1,10 @@
 # dg_xch_plotter
 
-Create, inspect, convert and prove plots without a synchronized node. **For Chia PoS2, choose standard `.gplot` output and BLS keys.** The desktop uses this format for grouped plots, and CUDA batches write standard groups. In the CLI, the output extension selects the format.
+Create, inspect, convert and prove plots without a synchronized node. **For Chia PoS2, choose standard `.gplot` output and BLS keys.** The desktop uses this format for grouped plots, and CUDA and Vulkan batches write standard groups. For a single output file, the extension selects the format.
 
 **DGXP v1 is experimental and opt-in.** Select `.dgplot` explicitly to try compression. Installing or upgrading DGX leaves existing plots in their original formats.
+
+[Compare k28 file sizes, plotting times and memory use](#k28-plot-comparison) · [Standard plot throughput vs. xchplot2](#standard-plot-throughput)
 
 ## Choose a format
 
@@ -86,21 +88,37 @@ For one member, add `--exhaustive` to compare every fragment. For multiple membe
 
 **Vulkan** is included in the default CLI build. Run `dgx plotter devices` and add `--backend vulkan --device 0` to the PoS2 creation or proving command, replacing `0` with the listed device ordinal. Software adapters are excluded.
 
+To make a batch of independent standard plots, pass an existing directory to `--output` and set `--count` above one. Vulkan reuses GPU buffers and can write the previous file while building the next plot when the memory budget permits.
+
+```sh
+dgx plotter create --backend vulkan --device 0 --count 3 --output ./plots \
+  --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH" \
+  --k 28 --strength 2 \
+  --memory-mib 12288 --max-entries 310000000 --max-work 10000000000
+```
+
+This writes three separate `.gplot` files named by plot ID. Vulkan batches require BLS, k28, strength 2, index zero and a group size of one. For multiple members in one file, use `--group-size` and keep the default `--count 1`.
+
 **CUDA** uses the separate [NVIDIA helper](cuda/README.md). After building it for your GPU, put the executable on your path or invoke it by absolute path. This example probes device zero and creates a standard Chia group.
 
 ```sh
 dg_xch_plotter_cuda --probe-device --device 0
 dg_xch_plotter_cuda --output gpu.gplot \
   --device 0 --k 28 --strength 2 \
-  --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH" \
-  --memory-mib 12288 --max-entries 310000000 --max-work 10000000000
+  --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH"
 ```
+
+For compact k28 strength-2 creation, the helper sizes tables using free VRAM and a default 12 GiB budget for managed host and device memory. The desktop app uses the same automatic sizing. Set `--max-entries` to override it.
 
 For a batch of independent standard BLS groups, set `--count` above one and pass an existing directory to `--output`. To try experimental DGXP v1 instead, use `--output group.dgplot` with the default `--count 1`. Add `--group-members 3` to store three members in that file.
 
-For a slower disk, try a single member with `--strength 3 --max-work 20000000000` or `--strength 4 --max-work 40000000000` on the CUDA helper. These are **plotting** work limits. In our k28 trials strength 2 produced the smallest files. Strengths 3 and 4 needed more plotting work but had smaller cold reads and fewer passing groups. Check the network's filter schedule and test proof recovery on the intended farmer.
+For a slower disk, try a single member with `--strength 3 --max-work 20000000000` or `--strength 4 --max-work 40000000000` on the CUDA helper. Include `--memory-mib 12288 --max-entries 310000000` for either strength at k28. These are **plotting** work limits. In our k28 trials strength 2 produced the smallest files. Strengths 3 and 4 needed more plotting work but had smaller cold reads and fewer passing groups. Check the network's filter schedule and test proof recovery on the intended farmer.
 
-Both backends can keep k28 strength-2 table generation, sorting and matching on the GPU. Vulkan passes compact fragments to the CPU encoder. CUDA can also find rectangles, count residual labels and compute suffix intervals on the GPU. The CPU selects rectangles, constructs the guide and writes the range codes. Allow a 12 GiB managed budget plus driver overhead. Device limits, available VRAM and plot parameters determine whether the resident path is available. Explicit GPU errors stop the job. CUDA and Vulkan ordinals are independent.
+Both backends can generate, sort and match k28 strength-2 tables on the GPU. For single-member standard `.gplot` files, Vulkan can encode regions on the GPU and assemble them on the CPU. It uses the streaming CPU encoder if encoding would exceed the buffer limits. Set `DGX_VULKAN_GROUP_PACK=0` to select that encoder explicitly.
+
+For a Vulkan card with limited VRAM, try `DGX_VULKAN_HOST_SCRATCH=1` with `--memory-mib 12288`. This requests one host-visible scratch table and sorts partitions on the GPU. The driver determines where the table resides. The 12 GiB budget covers managed host and device buffers together. Allow extra memory for the driver and application. Set `DGX_POS2_PROFILE=1` to check which path ran.
+
+For DGXP v1, Vulkan passes sorted fragments to the CPU encoder. CUDA can also find rectangles, count residual labels and compute suffix intervals on the GPU. The CPU selects rectangles, constructs the guide and writes the range codes. Explicit GPU errors stop the job. CUDA and Vulkan ordinals are independent.
 
 To recover proofs, set `CHALLENGE_HEX` to a 32-byte challenge in hex. Use `--index` for a group member, defaulting to the first. An arbitrary challenge can return no proofs.
 
@@ -207,11 +225,37 @@ Use `create` or `create_group` with a `.gplot` destination for standard grouped 
 
 ## Validation and benchmarks
 
+### k28 plot comparison
+
+Converting **the same single-member k28 strength-2 group** from standard `.gplot` to experimental DGXP v1 saved **44.02 MiB (4.60%)**. The file shrank from 1,002,832,556 to 956,674,199 bytes. CPU transcoding and CUDA plotting produced identical DGXP bytes. Export restored the original standard file byte for byte.
+
+Each row below shows one independent k28 strength-2 BLS plot created with [CUDA automatic sizing](cuda/README.md#standard-chia-plots). Wall time covers the full process, including startup and writing to a RAM disk. File sizes vary with plot identity.
+
+| GPU | Format | File size | Wall time | Peak VRAM above idle | Peak host RAM (RSS) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| RTX 3070 Ti (8 GiB) | Standard `.gplot` | 956.3 MiB | 4.26 s | 5,350 MiB | 141 MiB |
+| RTX 3070 Ti (8 GiB) | DGXP v1 `.dgplot` | 912.2 MiB | 98.18 s | 5,350 MiB | 8,374 MiB |
+| RTX 5090 (32 GiB) | Standard `.gplot` | 956.2 MiB | 1.72 s | 9,890 MiB | 150 MiB |
+| RTX 5090 (32 GiB) | DGXP v1 `.dgplot` | 912.2 MiB | 15.11 s | 9,890 MiB | 6,280 MiB |
+
+On the 3070 Ti, the CPU found the repeated patterns for DGXP and sent the remaining fragments back to the GPU for encoding. The 5090 had enough VRAM to find the patterns on the GPU. An earlier DGX CUDA build reproduced both DGXP files byte for byte.
+
+### Standard plot throughput
+
+These batches used single-member k28 strength-2 BLS `.gplot` files on the same Linux host with RAM-backed output. DGX used automatic sizing. The historical xchplot2 v0.17.0 native CUDA runs used `--max-vram 7000M` on the 3070 Ti and no explicit VRAM cap on the 5090.
+
+| GPU | Plotter | Measured plots | Mean time/plot | Plots/hour | Peak VRAM above idle | Peak host RAM (RSS) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| RTX 3070 Ti | DGX CUDA | 12 | 3.228 s | 1,115 | 5,352 MiB | 1,199 MiB |
+| RTX 3070 Ti | xchplot2 | 8 | 3.311 s | 1,087 | 5,446 MiB | 3,320 MiB |
+| RTX 5090 | DGX CUDA | 24 | 0.771 s | 4,667 | 9,892 MiB | 1,214 MiB |
+| RTX 5090 | xchplot2 | 32 | 1.057 s | 3,405 | 9,924 MiB | 5,632 MiB |
+
+DGX throughput was **2.6% higher on the 3070 Ti** and **37.1% higher on the 5090** in these runs. Each completed batch contained five plots on the 3070 Ti or nine on the 5090. Timing excludes the first plot in each batch. Hourly rates extrapolate from the unrounded means. Memory columns show the highest recorded peaks across those batches. Writing to a physical disk can limit throughput.
+
 ### DGXP v1 at k28
 
 Thirteen strength-2 members in groups of 1, 3 and 9 on an RTX 5090 averaged **956,455,785 bytes per member** including all file overhead. That is 3.19% below the [988,009,621-byte sizing reference](../core/src/consensus/pot_iterations.rs) for a 256-member standard group. Sizes vary with plot identity and strength.
-
-For a like-for-like comparison, one standard 1,002,832,556-byte group became a 956,674,199-byte DGXP file, a **4.60% reduction**. CPU transcoding and CUDA plotting produced identical DGXP bytes. Export restored the original standard file byte for byte.
 
 The [farm replay](#cold-reads-and-spinning-disks) used cold SATA SSD reads, an RTX A4000 and up to two verified proofs per signage point. At the configured activation filter, single-member strength-2 files required about 67 MiB of logical reads per pass. Strength 4 required about 31 MiB and had one quarter the pass probability.
 

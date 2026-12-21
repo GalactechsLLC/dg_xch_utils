@@ -29,11 +29,23 @@ struct Counters {
 @group(0) @binding(8) var<storage, read_write> counters: Counters;
 @group(0) @binding(9) var<storage, read> aes_table_source: array<u32, 256>;
 
+struct Candidate {
+    owner: u32,
+    position: u32,
+    info: u32,
+}
+
+// A group of 64 left records typically visits 256 candidates. Keep shared
+// storage below 8 KiB and use the original ranges for unusually dense groups.
+const QUEUE_CAPACITY: u32 = 320u;
+const OUTPUT_SLOTS: u32 = 128u;
 var<workgroup> aes_table: array<u32, 256>;
-var<workgroup> group_output: array<vec4<u32>, 256>;
+var<workgroup> group_left: array<vec4<u32>, 64>;
+var<workgroup> candidates: array<Candidate, QUEUE_CAPACITY>;
+var<workgroup> group_output: array<vec4<u32>, OUTPUT_SLOTS>;
 var<workgroup> group_output_count: atomic<u32>;
 var<workgroup> group_pair_count: atomic<u32>;
-var<workgroup> group_allowed: u32;
+var<workgroup> approved_pairs: u32;
 var<workgroup> group_output_start: u32;
 var<workgroup> group_output_length: u32;
 
@@ -82,59 +94,31 @@ fn store_output(position: u32, value: vec4<u32>) {
     output[position] = value;
 }
 
+// At most 4 * 64 candidates per row keeps attempted reservations within
+// u32. Saturate on failure so concurrent rejections cannot reopen a slot.
 fn reserve_output(amount: u32) -> vec2<u32> {
-    if amount == 0u {
-        return vec2<u32>(0u, 1u);
+    let start = atomicAdd(&counters.output_count, amount);
+    if start + amount > configuration.output_capacity {
+        atomicOr(&counters.error_flags, 1u);
+        atomicMin(&counters.output_count, configuration.output_capacity);
+        return vec2<u32>(0u);
     }
-    var observed = atomicLoad(&counters.output_count);
-    loop {
-        if observed > configuration.output_capacity {
-            atomicOr(&counters.error_flags, 1u);
-            return vec2<u32>(0u);
-        }
-        if amount > configuration.output_capacity - observed {
-            atomicOr(&counters.error_flags, 1u);
-            return vec2<u32>(0u);
-        }
-        let result = atomicCompareExchangeWeak(
-            &counters.output_count, observed, observed + amount
-        );
-        if result.exchanged {
-            return vec2<u32>(observed, 1u);
-        }
-        observed = result.old_value;
-    }
-    return vec2<u32>(0u);
+    return vec2<u32>(start, 1u);
 }
 
 fn reserve_pairs(amount: u32) -> bool {
-    if atomicLoad(&counters.error_flags) != 0u {
+    let start = atomicAdd(&counters.pair_evaluations, amount);
+    if start + amount > configuration.max_pair_evaluations {
+        atomicOr(&counters.error_flags, 2u);
+        atomicMin(&counters.pair_evaluations, configuration.max_pair_evaluations);
         return false;
     }
-    var observed = atomicLoad(&counters.pair_evaluations);
-    loop {
-        if observed > configuration.max_pair_evaluations {
-            atomicOr(&counters.error_flags, 2u);
-            return false;
-        }
-        if amount > configuration.max_pair_evaluations - observed {
-            atomicOr(&counters.error_flags, 2u);
-            return false;
-        }
-        let result = atomicCompareExchangeWeak(
-            &counters.pair_evaluations, observed, observed + amount
-        );
-        if result.exchanged {
-            return true;
-        }
-        observed = result.old_value;
-    }
-    return false;
+    return true;
 }
 
 fn emit(value: vec4<u32>) {
     let position = atomicAdd(&group_output_count, 1u);
-    if position < 256u {
+    if position < OUTPUT_SLOTS {
         group_output[position] = value;
     } else {
         let reservation = reserve_output(1u);
@@ -247,17 +231,46 @@ fn build_index(
     }
 }
 
+fn evaluate_pair(left: vec4<u32>, position: u32, info: u32) {
+    let right = load_entry(position);
+    if right.z != info {
+        atomicOr(&counters.error_flags, 4u);
+        return;
+    }
+    let hashed = hash_value(vec4<u32>(left.x, left.y, right.x, right.y));
+    if (hashed.w & 3u) != 0u {
+        return;
+    }
+    var result = vec4<u32>(hashed.y, hashed.z & 0x00ffffffu, hashed.x & MASK, 0u);
+    if configuration.table == 1u {
+        result.x = (left.x << 28u) | right.x;
+        result.y = left.x >> 4u;
+    } else {
+        result.w = ((left.y >> 10u) << 14u) | (right.y >> 10u);
+        if configuration.table == 3u {
+            let encoded = fragment(left.w, right.w);
+            result.x = encoded.x;
+            result.y = encoded.y;
+        }
+    }
+    emit(result);
+}
+
 @compute @workgroup_size(64)
 fn match_table(
     @builtin(workgroup_id) group: vec3<u32>,
     @builtin(num_workgroups) groups: vec3<u32>,
     @builtin(local_invocation_index) local: u32,
 ) {
+    if configuration.count > (1u << 23u) {
+        atomicOr(&counters.error_flags, 4u);
+        return;
+    }
     initialize_aes(local);
     if local == 0u {
         atomicStore(&group_output_count, 0u);
         atomicStore(&group_pair_count, 0u);
-        group_allowed = 0u;
+        approved_pairs = 0u;
         group_output_start = 0u;
         group_output_length = 0u;
     }
@@ -296,43 +309,40 @@ fn match_table(
             }
         }
     }
-    atomicAdd(&group_pair_count, pair_count);
-    workgroupBarrier();
-    if local == 0u {
-        group_allowed = select(0u, 1u, reserve_pairs(atomicLoad(&group_pair_count)));
-    }
-    workgroupBarrier();
-    if is_active && group_allowed != 0u {
+    let begin = atomicAdd(&group_pair_count, pair_count);
+    if pair_count != 0u && begin + pair_count <= QUEUE_CAPACITY {
+        group_left[local] = left;
+        var slot = begin;
         for (var key = 0u; key < 4u; key += 1u) {
             for (var candidate = ranges[key].x; candidate < ranges[key].y; candidate += 1u) {
-                let right = load_entry(candidate);
-                if right.z != match_infos[key] {
-                    atomicOr(&counters.error_flags, 4u);
-                    continue;
-                }
-                let hashed = hash_value(vec4<u32>(left.x, left.y, right.x, right.y));
-                if (hashed.w & 3u) != 0u {
-                    continue;
-                }
-                var result = vec4<u32>(hashed.y, hashed.z & 0x00ffffffu, hashed.x & MASK, 0u);
-                if configuration.table == 1u {
-                    result.x = (left.x << 28u) | right.x;
-                    result.y = left.x >> 4u;
-                } else {
-                    result.w = ((left.y >> 10u) << 14u) | (right.y >> 10u);
-                    if configuration.table == 3u {
-                        let encoded = fragment(left.w, right.w);
-                        result.x = encoded.x;
-                        result.y = encoded.y;
-                    }
-                }
-                emit(result);
+                candidates[slot] = Candidate(local, candidate, match_infos[key]);
+                slot += 1u;
             }
         }
     }
     workgroupBarrier();
     if local == 0u {
-        let length = min(atomicLoad(&group_output_count), 256u);
+        let total = atomicLoad(&group_pair_count);
+        approved_pairs = select(0u, total, reserve_pairs(total));
+    }
+    workgroupBarrier();
+    if approved_pairs > QUEUE_CAPACITY {
+        // Ignore the entire partial queue so each pair is evaluated once.
+        for (var key = 0u; key < 4u; key += 1u) {
+            for (var candidate = ranges[key].x; candidate < ranges[key].y; candidate += 1u) {
+                evaluate_pair(left, candidate, match_infos[key]);
+            }
+        }
+    } else {
+        // Tail lanes can process work contributed by any active lane.
+        for (var slot = local; slot < approved_pairs; slot += 64u) {
+            let pair = candidates[slot];
+            evaluate_pair(group_left[pair.owner], pair.position, pair.info);
+        }
+    }
+    workgroupBarrier();
+    if local == 0u {
+        let length = min(atomicLoad(&group_output_count), OUTPUT_SLOTS);
         let reservation = reserve_output(length);
         if reservation.y != 0u {
             group_output_start = reservation.x;

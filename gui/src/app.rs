@@ -145,6 +145,20 @@ pub struct Desktop {
     smoke_test: Option<(u8, Arc<AtomicBool>)>,
 }
 
+fn plot_indices(first: u16, count: u16, grouped: bool, bls: bool) -> Result<Vec<u16>, String> {
+    if grouped {
+        if !bls && count > 1 {
+            return Err("Queue one Falcon group at a time with distinct plot keys.".into());
+        }
+        // Each BLS group has a fresh identity and starts with member zero.
+        return Ok(vec![0; usize::from(count)]);
+    }
+    (0..count)
+        .map(|offset| first.checked_add(offset))
+        .collect::<Option<_>>()
+        .ok_or_else(|| "Batch exceeds the plot index limit. Choose a lower starting index.".into())
+}
+
 impl Desktop {
     pub fn new(
         context: &eframe::CreationContext<'_>,
@@ -1611,6 +1625,7 @@ impl Desktop {
     }
 
     fn plots(&mut self, ui: &mut Ui, state: &State) {
+        let grouped = self.settings.constants().is_ok_and(|c| c.uses_chia_hf2());
         heading(ui, "Plots", "Create and queue plots.");
         ui.weak("Leave memory for other applications. PoS2 farming requires network activation; small plots are for testing.");
         if ui.available_width() >= 850.0 {
@@ -1618,30 +1633,26 @@ impl Desktop {
                 self.plotting_account(&mut columns[0], state);
                 self.plot_performance(&mut columns[0]);
                 self.plot_file(&mut columns[1]);
-                self.plot_advanced(&mut columns[1]);
+                self.plot_advanced(&mut columns[1], grouped);
             });
         } else {
             self.plotting_account(ui, state);
             self.plot_file(ui);
             self.plot_performance(ui);
-            self.plot_advanced(ui);
+            self.plot_advanced(ui, grouped);
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Number of plots");
             ui.add(egui::DragValue::new(&mut self.plot_count).range(1..=100));
             if primary_button(ui, "Queue plots").on_hover_text("Create a new plot using the file, keys, and resource limits above. Existing files are never overwritten.").clicked() {
-                match self.plot_request() {
-                    Ok(request) if PathBuf::from(self.plot_output.trim()).is_dir() => {
+                match self.plot_requests(grouped) {
+                    Ok(requests) if PathBuf::from(self.plot_output.trim()).is_dir() => {
                         if state.plot_queued + usize::from(self.plot_count) > 100 {
                             self.feedback("The queue holds up to 100 waiting plots. Choose a smaller batch.", true);
                             return;
                         }
-                        if u32::from(request.index) + u32::from(self.plot_count) > 65536 {
-                            self.feedback("Batch exceeds the plot index limit. Choose a lower starting index.", true);
-                            return;
-                        }
-                        let jobs = (0..self.plot_count).map(|offset| Command::Plot {
-                            request: PlotRequest { index: request.index + offset, pool: request.pool.clone(), ..request },
+                        let jobs = requests.into_iter().map(|request| Command::Plot {
+                            request,
                             output: PathBuf::from(self.plot_output.trim()),
                             limits: PlotLimits {
                                 memory_bytes: self.plot_memory_mib * 1024 * 1024,
@@ -1654,7 +1665,9 @@ impl Desktop {
                             gpu: self.plot_gpu,
                         }).collect();
                         self.backend.command(Command::BatchPlots(jobs));
-                        if let Some(next) = self.plot_index.checked_add(self.plot_count) { self.plot_index = next; }
+                        if !grouped && let Some(next) = self.plot_index.checked_add(self.plot_count) {
+                            self.plot_index = next;
+                        }
                     }
                     Ok(_) => self.feedback("Choose an existing output directory", true),
                     Err(error) => self.feedback(error, true),
@@ -1664,9 +1677,7 @@ impl Desktop {
                 self.backend.command(Command::CancelPlot);
             }
         });
-        ui.weak(
-            "Plots run one at a time using the selected memory budget. Each plot gets a new index.",
-        );
+        ui.weak("Plots run one at a time using the selected memory budget.");
         section(ui, "Plot jobs", |ui| {
             ui.horizontal(|ui| {
                 if state.plot_active {
@@ -1769,13 +1780,15 @@ impl Desktop {
         });
     }
 
-    fn plot_advanced(&mut self, ui: &mut Ui) {
+    fn plot_advanced(&mut self, ui: &mut Ui, grouped: bool) {
         egui::CollapsingHeader::new("Advanced plot parameters").show(ui, |ui| {
             ui.weak("Keep these defaults unless your network or plotting setup requires a change.");
             compact_grid("plot_advanced").show(ui, |ui| {
-                ui.label("Plot index").on_hover_text("Distinguishes plots with the same keys and parameters.");
-                ui.add_sized([120.0, 28.0], egui::DragValue::new(&mut self.plot_index));
-                ui.end_row();
+                if !grouped {
+                    ui.label("Plot index").on_hover_text("Distinguishes plots with the same keys and parameters.");
+                    ui.add_sized([120.0, 28.0], egui::DragValue::new(&mut self.plot_index));
+                    ui.end_row();
+                }
                 ui.label("Meta group").on_hover_text("PoS2 plot identity parameter. Leave at zero unless you are managing plot groups.");
                 ui.add_sized([120.0, 28.0], egui::DragValue::new(&mut self.plot_meta));
                 ui.end_row();
@@ -1861,8 +1874,7 @@ impl Desktop {
     fn plot_file(&mut self, ui: &mut Ui) {
         section(ui, "Plot file & ownership", |ui| {
             field(ui, "Output directory", &mut self.plot_output);
-            ui.weak("Filenames are generated automatically.")
-                .on_hover_text("plot-k<size>-YYYY-MM-DD-HH-MM-<plot ID>.plot (UTC)");
+            ui.weak("Filenames are generated automatically.");
             let falcon = self
                 .settings
                 .constants()
@@ -1893,7 +1905,7 @@ impl Desktop {
         });
     }
 
-    fn plot_request(&self) -> Result<PlotRequest, String> {
+    fn plot_requests(&self, grouped: bool) -> Result<Vec<PlotRequest>, String> {
         fn bytes<const SIZE: usize>(label: &str, value: &str) -> Result<[u8; SIZE], String> {
             let mut result = [0; SIZE];
             hex::decode_to_slice(value.trim().trim_start_matches("0x"), &mut result)
@@ -1906,33 +1918,40 @@ impl Desktop {
             .map_err(|error| error.to_string())?
             .signature_profile
             .is_bls();
-        Ok(PlotRequest {
-            farmer_public_key: bytes(
-                if falcon {
-                    "Plot public key ID"
-                } else {
-                    "Farmer public key"
-                },
-                &self.farmer_key,
-            )?,
-            pool: if self.portable {
-                PoolBinding::Contract(bytes("Pool contract puzzle hash", &self.pool_binding)?)
+        let farmer_public_key = bytes(
+            if falcon {
+                "Plot public key ID"
             } else {
-                PoolBinding::PublicKey(bytes(
-                    if falcon {
-                        "Pool public key ID"
-                    } else {
-                        "Pool public key"
-                    },
-                    &self.pool_binding,
-                )?)
+                "Farmer public key"
             },
-            k: self.plot_k,
-            strength: self.plot_strength,
-            index: self.plot_index,
-            meta_group: self.plot_meta,
-            testnet: self.plot_testnet,
-        })
+            &self.farmer_key,
+        )?;
+        let pool = if self.portable {
+            PoolBinding::Contract(bytes("Pool contract puzzle hash", &self.pool_binding)?)
+        } else {
+            PoolBinding::PublicKey(bytes(
+                if falcon {
+                    "Pool public key ID"
+                } else {
+                    "Pool public key"
+                },
+                &self.pool_binding,
+            )?)
+        };
+        Ok(
+            plot_indices(self.plot_index, self.plot_count, grouped, !falcon)?
+                .into_iter()
+                .map(|index| PlotRequest {
+                    farmer_public_key,
+                    pool: pool.clone(),
+                    k: self.plot_k,
+                    strength: self.plot_strength,
+                    index,
+                    meta_group: self.plot_meta,
+                    testnet: self.plot_testnet,
+                })
+                .collect(),
+        )
     }
 
     fn settings(&mut self, ui: &mut Ui) {
@@ -3126,6 +3145,15 @@ fn node_metric_help(label: &str) -> &'static str {
 mod node_view_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn independent_plot_groups_start_at_member_zero() {
+        assert_eq!(plot_indices(u16::MAX, 3, true, true).unwrap(), [0, 0, 0]);
+        assert_eq!(plot_indices(7, 1, true, false).unwrap(), [0]);
+        assert!(plot_indices(0, 2, true, false).is_err());
+        assert_eq!(plot_indices(12, 3, false, true).unwrap(), [12, 13, 14]);
+        assert!(plot_indices(u16::MAX, 2, false, false).is_err());
+    }
 
     #[test]
     fn large_plot_inventory_only_lays_out_visible_rows() {

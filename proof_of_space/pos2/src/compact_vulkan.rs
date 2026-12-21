@@ -723,7 +723,9 @@ mod tests {
             }
             for (pair_budget, output_capacity, expected_status) in [
                 (0, 4, [0, 0, 2, 0]),
+                (3, 4, [0, 3, 2, 0]),
                 (4, 0, [0, 4, 1, 0]),
+                (4, 3, [3, 4, 1, 0]),
                 (4, 4, [4, 4, 0, 0]),
             ] {
                 gpu.parameters[29] = output_capacity;

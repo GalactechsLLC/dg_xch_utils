@@ -7,14 +7,104 @@ const BINS: usize = 256;
 const WARPS: usize = 8;
 const PREFIX_ITEMS: usize = 1024;
 
+// The high digit of a 28-bit info key has only four live bits.
+#[inline(always)]
+pub(super) fn digit_bins(shift: u32, final_table: u32) -> usize {
+    if shift == 24 && final_table == 0 {
+        16
+    } else {
+        BINS
+    }
+}
+
 #[inline]
 fn digit(entry: [u32; 4], shift: u32, final_table: u32) -> usize {
     if final_table == 0 {
-        ((entry[2] >> shift) & 255) as usize
+        ((entry[2] >> shift) & (digit_bins(shift, 0) as u32 - 1)) as usize
     } else if shift < 32 {
         ((entry[0] >> shift) & 255) as usize
     } else {
         ((entry[1] >> (shift - 32)) & 255) as usize
+    }
+}
+
+// The first pass reads full rows and the last restores the layout expected
+// by the next stage. CUDA allocations and the narrow shared tile are both
+// aligned for u64 loads. Each pass reads and writes disjoint regions.
+#[inline(always)]
+fn load_entry(input: *const [u32; 4], index: usize, final_table: u32, narrow: bool) -> [u32; 4] {
+    if !narrow {
+        // The full-row base is a CUDA allocation or an aligned shared
+        // tile. All subranges begin at a multiple of the 16-byte stride.
+        let row = unsafe { input.cast::<u128>().add(index).read() };
+        return [
+            row as u32,
+            (row >> 32) as u32,
+            (row >> 64) as u32,
+            (row >> 96) as u32,
+        ];
+    }
+    let pair = unsafe { input.cast::<u64>().add(index).read() };
+    let low = pair as u32;
+    let high = (pair >> 32) as u32;
+    if final_table == 0 {
+        [low, 0, high, 0]
+    } else {
+        [low, high, 0, 0]
+    }
+}
+
+#[inline(always)]
+fn store_entry(
+    output: *mut [u32; 4],
+    index: usize,
+    entry: [u32; 4],
+    final_table: u32,
+    narrow: bool,
+) {
+    if narrow {
+        let high = if final_table == 0 { entry[2] } else { entry[1] };
+        let pair = u64::from(entry[0]) | (u64::from(high) << 32);
+        unsafe { output.cast::<u64>().add(index).write(pair) };
+    } else {
+        let row = u128::from(entry[0])
+            | (u128::from(entry[1]) << 32)
+            | (u128::from(entry[2]) << 64)
+            | (u128::from(entry[3]) << 96);
+        unsafe { output.cast::<u128>().add(index).write(row) };
+    }
+}
+
+#[test]
+fn narrow_rows_preserve_positions_and_every_sort_digit() {
+    for (table, entry, expected) in [
+        (0, [0, 0, 0, 0], [0, 0, 0, 0]),
+        (
+            0,
+            [u32::MAX, 0, 0x0fff_ffff, 0],
+            [u32::MAX, 0, 0x0fff_ffff, 0],
+        ),
+        (1, [0, 0, 17, 29], [0, 0, 0, 0]),
+        (
+            1,
+            [0x7654_3210, 0x00fe_dcba, 9, 5],
+            [0x7654_3210, 0x00fe_dcba, 0, 0],
+        ),
+        (
+            1,
+            [u32::MAX, 0x00ff_ffff, 1, 2],
+            [u32::MAX, 0x00ff_ffff, 0, 0],
+        ),
+    ] {
+        let mut tile = [u64::MAX; 3];
+        store_entry(tile.as_mut_ptr().cast(), 1, entry, table, true);
+        let restored = load_entry(tile.as_ptr().cast(), 1, table, true);
+        assert_eq!(restored, expected);
+        assert_eq!([tile[0], tile[2]], [u64::MAX; 2]);
+        let bits = if table == 0 { 28 } else { 56 };
+        for shift in (0..bits).step_by(8) {
+            assert_eq!(digit(restored, shift, table), digit(entry, shift, table));
+        }
     }
 }
 
@@ -69,12 +159,15 @@ pub mod kernels {
     use super::*;
 
     #[kernel]
+    #[allow(clippy::too_many_arguments)]
     pub fn radix_histogram(
         input: *const [u32; 4],
         count: u32,
+        first_block: u32,
         blocks: u32,
         shift: u32,
         final_table: u32,
+        narrow: u32,
         histogram: *mut u32,
         errors: *mut u32,
     ) {
@@ -84,15 +177,16 @@ pub mod kernels {
         let warp_index = local >> 5;
         let lane = local & 31;
         let block = thread::blockIdx_x() as usize;
+        let global_block = first_block as usize + block;
         for offset in 0..WARPS {
             unsafe { shared.add(offset * BINS + local).write(0) };
         }
         thread::sync_threads();
         for iteration in 0..8 {
             let position = block * ITEMS + warp_index * 256 + iteration * 32 + lane;
-            let valid = position < count as usize;
+            let valid = first_block as usize * ITEMS + position < count as usize;
             let entry = if valid {
-                unsafe { input.add(position).read() }
+                load_entry(input, position, final_table, narrow != 0)
             } else {
                 [0; 4]
             };
@@ -112,11 +206,18 @@ pub mod kernels {
             }
         }
         thread::sync_threads();
+        if local >= digit_bins(shift, final_table) {
+            return;
+        }
         let mut total = 0u32;
         for warp_index in 0..WARPS {
             total = total.wrapping_add(unsafe { shared.add(warp_index * BINS + local).read() });
         }
-        unsafe { histogram.add(local * blocks as usize + block).write(total) };
+        unsafe {
+            histogram
+                .add(local * blocks as usize + global_block)
+                .write(total)
+        };
     }
 
     #[kernel]
@@ -198,6 +299,7 @@ pub mod kernels {
         input: *const [u32; 4],
         output: *mut [u32; 4],
         count: u32,
+        first_block: u32,
         blocks: u32,
         chunks: u32,
         shift: u32,
@@ -217,23 +319,28 @@ pub mod kernels {
         let warp_index = local >> 5;
         let lane = local & 31;
         let block = thread::blockIdx_x() as usize;
-        let chunk = block / PREFIX_ITEMS;
+        let global_block = first_block as usize + block;
+        let chunk = global_block / PREFIX_ITEMS;
         for offset in 0..WARPS {
             unsafe { shared.add(offset * BINS + local).write(0) };
         }
-        let base = unsafe {
-            histogram
-                .add(local * blocks as usize + block)
-                .read()
-                .wrapping_add(sums.add(local * chunks as usize + chunk).read())
-                .wrapping_add(bins.add(local).read())
+        let base = if local < digit_bins(shift, final_table) {
+            unsafe {
+                histogram
+                    .add(local * blocks as usize + global_block)
+                    .read()
+                    .wrapping_add(sums.add(local * chunks as usize + chunk).read())
+                    .wrapping_add(bins.add(local).read())
+            }
+        } else {
+            0
         };
         unsafe { bases.add(local).write(base) };
         thread::sync_threads();
         for iteration in 0..8 {
             let local_position = warp_index * 256 + iteration * 32 + lane;
             let position = block * ITEMS + local_position;
-            let valid = position < count as usize;
+            let valid = first_block as usize * ITEMS + position < count as usize;
             let entry = if valid {
                 unsafe { input.add(position).read() }
             } else {
@@ -267,7 +374,7 @@ pub mod kernels {
         for iteration in 0..8 {
             let local_position = warp_index * 256 + iteration * 32 + lane;
             let position = block * ITEMS + local_position;
-            if position < count as usize {
+            if first_block as usize * ITEMS + position < count as usize {
                 let entry = unsafe { input.add(position).read() };
                 let bucket = digit(entry, shift, final_table);
                 let destination = unsafe {
@@ -293,6 +400,7 @@ pub mod kernels {
         input: *const [u32; 4],
         output: *mut [u32; 4],
         count: u32,
+        first_block: u32,
         blocks: u32,
         chunks: u32,
         shift: u32,
@@ -302,33 +410,180 @@ pub mod kernels {
         bins: *const u32,
         errors: *mut u32,
     ) {
+        static mut SORTED: SharedArray<u128, ITEMS> = SharedArray::UNINIT;
+        let sorted = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SORTED) };
+        scatter_coalesced::<false, false>(
+            input,
+            output,
+            count,
+            first_block,
+            blocks,
+            chunks,
+            shift,
+            final_table,
+            histogram,
+            sums,
+            bins,
+            errors,
+            sorted.cast(),
+        );
+    }
+
+    #[kernel]
+    #[allow(clippy::too_many_arguments)]
+    pub fn radix_scatter_narrow(
+        input: *const [u32; 4],
+        output: *mut [u32; 4],
+        count: u32,
+        first_block: u32,
+        blocks: u32,
+        chunks: u32,
+        shift: u32,
+        final_table: u32,
+        histogram: *const u32,
+        sums: *const u32,
+        bins: *const u32,
+        errors: *mut u32,
+    ) {
+        static mut SORTED: SharedArray<u64, ITEMS> = SharedArray::UNINIT;
+        let sorted = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SORTED) };
+        scatter_coalesced::<true, false>(
+            input,
+            output,
+            count,
+            first_block,
+            blocks,
+            chunks,
+            shift,
+            final_table,
+            histogram,
+            sums,
+            bins,
+            errors,
+            sorted.cast(),
+        );
+    }
+
+    #[kernel]
+    #[allow(clippy::too_many_arguments)]
+    pub fn radix_scatter_packed(
+        input: *const [u32; 4],
+        output: *mut [u32; 4],
+        count: u32,
+        first_block: u32,
+        blocks: u32,
+        chunks: u32,
+        shift: u32,
+        final_table: u32,
+        histogram: *const u32,
+        sums: *const u32,
+        bins: *const u32,
+        errors: *mut u32,
+    ) {
+        static mut SORTED: SharedArray<u64, ITEMS> = SharedArray::UNINIT;
+        let sorted = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SORTED) };
+        scatter_coalesced::<true, true>(
+            input,
+            output,
+            count,
+            first_block,
+            blocks,
+            chunks,
+            shift,
+            final_table,
+            histogram,
+            sums,
+            bins,
+            errors,
+            sorted.cast(),
+        );
+    }
+
+    #[kernel]
+    pub fn radix_section_bounds(input: &[[u32; 4]], count: u32, bounds: *mut u32) {
+        let section = thread::index_1d().get() as u32 + 1;
+        if section > 3 || count as usize > input.len() {
+            return;
+        }
+        let mut low = 0;
+        let mut high = count;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if input[mid as usize][2] >> 26 < section {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        unsafe { bounds.add(section as usize - 1).write(low) };
+    }
+
+    #[kernel]
+    pub fn radix_pack_fragments(input: *const [u32; 4], output: *mut u64, count: u32) {
+        let i = thread::index_1d().get();
+        if i < count as usize {
+            unsafe { output.add(i).write(input.add(i).cast::<u64>().read()) };
+        }
+    }
+
+    #[kernel]
+    pub fn radix_expand(input: *const u64, output: *mut [u32; 4], count: u32, final_table: u32) {
+        let i = thread::index_1d().get();
+        if i < count as usize {
+            let entry = load_entry(input.cast(), i, final_table, true);
+            unsafe { output.add(i).write(entry) };
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn scatter_coalesced<const NARROW: bool, const PACKED: bool>(
+        input: *const [u32; 4],
+        output: *mut [u32; 4],
+        count: u32,
+        first_block: u32,
+        blocks: u32,
+        chunks: u32,
+        shift: u32,
+        final_table: u32,
+        histogram: *const u32,
+        sums: *const u32,
+        bins: *const u32,
+        errors: *mut u32,
+        sorted: *mut [u32; 4],
+    ) {
         static mut HISTOGRAM: SharedArray<u32, { WARPS * BINS }> = SharedArray::UNINIT;
         static mut RANKS: SharedArray<u16, ITEMS> = SharedArray::UNINIT;
         static mut BASES: SharedArray<u32, BINS> = SharedArray::UNINIT;
         static mut LOCAL_BASES: SharedArray<u32, BINS> = SharedArray::UNINIT;
         static mut TOTALS: SharedArray<u32, WARPS> = SharedArray::UNINIT;
-        static mut SORTED: SharedArray<[u32; 4], ITEMS> = SharedArray::UNINIT;
         let shared = unsafe { SharedArray::as_raw_mut_ptr(&raw mut HISTOGRAM) };
         let ranks = unsafe { SharedArray::as_raw_mut_ptr(&raw mut RANKS) };
         let bases = unsafe { SharedArray::as_raw_mut_ptr(&raw mut BASES) };
         let local_bases = unsafe { SharedArray::as_raw_mut_ptr(&raw mut LOCAL_BASES) };
         let totals = unsafe { SharedArray::as_raw_mut_ptr(&raw mut TOTALS) };
-        let sorted = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SORTED) };
+        let narrow_input = PACKED || NARROW && shift != 0;
+        let narrow_output = PACKED || NARROW && shift < if final_table == 0 { 24 } else { 48 };
         let local = thread::threadIdx_x() as usize;
         let warp_index = local >> 5;
         let lane = local & 31;
         let block = thread::blockIdx_x() as usize;
-        let chunk = block / PREFIX_ITEMS;
-        let tile_count = (count as usize - block * ITEMS).min(ITEMS);
+        let global_block = first_block as usize + block;
+        let chunk = global_block / PREFIX_ITEMS;
+        let tile_count = (count as usize - global_block * ITEMS).min(ITEMS);
         for offset in 0..WARPS {
             unsafe { shared.add(offset * BINS + local).write(0) };
         }
-        let base = unsafe {
-            histogram
-                .add(local * blocks as usize + block)
-                .read()
-                .wrapping_add(sums.add(local * chunks as usize + chunk).read())
-                .wrapping_add(bins.add(local).read())
+        let base = if local < digit_bins(shift, final_table) {
+            unsafe {
+                histogram
+                    .add(local * blocks as usize + global_block)
+                    .read()
+                    .wrapping_add(sums.add(local * chunks as usize + chunk).read())
+                    .wrapping_add(bins.add(local).read())
+            }
+        } else {
+            0
         };
         unsafe { bases.add(local).write(base) };
         thread::sync_threads();
@@ -337,7 +592,7 @@ pub mod kernels {
             let position = block * ITEMS + local_position;
             let valid = local_position < tile_count;
             let entry = if valid {
-                unsafe { input.add(position).read() }
+                load_entry(input, position, final_table, narrow_input)
             } else {
                 [0; 4]
             };
@@ -375,7 +630,12 @@ pub mod kernels {
         for iteration in 0..8 {
             let local_position = warp_index * 256 + iteration * 32 + lane;
             if local_position < tile_count {
-                let entry = unsafe { input.add(block * ITEMS + local_position).read() };
+                let entry = load_entry(
+                    input,
+                    block * ITEMS + local_position,
+                    final_table,
+                    narrow_input,
+                );
                 let bucket = digit(entry, shift, final_table);
                 let destination = unsafe {
                     u32::from(ranks.add(local_position).read())
@@ -383,7 +643,7 @@ pub mod kernels {
                         .wrapping_add(local_bases.add(bucket).read())
                 };
                 if (destination as usize) < tile_count {
-                    unsafe { sorted.add(destination as usize).write(entry) };
+                    store_entry(sorted, destination as usize, entry, final_table, NARROW);
                 } else {
                     unsafe { DeviceAtomicU32::from_ptr(errors) }
                         .fetch_or(4, AtomicOrdering::Relaxed);
@@ -394,7 +654,7 @@ pub mod kernels {
         for iteration in 0..8 {
             let position = iteration * THREADS + local;
             if position < tile_count {
-                let entry = unsafe { sorted.add(position).read() };
+                let entry = load_entry(sorted, position, final_table, NARROW);
                 let bucket = digit(entry, shift, final_table);
                 let destination = unsafe {
                     bases
@@ -404,7 +664,13 @@ pub mod kernels {
                         .wrapping_sub(local_bases.add(bucket).read())
                 };
                 if destination < count {
-                    unsafe { output.add(destination as usize).write(entry) };
+                    store_entry(
+                        output,
+                        destination as usize,
+                        entry,
+                        final_table,
+                        narrow_output,
+                    );
                 } else {
                     unsafe { DeviceAtomicU32::from_ptr(errors) }
                         .fetch_or(2, AtomicOrdering::Relaxed);

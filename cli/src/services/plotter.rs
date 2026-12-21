@@ -236,6 +236,10 @@ enum Command {
         engine: Engine,
     },
     Create {
+        /// Write separate .gplot files with --backend vulkan. Counts above one
+        /// require BLS, k28, strength 2, index 0 and an existing output directory.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        count: u32,
         /// Number of plots in a .gplot or .dgplot group.
         #[arg(long, default_value_t = 1)]
         group_size: u16,
@@ -488,6 +492,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             prove_plot(&mut plot, challenge, limits, &cancelled, &mut hasher)?;
         }
         Command::Create {
+            count,
             group_size,
             output,
             farmer_key,
@@ -504,7 +509,17 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             resources,
             engine,
         } => {
-            let packed_group = dg_xch_plotter::packed::destination(&output);
+            if count > 1
+                && (!matches!(engine.backend, Backend::Vulkan)
+                    || group_size != 1
+                    || falcon_key_file.is_some())
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "--count above one requires --backend vulkan, BLS and --group-size 1",
+                ));
+            }
+            let packed_group = count == 1 && dg_xch_plotter::packed::destination(&output);
             if packed_group && index != 0 {
                 return Err(Error::other("DGXP v1 groups must start at member zero"));
             }
@@ -629,6 +644,33 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                 meta_group,
                 testnet,
             };
+            if count > 1 {
+                #[cfg(feature = "vulkan")]
+                {
+                    let started = std::time::Instant::now();
+                    return dg_xch_plotter::vulkan::create_batch(
+                        &request,
+                        &output,
+                        count,
+                        resources.limits()?,
+                        &cancelled,
+                        engine.device,
+                        |number, path, info| {
+                            println!(
+                                "plot={number} elapsed={:.6} bytes={} path={}",
+                                started.elapsed().as_secs_f64(),
+                                info.file_bytes,
+                                path.display()
+                            );
+                        },
+                    );
+                }
+                #[cfg(not(feature = "vulkan"))]
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "rebuild with --features vulkan",
+                ));
+            }
             let info = if group_size > 1 || packed_group {
                 build_group(&request, dg_xch_plotter::SignatureProfile::Bls12381Aug)?
             } else {
@@ -754,6 +796,55 @@ mod tests {
         let mut zero = args;
         zero[5] = "0";
         assert!(Cli::try_parse_from(zero).is_err());
+    }
+
+    #[test]
+    fn vulkan_batch_count_is_independent_of_group_size() {
+        let base = [
+            "plotter",
+            "create",
+            "--output",
+            "plots",
+            "--farmer-key",
+            "ff",
+            "--contract",
+            "ff",
+        ];
+        let parse =
+            |extra: &[&str]| Cli::try_parse_from(base.into_iter().chain(extra.iter().copied()));
+        assert!(matches!(
+            parse(&[]).unwrap().command,
+            Command::Create { count: 1, .. }
+        ));
+        assert!(parse(&["--count", "0"]).is_err());
+        assert!(matches!(
+            parse(&["--count", "3", "--backend", "vulkan"])
+                .unwrap()
+                .command,
+            Command::Create {
+                count: 3,
+                group_size: 1,
+                ..
+            }
+        ));
+        for extra in [
+            &["--backend", "cpu"][..],
+            &["--backend", "vulkan", "--group-size", "2"],
+        ] {
+            let args = base[1..]
+                .iter()
+                .copied()
+                .chain(["--count", "2"])
+                .chain(extra.iter().copied())
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>();
+            assert!(
+                run(&args)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--count above one")
+            );
+        }
     }
 
     #[test]
