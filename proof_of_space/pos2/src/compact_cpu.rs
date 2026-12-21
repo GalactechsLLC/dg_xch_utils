@@ -12,6 +12,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+#[path = "compact_buckets.rs"]
+mod buckets;
+
 const BATCH: usize = 4096;
 const MAX_WORKERS: usize = 32;
 const MAX_GPU_WORKERS: usize = 8;
@@ -363,6 +366,9 @@ fn build_inner(
             MAX_WORKERS
         },
     );
+    if !accelerated && limits.memory_bytes - required >= buckets::EXTRA_BYTES {
+        return buckets::build(params, &context, workers, initial);
+    }
     let profile = std::env::var_os("DGX_POS2_PROFILE").is_some();
     let profile_name = if accelerated {
         "pos2_hybrid"
