@@ -130,7 +130,7 @@ fn complete_state_batches_match_portable_and_scalar_paths() {
             ]
         })
         .collect();
-    for length in [0, 1, 7, 8, 9, 16, 37] {
+    for length in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 37] {
         for rounds in [1, 16, 32, 64, 1024] {
             let inputs = &inputs[..length];
             let mut actual = vec![[0; 4]; length];
@@ -138,6 +138,14 @@ fn complete_state_batches_match_portable_and_scalar_paths() {
             hasher.hash_words_batch(inputs, rounds, &mut actual);
             hasher.hash_words_batch_portable(inputs, rounds, &mut portable);
             assert_eq!(actual, portable, "length {length}, rounds {rounds}");
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut narrow = hasher.clone();
+                narrow.wide = false;
+                let mut result = vec![[0; 4]; length];
+                narrow.hash_words_batch(inputs, rounds, &mut result);
+                assert_eq!(result, portable, "narrow length {length}, rounds {rounds}");
+            }
             for (input, actual) in inputs.iter().zip(actual) {
                 let state = AesHash::state(input[0], input[1], input[2], input[3]);
                 let expected = hasher.apply_portable(state, rounds);
