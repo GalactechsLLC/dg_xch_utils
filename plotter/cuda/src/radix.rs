@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 const ITEMS: usize = 2048;
 const BINS: usize = 256;
-const PREFIX_ITEMS: usize = 1024;
+use crate::radix_kernels::PREFIX_ITEMS;
 const PARTITIONS: usize = 16;
 const CHUNKS: usize = PARTITIONS / 2;
 const ROW_BYTES: usize = size_of::<[u32; 4]>();
@@ -51,6 +51,18 @@ pub fn scratch_bytes(max_entries: usize) -> Result<u64, Error> {
         .and_then(|count| count.checked_mul(size_of::<u32>()))
         .and_then(|bytes| u64::try_from(bytes).ok())
         .ok_or_else(|| Error::other("CUDA radix metadata size overflow"))
+}
+
+// Keep in sync with Keys in cub_sort.cu.
+#[cfg(feature = "cub")]
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum CubKeys {
+    Info,
+    Fragments,
+    Initial,
+    Partition,
+    AfterScatter,
 }
 
 #[derive(Clone, Copy)]
@@ -406,20 +418,42 @@ impl Sorter {
         count: usize,
         cancelled: &AtomicBool,
     ) -> Result<bool, Error> {
+        if count != 1 << 28 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "expected a full k28 T0",
+            ));
+        }
+        self.sort_cub_prefix(input, scratch, count, usize::MAX, cancelled)
+    }
+
+    // Process whole blocks so the packed prefix ends at an aligned CUB
+    // workspace. Smaller prefixes and budgets exercise both expansion paths.
+    #[cfg(feature = "cub")]
+    fn sort_cub_prefix(
+        &mut self,
+        input: &mut DeviceBuffer<[u32; 4]>,
+        scratch: &mut DeviceBuffer<[u32; 4]>,
+        count: usize,
+        temp_limit: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<bool, Error> {
         use std::ffi::c_void;
         unsafe extern "C" {
             fn dgx_cub_sort_initial(
                 input: *mut c_void,
                 scratch: *mut c_void,
                 count: u32,
-                bytes: usize,
+                temp_bytes: usize,
                 errors: *mut u32,
                 stream: *mut c_void,
                 selected: *mut i32,
             ) -> i32;
         }
         check_cancelled(cancelled)?;
-        if count != 1 << 28
+        if count == 0
+            || !count.is_multiple_of(256)
+            || count > 1 << 28
             || count > self.max_entries
             || count > input.len()
             || count > scratch.len()
@@ -431,6 +465,7 @@ impl Sorter {
                 "invalid CUDA CUB T0 buffers",
             ));
         }
+        let temp_bytes = (input.num_bytes() - count * size_of::<u64>()).min(temp_limit);
         let mut selected = -1;
         self.run(cancelled, |sorter| {
             // SAFETY: Each distinct allocation holds count full rows, the
@@ -442,7 +477,7 @@ impl Sorter {
                     input.cu_deviceptr() as *mut c_void,
                     scratch.cu_deviceptr() as *mut c_void,
                     count as u32,
-                    input.num_bytes(),
+                    temp_bytes,
                     sorter.errors.cu_deviceptr() as *mut u32,
                     sorter.stream.cu_stream().cast(),
                     &mut selected,
@@ -463,6 +498,101 @@ impl Sorter {
         Ok(selected != -1)
     }
 
+    /// Returns None only when the storage query found insufficient space,
+    /// before launching any work on these buffers.
+    ///
+    /// # Safety
+    /// Call inside run() with nonempty, disjoint device ranges valid until
+    /// the stream drains. Each must hold count aligned rows of the given
+    /// layout. The entire temp allocation must be idle on this stream.
+    #[cfg(feature = "cub")]
+    unsafe fn enqueue_cub(
+        &self,
+        [input, scratch]: [u64; 2],
+        count: usize,
+        keys: CubKeys,
+        temp: &DeviceBuffer<u32>,
+    ) -> Result<Option<usize>, Error> {
+        use std::ffi::c_void;
+        unsafe extern "C" {
+            fn dgx_cub_sort(
+                input: *mut c_void,
+                scratch: *mut c_void,
+                count: u32,
+                keys: u32,
+                temp: *mut c_void,
+                bytes: usize,
+                errors: *mut u32,
+                stream: *mut c_void,
+                selected: *mut i32,
+            ) -> i32;
+        }
+
+        if temp.is_empty() {
+            return Ok(None);
+        }
+        let mut selected = -1;
+        // SAFETY: The caller supplies the device ranges. CUB writes
+        // selected synchronously and queues all device work on our stream.
+        let status = unsafe {
+            dgx_cub_sort(
+                input as *mut c_void,
+                scratch as *mut c_void,
+                count as u32,
+                keys as u32,
+                temp.cu_deviceptr() as *mut c_void,
+                temp.num_bytes(),
+                self.errors.cu_deviceptr() as *mut u32,
+                self.stream.cu_stream().cast(),
+                &mut selected,
+            )
+        };
+        if status != 0 {
+            return Err(Error::other(format!(
+                "CUDA CUB sort failed with status {status}"
+            )));
+        }
+        match selected {
+            -1 => Ok(None),
+            0 | 1 => Ok(Some(selected as usize)),
+            _ => Err(Error::other("invalid CUB radix buffer selection")),
+        }
+    }
+
+    /// Split sorts have a fixed destination within the allocation.
+    /// Safety requirements are the same as enqueue_cub. The destination
+    /// must be one of the two ranges supplied to CUB.
+    #[cfg(feature = "cub")]
+    unsafe fn cub_to(
+        &self,
+        buffers: [u64; 2],
+        dst: u64,
+        count: usize,
+        keys: CubKeys,
+        temp: &DeviceBuffer<u32>,
+    ) -> Result<bool, Error> {
+        debug_assert!(buffers.contains(&dst));
+        let Some(selected) = (unsafe { self.enqueue_cub(buffers, count, keys, temp) })? else {
+            return Ok(false);
+        };
+        if buffers[selected] != dst {
+            let stride = match keys {
+                CubKeys::Initial | CubKeys::Fragments => size_of::<u64>(),
+                _ => ROW_BYTES,
+            };
+            unsafe {
+                memcpy_dtod_async(
+                    dst,
+                    buffers[selected],
+                    count * stride,
+                    self.stream.cu_stream(),
+                )
+            }
+            .map_err(gpu_error)?;
+        }
+        Ok(true)
+    }
+
     /// Use the previous match index as scratch. The next stage rebuilds
     /// every index entry or overwrites it with the encoded payload.
     #[cfg(feature = "cub")]
@@ -475,21 +605,6 @@ impl Sorter {
         index: &mut DeviceBuffer<u32>,
         cancelled: &AtomicBool,
     ) -> Result<bool, Error> {
-        use std::ffi::c_void;
-        unsafe extern "C" {
-            fn dgx_cub_sort(
-                input: *mut c_void,
-                scratch: *mut c_void,
-                count: u32,
-                fragments: u32,
-                temp: *mut c_void,
-                bytes: usize,
-                errors: *mut u32,
-                stream: *mut c_void,
-                selected: *mut i32,
-            ) -> i32;
-        }
-
         check_cancelled(cancelled)?;
         if count > self.max_entries
             || count > input.len()
@@ -509,39 +624,30 @@ impl Sorter {
         if index.is_empty() {
             return Ok(false);
         }
-        let mut selected = -1;
+        let keys = if fragments {
+            CubKeys::Fragments
+        } else {
+            CubKeys::Info
+        };
+        let mut selected = None;
         self.run(cancelled, |sorter| {
             // SAFETY: Both distinct, aligned device allocations have at
             // least count full rows. Packed fragments need only half that
-            // space. The wrapper writes selected synchronously. run() drains
-            // the stream before releasing any of the borrowed buffers.
-            let status = unsafe {
-                dgx_cub_sort(
-                    input.cu_deviceptr() as *mut c_void,
-                    scratch.cu_deviceptr() as *mut c_void,
-                    count as u32,
-                    u32::from(fragments),
-                    index.cu_deviceptr() as *mut c_void,
-                    index.num_bytes(),
-                    sorter.errors.cu_deviceptr() as *mut u32,
-                    sorter.stream.cu_stream().cast(),
-                    &mut selected,
+            // space. The old index is idle until the sort completes.
+            selected = unsafe {
+                sorter.enqueue_cub(
+                    [input.cu_deviceptr(), scratch.cu_deviceptr()],
+                    count,
+                    keys,
+                    index,
                 )
-            };
-            if status != 0 {
-                return Err(Error::other(format!(
-                    "CUDA CUB sort failed with status {status}"
-                )));
-            }
+            }?;
             Ok(())
         })?;
-        match selected {
-            -1 => return Ok(false),
-            0 => {}
-            1 => std::mem::swap(input, scratch),
-            _ => return Err(Error::other("invalid CUB radix buffer selection")),
+        if selected == Some(1) {
+            std::mem::swap(input, scratch);
         }
-        Ok(true)
+        Ok(selected.is_some())
     }
 
     pub fn sort(
@@ -635,8 +741,9 @@ impl Sorter {
         input: &mut DeviceBuffer<[u32; 4]>,
         scratch: &mut DeviceBuffer<[u32; 4]>,
         count: usize,
+        use_cub: bool,
         cancelled: &AtomicBool,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         check_cancelled(cancelled)?;
         let lengths = split_lengths(count);
         if count > self.max_entries
@@ -653,7 +760,8 @@ impl Sorter {
         if count < CHUNKS
             || (count <= scratch.len() && dimensions(count)?.0 * BINS <= self.histogram.len())
         {
-            return self.sort(input, scratch, count, false, cancelled);
+            self.sort(input, scratch, count, false, cancelled)?;
+            return Ok(false);
         }
         let rows = input.cu_deviceptr();
         let tile = scratch.cu_deviceptr();
@@ -664,6 +772,7 @@ impl Sorter {
                 tile + ((i - count) * ROW_BYTES) as u64
             }
         };
+        let mut all_cub = use_cub;
         self.run(cancelled, |sorter| {
             let mut starts = [[0; PARTITIONS + 1]; CHUNKS];
             // The high digit uses only sixteen rows of the prefix sums.
@@ -751,11 +860,29 @@ impl Sorter {
                     } else {
                         ([gather, dst], 0..3)
                     };
+                    #[cfg(feature = "cub")]
+                    if all_cub {
+                        // The partition fixes bits 24..28. Direct scatter
+                        // has already stably ordered the low byte as well.
+                        let keys = if direct {
+                            CubKeys::AfterScatter
+                        } else {
+                            CubKeys::Partition
+                        };
+                        // SAFETY: split_plan reserves disjoint input and
+                        // scratch ranges for each bin. Its moves are queued
+                        // above. The next radix pass rebuilds the histogram.
+                        if unsafe { sorter.cub_to(buffers, dst, len, keys, &sorter.histogram) }? {
+                            continue;
+                        }
+                    }
+                    all_cub = false;
                     sorter.passes(buffers, len, false, Layout::Full, digits, cancelled)?;
                 }
             }
             Ok(())
-        })
+        })?;
+        Ok(all_cub)
     }
 
     /// Find the four section ranges before any matching can overwrite rows.
@@ -831,81 +958,82 @@ impl Sorter {
         Ok(())
     }
 
-    /// Compact the final table into the high half, then sort seven bytes
-    /// so the grouped encoder can use the remaining space for its slots.
-    pub(super) fn sort_split_fragments(
+    /// Both endpoints start packed in the low half. T0 expands after the
+    /// sort, while T3 stays packed at the base for the grouped encoder.
+    pub(super) fn sort_split_endpoint(
         &mut self,
         input: &mut DeviceBuffer<[u32; 4]>,
         tile: &mut DeviceBuffer<u32>,
         count: usize,
+        fragments: bool,
+        use_cub: bool,
         cancelled: &AtomicBool,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         check_cancelled(cancelled)?;
-        let tile_rows = tile.num_bytes() / size_of::<u64>();
-        if !self.coalesced
+        if (fragments && !self.coalesced)
             || count > self.max_entries
             || count > input.len()
-            || (count != 0 && tile_rows == 0)
+            || (count != 0 && tile.num_bytes() < size_of::<u64>())
             || !Arc::ptr_eq(input.context(), &self.context)
             || !Arc::ptr_eq(tile.context(), &self.context)
         {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "invalid CUDA split fragment buffers",
+                "invalid CUDA split endpoint buffers",
             ));
         }
         if count == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let low = input.cu_deviceptr();
         let high = low + (count * size_of::<u64>()) as u64;
+        let mut used_cub = use_cub;
         self.run(cancelled, |sorter| {
-            // Stage the last tile, whose packed destination overlaps its
-            // source. Each earlier chunk ends before its first packed byte.
-            let mut end = count;
-            while end != 0 {
+            let buffers = [low, high];
+            #[cfg(feature = "cub")]
+            if use_cub {
                 check_cancelled(cancelled)?;
-                let staged = end == count;
-                let start = if staged {
-                    end.saturating_sub(tile_rows)
+                let keys = if fragments {
+                    CubKeys::Fragments
                 } else {
-                    end.saturating_sub(count - end)
+                    CubKeys::Initial
                 };
-                let target = high + (start * size_of::<u64>()) as u64;
-                let dst = if staged { tile.cu_deviceptr() } else { target };
-                let len = end - start;
-                unsafe {
-                    sorter.module.radix_pack_fragments(
-                        &sorter.stream,
-                        LaunchConfig::for_num_elems(len as u32),
-                        (low + (start * ROW_BYTES) as u64) as *const [u32; 4],
-                        dst as *mut u64,
-                        len as u32,
-                    )
-                }
-                .map_err(gpu_error)?;
-                if staged {
+                // SAFETY: The halves are disjoint, each holding count
+                // aligned pairs. Expansion reuses the index only later
+                // on this stream.
+                used_cub = unsafe { sorter.cub_to(buffers, low, count, keys, tile) }?;
+            }
+            if !cfg!(feature = "cub") || !used_cub {
+                used_cub = false;
+                let digits = if fragments { 7 } else { 4 };
+                sorter.passes(
+                    buffers,
+                    count,
+                    fragments,
+                    Layout::Packed(tile),
+                    0..digits,
+                    cancelled,
+                )?;
+                if fragments {
+                    // Seven passes end in the high half. The halves are
+                    // disjoint, even when count is odd.
                     unsafe {
                         memcpy_dtod_async(
-                            target,
-                            dst,
-                            len * size_of::<u64>(),
+                            low,
+                            high,
+                            count * size_of::<u64>(),
                             sorter.stream.cu_stream(),
                         )
                     }
                     .map_err(gpu_error)?;
                 }
-                end = start;
             }
-            sorter.passes(
-                [high, low],
-                count,
-                true,
-                Layout::Packed(tile),
-                0..7,
-                cancelled,
-            )
-        })
+            if !fragments {
+                sorter.expand(low, count, tile, false, cancelled)?;
+            }
+            Ok(())
+        })?;
+        Ok(used_cub)
     }
 
     pub(super) fn expand_fragments(
@@ -1597,6 +1725,66 @@ mod tests {
     #[cfg(feature = "cub")]
     #[test]
     #[ignore = "requires an explicitly selected CUDA GPU"]
+    fn cub_initial_expands_before_rust_fallback() {
+        let ordinal = std::env::var("DGX_CUDA_TEST_DEVICE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let context = CudaContext::new(ordinal).unwrap();
+        let stream = context.default_stream();
+        let cancelled = AtomicBool::new(false);
+        let count = 1 << 21;
+        let mut sorter = Sorter::new(context.clone(), stream.clone(), count).unwrap();
+        let mut rows: Vec<_> = (0..count as u32)
+            .map(|i| {
+                let info = match i % 7 {
+                    0 => (1 << 28) - 1,
+                    1 => 0,
+                    _ => i.wrapping_mul(3_201_771_437) & 0x0fff_ffff,
+                };
+                [i, 0, info, 0]
+            })
+            .collect();
+        let mut packed = vec![[0u32; 4]; count];
+        let pairs = bytemuck::cast_slice_mut::<_, [u32; 2]>(&mut packed);
+        for (pair, row) in pairs.iter_mut().zip(&rows) {
+            *pair = [row[0], row[2]];
+        }
+        let mut a = DeviceBuffer::from_host(&stream, &packed).unwrap();
+        let mut b = DeviceBuffer::zeroed(&stream, count).unwrap();
+        // No workspace. The fallback expects unsorted full rows in a.
+        assert!(
+            !sorter
+                .sort_cub_prefix(&mut a, &mut b, count, 0, &cancelled)
+                .unwrap()
+        );
+        assert!(a.to_host_vec(&stream).unwrap() == rows);
+        rows.sort_by_key(|row| row[2]);
+        sorter
+            .sort_initial(&mut a, &mut b, count, &cancelled)
+            .unwrap();
+        assert!(a.to_host_vec(&stream).unwrap() == rows);
+        a.copy_from_host(&stream, &packed).unwrap();
+        assert!(
+            sorter
+                .sort_cub_prefix(&mut a, &mut b, count, usize::MAX, &cancelled)
+                .unwrap()
+        );
+        assert!(a.to_host_vec(&stream).unwrap() == rows);
+        packed[0][1] = 1 << 28;
+        a.copy_from_host(&stream, &packed).unwrap();
+        assert_eq!(
+            sorter
+                .sort_cub_prefix(&mut a, &mut b, count, 0, &cancelled)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[cfg(feature = "cub")]
+    #[test]
+    #[ignore = "requires an explicitly selected CUDA GPU"]
     fn cub_matches_stable_rows_and_packed_fragments() {
         let ordinal = std::env::var("DGX_CUDA_TEST_DEVICE")
             .unwrap()
@@ -1695,6 +1883,108 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cub")]
+    #[test]
+    #[ignore = "requires an explicitly selected CUDA GPU"]
+    fn cub_split_sorts_keep_stable_rows_and_packed_fragments() {
+        let ordinal = std::env::var("DGX_CUDA_TEST_DEVICE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let context = CudaContext::new(ordinal).unwrap();
+        let stream = context.default_stream();
+        let cancelled = AtomicBool::new(false);
+        let count = 524_289;
+        let mut sorter = Sorter::new(context, stream.clone(), count).unwrap();
+        sorter.coalesced = true;
+        // Ensure the CUB path is exercised even on devices whose temporary
+        // storage for this small case exceeds the ordinary histogram.
+        sorter.histogram = DeviceBuffer::zeroed(&stream, 8 << 20).unwrap();
+        let mut entries = split_entries(count);
+        // Move 1,024 rows out of bins 0 and 1. Bin 2 then overlaps the
+        // last live chunk and must gather, while other bins scatter directly.
+        for row in &mut entries[..8192] {
+            if row[2] >> 24 < 2 {
+                row[2] = (2 << 24) | (row[2] & 255);
+            }
+        }
+        for row in &mut entries {
+            // Vary all three low bytes, preserving ties across chunk boundaries.
+            row[2] = (row[2] & 0x0f00_0000) | ((row[2] & 255) * 0x06_789a);
+        }
+        let mut input = DeviceBuffer::from_host(&stream, &entries).unwrap();
+        let mut scratch = DeviceBuffer::zeroed(&stream, count / 4).unwrap();
+        assert!(
+            sorter
+                .sort_split(&mut input, &mut scratch, count, true, &cancelled)
+                .unwrap()
+        );
+        entries.sort_by_key(|row| row[2]);
+        assert!(input.to_host_vec(&stream).unwrap() == entries);
+
+        // Odd lengths leave the second half only u64-aligned. The tiny
+        // tile forces pre-launch fallback on the same packed inputs.
+        let mut tile = DeviceBuffer::zeroed(&stream, 8 << 20).unwrap();
+        let mut tiny = DeviceBuffer::zeroed(&stream, 2).unwrap();
+        for fragments in [false, true] {
+            let mut rows = split_entries(count);
+            let mut packed = vec![[0u32; 4]; count];
+            if fragments {
+                for row in &mut rows {
+                    row[1] &= 0x00ff_ffff;
+                }
+                for (pair, row) in bytemuck::cast_slice_mut::<_, [u32; 2]>(&mut packed)
+                    .iter_mut()
+                    .zip(&rows)
+                {
+                    *pair = [row[0], row[1]];
+                }
+                rows.sort_by_key(|row| (row[1], row[0]));
+                for row in &mut rows {
+                    row[2..].fill(0);
+                }
+            } else {
+                for (pair, row) in bytemuck::cast_slice_mut::<_, [u32; 2]>(&mut packed)
+                    .iter_mut()
+                    .zip(&mut rows)
+                {
+                    *pair = [row[0], row[2]];
+                    row[1] = 0;
+                    row[3] = 0;
+                }
+                rows.sort_by_key(|row| row[2]);
+            }
+            for (work, expect_cub) in [(&mut tile, true), (&mut tiny, false)] {
+                input.copy_from_host(&stream, &packed).unwrap();
+                assert_eq!(
+                    sorter
+                        .sort_split_endpoint(&mut input, work, count, fragments, true, &cancelled)
+                        .unwrap(),
+                    expect_cub
+                );
+                if fragments {
+                    sorter
+                        .expand_fragments(&mut input, count, &cancelled)
+                        .unwrap();
+                }
+                assert!(input.to_host_vec(&stream).unwrap() == rows);
+            }
+        }
+        for (fragments, invalid) in [
+            (false, [1 << 28, 0, 0, 0]),
+            (false, [0, 1 << 28, 0, 0]),
+            (true, [0, 1 << 24, 0, 0]),
+        ] {
+            for work in [&mut tile, &mut tiny] {
+                let mut bad = DeviceBuffer::from_host(&stream, &[invalid]).unwrap();
+                let err = sorter
+                    .sort_split_endpoint(&mut bad, work, 1, fragments, true, &cancelled)
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidData);
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires an explicitly selected CUDA GPU"]
     fn cuda_radix_split_preserves_stability_across_chunks() {
@@ -1714,7 +2004,7 @@ mod tests {
             let mut input = DeviceBuffer::from_host(&stream, &entries).unwrap();
             entries.sort_by_key(|entry| entry[2]);
             sorter
-                .sort_split(&mut input, &mut scratch, count, &cancelled)
+                .sort_split(&mut input, &mut scratch, count, false, &cancelled)
                 .unwrap();
             assert_eq!(
                 input.to_host_vec(&stream).unwrap(),
@@ -1728,7 +2018,7 @@ mod tests {
         for buffer in [&mut short, &mut scratch] {
             assert_eq!(
                 sorter
-                    .sort_split(&mut input, buffer, capacity, &cancelled)
+                    .sort_split(&mut input, buffer, capacity, false, &cancelled)
                     .unwrap_err()
                     .kind(),
                 ErrorKind::InvalidInput
@@ -1859,12 +2149,21 @@ mod tests {
                     expected,
                     "narrow count={count}, final={final_table}"
                 );
+                let mut packed = vec![[0u32; 4]; count];
+                for (pair, row) in bytemuck::cast_slice_mut::<_, [u32; 2]>(&mut packed)
+                    .iter_mut()
+                    .zip(&values)
+                {
+                    *pair = [row[0], row[if final_table { 1 } else { 2 }]];
+                }
                 let mut half = DeviceBuffer::zeroed(&stream, count.div_ceil(2)).unwrap();
-                input.copy_from_host(&stream, &values).unwrap();
+                input
+                    .copy_from_host(&stream, if final_table { &packed } else { &values })
+                    .unwrap();
                 if final_table {
                     let mut work = DeviceBuffer::zeroed(&stream, 2 * (count / 8).max(1)).unwrap();
                     sorter
-                        .sort_split_fragments(&mut input, &mut work, count, &cancelled)
+                        .sort_split_endpoint(&mut input, &mut work, count, true, false, &cancelled)
                         .unwrap();
                     sorter
                         .expand_fragments(&mut input, count, &cancelled)
@@ -1881,13 +2180,6 @@ mod tests {
                 );
                 // Exercise both pass parities, odd lengths, and multiple
                 // disjoint expansions before the final staged prefix.
-                let mut packed = vec![[0u32; 4]; count];
-                for (pair, row) in bytemuck::cast_slice_mut::<_, [u32; 2]>(&mut packed)
-                    .iter_mut()
-                    .zip(&values)
-                {
-                    *pair = [row[0], row[if final_table { 1 } else { 2 }]];
-                }
                 let host = PinnedHostBuffer::from_slice(&context, &packed).unwrap();
                 let mut device = DeviceBuffer::from_host(&stream, &packed).unwrap();
                 let mut tile = DeviceBuffer::zeroed(&stream, 2 * (count / 8).max(1)).unwrap();

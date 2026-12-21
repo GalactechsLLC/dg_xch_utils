@@ -7,35 +7,66 @@ use crate::device::{self, Record};
 use crate::params::ProofParams;
 use rayon::prelude::*;
 use std::io::Error;
+use std::mem::MaybeUninit;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-// Strength 2 always has four targets per row. A 9-bit prefix keeps
-// each K28 offset array at about 2 MiB and includes both section bits.
-const PREFIX: u32 = 9;
+// Strength 2 always has four targets per row. An 11-bit prefix keeps
+// each K28 offset array at 512 KiB and includes both section bits.
+const PREFIX: u32 = 11;
 const PARTS: usize = 1 << PREFIX;
-const PAGE: usize = 1024;
+// Keep each slab at 2^18 rows and the total allowance for tails fixed.
+const PAGE: usize = (1 << 18) / PARTS;
 const KEYS: usize = 4;
+// K28 and the smaller equivalence fixtures have two section bits.
+const PARTS_PER_SECTION: usize = PARTS / 4;
 // Limit the distance between cache hints and the consuming pass.
-const BATCH: usize = 512;
+const BATCH: usize = 256;
 
 #[inline]
 fn prefetch<T>(_address: *const T) {
     #[cfg(target_arch = "x86_64")]
     {
-        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        use std::arch::x86_64::{_MM_HINT_NTA, _mm_prefetch};
+        // Directory entries are random, single-use reads. Avoid evicting
+        // the shared occupancy bitmap from the last-level cache.
         // SAFETY: x86-64 includes SSE. This is only a cache hint for
         // the following lookup and never dereferences the pointer.
-        unsafe { _mm_prefetch::<_MM_HINT_T0>(_address.cast()) }
+        unsafe { _mm_prefetch::<_MM_HINT_NTA>(_address.cast()) }
     }
 }
 
 // Per live row, at most 16 bytes of tagged pages + 12 bytes of indexed
 // payload + 4 bytes of offsets. The preflight already budgets 32 bytes
-// per entry and capacity >= 2^k. Allow one partial page per worker and
-// partition plus space for page descriptors, batch buffers and sentinels.
+// per entry and capacity >= 2^k. Allow one partial page per partition
+// and one partial slab per worker, plus descriptors and batch buffers.
 // Smaller budgets keep the existing variable-width radix path.
-pub(super) const EXTRA_BYTES: u64 = (MAX_WORKERS * PARTS * PAGE * 16) as u64 + 64 * 1024 * 1024;
+const EXTRA_BYTES: u64 = (MAX_WORKERS * (PARTS + SLAB_PAGES) * PAGE * 16) as u64 + 64 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(super) enum Layout {
+    Radix,
+    Partitioned,
+    Cached,
+}
+
+// At the T2 peak, input payloads plus tagged output cost 24 bytes per
+// capacity row. Lines take 16 bytes per key and the bitmap one bit.
+// The base already covers 32 bytes per capacity row, capacity >= keys.
+fn cached_headroom(keys: usize) -> u64 {
+    EXTRA_BYTES + 8 * keys as u64 + keys as u64 / 8
+}
+
+pub(super) fn layout(initial: usize, headroom: u64, accelerated: bool) -> Layout {
+    if accelerated || headroom < EXTRA_BYTES {
+        Layout::Radix
+    } else if headroom < cached_headroom(initial) {
+        Layout::Partitioned
+    } else {
+        Layout::Cached
+    }
+}
 
 // The first stage needs only x, the second needs the two-word metadata,
 // and the last also needs the retained x bits. No alignment gaps.
@@ -55,42 +86,138 @@ fn record<const N: usize>(data: Payload<N>) -> Record {
     }
 }
 
-// Each producer owns all its tails. Paging bounds wasted capacity even
-// when many rows share one key, without imposing a per-bucket entry limit.
-struct Pages<T> {
-    full: Vec<Vec<T>>,
-    tail: Vec<T>,
+// The table shares one contiguous allocation. A worker takes exclusive
+// ownership of a fresh slab only when its last slab has no pages left.
+const SLAB_PAGES: usize = PARTS;
+const SLAB_ROWS: usize = SLAB_PAGES * PAGE;
+type Slab<T> = [MaybeUninit<T>; SLAB_ROWS];
+type Slabs<'a, T> = Mutex<std::iter::Enumerate<std::slice::IterMut<'a, Slab<T>>>>;
+
+#[derive(Default)]
+struct Pages {
+    ids: Vec<u32>,
+    tail_len: usize,
 }
 
-impl<T> Pages<T> {
-    fn push(&mut self, row: T) -> Result<(), Error> {
-        if self.tail.len() == self.tail.capacity() {
-            if !self.tail.is_empty() {
-                self.full
-                    .try_reserve(1)
-                    .map_err(|_| Error::other("PoS2 page allocation failed"))?;
-                self.full.push(std::mem::take(&mut self.tail));
+struct Output<T> {
+    rows: Vec<MaybeUninit<T>>,
+    producers: Vec<Vec<Pages>>,
+}
+
+struct Writer<'pool, 'arena, T> {
+    slabs: &'pool Slabs<'arena, T>,
+    slab: &'arena mut [MaybeUninit<T>],
+    tails: Vec<&'arena mut [MaybeUninit<T>]>,
+    parts: Vec<Pages>,
+    next_page: usize,
+}
+
+fn produce<T: Copy + Send>(
+    workers: usize,
+    capacity: usize,
+    fill: impl Fn(usize, &mut Writer<'_, '_, T>) -> Result<(), Error> + Sync,
+) -> Result<Output<T>, Error> {
+    // At most one short page per worker and partition and one short
+    // slab per worker. Round down to whole slabs, since every allocation
+    // is a whole slab. No worker is limited to an equal share of the rows.
+    let slots = capacity
+        .checked_add(workers * (PARTS * PAGE + SLAB_ROWS))
+        .ok_or_else(|| Error::other("PoS2 arena size overflow"))?;
+    let slots = slots / SLAB_ROWS * SLAB_ROWS;
+    let mut rows = allocate(slots)?;
+    rows.resize_with(slots, MaybeUninit::uninit);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    hint_pages(&mut rows);
+    let (whole, tail) = rows.as_chunks_mut::<SLAB_ROWS>();
+    debug_assert!(tail.is_empty());
+    let slabs = Mutex::new(whole.iter_mut().enumerate());
+    let producers = (0..workers)
+        .into_par_iter()
+        .map(|worker| {
+            let mut parts = allocate(PARTS)?;
+            parts.resize_with(PARTS, Pages::default);
+            let mut tails = allocate::<&mut [MaybeUninit<T>]>(PARTS)?;
+            tails.resize_with(PARTS, || &mut []);
+            let mut writer = Writer {
+                slabs: &slabs,
+                slab: &mut [],
+                tails,
+                parts,
+                next_page: 0,
+            };
+            fill(worker, &mut writer)?;
+            for (pages, tail) in writer.parts.iter_mut().zip(writer.tails) {
+                if !pages.ids.is_empty() {
+                    pages.tail_len = PAGE - tail.len();
+                }
             }
-            self.tail = allocate(PAGE)?;
+            Ok(writer.parts)
+        })
+        .collect::<Result<_, Error>>()?;
+    Ok(Output { rows, producers })
+}
+
+impl<T: Copy> Writer<'_, '_, T> {
+    fn push(&mut self, part: usize, row: T) -> Result<(), Error> {
+        let tail = &mut self.tails[part];
+        if tail.is_empty() {
+            if self.slab.is_empty() {
+                let (index, slab) = self
+                    .slabs
+                    .lock()
+                    .map_err(|_| Error::other("PoS2 arena lock poisoned"))?
+                    .next()
+                    .ok_or_else(|| Error::other("PoS2 arena exhausted"))?;
+                self.slab = slab;
+                self.next_page = index * SLAB_PAGES;
+            }
+            let ids = &mut self.parts[part].ids;
+            ids.try_reserve(1)
+                .map_err(|_| Error::other("PoS2 page allocation failed"))?;
+            ids.push(
+                u32::try_from(self.next_page).map_err(|_| Error::other("too many PoS2 pages"))?,
+            );
+            *tail = self
+                .slab
+                .split_off_mut(..PAGE)
+                .expect("whole pages per slab");
+            self.next_page += 1;
         }
-        self.tail.push(row);
+        tail.split_off_first_mut()
+            .expect("nonempty page")
+            .write(row);
         Ok(())
     }
-
-    fn iter(&self) -> impl Iterator<Item = &[T]> + Clone {
-        self.full.iter().chain([&self.tail]).map(Vec::as_slice)
-    }
 }
 
-type Output<T> = Vec<Pages<T>>;
+impl<T> Output<T> {
+    fn part_len(&self, part: usize) -> usize {
+        self.producers
+            .iter()
+            .map(|producer| {
+                let pages = &producer[part];
+                pages.ids.len().saturating_sub(1) * PAGE + pages.tail_len
+            })
+            .sum()
+    }
 
-fn output<T>() -> Result<Output<T>, Error> {
-    let mut parts = allocate(PARTS)?;
-    parts.resize_with(PARTS, || Pages {
-        full: Vec::new(),
-        tail: Vec::new(),
-    });
-    Ok(parts)
+    fn pages(&self, part: usize) -> impl Iterator<Item = &[T]> + Clone {
+        self.producers.iter().flat_map(move |producer| {
+            let pages = &producer[part];
+            pages.ids.iter().enumerate().map(move |(i, &page)| {
+                let len = if i + 1 == pages.ids.len() {
+                    pages.tail_len
+                } else {
+                    PAGE
+                };
+                let first = page as usize * PAGE;
+                // SAFETY: Writers own disjoint slabs and consume each page in
+                // order. All but the final page are full. After the join,
+                // tail_len excludes exactly the final uninitialized suffix.
+                unsafe { self.rows[first..first + len].assume_init_ref() }
+            })
+        })
+    }
 }
 
 // A target currently costs one random offset lookup and a dependent
@@ -110,14 +237,39 @@ impl Line {
         if N == 1 { 8 } else { 4 }
     }
 
-    fn pack<const N: usize>(offsets: &[u32], rows: &[Payload<N>]) -> Self {
+    fn pack<const N: usize>(offsets: &[u32], rows: &[Payload<N>], base: u32) -> Self {
         let mut line = Self {
             ends: 0,
             words: [0; 15],
         };
-        let first = offsets[0] as usize;
-        let end = offsets[Self::width::<N>()] as usize;
-        if end - first > 15 / N {
+        let first = (offsets[0] - base) as usize;
+        let end = (offsets[Self::width::<N>()] - base) as usize;
+        if N > 1 && end - first > 15 / N {
+            // T2 and T3 have four keys. The low nibbles give the inline
+            // ends. A nonzero high nibble points at two full-width offsets
+            // in the tail of words. Spill whole keys so each lookup can
+            // still return a single contiguous slice.
+            let mut inline = 0;
+            let mut tail = line.words.len();
+            for key in 0..4 {
+                let start = (offsets[key] - base) as usize;
+                let stop = (offsets[key + 1] - base) as usize;
+                let next = inline + (stop - start);
+                // Reserve two words for every remaining key. At most
+                // four spills can occur, so the tail never reaches zero.
+                if next * N + 2 * (3 - key) <= tail {
+                    line.words[inline * N..next * N]
+                        .copy_from_slice(rows[start..stop].as_flattened());
+                    inline = next;
+                } else {
+                    tail -= 2;
+                    line.words[tail] = offsets[key];
+                    line.words[tail + 1] = offsets[key + 1];
+                    line.ends |= (tail as u32) << (16 + 4 * key);
+                }
+                line.ends |= (inline as u32) << (4 * key);
+            }
+        } else if end - first > 15 / N {
             // Keep full-width offsets into the original rows. No hit
             // limit and no separate allocation for overfull lines.
             line.ends = Self::EXTERNAL;
@@ -126,8 +278,15 @@ impl Line {
             for (key, &offset) in offsets[1..].iter().enumerate() {
                 line.ends |= (offset - offsets[0]) << (4 * key);
             }
-            let data = rows[first..end].as_flattened();
-            line.words[..data.len()].copy_from_slice(data);
+            // A fixed-size copy avoids a variable-length memcpy for every
+            // short run. Only copy padding from initialized rows. The last
+            // few lines may have less than 15 words left.
+            let data = &rows.as_flattened()[first * N..];
+            if let Some(words) = data.first_chunk::<15>() {
+                line.words = *words;
+            } else {
+                line.words[..data.len()].copy_from_slice(data);
+            }
         }
         line
     }
@@ -139,13 +298,21 @@ impl Line {
         rows: impl FnOnce() -> &'a [Payload<N>],
     ) -> &'a [Payload<N>] {
         let slot = key % Self::width::<N>();
-        if self.ends == Self::EXTERNAL {
-            let hits = &rows()[self.words[slot] as usize..self.words[slot + 1] as usize];
+        // A leading zero nibble supplies the first start offset. The
+        // same shift selects the spill pointer in bits 20..24.
+        let pair = (u64::from(self.ends) << 4) >> (4 * slot);
+        let spill = ((pair >> 20) & 15) as usize;
+        let external = if N > 1 {
+            spill != 0
+        } else {
+            self.ends == Self::EXTERNAL
+        };
+        if external {
+            let offset = if N > 1 { spill } else { slot };
+            let hits = &rows()[self.words[offset] as usize..self.words[offset + 1] as usize];
             prefetch(hits.as_ptr());
             hits
         } else {
-            // A leading zero nibble supplies the first start offset.
-            let pair = (u64::from(self.ends) << 4) >> (4 * slot);
             let first = (pair & 15) as usize;
             let end = ((pair >> 4) & 15) as usize;
             &self.words.as_chunks::<N>().0[first..end]
@@ -153,15 +320,18 @@ impl Line {
     }
 }
 
-struct Partition<const N: usize> {
+struct Index<const N: usize> {
+    starts: Vec<usize>,
     offsets: Vec<u32>,
     rows: Vec<Payload<N>>,
+    lines: Vec<Line>,
+    occupied: Vec<u64>,
 }
 
-// A contiguous directory avoids a second address lookup per prefetch.
-// Linux can optionally coalesce its pages without changing the host policy.
+// Linux can coalesce complete 2 MiB spans of the arena, index and directory
+// without changing the host policy.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn hint_lines(lines: &mut [std::mem::MaybeUninit<Line>]) {
+fn hint_pages<T>(lines: &mut [std::mem::MaybeUninit<T>]) {
     use std::ffi::{c_int, c_void};
     unsafe extern "C" {
         fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
@@ -180,27 +350,69 @@ fn hint_lines(lines: &mut [std::mem::MaybeUninit<Line>]) {
     }
 }
 
-fn pack_lines<const N: usize>(
-    parts: &mut [Partition<N>],
-    cancelled: &AtomicBool,
-) -> Result<Vec<Line>, Error> {
+// One exact bit per possible target. Test this before touching a much
+// larger line, including when the key's rows live outside the line.
+fn occupancy(keys: usize) -> Result<Vec<u64>, Error> {
+    let mut words = allocate(keys / 64)?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    hint_pages(words.spare_capacity_mut());
+    words.resize(keys / 64, 0);
+    Ok(words)
+}
+
+fn mark_keys(occupied: &mut [u64], offsets: &[u32]) {
+    for (i, word) in occupied.iter_mut().enumerate() {
+        let i = i * 64;
+        let offsets = &offsets[i..=i + 64];
+        let mut mask = 0u64;
+        for j in 0..64 {
+            mask |= u64::from(offsets[j] != offsets[j + 1]) << j;
+        }
+        *word = mask;
+    }
+}
+
+fn pack_partition<const N: usize>(
+    lines: &mut [MaybeUninit<Line>],
+    bits: &mut [u64],
+    offsets: &[u32],
+    rows: &[Payload<N>],
+    base: u32,
+) {
     let width = Line::width::<N>();
-    let per_part = (parts[0].offsets.len() - 1) / width;
-    let count = per_part * parts.len();
+    mark_keys(bits, offsets);
+    for (i, destination) in lines.iter_mut().enumerate() {
+        let slot = i * width;
+        destination.write(Line::pack(&offsets[slot..=slot + width], rows, base));
+    }
+}
+
+fn pack_lines<const N: usize>(
+    index: &Index<N>,
+    cancelled: &AtomicBool,
+) -> Result<(Vec<Line>, Vec<u64>), Error> {
+    let width = Line::width::<N>();
+    let per_part = (index.offsets.len() - 1) / (width * PARTS);
+    let count = per_part * PARTS;
+    let mut occupied = occupancy(count * width)?;
     let mut lines = allocate::<Line>(count)?;
     let spare = &mut lines.spare_capacity_mut()[..count];
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    hint_lines(spare);
+    hint_pages(spare);
     spare
         .par_chunks_exact_mut(per_part)
-        .zip_eq(parts.par_iter_mut())
-        .try_for_each(|(chunk, part)| -> Result<(), Error> {
+        .zip_eq(occupied.par_chunks_exact_mut(per_part * width / 64))
+        .enumerate()
+        .try_for_each(|(part, (chunk, bits))| -> Result<(), Error> {
             check_cancelled(cancelled)?;
-            for (i, destination) in chunk.iter_mut().enumerate() {
-                let slot = i * width;
-                destination.write(Line::pack(&part.offsets[slot..=slot + width], &part.rows));
-            }
-            part.offsets = Vec::new();
+            let slot = part * per_part * width;
+            pack_partition(
+                chunk,
+                bits,
+                &index.offsets[slot..=slot + per_part * width],
+                &index.rows,
+                0,
+            );
             Ok(())
         })?;
     // SAFETY: count is a multiple of per_part and each slot in every
@@ -208,50 +420,148 @@ fn pack_lines<const N: usize>(
     unsafe {
         lines.set_len(count);
     }
-    Ok(lines)
+    Ok((lines, occupied))
+}
+
+fn scatter<const N: usize>(
+    input: &Output<Tagged<N>>,
+    part: usize,
+    base: u32,
+    cursors: &mut [MaybeUninit<u32>],
+    slots: &mut [MaybeUninit<Payload<N>>],
+    cancelled: &AtomicBool,
+) -> Result<(), Error> {
+    check_cancelled(cancelled)?;
+    cursors.fill(MaybeUninit::new(0));
+    // SAFETY: fill initialized every cursor.
+    let cursors = unsafe { cursors.assume_init_mut() };
+    let mask = cursors.len() - 1;
+    let pages = input.pages(part);
+    for page in pages.clone() {
+        check_cancelled(cancelled)?;
+        for row in page {
+            cursors[row.info as usize & mask] += 1;
+        }
+    }
+    let mut pos = base;
+    for cursor in &mut *cursors {
+        let hits = *cursor;
+        *cursor = pos;
+        pos += hits;
+    }
+    assert_eq!((pos - base) as usize, slots.len());
+    for page in pages {
+        check_cancelled(cancelled)?;
+        for row in page {
+            let cursor = &mut cursors[row.info as usize & mask];
+            slots[(*cursor - base) as usize].write(row.data);
+            *cursor += 1;
+        }
+    }
+    Ok(())
 }
 
 fn index<const N: usize>(
-    producers: &[Output<Tagged<N>>],
+    input: &Output<Tagged<N>>,
     shift: u32,
+    pack_now: bool,
     cancelled: &AtomicBool,
-) -> Result<Vec<Partition<N>>, Error> {
+) -> Result<Index<N>, Error> {
     let width = 1usize << shift;
-    (0..PARTS)
-        .into_par_iter()
-        .map(|part| {
-            check_cancelled(cancelled)?;
-            let pages = producers.iter().flat_map(|producer| producer[part].iter());
-            let mut offsets = allocate(width + 1)?;
-            offsets.resize(width + 1, 0u32);
-            for page in pages.clone() {
-                check_cancelled(cancelled)?;
-                for row in page {
-                    offsets[(row.info as usize & (width - 1)) + 1] += 1;
-                }
-            }
-            // Before scattering, offsets[i + 1] holds the next slot for key i.
-            // Advancing those cursors leaves [offsets[i], offsets[i + 1]) as
-            // the exact range for i, including missing keys and duplicates.
-            let mut count = 0;
-            for offset in &mut offsets {
-                let hits = *offset;
-                *offset = count;
-                count += hits;
-            }
-            let mut rows = allocate(count as usize)?;
-            rows.resize(count as usize, [0; N]);
-            for page in pages {
-                check_cancelled(cancelled)?;
-                for row in page {
-                    let cursor = &mut offsets[(row.info as usize & (width - 1)) + 1];
-                    rows[*cursor as usize] = row.data;
-                    *cursor += 1;
-                }
-            }
-            Ok(Partition { offsets, rows })
-        })
-        .collect()
+    let mut starts = allocate(PARTS + 1)?;
+    starts.push(0);
+    for part in 0..PARTS {
+        check_cancelled(cancelled)?;
+        starts.push(starts[part] + input.part_len(part));
+    }
+    // Use global positions so overflow lines can directly address rows.
+    // Both large arrays are contiguous and first touched by their owners.
+    let count = starts[PARTS];
+    let keys = width * PARTS;
+    let mut rows = allocate::<Payload<N>>(count)?;
+    let mut offsets = Vec::new();
+    let mut lines = Vec::new();
+    let mut occupied = Vec::new();
+    let mut rest = &mut rows.spare_capacity_mut()[..count];
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    hint_pages(rest);
+    let mut slices = allocate(PARTS)?;
+    for pair in starts.windows(2) {
+        let (slice, tail) = rest.split_at_mut(pair[1] - pair[0]);
+        slices.push(slice);
+        rest = tail;
+    }
+    assert!(rest.is_empty());
+    if pack_now {
+        let per_part = width / Line::width::<N>();
+        let line_count = per_part * PARTS;
+        lines = allocate::<Line>(line_count)?;
+        let spare = &mut lines.spare_capacity_mut()[..line_count];
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        hint_pages(spare);
+        // At most one cursor array per producer even in a larger Rayon pool.
+        let group = PARTS.div_ceil(input.producers.len());
+        occupied = occupancy(keys)?;
+        let words = width / 64;
+        spare
+            .par_chunks_mut(group * per_part)
+            .zip_eq(slices.par_chunks_mut(group))
+            .zip_eq(occupied.par_chunks_mut(group * words))
+            .enumerate()
+            .try_for_each(
+                |(worker, ((dest, partitions), bits))| -> Result<(), Error> {
+                    let mut scratch = allocate::<u32>(width + 1)?;
+                    let offsets = &mut scratch.spare_capacity_mut()[..=width];
+                    for (i, slots) in partitions.iter_mut().enumerate() {
+                        let part = worker * group + i;
+                        let base = starts[part] as u32;
+                        offsets[0].write(base);
+                        scatter(input, part, base, &mut offsets[1..], slots, cancelled)?;
+                        // SAFETY: scatter filled every slot and cursor from the
+                        // same immutable pages. The leading offset was set above.
+                        let (offsets, payload) =
+                            unsafe { (offsets.assume_init_ref(), slots.assume_init_ref()) };
+                        pack_partition(
+                            &mut dest[i * per_part..(i + 1) * per_part],
+                            &mut bits[i * words..(i + 1) * words],
+                            offsets,
+                            payload,
+                            base,
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
+        // SAFETY: every partition initialized exactly per_part lines.
+        unsafe { lines.set_len(line_count) };
+    } else {
+        offsets = allocate::<u32>(keys + 1)?;
+        let spare = &mut offsets.spare_capacity_mut()[..=keys];
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        hint_pages(spare);
+        spare[0].write(0);
+        spare[1..]
+            .par_chunks_exact_mut(width)
+            .zip_eq(slices)
+            .enumerate()
+            .try_for_each(|(part, (cursors, slots))| {
+                scatter(input, part, starts[part] as u32, cursors, slots, cancelled)
+            })?;
+        // SAFETY: scatter initialized all cursors after the leading zero.
+        unsafe { offsets.set_len(keys + 1) };
+    }
+    // SAFETY: Each partition has a disjoint slice of the exact length
+    // counted above. Immutable pages supply exactly as many writes to
+    // each key's range as counted in the first pass. Each final cursor
+    // is the inclusive prefix sum, preceded by the initial zero.
+    unsafe { rows.set_len(count) };
+    Ok(Index {
+        starts,
+        rows,
+        offsets,
+        lines,
+        occupied,
+    })
 }
 
 fn generate(
@@ -259,32 +569,30 @@ fn generate(
     workers: usize,
     initial: usize,
     testnet: bool,
-) -> Result<Vec<Output<Tagged<1>>>, Error> {
+) -> Result<Output<Tagged<1>>, Error> {
     let chunk = initial.div_ceil(workers);
-    (0..workers)
-        .into_par_iter()
-        .map(|worker| {
-            let mut parts = output()?;
-            let mut hashes = HashBatch::new(BATCH)?;
-            let end = ((worker + 1) * chunk).min(initial);
-            for start in (worker * chunk..end).step_by(BATCH) {
-                hashes.inputs.clear();
-                for x in start..(start + BATCH).min(end) {
-                    hashes
-                        .inputs
-                        .push([x as u32 ^ if testnet { 0xA3B1C4D7 } else { 0 }, 0, 0, 0]);
-                }
-                hashes.hash(context, 16)?;
-                for (offset, lanes) in hashes.output[..hashes.inputs.len()].iter().enumerate() {
-                    let x = (start + offset) as u32;
-                    let info = device::generate_from_hash(context.configuration, x, *lanes).info;
-                    parts[(info >> (context.configuration.k - PREFIX)) as usize]
-                        .push(Tagged { info, data: [x] })?;
-                }
+    produce(workers, initial, |worker, parts| {
+        let mut hashes = HashBatch::new(BATCH)?;
+        let end = ((worker + 1) * chunk).min(initial);
+        for start in (worker * chunk..end).step_by(BATCH) {
+            hashes.inputs.clear();
+            for x in start..(start + BATCH).min(end) {
+                hashes
+                    .inputs
+                    .push([x as u32 ^ if testnet { 0xA3B1C4D7 } else { 0 }, 0, 0, 0]);
             }
-            Ok(parts)
-        })
-        .collect()
+            hashes.hash(context, 16)?;
+            for (offset, lanes) in hashes.output[..hashes.inputs.len()].iter().enumerate() {
+                let x = (start + offset) as u32;
+                let info = device::generate_from_hash(context.configuration, x, *lanes).info;
+                parts.push(
+                    (info >> (context.configuration.k - PREFIX)) as usize,
+                    Tagged { info, data: [x] },
+                )?;
+            }
+        }
+        Ok(())
+    })
 }
 
 struct Pairs<const N: usize, T> {
@@ -295,12 +603,12 @@ struct Pairs<const N: usize, T> {
     hashes: HashBatch,
 }
 
-impl<const N: usize, T> Pairs<N, T> {
+impl<const N: usize, T: Copy> Pairs<N, T> {
     fn flush(
         &mut self,
         context: &Context<'_, '_>,
         remaining: &AtomicUsize,
-        output: &mut Output<T>,
+        output: &mut Writer<'_, '_, T>,
         pack: &impl Fn(Record) -> (usize, T),
     ) -> Result<(), Error> {
         if self.hashes.inputs.is_empty() {
@@ -308,22 +616,31 @@ impl<const N: usize, T> Pairs<N, T> {
         }
         context.charge(self.hashes.inputs.len() as u64)?;
         self.hashes.hash(context, 16)?;
-        for (i, (&[a, b, c, d], &lanes)) in self
-            .hashes
-            .inputs
-            .iter()
-            .zip(&self.hashes.output)
+        // All three strength-2 stages select the low two bits of lane 3.
+        // Read pair metadata only for survivors, in original input order.
+        for (chunk, hashes) in self.hashes.output[..self.hashes.inputs.len()]
+            .chunks(16)
             .enumerate()
         {
-            let (x, y) = if N == 3 { self.x_bits[i] } else { (0, 0) };
-            let result = device::pair_fields_from_hash(
-                context.configuration,
-                N as u32,
-                record([a, b, x]),
-                record([c, d, y]),
-                lanes,
-            );
-            if result.valid != 0 {
+            let mut mask = 0u32;
+            for (bit, lanes) in hashes.iter().enumerate() {
+                mask |= u32::from(lanes[3] & 3 == 0) << bit;
+            }
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let i = chunk * 16 + bit;
+                let lanes = hashes[bit];
+                let [a, b, c, d] = self.hashes.inputs[i];
+                let (x, y) = if N == 3 { self.x_bits[i] } else { (0, 0) };
+                let result = device::pair_fields_from_hash(
+                    context.configuration,
+                    N as u32,
+                    record([a, b, x]),
+                    record([c, d, y]),
+                    lanes,
+                );
+                debug_assert_ne!(result.valid, 0);
                 self.valid.push(pack(result));
             }
         }
@@ -333,7 +650,7 @@ impl<const N: usize, T> Pairs<N, T> {
             })
             .map_err(|_| Error::other("compact table exceeds entry budget"))?;
         for (part, row) in self.valid.drain(..) {
-            output[part].push(row)?;
+            output.push(part, row)?;
         }
         self.x_bits.clear();
         self.hashes.inputs.clear();
@@ -341,25 +658,43 @@ impl<const N: usize, T> Pairs<N, T> {
     }
 }
 
-fn stage<const CACHED: bool, const N: usize, T: Send>(
+// Order jobs by section, target key, then left partition. Adjacent
+// workers share one sixteenth of the target bitmap (2 MiB at K28).
+fn partition_job(job: usize) -> (usize, u32) {
+    let group = job / PARTS_PER_SECTION;
+    let section = group / KEYS;
+    let key = group % KEYS;
+    (
+        section * PARTS_PER_SECTION + job % PARTS_PER_SECTION,
+        key as u32,
+    )
+}
+
+fn stage<const CACHED: bool, const N: usize, T: Send + Copy>(
     context: &Context<'_, '_>,
-    input: Vec<Output<Tagged<N>>>,
+    input: Output<Tagged<N>>,
     counts: &mut [usize; 4],
     pack: impl Fn(Record) -> (usize, T) + Sync,
-) -> Result<Vec<Output<T>>, Error> {
-    let workers = input.len();
+) -> Result<Output<T>, Error> {
+    let workers = input.producers.len();
     let shift = context.configuration.k - PREFIX;
-    let mask = (1usize << shift) - 1;
+
     let profile = std::env::var_os("DGX_POS2_PROFILE").is_some();
     context.charge(counts[N - 1] as u64 * KEYS as u64)?;
     let start = Instant::now();
-    let mut parts = index(&input, shift, context.cancelled)?;
+    // Keep T3 in two phases so its 16-byte arena is gone before we
+    // allocate the directory. For T1/T2, at most 12 bytes of arena and
+    // 8 bytes of payload per capacity row coexist with 16 bytes per key,
+    // leaving at least 4 bytes per key under the cached budget. Local
+    // cursors use at most 32 * (keys / PARTS + 1) words.
+    let mut parts = index(&input, shift, CACHED && N != 3, context.cancelled)?;
     drop(input);
-    let lines = if CACHED {
-        pack_lines(&mut parts, context.cancelled)?
-    } else {
-        Vec::new()
-    };
+    if CACHED && parts.lines.is_empty() {
+        (parts.lines, parts.occupied) = pack_lines(&parts, context.cancelled)?;
+        parts.offsets = Vec::new();
+    }
+    let lines = &parts.lines;
+    let occupied = &parts.occupied;
     if profile {
         eprintln!(
             "pos2_cpu index_{N} seconds={:.3}",
@@ -368,102 +703,106 @@ fn stage<const CACHED: bool, const N: usize, T: Send>(
     }
     let start = Instant::now();
     let remaining = AtomicUsize::new(context.capacity);
-    let result = (0..workers)
-        .into_par_iter()
-        .map(|worker| {
-            let mut out = output()?;
-            let mut targets = HashBatch::new(BATCH)?;
-            let mut ranges = allocate(BATCH)?;
-            let mut lookups = allocate(BATCH)?;
-            let mut pairs = Pairs::<N, _> {
-                x_bits: allocate(if N == 3 { BATCH } else { 0 })?,
-                hashes: HashBatch::new(BATCH)?,
-                valid: allocate(BATCH)?,
+    let next_job = AtomicUsize::new(0);
+    let result = produce(workers, context.capacity, |_, out| {
+        let mut targets = HashBatch::new(BATCH)?;
+        let mut ranges = allocate(BATCH)?;
+        let mut lookups = [(0u32, 0u32); BATCH];
+        let mut pairs = Pairs::<N, _> {
+            x_bits: allocate(if N == 3 { BATCH } else { 0 })?,
+            hashes: HashBatch::new(BATCH)?,
+            valid: allocate(BATCH)?,
+        };
+        // Revisit each contiguous left partition once per key. Each
+        // left row still contributes exactly four targets. The order of
+        // intermediate entries is immaterial to the final fragment sort.
+        loop {
+            let job = next_job.fetch_add(1, Ordering::Relaxed);
+            if job >= PARTS * KEYS {
+                break;
+            }
+            let (part, key) = partition_job(job);
+            // target_from_hash only needs the section from the left info.
+            // The partition prefix retains every section bit.
+            let section = Record {
+                info: (part as u32) << shift,
+                ..Record::default()
             };
-            // Visit the same section concurrently so workers can share
-            // the cache footprint of its partner section.
-            for part in (worker..PARTS).step_by(workers) {
-                // target_from_hash only needs the section from the left info.
-                // The partition prefix retains every section bit.
-                let section = Record {
-                    info: (part as u32) << shift,
-                    ..Record::default()
-                };
-                for rows in parts[part].rows.chunks(BATCH / KEYS) {
-                    targets.inputs.clear();
-                    for &row in rows {
-                        let meta = record(row).meta;
-                        let a = meta as u32;
-                        let b = (meta >> 32) as u32;
-                        targets.inputs.extend_from_slice(&[
-                            [N as u32, 0, a, b],
-                            [N as u32, 1, a, b],
-                            [N as u32, 2, a, b],
-                            [N as u32, 3, a, b],
+            for rows in parts.rows[parts.starts[part]..parts.starts[part + 1]].chunks(BATCH) {
+                targets.inputs.clear();
+                for &row in rows {
+                    let meta = record(row).meta;
+                    let a = meta as u32;
+                    let b = (meta >> 32) as u32;
+                    targets.inputs.push([N as u32, key, a, b]);
+                }
+                targets.hash(context, 16)?;
+                // Gather offsets before visiting payloads so independent
+                // random index reads can be in flight together.
+                ranges.clear();
+                let mut len = 0;
+                for (i, lanes) in targets.output[..targets.inputs.len()].iter().enumerate() {
+                    let target = device::target_from_hash(
+                        context.configuration,
+                        N as u32,
+                        section,
+                        key,
+                        lanes[0],
+                    );
+                    // Compact in place. An empty key leaves the slot for
+                    // the next candidate. Save its left index for pairing.
+                    lookups[len] = (target, i as u32);
+                    if CACHED {
+                        let word = occupied[target as usize / 64];
+                        len += ((word >> (target % 64)) & 1) as usize;
+                    } else {
+                        len += 1;
+                    }
+                }
+                let lookups = &lookups[..len];
+                for &(target, _) in lookups {
+                    if CACHED {
+                        prefetch(&lines[target as usize / Line::width::<N>()]);
+                    } else {
+                        prefetch(&parts.offsets[target as usize]);
+                    }
+                }
+                for &(target, _) in lookups {
+                    if CACHED {
+                        let line = &lines[target as usize / Line::width::<N>()];
+                        ranges.push(line.lookup(target as usize, || &parts.rows));
+                    } else {
+                        let slot = target as usize;
+                        let first = parts.offsets[slot] as usize;
+                        let end = parts.offsets[slot + 1] as usize;
+                        let hits = &parts.rows[first..end];
+                        prefetch(hits.as_ptr());
+                        ranges.push(hits);
+                    }
+                }
+                for (&(_, left), &hits) in lookups.iter().zip(&ranges) {
+                    let left = rows[left as usize];
+                    let a = record(left).meta;
+                    for &right in hits {
+                        let b = record(right).meta;
+                        if N == 3 {
+                            pairs.x_bits.push((left[2], right[2]));
+                        }
+                        pairs.hashes.inputs.push([
+                            a as u32,
+                            (a >> 32) as u32,
+                            b as u32,
+                            (b >> 32) as u32,
                         ]);
-                    }
-                    targets.hash(context, 16)?;
-                    // Gather offsets before visiting payloads so independent
-                    // random index reads can be in flight together.
-                    ranges.clear();
-                    lookups.clear();
-                    for (i, lanes) in targets.output[..targets.inputs.len()].iter().enumerate() {
-                        let target = device::target_from_hash(
-                            context.configuration,
-                            N as u32,
-                            section,
-                            (i % KEYS) as u32,
-                            lanes[0],
-                        );
-                        if CACHED {
-                            prefetch(&lines[target as usize / Line::width::<N>()]);
-                        } else {
-                            prefetch(
-                                &parts[(target >> shift) as usize].offsets[target as usize & mask],
-                            );
-                        }
-                        lookups.push(target);
-                    }
-                    for &target in &lookups {
-                        let bucket = (target >> shift) as usize;
-                        if CACHED {
-                            let line = &lines[target as usize / Line::width::<N>()];
-                            ranges.push(line.lookup(target as usize, || &parts[bucket].rows));
-                        } else {
-                            let slot = target as usize & mask;
-                            let part = &parts[bucket];
-                            let first = part.offsets[slot] as usize;
-                            let end = part.offsets[slot + 1] as usize;
-                            let hits = &part.rows[first..end];
-                            prefetch(hits.as_ptr());
-                            ranges.push(hits);
-                        }
-                    }
-                    for (i, &hits) in ranges.iter().enumerate() {
-                        let left = rows[i / KEYS];
-                        let a = record(left).meta;
-                        for &right in hits {
-                            let b = record(right).meta;
-                            if N == 3 {
-                                pairs.x_bits.push((left[2], right[2]));
-                            }
-                            pairs.hashes.inputs.push([
-                                a as u32,
-                                (a >> 32) as u32,
-                                b as u32,
-                                (b >> 32) as u32,
-                            ]);
-                            if pairs.hashes.inputs.len() == BATCH {
-                                pairs.flush(context, &remaining, &mut out, &pack)?;
-                            }
+                        if pairs.hashes.inputs.len() == BATCH {
+                            pairs.flush(context, &remaining, out, &pack)?;
                         }
                     }
                 }
             }
-            pairs.flush(context, &remaining, &mut out, &pack)?;
-            Ok::<_, Error>(out)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        }
+        pairs.flush(context, &remaining, out, &pack)
+    })?;
     counts[N] = context.capacity - remaining.load(Ordering::Relaxed);
     if profile {
         eprintln!(
@@ -475,48 +814,50 @@ fn stage<const CACHED: bool, const N: usize, T: Send>(
     Ok(result)
 }
 
-fn finish(parts: &[Output<u64>], count: usize, cancelled: &AtomicBool) -> Result<Vec<u64>, Error> {
-    let mut fragments = allocate(count)?;
-    let mut sizes = allocate(PARTS)?;
-    for part in 0..PARTS {
-        let start = fragments.len();
-        for producer in parts {
-            for page in producer[part].iter() {
-                check_cancelled(cancelled)?;
-                fragments.extend_from_slice(page);
-            }
-        }
-        sizes.push(fragments.len() - start);
-    }
-    // Only the suffixes within each disjoint fragment range need sorting.
+fn finish(parts: &Output<u64>, count: usize, cancelled: &AtomicBool) -> Result<Vec<u64>, Error> {
+    let mut fragments = allocate::<u64>(count)?;
     let mut slices = allocate(PARTS)?;
-    let mut rest = fragments.as_mut_slice();
-    for size in sizes {
-        let (slice, tail) = rest.split_at_mut(size);
-        rest = tail;
+    let mut rest = &mut fragments.spare_capacity_mut()[..count];
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    hint_pages(rest);
+    for part in 0..PARTS {
+        let (slice, tail) = rest.split_at_mut(parts.part_len(part));
         slices.push(slice);
+        rest = tail;
     }
-    slices.into_par_iter().try_for_each(|slice| {
-        check_cancelled(cancelled)?;
-        slice.sort_unstable();
-        check_cancelled(cancelled)
-    })?;
+    assert!(rest.is_empty());
+    // A worker gathers and sorts a range while its pages are still hot.
+    // Prefix order is already global fragment order, including empty ranges.
+    slices
+        .into_par_iter()
+        .enumerate()
+        .try_for_each(|(part, slice)| {
+            let mut tail = &mut *slice;
+            for page in parts.pages(part) {
+                check_cancelled(cancelled)?;
+                let (dest, rest) = tail.split_at_mut(page.len());
+                dest.write_copy_of_slice(page);
+                tail = rest;
+            }
+            assert!(tail.is_empty());
+            // SAFETY: The loop initialized this entire slice, and no other
+            // worker has access to its range.
+            unsafe { slice.assume_init_mut() }.sort_unstable();
+            check_cancelled(cancelled)
+        })?;
+    // SAFETY: The slices cover all count slots, and every task succeeded.
+    unsafe { fragments.set_len(count) };
     Ok(fragments)
 }
 
-// Lines are built after dropping the incoming tagged pages. At most
-// 16 bytes per key coexist with 12 bytes per row and 4-byte offsets
-// during conversion. Matching peaks at T2 with 16 bytes per key,
-// 8 per input row and 16 per output row. The preflight budgets 32
-// bytes per capacity row, so reserve 8 more per key for this variant.
 pub(super) fn build(
     params: ProofParams,
     context: &Context<'_, '_>,
     workers: usize,
     initial: usize,
-    headroom: u64,
+    layout: Layout,
 ) -> Result<CompactPlot, Error> {
-    if headroom >= EXTRA_BYTES + 8 * initial as u64 {
+    if layout == Layout::Cached {
         build_inner::<true>(params, context, workers, initial)
     } else {
         build_inner::<false>(params, context, workers, initial)
@@ -587,6 +928,42 @@ mod tests {
     use crate::plotting::PlotLimits;
     use std::io::ErrorKind;
 
+    #[test]
+    fn partition_jobs_visit_every_key_once_per_partition() {
+        let mut seen = vec![0u8; PARTS];
+        for job in 0..PARTS * KEYS {
+            let (part, key) = partition_job(job);
+            assert!(key < KEYS as u32);
+            assert_eq!(seen[part] & (1 << key), 0);
+            seen[part] |= 1 << key;
+        }
+        assert!(seen.iter().all(|&mask| mask == 15));
+    }
+
+    #[test]
+    fn occupancy_covers_empty_keys_and_word_boundaries() {
+        let mut offsets = vec![0; 129];
+        for key in [0, 63, 64, 88, 127] {
+            for end in &mut offsets[key + 1..] {
+                *end += 17;
+            }
+        }
+        let mut bits = [0; 2];
+        mark_keys(&mut bits, &offsets);
+        assert_eq!(bits, [1 | (1 << 63), 1 | (1 << 24) | (1 << 63)]);
+    }
+
+    #[test]
+    fn layout_thresholds_keep_accelerators_on_radix() {
+        let initial = 1 << 28;
+        let cache = EXTRA_BYTES + 8 * initial as u64 + (32 << 20);
+        assert_eq!(layout(initial, EXTRA_BYTES - 1, false), Layout::Radix);
+        assert_eq!(layout(initial, EXTRA_BYTES, false), Layout::Partitioned);
+        assert_eq!(layout(initial, cache - 1, false), Layout::Partitioned);
+        assert_eq!(layout(initial, cache, false), Layout::Cached);
+        assert_eq!(layout(initial, u64::MAX, true), Layout::Radix);
+    }
+
     fn compare(params: ProofParams) {
         // Exercise the internal s2 builder at smaller sizes in normal CI.
         let cancelled = AtomicBool::new(false);
@@ -598,7 +975,7 @@ mod tests {
         let base = CompactPlot::memory_required(params.k(), limits.max_entries).unwrap();
         limits.memory_bytes = base + EXTRA_BYTES - 1;
         let reference = super::super::build(params.clone(), limits, &cancelled).unwrap();
-        let cached = base + EXTRA_BYTES + 8 * (1u64 << params.k());
+        let cached = base + cached_headroom(1 << params.k());
         // Keep coverage of the lower-memory bucket layout in normal CI.
         // The ignored K28 test compares just the radix and cached outputs.
         if params.k() < 28 {
@@ -639,8 +1016,13 @@ mod tests {
     fn cache_lines_include_every_payload_and_preserve_overflow() {
         fn check<const N: usize>(offsets: &[u32], external: bool) {
             let rows: Vec<Payload<N>> = (0..*offsets.last().unwrap()).map(|i| [i; N]).collect();
-            let line = Line::pack(offsets, &rows);
-            assert_eq!(line.ends == Line::EXTERNAL, external);
+            let line = Line::pack(offsets, &rows, 0);
+            let has_overflow = if N > 1 {
+                line.ends >> 16 != 0
+            } else {
+                line.ends == Line::EXTERNAL
+            };
+            assert_eq!(has_overflow, external);
             for (slot, bounds) in offsets.windows(2).enumerate() {
                 let expected = &rows[bounds[0] as usize..bounds[1] as usize];
                 assert_eq!(line.lookup(slot + Line::width::<N>(), || &rows), expected);
@@ -653,30 +1035,167 @@ mod tests {
         check::<2>(&[1, 2, 3, 3, 9], true);
         check::<3>(&[3, 3, 3, 8, 8], false);
         check::<3>(&[3, 3, 3, 1028, 1028], true);
+        check::<3>(&[3, 7, 11, 15, 19], true);
+        check::<3>(&[3, 3, 7, 8, 10], true);
+        check::<3>(&[3, 5, 6, 7, 9], true);
+    }
+
+    #[test]
+    fn t3_spills_only_the_keys_that_do_not_fit() {
+        let rows: Vec<_> = (0..1032).map(|i| [i, i + 1, i + 2]).collect();
+        let offsets = [2, 3, 1028, 1030, 1031];
+        let line = Line::pack(&offsets, &rows, 0);
+        for (slot, bounds) in offsets.windows(2).enumerate() {
+            let mut spilled = false;
+            let hits = line.lookup(slot, || {
+                spilled = true;
+                &rows
+            });
+            assert_eq!(spilled, slot == 1);
+            assert_eq!(hits, &rows[bounds[0] as usize..bounds[1] as usize]);
+        }
+    }
+
+    #[test]
+    fn fused_and_deferred_directories_agree_across_partition_boundaries() {
+        let cancelled = AtomicBool::new(false);
+        let shift = 6;
+        let producers = produce(3, 96, |worker, out| {
+            for part in [0, 1, PARTS / 2, PARTS - 1] {
+                for i in (worker..24).step_by(3) {
+                    // Force a short run, an external run, then empty slots.
+                    let key = (part << shift) | i.min(6);
+                    out.push(
+                        part,
+                        Tagged {
+                            info: key as u32,
+                            data: [part as u32, i as u32],
+                        },
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        let fused = index(&producers, shift, true, &cancelled).unwrap();
+        let plain = index(&producers, shift, false, &cancelled).unwrap();
+        let (deferred, bits) = pack_lines(&plain, &cancelled).unwrap();
+        assert_eq!(fused.occupied, bits);
+        assert!(fused.offsets.is_empty());
+        assert_eq!(fused.starts, plain.starts);
+        assert_eq!(fused.rows, plain.rows);
+        assert_eq!(fused.lines.len(), deferred.len());
+        for key in 0..PARTS << shift {
+            let line = key / Line::width::<2>();
+            let hits = fused.lines[line].lookup(key, || &fused.rows);
+            let expected =
+                &plain.rows[plain.offsets[key] as usize..plain.offsets[key + 1] as usize];
+            assert_eq!(hits, expected);
+            assert_eq!(
+                (fused.occupied[key / 64] >> (key % 64)) & 1,
+                u64::from(!expected.is_empty())
+            );
+            assert_eq!(hits, deferred[line].lookup(key, || &plain.rows));
+        }
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(
+            index(&producers, shift, true, &cancelled)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Interrupted
+        );
     }
 
     #[test]
     fn exact_ranges_preserve_duplicate_keys_and_partial_pages() {
-        let mut producers = [output().unwrap(), output().unwrap()];
-        for x in 0..=PAGE {
-            producers[0][0]
-                .push(Tagged {
-                    info: 0,
-                    data: [x as u32],
-                })
-                .unwrap();
-        }
-        producers[1][0].push(Tagged { info: 0, data: [7] }).unwrap();
-        producers[1][0].push(Tagged { info: 3, data: [9] }).unwrap();
+        let producers = produce(2, PAGE + 3, |worker, out| {
+            if worker == 0 {
+                for x in 0..=PAGE {
+                    out.push(
+                        0,
+                        Tagged {
+                            info: 0,
+                            data: [x as u32],
+                        },
+                    )?;
+                }
+            } else {
+                out.push(0, Tagged { info: 0, data: [7] })?;
+                out.push(0, Tagged { info: 3, data: [9] })?;
+            }
+            Ok(())
+        })
+        .unwrap();
         let cancelled = AtomicBool::new(false);
-        let parts = index(&producers, 2, &cancelled).unwrap();
+        let parts = index(&producers, 2, false, &cancelled).unwrap();
         let count = PAGE as u32 + 2;
-        assert_eq!(parts[0].offsets, [0, count, count, count, count + 1]);
-        assert_eq!(parts[0].rows[PAGE..], [[PAGE as u32], [7], [9]]);
-        assert_eq!(parts[1].offsets, [0; 5]);
+        assert_eq!(parts.offsets[..5], [0, count, count, count, count + 1]);
+        assert_eq!(parts.rows[PAGE..], [[PAGE as u32], [7], [9]]);
+        assert_eq!(parts.offsets[4..9], [count + 1; 5]);
         cancelled.store(true, Ordering::Relaxed);
         assert_eq!(
-            index(&producers, 2, &cancelled).err().unwrap().kind(),
+            index(&producers, 2, false, &cancelled)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    fn arena_shares_spare_slabs_across_uneven_workers() {
+        let lengths = [4 * SLAB_ROWS, PAGE, 1];
+        let workers = lengths.len();
+        let capacity = workers * (PARTS - 1) + lengths.iter().sum::<usize>();
+        let output = produce(workers, capacity, |worker, out| {
+            for part in 1..PARTS {
+                out.push(part, worker as u32)?;
+            }
+            for i in 0..lengths[worker] {
+                out.push(0, (worker * lengths[0] + i) as u32)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(output.rows.len() <= capacity + workers * (PARTS * PAGE + SLAB_ROWS));
+        for part in 1..PARTS {
+            assert_eq!(output.part_len(part), workers);
+            assert!(output.pages(part).flatten().copied().eq(0..workers as u32));
+        }
+        let expected = lengths
+            .into_iter()
+            .enumerate()
+            .flat_map(|(worker, len)| (0..len).map(move |i| (worker * lengths[0] + i) as u32));
+        assert_eq!(output.part_len(0), lengths.iter().sum::<usize>());
+        assert!(output.pages(0).flatten().copied().eq(expected));
+    }
+
+    #[test]
+    fn assembly_handles_slab_boundaries_empty_prefixes_and_cancellation() {
+        let count = PAGE * SLAB_PAGES + 1;
+        let producers = produce(2, count + 2, |worker, out| {
+            if worker == 0 {
+                for i in (0..count).rev() {
+                    out.push(0, i as u64)?;
+                }
+            } else {
+                out.push(0, 1)?;
+                out.push(PARTS - 1, u64::MAX)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let fragments = finish(&producers, count + 2, &cancelled).unwrap();
+        assert!(fragments.is_sorted());
+        assert_eq!(fragments[..3], [0, 1, 1]);
+        assert_eq!(fragments[count..], [(count - 1) as u64, u64::MAX]);
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(
+            finish(&producers, count + 2, &cancelled)
+                .unwrap_err()
+                .kind(),
             ErrorKind::Interrupted
         );
     }

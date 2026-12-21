@@ -256,6 +256,42 @@ fn evaluate_pair(left: vec4<u32>, position: u32, info: u32) {
     emit(result);
 }
 
+// Four independent lookups avoid dynamically indexed per-lane arrays.
+// Keep the expected info with its bounds for both queue and overflow paths.
+struct MatchRange {
+    first: u32,
+    count: u32,
+    info: u32,
+}
+
+fn lookup_range(left: vec4<u32>, partner: u32, key: u32) -> MatchRange {
+    let hashed = hash_value(vec4<u32>(configuration.table, key, left.x, left.y));
+    let info = (partner << 26u) | (key << 24u) | (hashed.x & 0x00ffffffu);
+    let first = match_index[info];
+    let last = match_index[info + 1u];
+    if first > last || last > configuration.input_len {
+        atomicOr(&counters.error_flags, 4u);
+        return MatchRange();
+    }
+    if last - first > 64u {
+        atomicOr(&counters.error_flags, 8u);
+        return MatchRange();
+    }
+    return MatchRange(first, last - first, info);
+}
+
+fn queue_range(local: u32, slot: u32, hits: MatchRange) {
+    for (var i = 0u; i < hits.count; i += 1u) {
+        candidates[slot + i] = Candidate(local, hits.first + i, hits.info);
+    }
+}
+
+fn evaluate_range(left: vec4<u32>, hits: MatchRange) {
+    for (var i = 0u; i < hits.count; i += 1u) {
+        evaluate_pair(left, hits.first + i, hits.info);
+    }
+}
+
 @compute @workgroup_size(64)
 fn match_table(
     @builtin(workgroup_id) group: vec3<u32>,
@@ -278,9 +314,10 @@ fn match_table(
     let offset = flat_position(group, groups, local);
     let position = configuration.start + offset;
     var left = vec4<u32>(0u);
-    var ranges: array<vec2<u32>, 4>;
-    var match_infos: array<u32, 4>;
-    var pair_count = 0u;
+    var hits0: MatchRange;
+    var hits1: MatchRange;
+    var hits2: MatchRange;
+    var hits3: MatchRange;
     let is_active = offset < configuration.count;
     if is_active {
         if position < configuration.start || position >= configuration.input_len
@@ -292,33 +329,20 @@ fn match_table(
             let rotated = (section << 1u) | (section >> 1u);
             let bumped = (rotated + 1u) & 3u;
             let partner = ((bumped >> 1u) | (bumped << 1u)) & 3u;
-            for (var key = 0u; key < 4u; key += 1u) {
-                let hashed = hash_value(vec4<u32>(configuration.table, key, left.x, left.y));
-                let wanted_info = (partner << 26u) | (key << 24u) | (hashed.x & 0x00ffffffu);
-                let first = match_index[wanted_info];
-                let last = match_index[wanted_info + 1u];
-                if first > last || last > configuration.input_len {
-                    atomicOr(&counters.error_flags, 4u);
-                } else if last - first > 64u {
-                    atomicOr(&counters.error_flags, 8u);
-                } else {
-                    ranges[key] = vec2<u32>(first, last);
-                    match_infos[key] = wanted_info;
-                    pair_count += last - first;
-                }
-            }
+            hits0 = lookup_range(left, partner, 0u);
+            hits1 = lookup_range(left, partner, 1u);
+            hits2 = lookup_range(left, partner, 2u);
+            hits3 = lookup_range(left, partner, 3u);
         }
     }
+    let pair_count = hits0.count + hits1.count + hits2.count + hits3.count;
     let begin = atomicAdd(&group_pair_count, pair_count);
     if pair_count != 0u && begin + pair_count <= QUEUE_CAPACITY {
         group_left[local] = left;
-        var slot = begin;
-        for (var key = 0u; key < 4u; key += 1u) {
-            for (var candidate = ranges[key].x; candidate < ranges[key].y; candidate += 1u) {
-                candidates[slot] = Candidate(local, candidate, match_infos[key]);
-                slot += 1u;
-            }
-        }
+        queue_range(local, begin, hits0);
+        queue_range(local, begin + hits0.count, hits1);
+        queue_range(local, begin + hits0.count + hits1.count, hits2);
+        queue_range(local, begin + pair_count - hits3.count, hits3);
     }
     workgroupBarrier();
     if local == 0u {
@@ -328,11 +352,10 @@ fn match_table(
     workgroupBarrier();
     if approved_pairs > QUEUE_CAPACITY {
         // Ignore the entire partial queue so each pair is evaluated once.
-        for (var key = 0u; key < 4u; key += 1u) {
-            for (var candidate = ranges[key].x; candidate < ranges[key].y; candidate += 1u) {
-                evaluate_pair(left, candidate, match_infos[key]);
-            }
-        }
+        evaluate_range(left, hits0);
+        evaluate_range(left, hits1);
+        evaluate_range(left, hits2);
+        evaluate_range(left, hits3);
     } else {
         // Tail lanes can process work contributed by any active lane.
         for (var slot = local; slot < approved_pairs; slot += 64u) {

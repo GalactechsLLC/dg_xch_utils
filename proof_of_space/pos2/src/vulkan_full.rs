@@ -1160,13 +1160,17 @@ mod tests {
                     x_bits: entry.x_bits,
                     ..device::Record::default()
                 };
-                // Two left entries share four full buckets of valid matches.
-                // All 512 pairs pass, overflowing both workgroup buffers.
-                let dense = table == 3 && fixture_params.group_id().is_some();
-                let (left_count, right_count) = if dense { (2, 64) } else { (1, 1) };
+                // Cover exact queue capacity, empty keys between populated
+                // ones, and a 512-pair overflow that must ignore the queue.
+                let (left_count, right_counts) = match (fixture_params.group_id(), table) {
+                    (Some(_), 1) => (5, [16; 4]),
+                    (Some(_), 2) => (1, [0, 2, 0, 3]),
+                    (Some(_), 3) => (2, [64; 4]),
+                    _ => (1, [1; 4]),
+                };
                 let mut entries = vec![left; left_count];
                 let mut expected = Vec::new();
-                for key in 0..4 {
+                for (key, right_count) in (0..4).zip(right_counts) {
                     let wanted = device::target(configuration, table, record(left), key);
                     let (right, result) = (0..4096)
                         .find_map(|candidate| {
@@ -1209,20 +1213,17 @@ mod tests {
                     .unwrap();
                 gpu.queue
                     .write_buffer(&resident.inputs[0], 0, bytemuck::cast_slice(&entries));
-                for (position, entry) in entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, entry)| entry.info != left.info)
-                    .step_by(right_count)
-                {
+                for (key, right_count) in (0..4).zip(right_counts) {
+                    let wanted = device::target(configuration, table, record(left), key);
+                    let position = entries.partition_point(|entry| entry.info < wanted);
                     gpu.queue.write_buffer(
                         &resident.buckets,
-                        u64::from(entry.info) * 4,
+                        u64::from(wanted) * 4,
                         bytemuck::cast_slice(&[position as u32, (position + right_count) as u32]),
                     );
                 }
                 let count = expected.len();
-                let short = if dense { count - 1 } else { 0 };
+                let short = if left_count > 1 { count - 1 } else { 0 };
                 for (pair_budget, output_capacity, succeeds) in [
                     (short, count, false),
                     (count, short, false),

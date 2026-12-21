@@ -366,21 +366,20 @@ fn build_inner(
             MAX_WORKERS
         },
     );
-    if !accelerated && limits.memory_bytes - required >= buckets::EXTRA_BYTES {
-        return buckets::build(
-            params,
-            &context,
-            workers,
-            initial,
-            limits.memory_bytes - required,
-        );
-    }
     let profile = std::env::var_os("DGX_POS2_PROFILE").is_some();
     let profile_name = if accelerated {
         "pos2_hybrid"
     } else {
         "pos2_cpu"
     };
+    let headroom = limits.memory_bytes - required;
+    let layout = buckets::layout(initial, headroom, accelerated);
+    if profile {
+        eprintln!("{profile_name} layout={layout:?} workers={workers} headroom={headroom}");
+    }
+    if layout != buckets::Layout::Radix {
+        return buckets::build(params, &context, workers, initial, layout);
+    }
     let started = Instant::now();
     let mut entries = allocate::<Entry>(capacity)?;
     while entries.len() < initial {

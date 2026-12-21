@@ -3,7 +3,7 @@ use crate::{
     resident_kernels::{
         MatchPass, PACK_ENDPOINTS, SECTION_INDEX_WORDS, SECTION_WARP_ROWS, kernels,
     },
-    sections::{self, Sections},
+    sections::{self, PackedSections, Sections},
 };
 use cuda_core::simt::LaunchConfig;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, IntoResult, PinnedHostBuffer};
@@ -74,6 +74,15 @@ enum Mode {
     Full,
     Split,
     Host,
+}
+
+fn report_cub_sort(table: u32) {
+    if std::env::var_os("DGX_POS2_PROFILE").is_some() {
+        eprintln!("pos2_cuda_resident cub_sort={table}");
+    }
+    if std::env::var_os("DGX_POS2_BENCHMARK_BATCH").is_some() {
+        println!("benchmark_cub_sort table={table}");
+    }
 }
 
 impl Mode {
@@ -442,39 +451,40 @@ impl Resident {
                 cancelled,
             )?
         {
-            if std::env::var_os("DGX_POS2_PROFILE").is_some() {
-                eprintln!("pos2_cuda_resident cub_sort={table}");
-            }
+            report_cub_sort(table);
             return Ok(());
         }
         if self.mode == Mode::Split {
-            if table == 0 {
-                return self.sorter.sort_packed(
-                    &mut self.input,
-                    &mut self.index,
-                    None,
-                    count,
-                    cancelled,
-                );
-            }
-            if table == 3 {
-                return self.sorter.sort_split_fragments(
+            let use_cub = cfg!(feature = "cub")
+                && std::env::var("DGX_CUDA_CUB").map_or(true, |value| value != "0")
+                && (table != 0 || std::env::var("DGX_CUDA_CUB_T0").as_deref() != Ok("0"));
+            if table == 0 || table == 3 {
+                if self.sorter.sort_split_endpoint(
                     &mut self.input,
                     &mut self.index,
                     count,
+                    table == 3,
+                    use_cub,
                     cancelled,
-                );
+                )? {
+                    report_cub_sort(table);
+                }
+                return Ok(());
             }
             // The partner index and saved rows are idle for this sort.
             let empty = DeviceBuffer::zeroed(&self.stream, 0).map_err(gpu_error)?;
             let mut tile = std::mem::replace(&mut self.index, empty)
                 .cast_chunks::<[u32; 4]>()
                 .map_err(|_| Error::other("unaligned CUDA section workspace"))?;
-            self.sorter
-                .sort_split(&mut self.input, &mut tile, count, cancelled)?;
+            let sorted =
+                self.sorter
+                    .sort_split(&mut self.input, &mut tile, count, use_cub, cancelled);
             self.index = tile
                 .cast_chunks::<u32>()
                 .map_err(|_| Error::other("invalid CUDA section workspace"))?;
+            if sorted? {
+                report_cub_sort(table);
+            }
             return Ok(());
         }
         if let Some(staging) = &self.host {
@@ -690,6 +700,7 @@ fn build_tables(
     cancelled: &AtomicBool,
     previous: Option<Resident>,
     pack: bool,
+    workspace_ready: impl FnOnce(),
 ) -> Result<Option<(Resident, [usize; 4])>, Error> {
     check_cancelled(cancelled)?;
     if params.k() != 28 || !(2..=4).contains(&params.strength()) || !cfg!(target_endian = "little")
@@ -737,10 +748,13 @@ fn build_tables(
         check_cancelled(cancelled)?;
         Resident::new(context, params, plan.capacity, mode)?
     };
+    // In host mode the mandatory pinned staging rows must be allocated
+    // before the publisher tries to reserve its optional transfer slot.
+    workspace_ready();
     let host = gpu.mode == Mode::Host;
     let split = gpu.mode == Mode::Split;
-    // A full table can write T3 pairs at their final stride. Split mode
-    // keeps the match row stride until all live input has been retired.
+    // The full path writes T3 pairs directly to scratch. Split mode packs
+    // each tile into the retired input and the partner index's spill area.
     let emit_pairs = pack && gpu.mode == Mode::Full && params.strength() == 2 && coalesced;
     gpu.packed_fragments = split || emit_pairs;
     let packed_initial = cfg!(feature = "cub")
@@ -787,8 +801,6 @@ fn build_tables(
     }
     if emit_pairs {
         gpu.parameters[25] |= PACK_ENDPOINTS;
-    } else if split {
-        gpu.parameters[25] &= !PACK_ENDPOINTS;
     }
     // Both smaller workspaces use the index during the initial sort.
     if host || split {
@@ -796,7 +808,10 @@ fn build_tables(
     }
     let mut count = INITIAL_ENTRIES;
     let mut table_counts = [count, 0, 0, 0];
-    let carry = warp_match && emit_pairs;
+    let carry = split || (warp_match && emit_pairs);
+    if std::env::var_os("DGX_POS2_BENCHMARK_BATCH").is_some() {
+        println!("benchmark_layout mode={:?} carry={carry}", gpu.mode);
+    }
     let launch_match = if split {
         kernels::LoadedModule::resident_match_sections
     } else if carry {
@@ -823,8 +838,8 @@ fn build_tables(
         let sorted = false;
         if !sorted {
             gpu.sort(count, table - 1, cancelled)?;
-        } else if profile {
-            eprintln!("pos2_cuda_resident cub_sort=0");
+        } else {
+            report_cub_sort(0);
         }
         if profile {
             eprintln!(
@@ -869,9 +884,18 @@ fn build_tables(
             None
         };
         let mut indexed = None;
+        let mut packed = sections
+            .as_ref()
+            .filter(|_| table == 3)
+            .map(PackedSections::new);
         if split {
             gpu.sorter.exchange_tile(&mut gpu.scratch)?;
         }
+        let tile_rows = if packed.is_some() {
+            gpu.scratch.num_bytes() / size_of::<u64>()
+        } else {
+            gpu.scratch.len()
+        };
         // Keep four ranges per lane at every strength. Later tables may
         // need two or four disjoint key passes over the same sorted input.
         for pass in match_passes(params, table) {
@@ -880,7 +904,7 @@ fn build_tables(
             let step = match gpu.mode {
                 Mode::Full => MATCHING_BATCH,
                 Mode::Host => gpu.scratch.len() / 2,
-                Mode::Split => (gpu.scratch.len() * 7 / 8).min(MATCHING_BATCH),
+                Mode::Split => (tile_rows * 7 / 8).min(MATCHING_BATCH),
             };
             let ranges = sections.as_ref().map(Sections::ranges).unwrap_or([
                 (0, 0..count),
@@ -929,7 +953,7 @@ fn build_tables(
                 } else {
                     radix::carry_rows(output_count)
                 };
-                let capacity = (plan.capacity - output_count).min(gpu.scratch.len() - output_start);
+                let capacity = (plan.capacity - output_count).min(tile_rows - output_start);
                 gpu.configure(
                     table,
                     start..start + length,
@@ -952,8 +976,11 @@ fn build_tables(
                         gpu.parameters,
                         &gpu.input,
                         &gpu.index,
-                        device_offset(&gpu.scratch, output_start, emit_pairs && table == 3)?
-                            as *mut [u32; 4],
+                        device_offset(
+                            &gpu.scratch,
+                            output_start,
+                            gpu.packed_fragments && table == 3,
+                        )? as *mut [u32; 4],
                         gpu.counters.cu_deviceptr() as *mut u32,
                     )
                 }
@@ -970,7 +997,16 @@ fn build_tables(
                     ));
                 }
                 charge(&mut remaining_work, pair_work, cancelled)?;
-                if let Some(plan) = &mut sections {
+                if let Some(pairs) = &mut packed {
+                    pairs.append(
+                        section,
+                        (start..start + length, status[0] as usize),
+                        &mut gpu.input,
+                        &mut gpu.index,
+                        &gpu.scratch,
+                        &gpu.stream,
+                    )?;
+                } else if let Some(plan) = &mut sections {
                     plan.append(
                         section,
                         (start + length, status[0] as usize),
@@ -1006,12 +1042,16 @@ fn build_tables(
         count = output_count;
         table_counts[table as usize] = count;
         if let Some(plan) = sections {
-            plan.finish(
-                count,
-                &mut gpu.input,
-                &mut gpu.index,
-                (&gpu.stream, &gpu.module),
-            )?;
+            if let Some(pairs) = packed {
+                pairs.finish(count, &mut gpu.input, &gpu.index, &gpu.stream)?;
+            } else {
+                plan.finish(
+                    count,
+                    &mut gpu.input,
+                    &mut gpu.index,
+                    (&gpu.stream, &gpu.module),
+                )?;
+            }
             wait(&gpu.context, &gpu.stream, cancelled)?;
             gpu.sorter.exchange_tile(&mut gpu.scratch)?;
         } else if !host {
@@ -1065,9 +1105,17 @@ pub(super) fn build_device(
     limits: PlotLimits,
     cancelled: &AtomicBool,
 ) -> Result<Option<DevicePlot>, Error> {
-    let plot = build_tables(context.clone(), params, limits, cancelled, None, false)?
-        .map(|(gpu, counts)| gpu.into_plot(params, counts, cancelled))
-        .transpose()?;
+    let plot = build_tables(
+        context.clone(),
+        params,
+        limits,
+        cancelled,
+        None,
+        false,
+        || {},
+    )?
+    .map(|(gpu, counts)| gpu.into_plot(params, counts, cancelled))
+    .transpose()?;
     context.check_err().map_err(gpu_error)?;
     Ok(plot)
 }
@@ -1112,6 +1160,16 @@ impl Batch {
         pack: bool,
         cancelled: &AtomicBool,
     ) -> Result<Option<BatchPlot>, Error> {
+        self.try_build_with_publisher(params, pack, cancelled, || {})
+    }
+
+    pub(super) fn try_build_with_publisher(
+        &mut self,
+        params: &ProofParams,
+        pack: bool,
+        cancelled: &AtomicBool,
+        workspace_ready: impl FnOnce(),
+    ) -> Result<Option<BatchPlot>, Error> {
         check_cancelled(cancelled)?;
         if let Some(gpu) = &mut self.workspace
             && gpu.returning.is_none()
@@ -1132,6 +1190,7 @@ impl Batch {
             cancelled,
             self.workspace.take(),
             pack,
+            workspace_ready,
         )?
         else {
             return Ok(None);
@@ -1411,7 +1470,7 @@ mod tests {
                     u64::from(budget),
                     &cancelled,
                 )?;
-                let packed = carry && number == 3;
+                let packed = (split || carry) && number == 3;
                 let mut arguments = gpu.parameters;
                 if packed {
                     arguments[25] |= PACK_ENDPOINTS;
@@ -1445,12 +1504,8 @@ mod tests {
                         .copy_to_host(&gpu.stream, &mut actual)
                         .map_err(gpu_error)?;
                     if packed {
-                        let mut values = actual
-                            .as_flattened()
-                            .chunks_exact(2)
-                            .take(expected.len())
-                            .map(|v| [v[0], v[1]])
-                            .collect::<Vec<_>>();
+                        let pairs = bytemuck::cast_slice::<_, [u32; 2]>(&actual);
+                        let mut values = pairs[..expected.len()].to_vec();
                         let mut fragments =
                             expected.iter().map(|v| [v[0], v[1]]).collect::<Vec<_>>();
                         values.sort_unstable();
@@ -1481,7 +1536,18 @@ mod tests {
             max_entries: PREFERRED_ENTRIES,
             max_work: 10_000_000_000,
         };
-        for (gib, mode) in [(8, Mode::Split), (24, Mode::Full), (32, Mode::Full)] {
+        // These are free GiB after other users of the card, not its nominal size.
+        for (gib, mode) in [
+            (6, Mode::Split),
+            (7, Mode::Split),
+            (8, Mode::Split),
+            (9, Mode::Split),
+            (10, Mode::Full),
+            (12, Mode::Full),
+            (16, Mode::Full),
+            (24, Mode::Full),
+            (32, Mode::Full),
+        ] {
             let free = gib << 30;
             let rows = fit_entries(limits, free, true, &execution)?;
             assert_eq!(rows, PREFERRED_ENTRIES);

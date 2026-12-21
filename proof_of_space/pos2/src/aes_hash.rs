@@ -40,6 +40,8 @@ pub struct AesHash {
     key2: [u8; 16],
     k: u8,
     native: bool,
+    #[cfg(target_arch = "x86_64")]
+    wide: bool,
 }
 
 impl AesHash {
@@ -50,6 +52,11 @@ impl AesHash {
         output: &mut [[u32; 4]],
     ) {
         if self.native {
+            #[cfg(target_arch = "x86_64")]
+            if self.wide && inputs.len() >= 16 {
+                // SAFETY: new() checks all three instruction sets.
+                return unsafe { self.hash_words_batch_vaes(inputs, rounds, output) };
+            }
             #[cfg(target_arch = "x86_64")]
             return unsafe { self.hash_words_batch_x86(inputs, rounds, output) };
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -124,6 +131,48 @@ impl AesHash {
         }
     }
 
+    // Each YMM register holds two independent 128-bit states. Keep eight
+    // chains in flight, then use the existing AES-NI path for the tail.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "aes,avx2,vaes")]
+    unsafe fn hash_words_batch_vaes(
+        &self,
+        inputs: &[[u32; 4]],
+        rounds: u32,
+        output: &mut [[u32; 4]],
+    ) {
+        use std::arch::x86_64::{
+            __m256i, _mm256_aesenc_epi128, _mm256_broadcastsi128_si256, _mm256_loadu_si256,
+            _mm256_storeu_si256,
+        };
+        let (chunks, tail) = inputs.as_chunks::<16>();
+        let (destinations, rest) = output.as_chunks_mut::<16>();
+        // SAFETY: Every load/store covers two adjacent states within a
+        // complete 16-state chunk. Neither address requires alignment.
+        unsafe {
+            let k1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(self.key1.as_ptr().cast()));
+            let k2 = _mm256_broadcastsi128_si256(_mm_loadu_si128(self.key2.as_ptr().cast()));
+            for (source, dest) in chunks.iter().zip(destinations) {
+                let mut states: [__m256i; 8] =
+                    std::array::from_fn(|i| _mm256_loadu_si256(source.as_ptr().add(2 * i).cast()));
+                for _ in 0..rounds {
+                    for v in &mut states {
+                        *v = _mm256_aesenc_epi128(*v, k1);
+                    }
+                    for v in &mut states {
+                        *v = _mm256_aesenc_epi128(*v, k2);
+                    }
+                }
+                for (i, v) in states.into_iter().enumerate() {
+                    _mm256_storeu_si256(dest.as_mut_ptr().add(2 * i).cast(), v);
+                }
+            }
+            if !tail.is_empty() {
+                self.hash_words_batch_x86(tail, rounds, rest);
+            }
+        }
+    }
+
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[target_feature(enable = "aes")]
     unsafe fn hash_words_batch_aarch64(
@@ -177,6 +226,8 @@ impl AesHash {
             key2,
             k,
             native: has_native_aes(),
+            #[cfg(target_arch = "x86_64")]
+            wide: std::is_x86_feature_detected!("vaes") && std::is_x86_feature_detected!("avx2"),
         }
     }
 

@@ -79,7 +79,7 @@ impl MatchPass {
         let input = [number, key, left.meta as u32, (left.meta >> 32) as u32];
         let words = self.prepare(number, keys, input, table, replica);
         let word = if COMPACT {
-            target_word(keys, words, table, replica)
+            target_word::<REPLICAS, 15>(keys, words, table, replica)
         } else {
             resident_hash::<REPLICAS, 16>(keys, words, table, replica)[0]
         };
@@ -179,16 +179,68 @@ fn resident_hash<const REPLICAS: usize, const ROUNDS: usize>(
 }
 
 #[inline(always)]
-fn target_word<const REPLICAS: usize>(
+fn target_word<const REPLICAS: usize, const PAIRS: usize>(
     keys: [[u32; 4]; 2],
     words: [u32; 4],
     table: &[[u32; REPLICAS]; 256],
     replica: usize,
 ) -> u32 {
     // A target consumes only the first column of the final AES round.
-    let state = resident_hash::<REPLICAS, 15>(keys, words, table, replica);
+    let state = resident_hash::<REPLICAS, PAIRS>(keys, words, table, replica);
     let state = aes_round(state, keys[0], table, replica);
     aes_column(table, replica, state[0], state[1], state[2], state[3]) ^ keys[1][0]
+}
+
+// The four strength-2 inputs differ only in byte zero of word one.
+// After one AES round only word one differs. In the next round the
+// other three words contribute the same twelve lookups to every target.
+#[derive(Clone, Copy)]
+struct TargetPrefix {
+    first: u32,
+    second: [u32; 4],
+}
+
+impl TargetPrefix {
+    #[inline(always)]
+    fn new<const REPLICAS: usize>(
+        number: u32,
+        meta: u64,
+        keys: [[u32; 4]; 2],
+        table: &[[u32; REPLICAS]; 256],
+        replica: usize,
+    ) -> Self {
+        let input = [number, 0, meta as u32, (meta >> 32) as u32];
+        let mut state = aes_round(input, keys[0], table, replica);
+        // Remove the zero-byte contribution from each placeholder.
+        let zero = device::AES_TABLE[0];
+        let first = state[1] ^ zero;
+        state[1] = 0;
+        let mut second = aes_round(state, keys[1], table, replica);
+        second[0] ^= zero.rotate_left(8);
+        second[1] ^= zero;
+        second[2] ^= zero.rotate_left(24);
+        second[3] ^= zero.rotate_left(16);
+        Self { first, second }
+    }
+
+    #[inline(always)]
+    fn word<const REPLICAS: usize>(
+        self,
+        slot: u32,
+        keys: [[u32; 4]; 2],
+        table: &[[u32; REPLICAS]; 256],
+        replica: usize,
+    ) -> u32 {
+        let word = self.first ^ device::AES_TABLE[slot as usize];
+        let state = [
+            self.second[0] ^ table[((word >> 8) & 255) as usize][replica].rotate_left(8),
+            self.second[1] ^ table[(word & 255) as usize][replica],
+            self.second[2] ^ table[(word >> 24) as usize][replica].rotate_left(24),
+            self.second[3] ^ table[((word >> 16) & 255) as usize][replica].rotate_left(16),
+        ];
+        // One of the sixteen round pairs is already complete.
+        target_word::<REPLICAS, 14>(keys, state, table, replica)
+    }
 }
 
 #[inline(always)]
@@ -323,6 +375,36 @@ fn fragment(configuration: &[u32; 32], left: u32, right: u32) -> u64 {
         [configuration[20], configuration[21], configuration[22], 0],
     );
     (u64::from(left) << 28) | u64::from(right)
+}
+
+#[test]
+fn shared_target_prefix_preserves_all_four_hash_words() {
+    let table = device::AES_TABLE.map(|word| [word; 32]);
+    let keys = [
+        [0xdead_beef, 0x789a_bcde, 0xaaaa_5555, 0xfedc_ba98],
+        [0x5a5a_dbdb, 0xa5a5_3535, 0x1234_5678, 0xcafe_babe],
+    ];
+    for number in 1..=3 {
+        for (lane, meta) in [
+            0,
+            1,
+            0x0fff_ffff,
+            0x0012_3456_789a_bcde,
+            0x00ff_ffff_ffff_ffff,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let prefix = TargetPrefix::new(number, meta, keys, &table, lane);
+            for slot in 0..4 {
+                let input = [number, slot, meta as u32, (meta >> 32) as u32];
+                assert_eq!(
+                    prefix.word(slot, keys, &table, lane),
+                    device::hash_with_keys(keys, input, 16, &device::AES_TABLE)[0]
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -969,7 +1051,7 @@ pub mod kernels {
     }
 
     // Carry partially occupied warps across groups of 32 inputs. Only the
-    // index representation and final output stride differ between layouts.
+    // index representation differs between layouts.
     #[inline(always)]
     fn match_warps<const SECTIONS: bool>(
         configuration: [u32; 32],
@@ -1014,7 +1096,7 @@ pub mod kernels {
         let replica = local % 32;
         let number = configuration[24];
         let pass = MatchPass(0);
-        let packed = !SECTIONS && number == 3 && configuration[25] & PACK_ENDPOINTS != 0;
+        let packed = number == 3 && configuration[25] & PACK_ENDPOINTS != 0;
         let lookup = |key: u32| {
             if SECTIONS {
                 unsafe { section_range(index, key) }
@@ -1038,10 +1120,23 @@ pub mod kernels {
                 left = record(input[(configuration[26] + offset + lane) as usize]);
                 // Expose the four independent index reads before checking
                 // their bounds. Dynamically indexed arrays spill to local memory.
-                let a = lookup(pass.target::<32, true>(number, left, 0, keys, table, replica));
-                let b = lookup(pass.target::<32, true>(number, left, 1, keys, table, replica));
-                let c = lookup(pass.target::<32, true>(number, left, 2, keys, table, replica));
-                let d = lookup(pass.target::<32, true>(number, left, 3, keys, table, replica));
+                let prefix = if SECTIONS {
+                    Some(TargetPrefix::new(number, left.meta, keys, table, replica))
+                } else {
+                    None
+                };
+                let target = |slot| {
+                    if let Some(prefix) = prefix {
+                        let word = prefix.word(slot, keys, table, replica);
+                        device::target_from_hash(PAIR_CONFIG, number, left, slot, word)
+                    } else {
+                        pass.target::<32, true>(number, left, slot, keys, table, replica)
+                    }
+                };
+                let a = lookup(target(0));
+                let b = lookup(target(1));
+                let c = lookup(target(2));
+                let d = lookup(target(3));
                 let mut range = |(key, first, last): (u32, u32, u32)| {
                     if first > last || last > configuration[28] {
                         errors.fetch_or(4, AtomicOrdering::Relaxed);
