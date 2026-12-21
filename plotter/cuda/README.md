@@ -25,23 +25,23 @@ For the farmer, set `backend: cuda`, the CUDA device ordinal, and the same absol
 
 ### Optional CUB sorting on Linux
 
-The default build uses the Rust sorter. To try the CUDA Toolkit's CUB radix sort on a full-resident k28 strength-2 group, build with the `cub` feature. This adds a small CUDA C++ translation unit and requires `nvcc`, the CUB headers, a compatible C++17 host compiler and the static CUDA runtime under `CUDA_TOOLKIT_PATH`. Tested with CUDA 13.0 on `sm_89`.
+The default build uses the Rust sorter. To use the CUDA Toolkit's CUB radix sort on full or split k28 strength-2 tables, build with the `cub` feature. This adds a small CUDA C++ translation unit and requires `nvcc`, the CUB headers, a compatible C++17 host compiler and the static CUDA runtime under `CUDA_TOOLKIT_PATH`.
 
 ```sh
 export CUDA_TOOLKIT_PATH=/path/to/cuda
 cargo oxide build --arch sm_89 -- --release --locked --features cub
 ```
 
-When the helper emits packed fragments, it can borrow the idle match index for the T1 and T2 row sorts and the final T3 fragment sort. Split and host-staged tables keep the Rust sorter. If CUB needs more workspace than is available, the helper uses the Rust sorter for that table. A CUDA error ends the operation.
+Full tables can borrow the idle match index for the T1 and T2 row sorts and the final T3 fragment sort when emitting packed fragments. Split tables use the two halves of one allocation for packed T0 and T3. For T1 and T2 the Rust sorter partitions rows by the high four bits, then CUB sorts the remaining digits in each partition using existing workspace. If a CUB workspace query exceeds the available space, the Rust sorter handles the remaining work. Host-staged tables use the Rust sorter throughout. A CUDA error ends the operation.
 
-T0 uses the Rust sorter by default. Set `DGX_CUDA_CUB_T0=1` to generate packed 64-bit rows, sort them by the 28-bit key and expand them into full rows before matching. This uses the unused half of the input allocation for scratch, leaving the index available for the previous plot's download. If the scratch space is too small, the helper expands the rows before running the Rust sort.
+Split tables use CUB for T0 by default when available. Set `DGX_CUDA_CUB_T0=0` to use Rust for T0. Full tables keep T0 opt-in with `DGX_CUDA_CUB_T0=1`. This packs 64-bit rows, sorts them by the 28-bit key and expands them before matching. Full tables use the unused half of the input allocation for scratch, leaving the index available for the previous plot's download.
 
 Set `DGX_POS2_PROFILE=1` to check for `pos2_cuda_resident cub_sort=1`, `2` and `3` in the log, plus `cub_sort=0` when the optional T0 sort runs. Use `DGX_CUDA_CUB=0` to disable all CUB sorts in the same build. The settings for table sizing, work limits and group encoding apply to both.
 
 To test stability, key widths, workspace fallback and cancellation on one idle device, adjust the architecture and ordinal and run this from `plotter/cuda`.
 
 ```sh
-DGX_CUDA_TEST_DEVICE=0 cargo oxide test --arch sm_89 -- --locked --release --features cub cub_matches_stable_rows_and_packed_fragments -- --ignored
+DGX_CUDA_TEST_DEVICE=0 cargo oxide test --arch sm_89 -- --locked --release --features cub cub_ -- --ignored --test-threads=1
 ```
 
 ## Standard Chia plots
@@ -104,7 +104,7 @@ python3 bench_ram.py /path/to/dg_xch_plotter_cuda /path/to/xchplot2 --plots 60
 
 The script checks each standard file's header and reports mean file size. For the [RTX 3070 Ti comparison](../README.md#standard-plot-throughput), use `--plots 4 --max-vram-mib 7000`. The cap applies to xchplot2. DGX uses automatic table sizing unless you set `--dgx-max-entries`. To measure DGXP space savings, [compare the same group in both formats](../README.md#dgxp-v1-compression).
 
-Use `--dgx-device` and `--xch-device` to match the same physical GPU if the tools enumerate devices differently. The script clears ambient DGX and XCHPlot2 tuning variables. Pass `--dgx-group-scan on`, `--dgx-cub on`, `--dgx-cub-t0`, `--dgx-early-slot` or `--dgx-early-release` to require the corresponding path and check the helper's markers. CUB requires full-resident tables and a helper built with `--features cub`.
+Use `--dgx-device` and `--xch-device` to match the same physical GPU if the tools enumerate devices differently. The script clears ambient DGX and XCHPlot2 tuning variables. Pass `--dgx-group-scan on`, `--dgx-cub on`, `--dgx-cub-t0`, `--dgx-early-slot` or `--dgx-early-release` to require the corresponding path and check the helper's markers. CUB requires full or split tables and a helper built with `--features cub`. The `--dgx-cub on` check requires T1 through T3 on every plot. Add `--dgx-cub-t0` to require all four.
 
 This uses GPU 0, disposable BLS identities, k28 strength 2 and `/dev/shm`. Allow 62 GiB of free tmpfs space for 60 measured plots and enough additional RAM for the plotters. The script reports elapsed time between completed plots and total process time separately. It rejects comparisons when either process incurs physical block I/O or the host swaps pages.
 

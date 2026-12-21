@@ -14,6 +14,7 @@ const STRIDE: usize = size_of::<Row>();
 const SPILL_START: usize = (SECTION_INDEX_WORDS * size_of::<u32>()).next_multiple_of(128);
 const SPILL_BYTES: usize = size_of::<u64>() + size_of::<u32>() + size_of::<u16>();
 const SPILL_ALIGN: usize = 128 / size_of::<u32>();
+const MATCH_ORDER: [usize; 4] = [3, 0, 2, 1];
 
 // Reserve an extra 2^18 rows for uneven section sizes after the partner
 // index. Group encoding reuses this space after checking its exact size.
@@ -100,7 +101,7 @@ pub(super) struct Sections {
 
 // Both buffers are from the same stream's resident workspace. All calls
 // transfer between separate allocations, never overlapping device ranges.
-fn copy(
+fn copy<T>(
     stream: &CudaStream,
     target: (u64, usize),
     dst: usize,
@@ -114,11 +115,12 @@ fn copy(
     if dst > target.1 || len > target.1 - dst || src > source.1 || len > source.1 - src {
         return Err(Error::other("CUDA section transfer exceeds workspace"));
     }
+    let stride = size_of::<T>();
     unsafe {
         memcpy_dtod_async(
-            target.0 + (dst * STRIDE) as u64,
-            source.0 + (src * STRIDE) as u64,
-            len * STRIDE,
+            target.0 + (dst * stride) as u64,
+            source.0 + (src * stride) as u64,
+            len * stride,
             stream.cu_stream(),
         )
     }
@@ -146,7 +148,7 @@ impl Sections {
     // 3's output until the end. Each subsequent left section has already
     // served as a right partner, so its consumed prefix is now reusable.
     pub(super) fn ranges(&self) -> [(usize, Range<usize>); 4] {
-        [3, 0, 2, 1].map(|i| (i, self.bounds[i]..self.bounds[i + 1]))
+        MATCH_ORDER.map(|i| (i, self.bounds[i]..self.bounds[i + 1]))
     }
 
     fn reserve(&mut self, section: usize, end: usize, rows: usize) -> Result<Range<usize>, Error> {
@@ -172,7 +174,7 @@ impl Sections {
         let saved = self.saved;
         let kept = self.reserve(section, end, rows)?;
         let from = (tile.cu_deviceptr(), tile.len());
-        copy(
+        copy::<Row>(
             dispatch.0,
             (input.cu_deviceptr(), input.len()),
             kept.start,
@@ -241,6 +243,135 @@ impl Sections {
     }
 }
 
+// T3 needs only the fragment. Each retired input row holds two fragments,
+// and the unused part of the partner index holds the rest until the final
+// partner has been read. Fragment order before the numeric sort is immaterial.
+pub(super) struct PackedSections {
+    pending: [Range<usize>; 4],
+    prefix: usize,
+    saved: usize,
+}
+
+impl PackedSections {
+    pub(super) fn new(sections: &Sections) -> Self {
+        Self {
+            pending: std::array::from_fn(|i| sections.bounds[i]..sections.bounds[i + 1]),
+            prefix: 0,
+            saved: 0,
+        }
+    }
+
+    fn reserve(
+        &mut self,
+        section: usize,
+        range: Range<usize>,
+        rows: usize,
+        capacity: usize,
+        spill: usize,
+    ) -> Result<usize, Error> {
+        let Some(next) = MATCH_ORDER
+            .into_iter()
+            .find(|&i| !self.pending[i].is_empty())
+        else {
+            return Err(Error::other("unexpected CUDA packed section"));
+        };
+        let remaining = &self.pending[next];
+        if section != next
+            || range.start != remaining.start
+            || range.is_empty()
+            || range.end > remaining.end
+            || self.pending[3].end > capacity
+        {
+            return Err(Error::other("invalid CUDA packed section retirement"));
+        }
+        // In order 3 -> 0 -> 2 -> 1, section 3 must survive as 1's partner.
+        // While reading 2, section 1 is still live, so only section 0 is
+        // available. While reading 0 or 1, retire through the completed tile.
+        let retired = match section {
+            3 => 0,
+            0 | 1 => range.end,
+            2 => self.pending[0].end,
+            _ => return Err(Error::other("invalid CUDA packed section")),
+        };
+        let limit = retired.saturating_mul(2).min(capacity);
+        if self.prefix > limit
+            || self.saved > capacity - self.prefix
+            || rows > capacity - self.prefix - self.saved
+        {
+            return Err(Error::other("CUDA packed output exceeds row capacity"));
+        }
+        let keep = rows.min(limit - self.prefix);
+        if self.saved > spill || rows - keep > spill - self.saved {
+            return Err(Error::other("CUDA packed output exceeds section spill"));
+        }
+        self.pending[next].start = range.end;
+        self.prefix += keep;
+        self.saved += rows - keep;
+        Ok(keep)
+    }
+
+    fn spill(index: &DeviceBuffer<u32>) -> Result<(u64, usize), Error> {
+        let bytes = index
+            .num_bytes()
+            .checked_sub(SPILL_START)
+            .ok_or_else(|| Error::other("CUDA packed index is too small"))?;
+        Ok((
+            index.cu_deviceptr() + SPILL_START as u64,
+            bytes / size_of::<u64>(),
+        ))
+    }
+
+    pub(super) fn append(
+        &mut self,
+        section: usize,
+        (range, rows): (Range<usize>, usize),
+        input: &mut DeviceBuffer<Row>,
+        index: &mut DeviceBuffer<u32>,
+        tile: &DeviceBuffer<Row>,
+        stream: &CudaStream,
+    ) -> Result<(), Error> {
+        let source = (tile.cu_deviceptr(), tile.num_bytes() / size_of::<u64>());
+        if rows > source.1 {
+            return Err(Error::other("CUDA packed tile is too small"));
+        }
+        let spill = Self::spill(index)?;
+        let (prefix, saved) = (self.prefix, self.saved);
+        let keep = self.reserve(section, range, rows, input.len(), spill.1)?;
+        copy::<u64>(
+            stream,
+            (input.cu_deviceptr(), input.len()),
+            prefix,
+            source,
+            0,
+            keep,
+        )?;
+        copy::<u64>(stream, spill, saved, source, keep, rows - keep)
+    }
+
+    pub(super) fn finish(
+        self,
+        count: usize,
+        input: &mut DeviceBuffer<Row>,
+        index: &DeviceBuffer<u32>,
+        stream: &CudaStream,
+    ) -> Result<(), Error> {
+        if self.pending.iter().any(|range| !range.is_empty())
+            || count > input.len()
+            || self.prefix + self.saved != count
+        {
+            return Err(Error::other("incomplete CUDA packed section output"));
+        }
+        copy::<u64>(
+            stream,
+            (input.cu_deviceptr(), input.len()),
+            self.prefix,
+            Self::spill(index)?,
+            0,
+            self.saved,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +410,35 @@ mod tests {
         assert_eq!(sections.reserve(1, 5, 0)?, 5..5);
         assert_eq!(sections.written, [5, 0, 1, 0]);
         assert_eq!(sections.saved, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_retirement_checks_order_live_partners_and_capacity() -> Result<(), Error> {
+        let sections = Sections::new([0, 3, 8, 12, 17])?;
+        let mut packed = PackedSections::new(&sections);
+        // Out of order, skipped rows, insufficient input or insufficient spill.
+        assert!(packed.reserve(0, 0..3, 3, 17, 6).is_err());
+        assert!(packed.reserve(3, 13..17, 4, 17, 6).is_err());
+        assert!(packed.reserve(3, 12..17, 4, 16, 6).is_err());
+        assert!(packed.reserve(3, 12..17, 4, 17, 3).is_err());
+        assert_eq!(packed.reserve(3, 12..17, 4, 17, 6)?, 0);
+        // Only one row of section 0 has retired, so the third pair spills.
+        assert_eq!(packed.reserve(0, 0..1, 3, 17, 6)?, 2);
+        assert!(packed.reserve(0, 0..2, 1, 17, 6).is_err());
+        assert_eq!(packed.reserve(0, 1..3, 2, 17, 6)?, 2);
+        // Section 1 must survive as the right partner while 2 is read.
+        assert_eq!(packed.reserve(2, 8..12, 3, 17, 6)?, 2);
+        assert_eq!((packed.prefix, packed.saved), (6, 6));
+        assert_eq!(packed.reserve(1, 3..5, 4, 17, 6)?, 4);
+        assert!(packed.reserve(1, 5..8, 2, 17, 6).is_err());
+        assert_eq!(packed.reserve(1, 5..8, 1, 17, 6)?, 1);
+        assert_eq!((packed.prefix, packed.saved), (11, 6));
+        assert!(packed.reserve(1, 5..8, 0, 17, 6).is_err());
+
+        // Empty sections do not dispatch kernels or require a spill.
+        let mut sparse = PackedSections::new(&Sections::new([0, 0, 2, 2, 2])?);
+        assert_eq!(sparse.reserve(1, 0..2, 2, 2, 0)?, 2);
         Ok(())
     }
 
@@ -358,6 +518,47 @@ mod tests {
             expected.sort_unstable();
             assert_eq!(actual, expected, "outputs per section {counts:?}");
         }
+        // Use two packed fragments per tile row, splitting two dispatches
+        // between retired space and spill. Leave the unused high half intact.
+        let sections = Sections::new(bounds)?;
+        let mut packed = PackedSections::new(&sections);
+        let mut pair_input =
+            DeviceBuffer::from_host(&stream, &[[u32::MAX; 4]; 17]).map_err(gpu_error)?;
+        let mut expected = Vec::new();
+        for (section, range, rows) in [
+            (3, 12..17, 4),
+            (0, 0..1, 3),
+            (0, 1..3, 2),
+            (2, 8..12, 3),
+            (1, 3..5, 4),
+            (1, 5..8, 1),
+        ] {
+            let mut values = [[0u32; 4]; 2];
+            for pair in bytemuck::cast_slice_mut::<_, [u32; 2]>(&mut values)
+                .iter_mut()
+                .take(rows)
+            {
+                *pair = [expected.len() as u32, 0x00fe_dcba];
+                expected.push(*pair);
+            }
+            let tile = DeviceBuffer::from_host(&stream, &values).map_err(gpu_error)?;
+            packed.append(
+                section,
+                (range, rows),
+                &mut pair_input,
+                &mut index,
+                &tile,
+                &stream,
+            )?;
+        }
+        packed.finish(expected.len(), &mut pair_input, &index, &stream)?;
+        let actual = pair_input.to_host_vec(&stream).map_err(gpu_error)?;
+        let (output, unused) =
+            bytemuck::cast_slice::<_, [u32; 2]>(&actual).split_at(expected.len());
+        let mut output = output.to_vec();
+        output.sort_unstable();
+        assert_eq!(output, expected);
+        assert!(unused.iter().all(|pair| *pair == [u32::MAX; 2]));
         use cuda_core::IntoResult;
         let mut value = 0u32;
         unsafe {

@@ -60,10 +60,12 @@ def check_dgx_options(args, stdout, count):
         if scans != [expected] * count:
             raise SystemExit("Requested directory scan did not run on every plot")
     if args.dgx_cub == "on" or args.dgx_cub_t0:
-        expected = ["0", "1", "2", "3"] if args.dgx_cub_t0 else ["1", "2", "3"]
-        if tables != expected * count:
+        # Split tables try T0 by default. Full tables require an explicit
+        # opt-in. Both can fall back before queuing a sort.
+        sequence = r"0 1 2 3 " if args.dgx_cub_t0 else r"(?:0 )?1 2 3 "
+        if not re.fullmatch(rf"(?:{sequence}){{{count}}}", " ".join(tables) + " "):
             raise SystemExit("Requested CUB sorts did not run on every plot. "
-                             "Check the cub feature, full-resident layout and scratch capacity.")
+                             "Check the cub feature, table layout and scratch capacity.")
     if args.dgx_cub == "off" and tables:
         raise SystemExit("CUB ran despite --dgx-cub off")
     if args.dgx_early_slot and "benchmark_early_slot allocated=true" not in stdout.splitlines():

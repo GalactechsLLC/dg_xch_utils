@@ -198,8 +198,11 @@ pub mod kernels {
                     unsafe { BlockAtomicU32::from_ptr(shared.add(warp_index * BINS + bucket)) };
                 counter.fetch_add(matching.count_ones(), AtomicOrdering::Relaxed);
             }
+            // On the first digit a narrow non-final row is a packed T0
+            // position and key. Both fields must fit in 28 bits.
             if valid
-                && ((final_table == 0 && entry[2] >= 1 << 28)
+                && ((final_table == 0
+                    && (entry[2] >= 1 << 28 || (narrow != 0 && shift == 0 && entry[0] >= 1 << 28)))
                     || (final_table != 0 && entry[1] >= 1 << 24))
             {
                 unsafe { DeviceAtomicU32::from_ptr(errors) }.fetch_or(1, AtomicOrdering::Relaxed);
@@ -516,14 +519,6 @@ pub mod kernels {
             }
         }
         unsafe { bounds.add(section as usize - 1).write(low) };
-    }
-
-    #[kernel]
-    pub fn radix_pack_fragments(input: *const [u32; 4], output: *mut u64, count: u32) {
-        let i = thread::index_1d().get();
-        if i < count as usize {
-            unsafe { output.add(i).write(input.add(i).cast::<u64>().read()) };
-        }
     }
 
     #[kernel]
