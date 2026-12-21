@@ -11,11 +11,12 @@ use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-// Strength 2 always has four targets per row. A 9-bit prefix keeps
-// each K28 offset array at about 2 MiB and includes both section bits.
-const PREFIX: u32 = 9;
+// Strength 2 always has four targets per row. An 11-bit prefix keeps
+// each K28 offset array at 512 KiB and includes both section bits.
+const PREFIX: u32 = 11;
 const PARTS: usize = 1 << PREFIX;
-const PAGE: usize = 512;
+// Keep each slab at 2^18 rows and the total allowance for tails fixed.
+const PAGE: usize = (1 << 18) / PARTS;
 const KEYS: usize = 4;
 // Limit the distance between cache hints and the consuming pass.
 const BATCH: usize = 256;
@@ -76,11 +77,12 @@ fn record<const N: usize>(data: Payload<N>) -> Record {
 // Allocate pages in slabs, so a producer can scatter to many partitions
 // without repeatedly calling the allocator. Only the last page of each
 // partition and the last slab of each worker can be partially filled.
-const SLAB_PAGES: usize = 512;
+const SLAB_PAGES: usize = PARTS;
 
 #[derive(Default)]
 struct Pages {
-    indices: Vec<usize>,
+    full: Vec<u32>,
+    tail: u32,
     tail_len: usize,
 }
 
@@ -103,7 +105,7 @@ fn output<T>() -> Result<Output<T>, Error> {
 impl<T: Copy> Output<T> {
     fn push(&mut self, part: usize, row: T) -> Result<(), Error> {
         let pages = &mut self.parts[part];
-        if pages.indices.is_empty() || pages.tail_len == PAGE {
+        if pages.tail_len == 0 || pages.tail_len == PAGE {
             if self.next_page.is_multiple_of(SLAB_PAGES) {
                 self.slabs
                     .try_reserve(1)
@@ -112,15 +114,19 @@ impl<T: Copy> Output<T> {
                 slab.resize_with(SLAB_PAGES * PAGE, MaybeUninit::uninit);
                 self.slabs.push(slab);
             }
-            pages
-                .indices
-                .try_reserve(1)
-                .map_err(|_| Error::other("PoS2 page allocation failed"))?;
-            pages.indices.push(self.next_page);
+            if pages.tail_len == PAGE {
+                pages
+                    .full
+                    .try_reserve(1)
+                    .map_err(|_| Error::other("PoS2 page allocation failed"))?;
+                pages.full.push(pages.tail);
+            }
+            pages.tail =
+                u32::try_from(self.next_page).map_err(|_| Error::other("too many PoS2 pages"))?;
             self.next_page += 1;
             pages.tail_len = 0;
         }
-        let page = *pages.indices.last().unwrap();
+        let page = pages.tail as usize;
         self.slabs[page / SLAB_PAGES][page % SLAB_PAGES * PAGE + pages.tail_len].write(row);
         pages.tail_len += 1;
         Ok(())
@@ -128,17 +134,24 @@ impl<T: Copy> Output<T> {
 
     fn pages(&self, part: usize) -> impl Iterator<Item = &[T]> + Clone {
         let pages = &self.parts[part];
-        pages.indices.iter().enumerate().map(move |(i, &page)| {
-            let len = if i + 1 == pages.indices.len() {
-                pages.tail_len
-            } else {
-                PAGE
-            };
-            let first = page % SLAB_PAGES * PAGE;
-            // SAFETY: push fills each page in order before starting its
-            // successor, and increments tail_len only after a successful write.
-            unsafe { self.slabs[page / SLAB_PAGES][first..first + len].assume_init_ref() }
-        })
+        pages
+            .full
+            .iter()
+            .copied()
+            .chain((pages.tail_len != 0).then_some(pages.tail))
+            .enumerate()
+            .map(move |(i, page)| {
+                let page = page as usize;
+                let len = if i == pages.full.len() {
+                    pages.tail_len
+                } else {
+                    PAGE
+                };
+                let first = page % SLAB_PAGES * PAGE;
+                // SAFETY: push fills each page in order before starting its
+                // successor, and increments tail_len only after a successful write.
+                unsafe { self.slabs[page / SLAB_PAGES][first..first + len].assume_init_ref() }
+            })
     }
 }
 
