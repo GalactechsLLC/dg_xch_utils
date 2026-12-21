@@ -32,9 +32,11 @@ export CUDA_TOOLKIT_PATH=/path/to/cuda
 cargo oxide build --arch sm_89 -- --release --locked --features cub
 ```
 
-When the helper emits packed fragments, it can borrow the idle match index for the T1 and T2 row sorts and the final T3 fragment sort. T0 keeps the Rust sorter so the previous plot can finish downloading. Split and host-staged tables also keep the Rust sorter. If the CUB workspace query exceeds the available index space the helper uses the Rust sorter for that table. A CUDA error ends the operation.
+When the helper emits packed fragments, it can borrow the idle match index for the T1 and T2 row sorts and the final T3 fragment sort. Split and host-staged tables keep the Rust sorter. If CUB needs more workspace than is available, the helper uses the Rust sorter for that table. A CUDA error ends the operation.
 
-Set `DGX_POS2_PROFILE=1` to check for `pos2_cuda_resident cub_sort=1`, `2` and `3` in the log. Use `DGX_CUDA_CUB=0` to compare the two sorters in the same build. The settings for table sizing, work limits and group encoding apply to both.
+T0 uses the Rust sorter by default. Set `DGX_CUDA_CUB_T0=1` to generate packed 64-bit rows, sort them by the 28-bit key and expand them into full rows before matching. This uses the unused half of the input allocation for scratch, leaving the index available for the previous plot's download. If the scratch space is too small, the helper expands the rows before running the Rust sort.
+
+Set `DGX_POS2_PROFILE=1` to check for `pos2_cuda_resident cub_sort=1`, `2` and `3` in the log, plus `cub_sort=0` when the optional T0 sort runs. Use `DGX_CUDA_CUB=0` to disable all CUB sorts in the same build. The settings for table sizing, work limits and group encoding apply to both.
 
 To test stability, key widths, workspace fallback and cancellation on one idle device, adjust the architecture and ordinal and run this from `plotter/cuda`.
 
@@ -52,6 +54,13 @@ Use BLS keys for Chia. For one standard grouped PoS2 file, pass `--output group.
 dg_xch_plotter_cuda --k 28 --strength 2 --count 11 --output "$PLOT_DIRECTORY" \
   --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH"
 ```
+
+For fully resident strength-2 groups, the warp matcher carries unfinished work into the next group of inputs within the same warp. This keeps more lanes busy when the number of hits varies. Two independent batch options can also overlap host work with GPU execution.
+
+- `DGX_CUDA_EARLY_SLOT=1` prepares the single pinned output buffer during the first table build when GPU packing is enabled. If the allocation runs out of memory, the helper can still stream the output.
+- `DGX_CUDA_EARLY_RELEASE=1` releases the table workspace while the last file is being published. The helper still waits for the writer and reports any error before it exits.
+
+Both options are off by default. With `DGX_POS2_PROFILE=1`, the `pos2_cuda_batch_edge` lines report elapsed time from batch start. For end-to-end timing, unset `DGX_POS2_PROFILE` and include process startup and shutdown. To precompile for a known target, add `--materialize-cubin` before the `--` in the build command above and use the architecture of the target GPU.
 
 **Automatic sizing** applies to compact k28 strength-2 creation, including single files, batches and DGXP v1. The helper checks free VRAM on the selected GPU and the managed memory budget before allocating tables. It normally allows 269,484,032 entries, leaving 1,048,576 rows above 2²⁸. With less space it can reduce that margin to 524,288 rows to keep a faster layout. A batch sizes its reusable buffers once.
 
