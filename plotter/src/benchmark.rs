@@ -1,21 +1,19 @@
 use crate::{format, inspect};
 use blst::min_pk::SecretKey;
-use dg_xch_core::blockchain::proof_of_space::{calculate_plot_id_v2, generate_plot_public_key};
-use dg_xch_core::blockchain::sized_bytes::{Bytes32, Bytes48};
-use dg_xch_keys::master_sk_to_local_sk;
+use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_pos2::compact::CompactPlot;
 use dg_xch_pos2::compute::{CpuHasher, HashEngine};
 use dg_xch_pos2::params::ProofParams;
 use dg_xch_pos2::plotting::PlotLimits;
 use std::fs::File;
-use std::io::{Error, ErrorKind, Read};
+use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 struct BenchmarkIdentity {
     params: ProofParams,
-    memo: Vec<u8>,
+    memo: zeroize::Zeroizing<Vec<u8>>,
     index: u16,
     meta_group: u8,
 }
@@ -67,62 +65,84 @@ impl BenchmarkPlot {
     }
 }
 
-fn identity() -> Result<BenchmarkIdentity, Error> {
+fn identity(destination: &Path) -> Result<BenchmarkIdentity, Error> {
+    if crate::packed::destination(destination) {
+        return Err(Error::other(
+            "compact benchmark cannot write .dgplot output",
+        ));
+    }
+    let grouped = crate::grouped_destination(destination);
     if let Some(input) = std::env::var_os("DGX_POS2_BENCHMARK_INPUT") {
-        let path = Path::new(&input);
-        let info = inspect(path)?;
-        if info.group_id.is_some() {
+        let crate::PlotMetadata { info, memo } = crate::read_metadata(Path::new(&input))?;
+        if info.k != 28
+            || info.strength != 2
+            || info.group_size != 1
+            || info.is_packed()
+            || info.group_id.is_some() != grouped
+        {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "CPU and Vulkan plotting benchmarks require a legacy .plot input. Grouped .gplot and .dgplot inputs are unsupported.",
+                "benchmark needs matching k28 strength-2 legacy or single-member standard group paths",
             ));
         }
-        if info.k != 28 || info.strength != 2 {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "benchmark input must be a mainnet k28 strength-2 plot",
-            ));
-        }
-        let mut file = File::open(path)?;
-        let mut header = [0; 43];
-        file.read_exact(&mut header)?;
-        let mut memo = vec![0; usize::from(header[42])];
-        file.read_exact(&mut memo)?;
+        let params = match info.group_id {
+            Some(group) => {
+                ProofParams::for_group(group.into(), info.index, info.meta_group, 28, 2)?
+            }
+            None => ProofParams::new(info.plot_id.into(), 28, 2, false)?,
+        };
         return Ok(BenchmarkIdentity {
-            params: ProofParams::new(info.plot_id.into(), 28, 2, false)?,
+            params,
             memo,
             index: info.index,
             meta_group: info.meta_group,
         });
     }
+    synthetic_identity(grouped)
+}
+
+fn synthetic_identity(grouped: bool) -> Result<BenchmarkIdentity, Error> {
     let master = SecretKey::key_gen_v3(&[11; 32], &[])
         .map_err(|_| Error::other("benchmark master key generation failed"))?;
     let farmer = SecretKey::key_gen_v3(&[7; 32], &[])
         .map_err(|_| Error::other("benchmark farmer key generation failed"))?
         .sk_to_pk();
-    let local = master_sk_to_local_sk(&master)?;
-    let plot_key = generate_plot_public_key(&local.sk_to_pk(), &farmer, true)?;
-    let index = 256;
-    let meta_group = 3;
-    let contract = [8; 32];
-    let plot_id = calculate_plot_id_v2(
-        2,
-        Bytes48::from(plot_key.to_bytes()),
-        None,
-        Some(Bytes32::from(contract)),
-        index,
-        meta_group,
-    );
-    let mut memo = Vec::with_capacity(112);
-    memo.extend_from_slice(&contract);
+    let mut memo = zeroize::Zeroizing::new(Vec::with_capacity(112));
+    memo.extend_from_slice(&[8; 32]);
     memo.extend_from_slice(&farmer.to_bytes());
     memo.extend_from_slice(&master.to_bytes());
+    let meta_group = 3;
+    let index = if grouped { 0 } else { 256 };
+    let params = if grouped {
+        ProofParams::for_group(
+            crate::bls_group_id(&memo, 2, true)?,
+            index,
+            meta_group,
+            28,
+            2,
+        )?
+    } else {
+        ProofParams::new(crate::identity(&memo, 2, index, meta_group)?, 28, 2, false)?
+    };
     Ok(BenchmarkIdentity {
-        params: ProofParams::new(plot_id, 28, 2, false)?,
+        params,
         memo,
         index,
         meta_group,
     })
+}
+
+#[test]
+fn benchmark_identities_keep_their_hash_domains() -> Result<(), Error> {
+    let group = synthetic_identity(true)?;
+    let legacy = synthetic_identity(false)?;
+    assert!(group.params.group_id().is_some());
+    assert_eq!(group.index, 0);
+    assert!(legacy.params.group_id().is_none());
+    assert_eq!(legacy.index, 256);
+    assert_ne!(group.params.plot_id(), legacy.params.plot_id());
+    assert_eq!(group.params, synthetic_identity(true)?.params);
+    Ok(())
 }
 
 struct TimedHasher {
@@ -183,7 +203,7 @@ fn k28_plotting() -> Result<(), Error> {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let fixture = identity()?;
+    let fixture = identity(&destination)?;
     let backend = std::env::var("DGX_POS2_BENCHMARK_BACKEND").unwrap_or_else(|_| "cpu".into());
     let limits = PlotLimits {
         memory_bytes: 12 * 1024 * 1024 * 1024,

@@ -34,6 +34,9 @@ pub fn write_compact(
     memo: &[u8],
     cancelled: &AtomicBool,
 ) -> Result<(), Error> {
+    if plot.params().group_id().is_some() {
+        return crate::group::write_sorted(output, plot, meta_group, memo, cancelled);
+    }
     write_values(
         output,
         plot.params(),

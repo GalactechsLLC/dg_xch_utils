@@ -521,10 +521,9 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn encode(
+    fn encode<'a>(
         &mut self,
-        values: &[u64],
-        bounds: &[usize],
+        regions: impl Iterator<Item = (u64, &'a [u64])>,
         k: u8,
         table: &CTable,
         cancelled: &AtomicBool,
@@ -532,12 +531,12 @@ impl Encoder {
         self.payload.clear();
         self.sizes.clear();
         let low_bits = u32::from(k - 8);
-        for range in bounds.windows(2) {
+        for (base, values) in regions {
             check_cancelled(cancelled)?;
             self.high.clear();
             self.low.bytes.clear();
-            let mut prev = 0;
-            for (i, &v) in values[range[0]..range[1]].iter().enumerate() {
+            let mut prev = base;
+            for (i, &v) in values.iter().enumerate() {
                 if i > 0 && v == prev {
                     continue;
                 }
@@ -696,6 +695,109 @@ pub(crate) fn write(
     mut fill: impl FnMut(u64, &mut Vec<u64>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     check_cancelled(cancelled)?;
+    let mut values = allocate(BATCH_VALUES)?;
+    let mut bounds = allocate(BATCH_REGIONS + 1)?;
+    write_batches(
+        output,
+        params,
+        meta_group,
+        group_size,
+        memo,
+        cancelled,
+        |chunks, encoders, table| {
+            values.clear();
+            bounds.clear();
+            bounds.push(0);
+            for chunk in chunks {
+                check_cancelled(cancelled)?;
+                fill(chunk, &mut values)?;
+                bounds.push(values.len());
+                if values.len() >= BATCH_VALUES {
+                    break;
+                }
+            }
+            let regions = bounds.len() - 1;
+            let jobs = MAX_ENCODERS.min(regions);
+            encoders[..jobs]
+                .par_iter_mut()
+                .enumerate()
+                .try_for_each(|(i, encoder)| {
+                    let first = i * regions / jobs;
+                    let end = (i + 1) * regions / jobs;
+                    let run = bounds[first..=end]
+                        .windows(2)
+                        .map(|b| (0, &values[b[0]..b[1]]));
+                    encoder.encode(run, params.k(), table, cancelled)
+                })?;
+            Ok(regions)
+        },
+    )
+}
+
+/// The single-member compact plot already has globally sorted fragments.
+/// Give each encoder a run of regions and start each delta at its region
+/// origin, avoiding a serial copy and subtraction for every fragment.
+pub(crate) fn write_sorted(
+    output: &mut (impl Write + Seek),
+    plot: &dg_xch_pos2::compact::CompactPlot,
+    meta_group: u8,
+    memo: &[u8],
+    cancelled: &AtomicBool,
+) -> Result<(), Error> {
+    let params = plot.params();
+    let shift = params.k() + 6;
+    let mut remaining = plot.fragments();
+    write_batches(
+        output,
+        params,
+        meta_group,
+        1,
+        memo,
+        cancelled,
+        |chunks, encoders, table| {
+            // Apply the same two limits as the streaming writer, always
+            // finishing the region containing the last budgeted fragment.
+            let mut end = chunks.end;
+            if let Some(&last) = remaining.get(BATCH_VALUES - 1) {
+                end = end.min((last >> shift) + 1);
+            }
+            let regions = (end - chunks.start) as usize;
+            let count = remaining.partition_point(|&v| v < end << shift);
+            let (batch, tail) = remaining.split_at(count);
+            remaining = tail;
+            let jobs = MAX_ENCODERS.min(regions);
+            encoders[..jobs]
+                .par_iter_mut()
+                .enumerate()
+                .try_for_each(|(i, encoder)| {
+                    let first = chunks.start + (i * regions / jobs) as u64;
+                    let stop = chunks.start + ((i + 1) * regions / jobs) as u64;
+                    let start = batch.partition_point(|&v| v < first << shift);
+                    let mut rows = &batch[start..];
+                    let run = (first..stop).map(|chunk| {
+                        let limit = (chunk + 1) << shift;
+                        let len = rows.iter().position(|&v| v >= limit).unwrap_or(rows.len());
+                        let (values, rest) = rows.split_at(len);
+                        rows = rest;
+                        (chunk << shift, values)
+                    });
+                    encoder.encode(run, params.k(), table, cancelled)
+                })?;
+            Ok(regions)
+        },
+    )
+}
+
+fn write_batches(
+    output: &mut (impl Write + Seek),
+    params: &ProofParams,
+    meta_group: u8,
+    group_size: u16,
+    memo: &[u8],
+    cancelled: &AtomicBool,
+    mut encode: impl FnMut(std::ops::Range<u64>, &mut [Encoder], &CTable) -> Result<usize, Error>,
+) -> Result<(), Error> {
+    check_cancelled(cancelled)?;
     // Keep the plot-local master key out of the payload buffer, including
     // when cancellation or an early error prevents the first full batch.
     write_header(output, MAGIC, params, meta_group, group_size, memo, 0)?;
@@ -705,35 +807,15 @@ pub(crate) fn write(
     let chunks = 1u64 << (params.k() - 6);
     let (expected, rice) = index_params(group_size);
     let mut index = Writer::default();
-    let mut values = allocate(BATCH_VALUES)?;
-    let mut bounds = allocate(BATCH_REGIONS + 1)?;
     let mut encoders: [Encoder; MAX_ENCODERS] = std::array::from_fn(|_| Encoder::default());
     let mut chunk = 0;
     while chunk < chunks {
-        values.clear();
-        bounds.clear();
-        bounds.push(0);
-        while chunk < chunks && bounds.len() <= BATCH_REGIONS && values.len() < BATCH_VALUES {
-            check_cancelled(cancelled)?;
-            fill(chunk, &mut values)?;
-            bounds.push(values.len());
-            chunk += 1;
-        }
-
         // Each encoder owns a contiguous run. Only the caller writes the
         // payload and the continuous Rice bitstream, both in original order.
-        let regions = bounds.len() - 1;
-        let jobs = MAX_ENCODERS.min(regions);
-        let active = &mut encoders[..jobs];
-        active
-            .par_iter_mut()
-            .enumerate()
-            .try_for_each(|(i, encoder)| {
-                let first = i * regions / jobs;
-                let end = (i + 1) * regions / jobs;
-                encoder.encode(&values, &bounds[first..=end], params.k(), &table, cancelled)
-            })?;
-        for encoder in active {
+        let end = (chunk + BATCH_REGIONS as u64).min(chunks);
+        let regions = encode(chunk..end, &mut encoders, &table)?;
+        chunk += regions as u64;
+        for encoder in encoders.iter().take(regions) {
             check_cancelled(cancelled)?;
             output.write_all(&encoder.payload)?;
             offset = offset
@@ -927,6 +1009,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(next, 4096);
+        // Reproduce the same regions through the compact single-member path.
+        // Chunk zero starts exactly at its origin and every chunk has a duplicate.
+        let fragments: Vec<_> = (0..next)
+            .flat_map(|chunk| {
+                std::iter::once(chunk)
+                    .chain(region(chunk))
+                    .map(move |v| v + chunk * span)
+            })
+            .collect();
+        let counts = [1 << 18, 0, 0, fragments.len()];
+        let cancelled = AtomicBool::new(false);
+        let compact = dg_xch_pos2::compact::CompactPlot::from_sorted_fragments(
+            params, fragments, counts, &cancelled,
+        )
+        .unwrap();
+        let mut borrowed = TestOutput::default();
+        crate::format::write_compact(&mut borrowed, &compact, 0, 0, &memo, &cancelled).unwrap();
+        assert_eq!(borrowed.writes, dest.writes);
+        assert_eq!(borrowed.inner, dest.inner);
         // Eight direct header writes, then buffered payload and index writes.
         assert!(dest.writes < 24);
         let bytes = dest.inner.get_ref().len() as u64;
@@ -943,6 +1044,28 @@ mod tests {
                     .eq(region(chunk).map(|v| v + chunk * span))
             );
         }
+    }
+
+    #[test]
+    fn sorted_single_member_rejects_missing_regions_and_honors_cancellation() {
+        let memo = memo();
+        let id = crate::group_id_for_profile(&memo, 2, Default::default()).unwrap();
+        let params = ProofParams::for_group(id, 0, 3, 18, 2).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let compact = dg_xch_pos2::compact::CompactPlot::from_sorted_fragments(
+            params,
+            vec![0, 12, 34, 2 << 24],
+            [1 << 18, 0, 0, 4],
+            &cancelled,
+        )
+        .unwrap();
+        let mut dest = TestOutput::default();
+        assert!(write_sorted(&mut dest, &compact, 3, &memo, &cancelled).is_err());
+        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut dest = TestOutput::default();
+        let error = write_sorted(&mut dest, &compact, 3, &memo, &cancelled).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(dest.writes, 0);
     }
 
     #[test]
