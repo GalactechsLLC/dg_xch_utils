@@ -27,6 +27,7 @@ mod rectangle_detect;
 mod rectangle_kernels;
 mod resident;
 mod resident_kernels;
+mod sections;
 
 // Shared CPU/device helpers include functions unused by this backend.
 #[allow(dead_code)]
@@ -203,6 +204,16 @@ mod kernels {
 
 fn gpu_error(error: impl std::fmt::Display) -> Error {
     Error::other(format!("CUDA: {error}"))
+}
+
+fn free_device_bytes(context: &CudaContext) -> Result<u64, Error> {
+    use cuda_core::IntoResult;
+    context.bind_to_thread().map_err(gpu_error)?;
+    let (mut available, mut total) = (0, 0);
+    unsafe { cuda_core::sys::cuMemGetInfo_v2(&mut available, &mut total) }
+        .result()
+        .map_err(gpu_error)?;
+    Ok(available as u64)
 }
 
 type HashBuffers = (DeviceBuffer<[u32; 4]>, DeviceBuffer<[u32; 4]>);
@@ -519,6 +530,32 @@ enum PlotOutput {
     Host(dg_xch_pos2::compact::CompactPlot),
 }
 
+impl full_resident::DevicePlot {
+    fn write_streaming(
+        self,
+        output: &mut (impl std::io::Write + std::io::Seek),
+        index: u16,
+        meta_group: u8,
+        memo: &[u8],
+        memory_bytes: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<(), Error> {
+        packing::write_streaming(
+            output,
+            self.context,
+            self.stream,
+            &self.entries,
+            self.count,
+            &self.params,
+            index,
+            meta_group,
+            memo,
+            memory_bytes,
+            cancelled,
+        )
+    }
+}
+
 impl PlotOutput {
     #[cfg(test)]
     fn table_counts(&self) -> [usize; 4] {
@@ -617,15 +654,59 @@ struct Arguments {
     testnet: bool,
     #[arg(env = "DGX_PLOTTER_FULL_GPU_TABLES", long)]
     full_gpu_tables: bool,
-    #[arg(env = "DGX_PLOTTER_MEMORY_MIB", long, default_value_t = 512)]
-    memory_mib: u64,
-    #[arg(env = "DGX_PLOTTER_MAX_ENTRIES", long, default_value_t = 4_194_304)]
-    max_entries: usize,
-    #[arg(env = "DGX_PLOTTER_MAX_WORK", long, default_value_t = 1_000_000_000)]
-    max_work: u64,
+    /// Managed memory budget in MiB. Defaults to 12288 for compact k28 strength-2 creation, 512 otherwise.
+    #[arg(env = "DGX_PLOTTER_MEMORY_MIB", long)]
+    memory_mib: Option<u64>,
+    /// Override the automatic table limit for compact k28 strength-2 creation. Otherwise defaults to 4194304.
+    #[arg(env = "DGX_PLOTTER_MAX_ENTRIES", long)]
+    max_entries: Option<usize>,
+    /// Work budget. Defaults to 10000000000 for compact k28 strength-2 creation, 1000000000 otherwise.
+    #[arg(env = "DGX_PLOTTER_MAX_WORK", long)]
+    max_work: Option<u64>,
 }
 
 impl Arguments {
+    fn compact_k28(&self) -> bool {
+        self.k == 28
+            && self.strength == 2
+            && !self.full_gpu_tables
+            && !self.probe_device
+            && self.prove_plot.is_none()
+    }
+
+    fn limits(&self) -> Result<PlotLimits, Error> {
+        let defaults = if self.compact_k28() {
+            PlotLimits {
+                memory_bytes: 12 << 30,
+                max_entries: full_resident::PREFERRED_ENTRIES,
+                max_work: 10_000_000_000,
+            }
+        } else {
+            PlotLimits::default()
+        };
+        Ok(PlotLimits {
+            memory_bytes: self
+                .memory_mib
+                .unwrap_or(defaults.memory_bytes >> 20)
+                .checked_mul(1 << 20)
+                .ok_or_else(|| Error::other("memory budget overflow"))?,
+            max_entries: self.max_entries.unwrap_or(defaults.max_entries),
+            max_work: self.max_work.unwrap_or(defaults.max_work),
+        })
+    }
+
+    fn device_limits(
+        &self,
+        context: &CudaContext,
+        mut limits: PlotLimits,
+        pack: bool,
+    ) -> Result<PlotLimits, Error> {
+        if self.compact_k28() && self.max_entries.is_none() {
+            limits.max_entries = full_resident::automatic_entries(context, limits, pack)?;
+        }
+        Ok(limits)
+    }
+
     fn validate_batch(&self) -> Result<(), Error> {
         if self.count == 1 {
             let packed_name = self
@@ -699,14 +780,7 @@ fn main() -> Result<(), Error> {
         println!("DGX_CUDA_DEVICE_V1\t{}\t{}", args.device, hex::encode(name));
         return Ok(());
     }
-    let limits = PlotLimits {
-        memory_bytes: args
-            .memory_mib
-            .checked_mul(1024 * 1024)
-            .ok_or_else(|| Error::other("memory budget overflow"))?,
-        max_entries: args.max_entries,
-        max_work: args.max_work,
-    };
+    let limits = args.limits()?;
     if let Some(path) = &args.prove_plot {
         let cancelled = AtomicBool::new(false);
         let mut plot = dg_xch_plotter::reader::PlotReader::open_for_challenge(
@@ -729,7 +803,7 @@ fn main() -> Result<(), Error> {
         for chain in plot.qualities(
             challenge,
             dg_xch_pos2::chainer::SearchLimits {
-                max_hashes: args.max_work,
+                max_hashes: limits.max_work,
                 max_results: 1024,
             },
             &cancelled,
@@ -794,14 +868,7 @@ fn main() -> Result<(), Error> {
         .ok_or_else(|| Error::other("output required"))?;
     let cancelled = AtomicBool::new(false);
     if args.count > 1 {
-        return batch::create(
-            &request,
-            output,
-            args.count,
-            args.device,
-            limits,
-            &cancelled,
-        );
+        return batch::create(&args, &request, output, limits, &cancelled);
     }
     if dg_xch_plotter::packed::destination(output) {
         return dgxp::create(&args, &request, output, limits, &cancelled);
@@ -829,12 +896,45 @@ fn main() -> Result<(), Error> {
                 );
             }
             let mut engine = CudaHasher::new(&params, args.device)?;
-            let plot = match full_resident::build_device(
-                engine.context.clone(),
-                &params,
-                limits,
-                &cancelled,
-            )? {
+            let pack =
+                args.compact_k28() && params.group_id().is_some() && packing::group_pack_enabled();
+            let limits = args.device_limits(&engine.context, limits, pack)?;
+            let device = if pack {
+                // Single files can reuse the same sort and index buffers as a batch.
+                let mut batch = full_resident::Batch::new(engine.context.clone(), limits);
+                match batch.try_build(&params, true, &cancelled)? {
+                    Some(full_resident::BatchPlot::Packed(encoded)) => {
+                        drop(batch);
+                        return encoded.write(
+                            output,
+                            &engine.context.default_stream(),
+                            &params,
+                            request.meta_group,
+                            memo,
+                            &cancelled,
+                        );
+                    }
+                    Some(full_resident::BatchPlot::Fragments(plot)) => {
+                        return plot.write_streaming(
+                            output,
+                            request.index,
+                            request.meta_group,
+                            memo,
+                            limits.memory_bytes,
+                            &cancelled,
+                        );
+                    }
+                    None => None,
+                }
+            } else {
+                full_resident::build_device(engine.context.clone(), &params, limits, &cancelled)?
+            };
+            let plot = match device {
+                // The device packer only accepts strength 2. Keep the GPU-built
+                // tables at higher strengths and use the shared compact writer.
+                Some(plot) if params.strength() != 2 => {
+                    PlotOutput::Host(plot.download(limits.memory_bytes, &cancelled)?)
+                }
                 Some(plot) => PlotOutput::Device(plot),
                 None => PlotOutput::Host(dg_xch_pos2::compact::CompactPlot::build_with_engine(
                     params,
@@ -1140,6 +1240,71 @@ mod tests {
         assert!(
             Arguments::try_parse_from(["plotter", "--probe-device", "--output", "plot"]).is_err()
         );
+    }
+
+    #[test]
+    fn automatic_limits_are_specific_to_compact_k28_creation() {
+        let parse = |extra: &[&str]| {
+            Arguments::try_parse_from(
+                [
+                    "plotter",
+                    "--output",
+                    "group.gplot",
+                    "--farmer-key",
+                    "unused",
+                    "--contract",
+                    "unused",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied()),
+            )
+            .unwrap()
+        };
+        let args = parse(&["--k", "28"]);
+        assert!(args.compact_k28());
+        assert!(args.max_entries.is_none());
+        let limits = args.limits().unwrap();
+        assert_eq!(limits.max_entries, full_resident::PREFERRED_ENTRIES);
+        assert_eq!(limits.memory_bytes, 12 << 30);
+        assert_eq!(limits.max_work, 10_000_000_000);
+        for args in [
+            parse(&["--k", "18"]),
+            parse(&["--k", "28", "--strength", "3"]),
+            parse(&["--k", "28", "--full-gpu-tables"]),
+            Arguments::try_parse_from(["plotter", "--probe-device", "--k", "28"]).unwrap(),
+            Arguments::try_parse_from([
+                "plotter",
+                "--prove-plot",
+                "group.gplot",
+                "--challenge",
+                "unused",
+                "--k",
+                "28",
+            ])
+            .unwrap(),
+        ] {
+            assert!(!args.compact_k28());
+            let limits = args.limits().unwrap();
+            assert_eq!(limits.max_entries, PlotLimits::default().max_entries);
+            assert_eq!(limits.memory_bytes, PlotLimits::default().memory_bytes);
+            assert_eq!(limits.max_work, PlotLimits::default().max_work);
+        }
+        let mut args = parse(&[
+            "--k",
+            "28",
+            "--max-entries",
+            "280000000",
+            "--memory-mib",
+            "8192",
+            "--max-work",
+            "123",
+        ]);
+        let limits = args.limits().unwrap();
+        assert_eq!(limits.max_entries, 280_000_000);
+        assert_eq!(limits.memory_bytes, 8 << 30);
+        assert_eq!(limits.max_work, 123);
+        args.memory_mib = Some(u64::MAX);
+        assert!(args.limits().is_err());
     }
 
     #[test]

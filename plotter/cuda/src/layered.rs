@@ -5,13 +5,15 @@ use crate::{
     gpu_error,
     layered_kernels::{OVERSIZED, kernels},
     packing::wait,
+    radix_kernels::kernels as radix,
     rectangle_kernels::LABELS,
 };
-use cuda_core::{DeviceBuffer, IntoResult, simt::LaunchConfig};
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer, IntoResult, simt::LaunchConfig};
 use dg_xch_plotter::packed::{LayeredMember, RectangleTable};
 use dg_xch_pos2::compute::{allocate, check_cancelled, config};
 use rayon::iter::{IndexedParallelIterator, repeat_n};
 use std::io::{Error, ErrorKind, Result};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -28,6 +30,84 @@ fn required(count: usize) -> u64 {
     let guide = 6 * LABELS as u64;
     let intervals = (count as u64 + count.min(BATCH) as u64) * RECORD as u64 + 3 * CLASSES as u64;
     guide.max(intervals) + (64 << 20)
+}
+
+fn fits_residual(count: usize, available: u64, free: u64) -> bool {
+    if count == 0 || count > u32::MAX as usize {
+        return false;
+    }
+    let entries = count as u64 * size_of::<[u32; 4]>() as u64;
+    // The interval phase covers the smaller temporary upload tile and
+    // the host fragments, which are released after the upload.
+    available >= entries + required(count) && free >= entries + LABELS as u64 + (64 << 20)
+}
+
+/// The detector needs two tables. Once the host has selected the patterns,
+/// only the residual table is needed for GPU interval computation.
+pub(super) fn encode_residual(
+    context: &Arc<CudaContext>,
+    member: LayeredMember,
+    memory: u64,
+    cancelled: &AtomicBool,
+) -> Result<LayeredMember> {
+    check_cancelled(cancelled)?;
+    let LayeredMember::Compact { table, plot } = member else {
+        return Ok(member);
+    };
+    let count = plot.fragments().len();
+    if plot.params().k() != 28
+        || table.fragments().is_empty()
+        || !fits_residual(
+            count,
+            memory.saturating_sub(table.memory_bytes()),
+            crate::free_device_bytes(context)?,
+        )
+    {
+        return Ok(LayeredMember::Compact { table, plot });
+    }
+    let stream = context.default_stream();
+    let device = DevicePlot {
+        context: context.clone(),
+        entries: upload_residual::<BATCH>(&stream, plot.fragments(), cancelled)?,
+        stream,
+        count,
+        params: plot.params().clone(),
+        table_counts: plot.table_counts,
+    };
+    drop(plot);
+    encode(device, table, memory, cancelled)
+}
+
+fn upload_residual<const TILE: usize>(
+    stream: &Arc<CudaStream>,
+    fragments: &[u64],
+    cancelled: &AtomicBool,
+) -> Result<DeviceBuffer<[u32; 4]>> {
+    const { assert!(TILE > 0 && TILE <= BATCH) }
+    let context = stream.context();
+    let module = radix::load(context).map_err(gpu_error)?;
+    let entries = DeviceBuffer::<[u32; 4]>::zeroed(stream, fragments.len()).map_err(gpu_error)?;
+    for (tile, values) in fragments.chunks(TILE).enumerate() {
+        check_cancelled(cancelled)?;
+        let input = DeviceBuffer::from_host(stream, values).map_err(gpu_error)?;
+        let rows = values.len() as u32;
+        let offset = (tile * TILE * size_of::<[u32; 4]>()) as u64;
+        // Each chunk writes its own rows in the fragments.len() allocation.
+        // The temporary input stays alive until the stream is drained.
+        unsafe {
+            module.radix_expand(
+                stream,
+                LaunchConfig::for_num_elems(rows),
+                input.cu_deviceptr() as *const u64,
+                (entries.cu_deviceptr() + offset) as *mut [u32; 4],
+                rows,
+                1,
+            )
+        }
+        .map_err(gpu_error)?;
+        wait(context, stream, cancelled)?;
+    }
+    Ok(entries)
 }
 
 fn degrees(
@@ -161,9 +241,8 @@ pub(super) fn encode(
             "invalid CUDA residual count",
         ));
     }
-    let available = memory
-        .saturating_sub(plot.entries.num_bytes() as u64)
-        .saturating_sub(table.memory_bytes());
+    let plot_budget = memory.saturating_sub(table.memory_bytes());
+    let available = plot_budget.saturating_sub(plot.entries.num_bytes() as u64);
     plot.context.bind_to_thread().map_err(gpu_error)?;
     plot.context.check_err().map_err(gpu_error)?;
     let mut free = 0;
@@ -176,7 +255,7 @@ pub(super) fn encode(
     if table.fragments().is_empty() || available < required(count) || free < LABELS + (64 << 20) {
         return Ok(LayeredMember::Compact {
             table,
-            plot: plot.download(cancelled)?,
+            plot: plot.download(plot_budget, cancelled)?,
         });
     }
     let start = Instant::now();
@@ -184,7 +263,7 @@ pub(super) fn encode(
     let Some(counts) = degrees(&plot, &module, cancelled)? else {
         return Ok(LayeredMember::Compact {
             table,
-            plot: plot.download(cancelled)?,
+            plot: plot.download(plot_budget, cancelled)?,
         });
     };
     let counted = start.elapsed();
@@ -228,11 +307,23 @@ pub(super) fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuda_core::CudaContext;
     use dg_xch_pos2::{ProofCore, ProofFragmentCodec, ProofParams};
     use std::collections::BTreeMap;
 
     const MASK: u64 = (1 << 28) - 1;
+
+    #[test]
+    fn host_selected_residual_requires_space_for_upload_and_encoding() {
+        let rows = 1 << 28;
+        let entries = (rows as u64) * 16;
+        let budget = entries + required(rows);
+        let free = entries + LABELS as u64 + (64 << 20);
+        assert!(fits_residual(rows, budget, free));
+        assert!(!fits_residual(rows, budget - 1, free));
+        assert!(!fits_residual(rows, budget, free - 1));
+        assert!(!fits_residual(0, budget, free));
+        assert!(!fits_residual(usize::MAX, budget, free));
+    }
 
     #[test]
     fn layered_transfer_budget_includes_host_and_device() {
@@ -289,17 +380,14 @@ mod tests {
         let params = ProofParams::for_group([0x4c; 32].into(), 3, 11, 28, 2)?;
         let codec = ProofCore::new(params.clone())?.fragment_codec;
         let device = |values: &[u64]| -> Result<DevicePlot> {
-            let entries: Vec<_> = values
-                .iter()
-                .map(|&v| [v as u32, (v >> 32) as u32, 0, 0])
-                .collect();
             Ok(DevicePlot {
                 context: context.clone(),
                 stream: stream.clone(),
-                entries: DeviceBuffer::from_host(&stream, &entries).map_err(gpu_error)?,
-                count: entries.len(),
+                // Exercise multiple uploads and a partial final tile.
+                entries: upload_residual::<127>(&stream, values, &cancelled)?,
+                count: values.len(),
                 params: params.clone(),
-                table_counts: [LABELS, 0, 0, entries.len()],
+                table_counts: [LABELS, 0, 0, values.len()],
             })
         };
         let mut original: Vec<u64> = (0..512).collect();

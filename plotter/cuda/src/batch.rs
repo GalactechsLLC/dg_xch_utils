@@ -1,17 +1,19 @@
 //! One CUDA producer and one publisher. A single reusable host slot bounds
 //! the queue and applies backpressure when durable storage is slower than CUDA.
-use crate::{full_resident, gpu_error, group_packing, packing};
-use cuda_core::{CudaContext, IntoResult, PinnedHostBuffer};
+use crate::{full_resident, gpu_error, packing};
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer, PinnedHostBuffer};
 use dg_xch_plotter::format::write_encoded_group;
 use dg_xch_plotter::{PlotRequest, PreparedGroup, SignatureProfile};
 use dg_xch_pos2::{compute::check_cancelled, plotting::PlotLimits};
 use std::io::{Error, ErrorKind, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::thread::{ScopedJoinHandle, scope};
 use std::time::Instant;
 
 const HOST_BYTES: usize = 1 << 30;
+const HOST_RESERVE: u64 = HOST_BYTES as u64 + (64 << 20);
 type Slot = PinnedHostBuffer<u8>;
 type Publisher<'a> = ScopedJoinHandle<'a, Result<Slot, Error>>;
 
@@ -21,19 +23,55 @@ fn finish(publisher: Publisher<'_>) -> Result<Slot, Error> {
         .map_err(|_| Error::other("plot publisher panicked"))?
 }
 
+fn download_stream(context: &Arc<CudaContext>) -> Result<Option<Arc<CudaStream>>, Error> {
+    match context.new_stream() {
+        Ok(stream) => Ok(Some(stream)),
+        Err(e) if e.0 == cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY => Ok(None),
+        Err(e) => Err(gpu_error(e)),
+    }
+}
+
+fn download(
+    stream: &CudaStream,
+    packed: &DeviceBuffer<u8>,
+    slot: &mut Slot,
+    bytes: usize,
+) -> Result<(), Error> {
+    if bytes > packed.len()
+        || bytes > slot.len()
+        || !Arc::ptr_eq(stream.context(), packed.context())
+        || !Arc::ptr_eq(stream.context(), slot.context())
+    {
+        return Err(Error::other("invalid CUDA batch transfer"));
+    }
+    stream.context().bind_to_thread().map_err(gpu_error)?;
+    // Only the encoded prefix is live. Keep the entire allocation intact
+    // so it can become the next match index as soon as the copy completes.
+    unsafe {
+        cuda_core::simt::memory::memcpy_dtoh_async(
+            slot.as_mut_ptr(),
+            packed.cu_deviceptr(),
+            bytes,
+            stream.cu_stream(),
+        )
+    }
+    .map_err(gpu_error)?;
+    stream.synchronize().map_err(gpu_error)
+}
+
 fn plot_name(plot_id: [u8; 32]) -> String {
     format!("{}.gplot", hex::encode(plot_id))
 }
 
 pub(super) fn create(
+    args: &crate::Arguments,
     request: &PlotRequest,
     directory: &Path,
-    count: u32,
-    device: usize,
     mut limits: PlotLimits,
     cancelled: &AtomicBool,
 ) -> Result<(), Error> {
     check_cancelled(cancelled)?;
+    let count = args.count;
     let started = Instant::now();
     let benchmark = std::env::var_os("DGX_POS2_BENCHMARK_BATCH").is_some();
     let report = move |ordinal: u32, bytes: u64, path: &Path, backend: &str| {
@@ -51,60 +89,57 @@ pub(super) fn create(
         // One pinned payload, offsets and directory can coexist with the next plot's tables.
         limits.memory_bytes = limits
             .memory_bytes
-            .checked_sub(HOST_BYTES as u64 + (64 << 20))
+            .checked_sub(HOST_RESERVE)
             .ok_or_else(|| {
                 Error::new(ErrorKind::InvalidInput, "insufficient batch memory budget")
             })?;
     }
-    let context = CudaContext::new(device).map_err(gpu_error)?;
+    let context = CudaContext::new(args.device).map_err(gpu_error)?;
+    let transfer = if group_pack && count > 1 {
+        download_stream(&context)?
+    } else {
+        None
+    };
+    // Size once, before the first workspace is allocated and reused.
+    let limits = args.device_limits(&context, limits, group_pack)?;
+    if std::env::var_os("DGX_POS2_PROFILE").is_some() {
+        eprintln!("pos2_cuda_batch overlap_download={}", transfer.is_some());
+    }
     let meta_group = request.meta_group;
     scope(|threads| {
         let mut pending: Option<Publisher<'_>> = None;
+        let mut batch = full_resident::Batch::new(context.clone(), limits);
         for ordinal in 1..=count {
             check_cancelled(cancelled)?;
             let job = PreparedGroup::new(request, SignatureProfile::Bls12381Aug)?;
             let path = directory.join(plot_name(job.params().plot_id().const_bytes()));
-            let plot =
-                full_resident::build_device(context.clone(), job.params(), limits, cancelled)?
-                    .ok_or_else(|| {
-                        Error::other("CUDA batch needs resident tables, try --memory-mib 12288")
-                    })?;
-            let encoded = if group_pack {
-                group_packing::encode(
-                    &context,
-                    &plot.stream,
-                    &plot.entries,
-                    plot.count,
-                    limits.memory_bytes,
-                    cancelled,
-                )?
-            } else {
-                None
-            };
+            // A failed download also disconnects the waiting producer. Join
+            // first so the caller sees the original CUDA or publication error.
+            let plot = batch.try_build(job.params(), group_pack, cancelled);
             let slot = pending.take().map(finish).transpose()?;
+            let plot = plot?.ok_or_else(|| {
+                Error::other("insufficient free VRAM or managed memory for CUDA batch tables")
+            })?;
             check_cancelled(cancelled)?;
-            let Some(encoded) = encoded else {
-                // The host writer still has access to the original resident fragments.
-                drop(slot);
-                let info = job.publish(&path, cancelled, |params, file, memo| {
-                    packing::write_streaming(
-                        file,
-                        plot.context,
-                        plot.stream,
-                        &plot.entries,
-                        plot.count,
-                        &params,
-                        0,
-                        meta_group,
-                        memo,
-                        limits.memory_bytes,
-                        cancelled,
-                    )
-                })?;
-                report(ordinal, info.file_bytes, &path, "fallback");
-                continue;
+            let encoded = match plot {
+                full_resident::BatchPlot::Packed(encoded) => encoded,
+                full_resident::BatchPlot::Fragments(plot) => {
+                    drop(slot);
+                    let info = job.publish(&path, cancelled, |_, file, memo| {
+                        plot.write_streaming(
+                            file,
+                            0,
+                            meta_group,
+                            memo,
+                            limits.memory_bytes,
+                            cancelled,
+                        )
+                    })?;
+                    report(ordinal, info.file_bytes, &path, "fallback");
+                    continue;
+                }
             };
-            let bytes = encoded.packed.len();
+            let bytes = encoded.bytes;
             let slot = match slot {
                 _ if bytes > HOST_BYTES => None,
                 Some(slot) => Some(slot),
@@ -124,43 +159,41 @@ pub(super) fn create(
                     eprintln!("pos2_cuda_group fallback=stream_transfer bytes={bytes}");
                 }
                 let info = job.publish(&path, cancelled, |params, file, memo| {
-                    write_encoded_group(
+                    encoded.write(
                         file,
+                        &context.default_stream(),
                         &params,
                         meta_group,
                         memo,
-                        &encoded.directory,
                         cancelled,
-                        |out| {
-                            group_packing::stream_payload(
-                                out,
-                                &plot.stream,
-                                &encoded.packed,
-                                cancelled,
-                            )
-                        },
                     )
                 })?;
                 report(ordinal, info.file_bytes, &path, "cuda");
                 continue;
             };
-            drop(plot);
             context.check_err().map_err(gpu_error)?;
             check_cancelled(cancelled)?;
-            // The producer owns the slot exclusively until the synchronous
-            // transfer completes. The publisher returns it after both fsyncs.
-            unsafe {
-                cuda_core::sys::cuMemcpyDtoH_v2(
-                    slot.as_mut_ptr().cast(),
-                    encoded.packed.cu_deviceptr(),
-                    bytes,
-                )
-            }
-            .result()
-            .map_err(gpu_error)?;
-            check_cancelled(cancelled)?;
             let encoded_directory = encoded.directory;
+            // Only the retained workspace owns an index suitable for reuse.
+            // A separately allocated payload still downloads synchronously.
+            let deferred = if let Some(stream) = transfer.as_deref()
+                && let Some(sender) = batch.recycle_index()
+            {
+                Some((stream, sender, encoded.packed))
+            } else {
+                download(&context.default_stream(), &encoded.packed, &mut slot, bytes)?;
+                None
+            };
             pending = Some(threads.spawn(move || {
+                if let Some((stream, sender, packed)) = deferred {
+                    download(stream, &packed, &mut slot, bytes)?;
+                    let index = packed
+                        .cast_chunks::<u32>()
+                        .map_err(|_| Error::other("invalid CUDA index allocation"))?;
+                    // A disconnected receiver means the producer already stopped.
+                    let _ = sender.send(index);
+                }
+                check_cancelled(cancelled)?;
                 let info = job.publish(&path, cancelled, |params, file, memo| {
                     write_encoded_group(
                         file,
@@ -185,6 +218,7 @@ pub(super) fn create(
         if let Some(writer) = pending {
             finish(writer)?;
         }
+        drop(batch);
         context.check_err().map_err(gpu_error)
     })
 }
@@ -197,5 +231,33 @@ mod tests {
     fn batch_names_keep_the_member_id() {
         let id = [0xab; 32];
         assert_eq!(plot_name(id), format!("{}.gplot", hex::encode(id)));
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected CUDA device"]
+    fn publisher_download_preserves_tail_and_reuses_slot() -> Result<(), Error> {
+        let device = std::env::var("DGX_CUDA_TEST_DEVICE")
+            .map_err(Error::other)?
+            .parse::<usize>()
+            .map_err(Error::other)?;
+        let context = CudaContext::new(device).map_err(gpu_error)?;
+        let transfer = context.new_stream().map_err(gpu_error)?;
+        let mut slot = Slot::zeroed(&context, 8192).map_err(gpu_error)?;
+        let mut expected = vec![0u8; slot.len()];
+        for (len, byte) in [(8192, 0x37), (4099, 0xa1)] {
+            expected[..len].fill(byte);
+            let packed = DeviceBuffer::from_host(&context.default_stream(), &vec![byte; 8192])
+                .map_err(gpu_error)?;
+            let stream = &transfer;
+            slot = scope(|threads| {
+                finish(threads.spawn(move || {
+                    download(stream, &packed, &mut slot, len)?;
+                    Ok(slot)
+                }))
+            })?;
+            assert!(transfer.query().map_err(gpu_error)?);
+            assert_eq!(slot.as_slice(), expected);
+        }
+        context.check_err().map_err(gpu_error)
     }
 }

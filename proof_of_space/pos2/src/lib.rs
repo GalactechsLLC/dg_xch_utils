@@ -23,6 +23,8 @@ pub mod vulkan;
 #[cfg(feature = "vulkan")]
 pub mod vulkan_full;
 #[cfg(feature = "vulkan")]
+pub mod vulkan_group;
+#[cfg(feature = "vulkan")]
 mod vulkan_packing;
 #[cfg(feature = "vulkan")]
 mod vulkan_radix;

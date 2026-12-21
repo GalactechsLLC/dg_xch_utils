@@ -93,12 +93,14 @@ impl Encoder<'_> {
                 self.context.check_err().map_err(gpu_error)?;
                 return Ok(member);
             }
-            // The detector declined this table. Nothing has been removed.
-            return LayeredMember::from_plot(
-                plot.download(self.cancelled)?,
+            // The original table is intact. Host selection can free enough
+            // VRAM to run the remaining encoding stages on this device.
+            let member = LayeredMember::from_plot(
+                plot.download(memory, self.cancelled)?,
                 memory,
                 self.cancelled,
-            );
+            )?;
+            return crate::layered::encode_residual(&self.context, member, memory, self.cancelled);
         }
         let mut engine = CudaHasher::with_context(&params, self.context.clone())?;
         let plot =
@@ -120,9 +122,10 @@ pub(super) fn create(
     } else {
         SignatureProfile::Bls12381Aug
     };
+    let context = CudaContext::new(args.device).map_err(gpu_error)?;
     let encoder = Encoder {
-        context: CudaContext::new(args.device).map_err(gpu_error)?,
-        limits,
+        limits: args.device_limits(&context, limits, false)?,
+        context,
         cancelled,
         accelerated: packing::group_pack_enabled(),
     };

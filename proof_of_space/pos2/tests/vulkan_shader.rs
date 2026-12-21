@@ -34,15 +34,27 @@ fn resident_k28_shader_validates_without_gpu() {
 
 #[test]
 fn resident_radix_shader_validates_with_subgroups() {
-    let source = include_str!("../src/vulkan_radix.wgsl");
-    let module = naga::front::wgsl::parse_str(source)
-        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
-    naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::SUBGROUP | naga::valid::Capabilities::SUBGROUP_BARRIER,
-    )
-    .validate(&module)
-    .expect("resident radix shader must validate with checked subgroup capabilities");
+    for source in [
+        concat!(
+            include_str!("../src/vulkan_radix_wide.wgsl"),
+            "\n",
+            include_str!("../src/vulkan_radix.wgsl")
+        ),
+        concat!(
+            include_str!("../src/vulkan_radix_pair.wgsl"),
+            "\n",
+            include_str!("../src/vulkan_radix.wgsl")
+        ),
+    ] {
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::SUBGROUP | naga::valid::Capabilities::SUBGROUP_BARRIER,
+        )
+        .validate(&module)
+        .expect("resident radix shader must validate with checked subgroup capabilities");
+    }
 }
 
 #[test]
