@@ -396,6 +396,73 @@ impl Sorter {
         }
     }
 
+    /// Sort the packed T0 prefix and restore full rows in the alternate
+    /// table. On insufficient scratch, return expanded rows for sort_initial.
+    #[cfg(feature = "cub")]
+    pub(super) fn try_cub_initial(
+        &mut self,
+        input: &mut DeviceBuffer<[u32; 4]>,
+        scratch: &mut DeviceBuffer<[u32; 4]>,
+        count: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<bool, Error> {
+        use std::ffi::c_void;
+        unsafe extern "C" {
+            fn dgx_cub_sort_initial(
+                input: *mut c_void,
+                scratch: *mut c_void,
+                count: u32,
+                bytes: usize,
+                errors: *mut u32,
+                stream: *mut c_void,
+                selected: *mut i32,
+            ) -> i32;
+        }
+        check_cancelled(cancelled)?;
+        if count != 1 << 28
+            || count > self.max_entries
+            || count > input.len()
+            || count > scratch.len()
+            || !Arc::ptr_eq(input.context(), &self.context)
+            || !Arc::ptr_eq(scratch.context(), &self.context)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid CUDA CUB T0 buffers",
+            ));
+        }
+        let mut selected = -1;
+        self.run(cancelled, |sorter| {
+            // SAFETY: Each distinct allocation holds count full rows, the
+            // packed prefix needs half the capacity, and count * 8 is aligned.
+            // The same stream finishes the sort before expansion, and run()
+            // drains that stream before the allocations can be reused.
+            let status = unsafe {
+                dgx_cub_sort_initial(
+                    input.cu_deviceptr() as *mut c_void,
+                    scratch.cu_deviceptr() as *mut c_void,
+                    count as u32,
+                    input.num_bytes(),
+                    sorter.errors.cu_deviceptr() as *mut u32,
+                    sorter.stream.cu_stream().cast(),
+                    &mut selected,
+                )
+            };
+            if status != 0 {
+                return Err(Error::other(format!(
+                    "CUDA CUB T0 failed with status {status}"
+                )));
+            }
+            Ok(())
+        })?;
+        match selected {
+            -1 | 1 => std::mem::swap(input, scratch),
+            0 => {}
+            _ => return Err(Error::other("invalid CUB T0 buffer selection")),
+        }
+        Ok(selected != -1)
+    }
+
     /// Use the previous match index as scratch. The next stage rebuilds
     /// every index entry or overwrites it with the encoded payload.
     #[cfg(feature = "cub")]

@@ -62,3 +62,47 @@ extern "C" int dgx_cub_sort(void *a, void *b, unsigned count, unsigned fragments
     }
     return sort_rows<uint4>(a, b, count, temp, available, errors, stream, selected);
 }
+
+namespace {
+__global__ void expand_initial(const uint64_t *packed, uint4 *full,
+                               unsigned count, unsigned *errors) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        uint64_t pair = packed[i];
+        unsigned x = static_cast<unsigned>(pair);
+        unsigned info = static_cast<unsigned>(pair >> 32);
+        if (info >= (1u << 28) || x >= (1u << 28)) atomicOr(errors, 1u);
+        full[i] = make_uint4(x, 0, info, 0);
+    }
+}
+} // namespace
+
+// T0 is generated directly as [x, info]. The upper half of A is idle
+// until expansion, so no sort stage touches a prior plot's payload.
+extern "C" int dgx_cub_sort_initial(void *a, void *b, unsigned count,
+                                    size_t input_bytes, unsigned *errors,
+                                    cudaStream_t stream, int *selected) {
+    if (count != (1u << 28) || input_bytes < sizeof(uint4) * count) {
+        return cudaErrorInvalidValue;
+    }
+    cub::DoubleBuffer<uint64_t> buffers(static_cast<uint64_t *>(a),
+                                        static_cast<uint64_t *>(b));
+    auto query = buffers;
+    size_t required = 0;
+    auto status = cub::DeviceRadixSort::SortKeys(nullptr, required, query,
+                                                 count, 32, 60, stream);
+    if (status != cudaSuccess) return status;
+    // Expansion alone leaves unsorted full rows in B for the Rust sorter.
+    *selected = -1;
+    size_t available = input_bytes - sizeof(uint64_t) * count;
+    if (required <= available) {
+        void *temp = static_cast<uint64_t *>(a) + count;
+        status = cub::DeviceRadixSort::SortKeys(temp, available, buffers,
+                                                count, 32, 60, stream);
+        if (status != cudaSuccess) return status;
+        *selected = buffers.selector ^ 1;
+    }
+    expand_initial<<<count / 256, 256, 0, stream>>>(
+        buffers.Current(), reinterpret_cast<uint4 *>(buffers.Alternate()), count, errors);
+    return cudaGetLastError();
+}

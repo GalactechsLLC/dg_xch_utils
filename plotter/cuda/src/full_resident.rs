@@ -743,7 +743,11 @@ fn build_tables(
     // keeps the match row stride until all live input has been retired.
     let emit_pairs = pack && gpu.mode == Mode::Full && params.strength() == 2 && coalesced;
     gpu.packed_fragments = split || emit_pairs;
-    if host || split {
+    let packed_initial = cfg!(feature = "cub")
+        && emit_pairs
+        && std::env::var("DGX_CUDA_CUB_T0").as_deref() == Ok("1")
+        && std::env::var("DGX_CUDA_CUB").map_or(true, |value| value != "0");
+    if host || split || packed_initial {
         gpu.parameters[25] |= PACK_ENDPOINTS;
     }
     if profile {
@@ -809,7 +813,19 @@ fn build_tables(
     }
     for table in 1..=3u32 {
         let started = Instant::now();
-        gpu.sort(count, table - 1, cancelled)?;
+        #[cfg(feature = "cub")]
+        let sorted = table == 1
+            && packed_initial
+            && gpu
+                .sorter
+                .try_cub_initial(&mut gpu.input, &mut gpu.scratch, count, cancelled)?;
+        #[cfg(not(feature = "cub"))]
+        let sorted = false;
+        if !sorted {
+            gpu.sort(count, table - 1, cancelled)?;
+        } else if profile {
+            eprintln!("pos2_cuda_resident cub_sort=0");
+        }
         if profile {
             eprintln!(
                 "pos2_cuda_resident sort_{} seconds={:.3}",
