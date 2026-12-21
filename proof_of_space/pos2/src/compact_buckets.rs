@@ -598,7 +598,19 @@ mod tests {
         let base = CompactPlot::memory_required(params.k(), limits.max_entries).unwrap();
         limits.memory_bytes = base + EXTRA_BYTES - 1;
         let reference = super::super::build(params.clone(), limits, &cancelled).unwrap();
-        limits.memory_bytes += 1 + 8 * (1u64 << params.k());
+        let cached = base + EXTRA_BYTES + 8 * (1u64 << params.k());
+        // Keep coverage of the lower-memory bucket layout in normal CI.
+        // The ignored K28 test compares just the radix and cached outputs.
+        if params.k() < 28 {
+            for budget in [base + EXTRA_BYTES, cached - 1] {
+                limits.memory_bytes = budget;
+                let bucketed = super::super::build(params.clone(), limits, &cancelled).unwrap();
+                assert_eq!(bucketed.params(), reference.params());
+                assert_eq!(bucketed.table_counts, reference.table_counts);
+                assert!(bucketed.fragments() == reference.fragments());
+            }
+        }
+        limits.memory_bytes = cached;
         let candidate = super::super::build(params, limits, &cancelled).unwrap();
         assert_eq!(candidate.params(), reference.params());
         assert_eq!(candidate.table_counts, reference.table_counts);
