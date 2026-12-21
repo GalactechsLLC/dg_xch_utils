@@ -22,6 +22,7 @@ const MAX_SYMBOL: u32 = 177;
 const BATCH_VALUES: usize = 262_144;
 const BATCH_REGIONS: usize = 4096;
 const MAX_ENCODERS: usize = 32;
+const MAX_SORTED_ENCODERS: usize = 64;
 const OUTPUT_BUFFER_BYTES: usize = 256 * 1024;
 
 fn normalized_counts() -> [i16; 256] {
@@ -75,6 +76,19 @@ impl Writer {
         }
         self.put((1u64 << q) - 1, q as u32 + 1);
         Ok(())
+    }
+
+    #[inline]
+    fn field_and_unary(&mut self, value: u64, width: u32, q: u64) -> Result<(), Error> {
+        // Pack the field, q one bits and the terminating zero in a single append.
+        if q < u64::from(64 - width) {
+            let field = value & ((1u64 << width) - 1);
+            self.put(field | (((1u64 << q) - 1) << width), width + q as u32 + 1);
+            Ok(())
+        } else {
+            self.put(value, width);
+            self.unary(q)
+        }
     }
 }
 
@@ -511,6 +525,8 @@ fn decode_chunk(
     Ok(GroupChunk { fragments, bounds })
 }
 
+// Keep adjacent workers' frequently updated vector headers off the same cache line.
+#[repr(align(64))]
 #[derive(Default)]
 struct Encoder {
     high: Vec<u8>,
@@ -525,14 +541,27 @@ impl Encoder {
         &mut self,
         regions: impl Iterator<Item = (u64, &'a [u64])>,
         k: u8,
+        group_size: u16,
         table: &CTable,
         cancelled: &AtomicBool,
     ) -> Result<(), Error> {
         self.payload.clear();
         self.sizes.clear();
         let low_bits = u32::from(k - 8);
+        let limit = max_chunk_fragments(k, group_size);
         for (base, values) in regions {
             check_cancelled(cancelled)?;
+            // Reject impossible regions before allocating their encoding.
+            // A long run of duplicate fragments still counts only once.
+            if values.len() > limit
+                && values
+                    .windows(2)
+                    .filter(|p| p[0] != p[1])
+                    .nth(limit - 1)
+                    .is_some()
+            {
+                return Err(invalid("group chunk has too many distinct fragments"));
+            }
             self.high.clear();
             self.low.bytes.clear();
             let mut prev = base;
@@ -546,8 +575,7 @@ impl Encoder {
                 prev = v;
                 let upper = delta >> low_bits;
                 self.high.push((upper % 178) as u8);
-                self.low.put(delta, low_bits);
-                self.low.unary(upper / 178)?;
+                self.low.field_and_unary(delta, low_bits, upper / 178)?;
             }
             self.low.finish();
             compress_using_ctable_into(&self.high, table, &mut self.ans)?;
@@ -636,10 +664,9 @@ pub(crate) fn write_header(
 }
 
 fn index_size(index: &mut Writer, size: u64, expected: u64, rice: u32) -> Result<(), Error> {
-    index.put(u64::from(size < expected), 1);
     let magnitude = size.abs_diff(expected);
-    index.put(magnitude, rice);
-    index.unary(magnitude >> rice)
+    let field = (magnitude << 1) | u64::from(size < expected);
+    index.field_and_unary(field, rice + 1, magnitude >> rice)
 }
 
 /// Publish pre-encoded regions of one grouped plot in canonical order. Offsets
@@ -704,32 +731,38 @@ pub(crate) fn write(
         group_size,
         memo,
         cancelled,
-        |chunks, encoders, table| {
-            values.clear();
-            bounds.clear();
-            bounds.push(0);
-            for chunk in chunks {
-                check_cancelled(cancelled)?;
-                fill(chunk, &mut values)?;
-                bounds.push(values.len());
-                if values.len() >= BATCH_VALUES {
-                    break;
+        |chunks, table, emit| {
+            let mut encoders: [Encoder; MAX_ENCODERS] = std::array::from_fn(|_| Encoder::default());
+            let mut start = 0;
+            while start < chunks {
+                values.clear();
+                bounds.clear();
+                bounds.push(0);
+                for chunk in start..(start + BATCH_REGIONS as u64).min(chunks) {
+                    check_cancelled(cancelled)?;
+                    fill(chunk, &mut values)?;
+                    bounds.push(values.len());
+                    if values.len() >= BATCH_VALUES {
+                        break;
+                    }
                 }
+                let regions = bounds.len() - 1;
+                let jobs = MAX_ENCODERS.min(regions);
+                encoders[..jobs]
+                    .par_iter_mut()
+                    .enumerate()
+                    .try_for_each(|(i, encoder)| {
+                        let first = i * regions / jobs;
+                        let end = (i + 1) * regions / jobs;
+                        let run = bounds[first..=end]
+                            .windows(2)
+                            .map(|b| (0, &values[b[0]..b[1]]));
+                        encoder.encode(run, params.k(), group_size, table, cancelled)
+                    })?;
+                emit(&encoders[..jobs])?;
+                start += regions as u64;
             }
-            let regions = bounds.len() - 1;
-            let jobs = MAX_ENCODERS.min(regions);
-            encoders[..jobs]
-                .par_iter_mut()
-                .enumerate()
-                .try_for_each(|(i, encoder)| {
-                    let first = i * regions / jobs;
-                    let end = (i + 1) * regions / jobs;
-                    let run = bounds[first..=end]
-                        .windows(2)
-                        .map(|b| (0, &values[b[0]..b[1]]));
-                    encoder.encode(run, params.k(), table, cancelled)
-                })?;
-            Ok(regions)
+            Ok(())
         },
     )
 }
@@ -745,7 +778,6 @@ pub(crate) fn write_sorted(
     cancelled: &AtomicBool,
 ) -> Result<(), Error> {
     let params = plot.params();
-    let shift = params.k() + 6;
     let mut remaining = plot.fragments();
     write_batches(
         output,
@@ -754,39 +786,82 @@ pub(crate) fn write_sorted(
         1,
         memo,
         cancelled,
-        |chunks, encoders, table| {
-            // Apply the same two limits as the streaming writer, always
-            // finishing the region containing the last budgeted fragment.
-            let mut end = chunks.end;
-            if let Some(&last) = remaining.get(BATCH_VALUES - 1) {
-                end = end.min((last >> shift) + 1);
-            }
-            let regions = (end - chunks.start) as usize;
-            let count = remaining.partition_point(|&v| v < end << shift);
-            let (batch, tail) = remaining.split_at(count);
-            remaining = tail;
-            let jobs = MAX_ENCODERS.min(regions);
-            encoders[..jobs]
-                .par_iter_mut()
-                .enumerate()
-                .try_for_each(|(i, encoder)| {
-                    let first = chunks.start + (i * regions / jobs) as u64;
-                    let stop = chunks.start + ((i + 1) * regions / jobs) as u64;
-                    let start = batch.partition_point(|&v| v < first << shift);
-                    let mut rows = &batch[start..];
-                    let run = (first..stop).map(|chunk| {
-                        let limit = (chunk + 1) << shift;
-                        let len = rows.iter().position(|&v| v >= limit).unwrap_or(rows.len());
-                        let (values, rest) = rows.split_at(len);
-                        rows = rest;
-                        (chunk << shift, values)
-                    });
-                    encoder.encode(run, params.k(), table, cancelled)
+        |chunks, table, emit| {
+            let jobs = rayon::current_num_threads().clamp(MAX_ENCODERS, MAX_SORTED_ENCODERS);
+            let mut storage = allocate(2 * jobs)?;
+            storage.resize_with(2 * jobs, Encoder::default);
+            let (mut current, mut next) = storage.split_at_mut(jobs);
+            let mut encode = |start: u64, encoders: &mut [Encoder]| {
+                let stop = (start + BATCH_REGIONS as u64).min(chunks);
+                encode_sorted_batch(
+                    &mut remaining,
+                    start..stop,
+                    encoders,
+                    params.k(),
+                    table,
+                    cancelled,
+                )
+            };
+            // No staging copy is needed here. Use that space for one batch
+            // of lookahead, keeping the non-Send output on the calling thread.
+            let mut regions = encode(0, current)?;
+            let mut start = regions as u64;
+            while start < chunks {
+                let mut pending = Ok(0);
+                rayon::in_place_scope(|scope| {
+                    scope.spawn(|_| pending = encode(start, next));
+                    emit(&current[..jobs.min(regions)])
                 })?;
-            Ok(regions)
+                regions = pending?;
+                start += regions as u64;
+                std::mem::swap(&mut current, &mut next);
+            }
+            emit(&current[..jobs.min(regions)])
         },
     )
 }
+
+fn encode_sorted_batch(
+    remaining: &mut &[u64],
+    chunks: std::ops::Range<u64>,
+    encoders: &mut [Encoder],
+    k: u8,
+    table: &CTable,
+    cancelled: &AtomicBool,
+) -> Result<usize, Error> {
+    // As in the streaming writer, finish the region containing the last
+    // budgeted fragment, even if the distribution is skewed.
+    let shift = k + 6;
+    let mut end = chunks.end;
+    if let Some(&last) = remaining.get(BATCH_VALUES - 1) {
+        end = end.min((last >> shift) + 1);
+    }
+    let regions = (end - chunks.start) as usize;
+    let count = remaining.partition_point(|&v| v < end << shift);
+    let (batch, tail) = remaining.split_at(count);
+    *remaining = tail;
+    let jobs = encoders.len().min(regions);
+    encoders[..jobs]
+        .par_iter_mut()
+        .enumerate()
+        .try_for_each(|(i, encoder)| {
+            let first = chunks.start + (i * regions / jobs) as u64;
+            let stop = chunks.start + ((i + 1) * regions / jobs) as u64;
+            let start = batch.partition_point(|&v| v < first << shift);
+            let mut rows = &batch[start..];
+            let run = (first..stop).map(|chunk| {
+                let limit = (chunk + 1) << shift;
+                let len = rows.iter().position(|&v| v >= limit).unwrap_or(rows.len());
+                let (values, rest) = rows.split_at(len);
+                rows = rest;
+                (chunk << shift, values)
+            });
+            encoder.encode(run, k, 1, table, cancelled)
+        })?;
+    Ok(regions)
+}
+
+type Emit<'a> = dyn FnMut(&[Encoder]) -> Result<(), Error> + 'a;
 
 fn write_batches(
     output: &mut (impl Write + Seek),
@@ -795,7 +870,7 @@ fn write_batches(
     group_size: u16,
     memo: &[u8],
     cancelled: &AtomicBool,
-    mut encode: impl FnMut(std::ops::Range<u64>, &mut [Encoder], &CTable) -> Result<usize, Error>,
+    encode: impl FnOnce(u64, &CTable, &mut Emit<'_>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     check_cancelled(cancelled)?;
     // Keep the plot-local master key out of the payload buffer, including
@@ -807,15 +882,10 @@ fn write_batches(
     let chunks = 1u64 << (params.k() - 6);
     let (expected, rice) = index_params(group_size);
     let mut index = Writer::default();
-    let mut encoders: [Encoder; MAX_ENCODERS] = std::array::from_fn(|_| Encoder::default());
-    let mut chunk = 0;
-    while chunk < chunks {
+    encode(chunks, &table, &mut |active| {
         // Each encoder owns a contiguous run. Only the caller writes the
         // payload and the continuous Rice bitstream, both in original order.
-        let end = (chunk + BATCH_REGIONS as u64).min(chunks);
-        let regions = encode(chunk..end, &mut encoders, &table)?;
-        chunk += regions as u64;
-        for encoder in encoders.iter().take(regions) {
+        for encoder in active {
             check_cancelled(cancelled)?;
             output.write_all(&encoder.payload)?;
             offset = offset
@@ -825,7 +895,8 @@ fn write_batches(
                 index_size(&mut index, size, expected, rice)?;
             }
         }
-    }
+        Ok(())
+    })?;
     check_cancelled(cancelled)?;
     index.finish();
     output.write_all(&index.bytes)?;
@@ -857,6 +928,24 @@ mod tests {
 
     fn fixture(size: u16) -> (Vec<u8>, Vec<u64>) {
         fixture_for_memo(size, memo(), crate::SignatureProfile::Bls12381Aug)
+    }
+
+    #[test]
+    fn combined_group_writes_match_separate_fields_across_word_boundaries() {
+        let mut packed = Writer::default();
+        let mut reference = Writer::default();
+        for width in 1..=20 {
+            for q in 0..=63 {
+                let value = !q;
+                packed.field_and_unary(value, width, q).unwrap();
+                reference.put(value, width);
+                reference.unary(q).unwrap();
+            }
+        }
+        packed.finish();
+        reference.finish();
+        assert_eq!(packed.bytes, reference.bytes);
+        assert!(packed.field_and_unary(0, 20, 64).is_err());
     }
 
     #[test]
@@ -1026,10 +1115,11 @@ mod tests {
         .unwrap();
         let mut borrowed = TestOutput::default();
         crate::format::write_compact(&mut borrowed, &compact, 0, 0, &memo, &cancelled).unwrap();
-        assert_eq!(borrowed.writes, dest.writes);
         assert_eq!(borrowed.inner, dest.inner);
-        // Eight direct header writes, then buffered payload and index writes.
+        // The two paths may split work across different numbers of encoders.
+        // Both coalesce payload and index writes after eight header writes.
         assert!(dest.writes < 24);
+        assert!(borrowed.writes < 24);
         let bytes = dest.inner.get_ref().len() as u64;
         assert_eq!(dest.inner.position(), bytes);
         let info = inspect(&mut dest.inner, bytes).unwrap();
@@ -1044,6 +1134,60 @@ mod tests {
                     .eq(region(chunk).map(|v| v + chunk * span))
             );
         }
+    }
+
+    #[test]
+    fn rejects_impossible_distinct_counts_before_encoding() {
+        let mut encoder = Encoder::default();
+        let table = build_ctable(&normalized_counts(), MAX_SYMBOL, LOG).unwrap();
+        let values: Vec<_> = (0..=max_chunk_fragments(28, 1) as u64).collect();
+        let cancelled = AtomicBool::new(false);
+        let err = encoder
+            .encode(
+                std::iter::once((0, values.as_slice())),
+                28,
+                1,
+                &table,
+                &cancelled,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(encoder.high.is_empty());
+    }
+
+    #[test]
+    fn sorted_writer_handles_one_worker_and_a_region_larger_than_the_batch() {
+        let (expected, values) = fixture(1);
+        let memo = memo();
+        let id = crate::group_id_for_profile(&memo, 2, Default::default()).unwrap();
+        let params = ProofParams::for_group(id, 0, 0, 18, 2).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let write_skewed = |chunks: u64| -> Result<Vec<u8>, Error> {
+            // Duplicates force the first batch to end after just one region.
+            // The remaining distinct values still have to be encoded with it.
+            let mut fragments = vec![values[0]; BATCH_VALUES + 1];
+            for chunk in 0..chunks {
+                fragments.extend(values.iter().map(|v| v + (chunk << 24)));
+            }
+            let counts = [1 << 18, 0, 0, fragments.len()];
+            let plot = dg_xch_pos2::compact::CompactPlot::from_sorted_fragments(
+                params.clone(),
+                fragments,
+                counts,
+                &cancelled,
+            )?;
+            let mut output = Cursor::new(Vec::new());
+            pool.install(|| write_sorted(&mut output, &plot, 0, &memo, &cancelled))?;
+            Ok(output.into_inner())
+        };
+        assert_eq!(write_skewed(4096).unwrap(), expected);
+        // A missing final region fails in the lookahead batch.
+        let error = write_skewed(4095).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]
