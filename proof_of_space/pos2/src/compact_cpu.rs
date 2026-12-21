@@ -367,7 +367,13 @@ fn build_inner(
         },
     );
     if !accelerated && limits.memory_bytes - required >= buckets::EXTRA_BYTES {
-        return buckets::build(params, &context, workers, initial);
+        return buckets::build(
+            params,
+            &context,
+            workers,
+            initial,
+            limits.memory_bytes - required,
+        );
     }
     let profile = std::env::var_os("DGX_POS2_PROFILE").is_some();
     let profile_name = if accelerated {

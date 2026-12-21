@@ -93,9 +93,122 @@ fn output<T>() -> Result<Output<T>, Error> {
     Ok(parts)
 }
 
+// A target currently costs one random offset lookup and a dependent
+// payload lookup. Fit the local offsets and most payloads in one line.
+// The first table groups eight keys. The later tables group four.
+#[repr(C, align(64))]
+struct Line {
+    ends: u32,
+    words: [u32; 15],
+}
+
+impl Line {
+    // The end for key zero cannot exceed the end for key one.
+    const EXTERNAL: u32 = 0x0f;
+
+    const fn width<const N: usize>() -> usize {
+        if N == 1 { 8 } else { 4 }
+    }
+
+    fn pack<const N: usize>(offsets: &[u32], rows: &[Payload<N>]) -> Self {
+        let mut line = Self {
+            ends: 0,
+            words: [0; 15],
+        };
+        let first = offsets[0] as usize;
+        let end = offsets[Self::width::<N>()] as usize;
+        if end - first > 15 / N {
+            // Keep full-width offsets into the original rows. No hit
+            // limit and no separate allocation for overfull lines.
+            line.ends = Self::EXTERNAL;
+            line.words[..offsets.len()].copy_from_slice(offsets);
+        } else {
+            for (key, &offset) in offsets[1..].iter().enumerate() {
+                line.ends |= (offset - offsets[0]) << (4 * key);
+            }
+            let data = rows[first..end].as_flattened();
+            line.words[..data.len()].copy_from_slice(data);
+        }
+        line
+    }
+
+    #[inline]
+    fn lookup<'a, const N: usize>(
+        &'a self,
+        key: usize,
+        rows: impl FnOnce() -> &'a [Payload<N>],
+    ) -> &'a [Payload<N>] {
+        let slot = key % Self::width::<N>();
+        if self.ends == Self::EXTERNAL {
+            let hits = &rows()[self.words[slot] as usize..self.words[slot + 1] as usize];
+            prefetch(hits.as_ptr());
+            hits
+        } else {
+            // A leading zero nibble supplies the first start offset.
+            let pair = (u64::from(self.ends) << 4) >> (4 * slot);
+            let first = (pair & 15) as usize;
+            let end = ((pair >> 4) & 15) as usize;
+            &self.words.as_chunks::<N>().0[first..end]
+        }
+    }
+}
+
 struct Partition<const N: usize> {
     offsets: Vec<u32>,
     rows: Vec<Payload<N>>,
+}
+
+// A contiguous directory avoids a second address lookup per prefetch.
+// Linux can optionally coalesce its pages without changing the host policy.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn hint_lines(lines: &mut [std::mem::MaybeUninit<Line>]) {
+    use std::ffi::{c_int, c_void};
+    unsafe extern "C" {
+        fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
+    }
+    const MADV_HUGEPAGE: c_int = 14;
+    const CHUNK: usize = 2 << 20;
+    let start = lines.as_mut_ptr().cast::<u8>();
+    let skip = start.align_offset(CHUNK);
+    let length = std::mem::size_of_val(lines).saturating_sub(skip) / CHUNK * CHUNK;
+    if length > 0 {
+        // SAFETY: the range contains only complete 2 MiB chunks owned
+        // by this Vec. MADV_HUGEPAGE is advisory and never discards data.
+        unsafe {
+            madvise(start.add(skip).cast(), length, MADV_HUGEPAGE);
+        }
+    }
+}
+
+fn pack_lines<const N: usize>(
+    parts: &mut [Partition<N>],
+    cancelled: &AtomicBool,
+) -> Result<Vec<Line>, Error> {
+    let width = Line::width::<N>();
+    let per_part = (parts[0].offsets.len() - 1) / width;
+    let count = per_part * parts.len();
+    let mut lines = allocate::<Line>(count)?;
+    let spare = &mut lines.spare_capacity_mut()[..count];
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    hint_lines(spare);
+    spare
+        .par_chunks_exact_mut(per_part)
+        .zip_eq(parts.par_iter_mut())
+        .try_for_each(|(chunk, part)| -> Result<(), Error> {
+            check_cancelled(cancelled)?;
+            for (i, destination) in chunk.iter_mut().enumerate() {
+                let slot = i * width;
+                destination.write(Line::pack(&part.offsets[slot..=slot + width], &part.rows));
+            }
+            part.offsets = Vec::new();
+            Ok(())
+        })?;
+    // SAFETY: count is a multiple of per_part and each slot in every
+    // chunk was initialized before successful completion of try_for_each.
+    unsafe {
+        lines.set_len(count);
+    }
+    Ok(lines)
 }
 
 fn index<const N: usize>(
@@ -176,7 +289,9 @@ fn generate(
 
 struct Pairs<const N: usize, T> {
     valid: Vec<(usize, T)>,
-    data: Vec<(Payload<N>, Payload<N>)>,
+    // The input lanes already carry both metadata values. Only table
+    // three needs additional x bits for the surviving pairs.
+    x_bits: Vec<(u32, u32)>,
     hashes: HashBatch,
 }
 
@@ -188,18 +303,25 @@ impl<const N: usize, T> Pairs<N, T> {
         output: &mut Output<T>,
         pack: &impl Fn(Record) -> (usize, T),
     ) -> Result<(), Error> {
-        if self.data.is_empty() {
+        if self.hashes.inputs.is_empty() {
             return Ok(());
         }
-        context.charge(self.data.len() as u64)?;
+        context.charge(self.hashes.inputs.len() as u64)?;
         self.hashes.hash(context, 16)?;
-        for ((left, right), lanes) in self.data.iter().zip(&self.hashes.output) {
+        for (i, (&[a, b, c, d], &lanes)) in self
+            .hashes
+            .inputs
+            .iter()
+            .zip(&self.hashes.output)
+            .enumerate()
+        {
+            let (x, y) = if N == 3 { self.x_bits[i] } else { (0, 0) };
             let result = device::pair_fields_from_hash(
                 context.configuration,
                 N as u32,
-                record(*left),
-                record(*right),
-                *lanes,
+                record([a, b, x]),
+                record([c, d, y]),
+                lanes,
             );
             if result.valid != 0 {
                 self.valid.push(pack(result));
@@ -213,13 +335,13 @@ impl<const N: usize, T> Pairs<N, T> {
         for (part, row) in self.valid.drain(..) {
             output[part].push(row)?;
         }
-        self.data.clear();
+        self.x_bits.clear();
         self.hashes.inputs.clear();
         Ok(())
     }
 }
 
-fn stage<const N: usize, T: Send>(
+fn stage<const CACHED: bool, const N: usize, T: Send>(
     context: &Context<'_, '_>,
     input: Vec<Output<Tagged<N>>>,
     counts: &mut [usize; 4],
@@ -231,8 +353,13 @@ fn stage<const N: usize, T: Send>(
     let profile = std::env::var_os("DGX_POS2_PROFILE").is_some();
     context.charge(counts[N - 1] as u64 * KEYS as u64)?;
     let start = Instant::now();
-    let parts = index(&input, shift, context.cancelled)?;
+    let mut parts = index(&input, shift, context.cancelled)?;
     drop(input);
+    let lines = if CACHED {
+        pack_lines(&mut parts, context.cancelled)?
+    } else {
+        Vec::new()
+    };
     if profile {
         eprintln!(
             "pos2_cpu index_{N} seconds={:.3}",
@@ -248,8 +375,8 @@ fn stage<const N: usize, T: Send>(
             let mut targets = HashBatch::new(BATCH)?;
             let mut ranges = allocate(BATCH)?;
             let mut lookups = allocate(BATCH)?;
-            let mut pairs = Pairs {
-                data: allocate(BATCH)?,
+            let mut pairs = Pairs::<N, _> {
+                x_bits: allocate(if N == 3 { BATCH } else { 0 })?,
                 hashes: HashBatch::new(BATCH)?,
                 valid: allocate(BATCH)?,
             };
@@ -266,14 +393,14 @@ fn stage<const N: usize, T: Send>(
                     targets.inputs.clear();
                     for &row in rows {
                         let meta = record(row).meta;
-                        for key in 0..KEYS {
-                            targets.inputs.push([
-                                N as u32,
-                                key as u32,
-                                meta as u32,
-                                (meta >> 32) as u32,
-                            ]);
-                        }
+                        let a = meta as u32;
+                        let b = (meta >> 32) as u32;
+                        targets.inputs.extend_from_slice(&[
+                            [N as u32, 0, a, b],
+                            [N as u32, 1, a, b],
+                            [N as u32, 2, a, b],
+                            [N as u32, 3, a, b],
+                        ]);
                     }
                     targets.hash(context, 16)?;
                     // Gather offsets before visiting payloads so independent
@@ -288,33 +415,45 @@ fn stage<const N: usize, T: Send>(
                             (i % KEYS) as u32,
                             lanes[0],
                         );
-                        let bucket = (target >> shift) as usize;
-                        let slot = target as usize & mask;
-                        let offsets = &parts[bucket].offsets;
-                        prefetch(&offsets[slot]);
-                        lookups.push((bucket, slot));
+                        if CACHED {
+                            prefetch(&lines[target as usize / Line::width::<N>()]);
+                        } else {
+                            prefetch(
+                                &parts[(target >> shift) as usize].offsets[target as usize & mask],
+                            );
+                        }
+                        lookups.push(target);
                     }
-                    for &(bucket, slot) in &lookups {
-                        let part = &parts[bucket];
-                        let first = part.offsets[slot] as usize;
-                        let end = part.offsets[slot + 1] as usize;
-                        let hits = &part.rows[first..end];
-                        prefetch(hits.as_ptr());
-                        ranges.push(hits);
+                    for &target in &lookups {
+                        let bucket = (target >> shift) as usize;
+                        if CACHED {
+                            let line = &lines[target as usize / Line::width::<N>()];
+                            ranges.push(line.lookup(target as usize, || &parts[bucket].rows));
+                        } else {
+                            let slot = target as usize & mask;
+                            let part = &parts[bucket];
+                            let first = part.offsets[slot] as usize;
+                            let end = part.offsets[slot + 1] as usize;
+                            let hits = &part.rows[first..end];
+                            prefetch(hits.as_ptr());
+                            ranges.push(hits);
+                        }
                     }
                     for (i, &hits) in ranges.iter().enumerate() {
                         let left = rows[i / KEYS];
                         let a = record(left).meta;
                         for &right in hits {
                             let b = record(right).meta;
-                            pairs.data.push((left, right));
+                            if N == 3 {
+                                pairs.x_bits.push((left[2], right[2]));
+                            }
                             pairs.hashes.inputs.push([
                                 a as u32,
                                 (a >> 32) as u32,
                                 b as u32,
                                 (b >> 32) as u32,
                             ]);
-                            if pairs.data.len() == BATCH {
+                            if pairs.hashes.inputs.len() == BATCH {
                                 pairs.flush(context, &remaining, &mut out, &pack)?;
                             }
                         }
@@ -365,7 +504,26 @@ fn finish(parts: &[Output<u64>], count: usize, cancelled: &AtomicBool) -> Result
     Ok(fragments)
 }
 
+// Lines are built after dropping the incoming tagged pages. At most
+// 16 bytes per key coexist with 12 bytes per row and 4-byte offsets
+// during conversion. Matching peaks at T2 with 16 bytes per key,
+// 8 per input row and 16 per output row. The preflight budgets 32
+// bytes per capacity row, so reserve 8 more per key for this variant.
 pub(super) fn build(
+    params: ProofParams,
+    context: &Context<'_, '_>,
+    workers: usize,
+    initial: usize,
+    headroom: u64,
+) -> Result<CompactPlot, Error> {
+    if headroom >= EXTRA_BYTES + 8 * initial as u64 {
+        build_inner::<true>(params, context, workers, initial)
+    } else {
+        build_inner::<false>(params, context, workers, initial)
+    }
+}
+
+fn build_inner<const CACHED: bool>(
     params: ProofParams,
     context: &Context<'_, '_>,
     workers: usize,
@@ -384,7 +542,7 @@ pub(super) fn build(
         );
     }
     let shift = context.configuration.k - PREFIX;
-    let first = stage(context, generated, &mut counts, |row| {
+    let first = stage::<CACHED, _, _>(context, generated, &mut counts, |row| {
         (
             (row.info >> shift) as usize,
             Tagged {
@@ -393,7 +551,7 @@ pub(super) fn build(
             },
         )
     })?;
-    let second = stage(context, first, &mut counts, |row| {
+    let second = stage::<CACHED, _, _>(context, first, &mut counts, |row| {
         (
             (row.info >> shift) as usize,
             Tagged {
@@ -402,7 +560,7 @@ pub(super) fn build(
             },
         )
     })?;
-    let fragments = stage(context, second, &mut counts, |row| {
+    let fragments = stage::<CACHED, _, _>(context, second, &mut counts, |row| {
         (
             (row.fragment >> (2 * context.configuration.k - PREFIX)) as usize,
             row.fragment,
@@ -440,7 +598,7 @@ mod tests {
         let base = CompactPlot::memory_required(params.k(), limits.max_entries).unwrap();
         limits.memory_bytes = base + EXTRA_BYTES - 1;
         let reference = super::super::build(params.clone(), limits, &cancelled).unwrap();
-        limits.memory_bytes += 1;
+        limits.memory_bytes += 1 + 8 * (1u64 << params.k());
         let candidate = super::super::build(params, limits, &cancelled).unwrap();
         assert_eq!(candidate.params(), reference.params());
         assert_eq!(candidate.table_counts, reference.table_counts);
@@ -463,6 +621,26 @@ mod tests {
     #[ignore = "full K28 CPU equivalence check, run in release mode with at least 16 GiB free"]
     fn k28_bucketed_matches_radix() {
         compare(ProofParams::for_group([7; 32].into(), 0, 0, 28, 2).unwrap());
+    }
+
+    #[test]
+    fn cache_lines_include_every_payload_and_preserve_overflow() {
+        fn check<const N: usize>(offsets: &[u32], external: bool) {
+            let rows: Vec<Payload<N>> = (0..*offsets.last().unwrap()).map(|i| [i; N]).collect();
+            let line = Line::pack(offsets, &rows);
+            assert_eq!(line.ends == Line::EXTERNAL, external);
+            for (slot, bounds) in offsets.windows(2).enumerate() {
+                let expected = &rows[bounds[0] as usize..bounds[1] as usize];
+                assert_eq!(line.lookup(slot + Line::width::<N>(), || &rows), expected);
+            }
+        }
+        assert_eq!(size_of::<Line>(), 64);
+        check::<1>(&[2, 17, 17, 17, 17, 17, 17, 17, 17], false);
+        check::<1>(&[2, 2, 2, 2, 2, 2, 2, 2, 18], true);
+        check::<2>(&[1, 2, 3, 3, 8], false);
+        check::<2>(&[1, 2, 3, 3, 9], true);
+        check::<3>(&[3, 3, 3, 8, 8], false);
+        check::<3>(&[3, 3, 3, 1028, 1028], true);
     }
 
     #[test]
@@ -508,7 +686,7 @@ mod tests {
         let initial = 1 << params.k();
         let input = generate(&context, 1, initial, false).unwrap();
         let mut counts = [initial, 0, 0, 0];
-        let err = stage(&context, input, &mut counts, |_| (0, ()))
+        let err = stage::<true, _, _>(&context, input, &mut counts, |_| (0, ()))
             .err()
             .unwrap();
         assert_eq!(err.to_string(), "compact table exceeds entry budget");
