@@ -80,9 +80,9 @@ __global__ void expand_initial(const uint64_t *packed, uint4 *full,
 // T0 is generated directly as [x, info]. The upper half of A is idle
 // until expansion, so no sort stage touches a prior plot's payload.
 extern "C" int dgx_cub_sort_initial(void *a, void *b, unsigned count,
-                                    size_t input_bytes, unsigned *errors,
+                                    size_t available, unsigned *errors,
                                     cudaStream_t stream, int *selected) {
-    if (count != (1u << 28) || input_bytes < sizeof(uint4) * count) {
+    if (count == 0 || count > (1u << 28) || count % 256 != 0) {
         return cudaErrorInvalidValue;
     }
     cub::DoubleBuffer<uint64_t> buffers(static_cast<uint64_t *>(a),
@@ -94,8 +94,7 @@ extern "C" int dgx_cub_sort_initial(void *a, void *b, unsigned count,
     if (status != cudaSuccess) return status;
     // Expansion alone leaves unsorted full rows in B for the Rust sorter.
     *selected = -1;
-    size_t available = input_bytes - sizeof(uint64_t) * count;
-    if (required <= available) {
+    if (available != 0 && required <= available) {
         void *temp = static_cast<uint64_t *>(a) + count;
         status = cub::DeviceRadixSort::SortKeys(temp, available, buffers,
                                                 count, 32, 60, stream);

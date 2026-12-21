@@ -76,6 +76,15 @@ enum Mode {
     Host,
 }
 
+fn report_cub_sort(table: u32) {
+    if std::env::var_os("DGX_POS2_PROFILE").is_some() {
+        eprintln!("pos2_cuda_resident cub_sort={table}");
+    }
+    if std::env::var_os("DGX_POS2_BENCHMARK_BATCH").is_some() {
+        println!("benchmark_cub_sort table={table}");
+    }
+}
+
 impl Mode {
     fn index_bytes(self, capacity: usize) -> u64 {
         match self {
@@ -442,9 +451,7 @@ impl Resident {
                 cancelled,
             )?
         {
-            if std::env::var_os("DGX_POS2_PROFILE").is_some() {
-                eprintln!("pos2_cuda_resident cub_sort={table}");
-            }
+            report_cub_sort(table);
             return Ok(());
         }
         if self.mode == Mode::Split {
@@ -690,6 +697,7 @@ fn build_tables(
     cancelled: &AtomicBool,
     previous: Option<Resident>,
     pack: bool,
+    workspace_ready: impl FnOnce(),
 ) -> Result<Option<(Resident, [usize; 4])>, Error> {
     check_cancelled(cancelled)?;
     if params.k() != 28 || !(2..=4).contains(&params.strength()) || !cfg!(target_endian = "little")
@@ -737,6 +745,9 @@ fn build_tables(
         check_cancelled(cancelled)?;
         Resident::new(context, params, plan.capacity, mode)?
     };
+    // In host mode the mandatory pinned staging rows must be allocated
+    // before the publisher tries to reserve its optional transfer slot.
+    workspace_ready();
     let host = gpu.mode == Mode::Host;
     let split = gpu.mode == Mode::Split;
     // A full table can write T3 pairs at their final stride. Split mode
@@ -797,6 +808,9 @@ fn build_tables(
     let mut count = INITIAL_ENTRIES;
     let mut table_counts = [count, 0, 0, 0];
     let carry = warp_match && emit_pairs;
+    if std::env::var_os("DGX_POS2_BENCHMARK_BATCH").is_some() {
+        println!("benchmark_layout mode={:?} carry={carry}", gpu.mode);
+    }
     let launch_match = if split {
         kernels::LoadedModule::resident_match_sections
     } else if carry {
@@ -823,8 +837,8 @@ fn build_tables(
         let sorted = false;
         if !sorted {
             gpu.sort(count, table - 1, cancelled)?;
-        } else if profile {
-            eprintln!("pos2_cuda_resident cub_sort=0");
+        } else {
+            report_cub_sort(0);
         }
         if profile {
             eprintln!(
@@ -1065,9 +1079,17 @@ pub(super) fn build_device(
     limits: PlotLimits,
     cancelled: &AtomicBool,
 ) -> Result<Option<DevicePlot>, Error> {
-    let plot = build_tables(context.clone(), params, limits, cancelled, None, false)?
-        .map(|(gpu, counts)| gpu.into_plot(params, counts, cancelled))
-        .transpose()?;
+    let plot = build_tables(
+        context.clone(),
+        params,
+        limits,
+        cancelled,
+        None,
+        false,
+        || {},
+    )?
+    .map(|(gpu, counts)| gpu.into_plot(params, counts, cancelled))
+    .transpose()?;
     context.check_err().map_err(gpu_error)?;
     Ok(plot)
 }
@@ -1112,6 +1134,16 @@ impl Batch {
         pack: bool,
         cancelled: &AtomicBool,
     ) -> Result<Option<BatchPlot>, Error> {
+        self.try_build_with_publisher(params, pack, cancelled, || {})
+    }
+
+    pub(super) fn try_build_with_publisher(
+        &mut self,
+        params: &ProofParams,
+        pack: bool,
+        cancelled: &AtomicBool,
+        workspace_ready: impl FnOnce(),
+    ) -> Result<Option<BatchPlot>, Error> {
         check_cancelled(cancelled)?;
         if let Some(gpu) = &mut self.workspace
             && gpu.returning.is_none()
@@ -1132,6 +1164,7 @@ impl Batch {
             cancelled,
             self.workspace.take(),
             pack,
+            workspace_ready,
         )?
         else {
             return Ok(None);

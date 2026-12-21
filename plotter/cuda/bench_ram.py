@@ -1,6 +1,7 @@
 """Compare the DGX CUDA helper with xchplot2 on Linux tmpfs using disposable identities."""
 
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,51 @@ def counters():
     return usage.ru_inblock, usage.ru_oublock, int(vm["pswpin"]), int(vm["pswpout"])
 
 
+def dgx_options(args):
+    # Keep ambient tuning out of both processes. Only forward explicit choices.
+    options = {}
+    if args.dgx_group_scan != "auto":
+        options["DGX_CUDA_GROUP_SCAN"] = "1" if args.dgx_group_scan == "on" else "0"
+    if args.dgx_cub != "auto":
+        options["DGX_CUDA_CUB"] = "1" if args.dgx_cub == "on" else "0"
+    if args.dgx_cub_t0:
+        options["DGX_CUDA_CUB_T0"] = "1"
+    if args.dgx_early_slot:
+        options["DGX_CUDA_EARLY_SLOT"] = "1"
+    if args.dgx_early_release:
+        options["DGX_CUDA_EARLY_RELEASE"] = "1"
+    return options
+
+
+def check_dgx_options(args, stdout, count):
+    layouts = Counter(re.findall(r"^benchmark_layout mode=(\w+ carry=\w+)$", stdout, re.M))
+    tables = re.findall(r"^benchmark_cub_sort table=(\d+)$", stdout, re.M)
+    if not layouts and not dgx_options(args):
+        # Preserve default comparisons against older helpers.
+        print("DGX layout and sorter unreported")
+        return
+    if sum(layouts.values()) != count:
+        raise SystemExit("Missing DGX layout markers. Rebuild the CUDA helper.")
+    print(f"DGX layouts {dict(layouts)}  CUB sort counts {dict(Counter(tables))}")
+    scans = re.findall(r"^benchmark_group_scan device=(true|false)$", stdout, re.M)
+    print(f"DGX device directory scan counts {dict(Counter(scans))}")
+    if args.dgx_group_scan != "auto":
+        expected = "true" if args.dgx_group_scan == "on" else "false"
+        if scans != [expected] * count:
+            raise SystemExit("Requested directory scan did not run on every plot")
+    if args.dgx_cub == "on" or args.dgx_cub_t0:
+        expected = ["0", "1", "2", "3"] if args.dgx_cub_t0 else ["1", "2", "3"]
+        if tables != expected * count:
+            raise SystemExit("Requested CUB sorts did not run on every plot. "
+                             "Check the cub feature, full-resident layout and scratch capacity.")
+    if args.dgx_cub == "off" and tables:
+        raise SystemExit("CUB ran despite --dgx-cub off")
+    if args.dgx_early_slot and "benchmark_early_slot allocated=true" not in stdout.splitlines():
+        raise SystemExit("The requested early pinned slot was unavailable")
+    if args.dgx_early_release and "benchmark_early_release publisher=true" not in stdout.splitlines():
+        raise SystemExit("No publisher remained for the requested early release")
+
+
 def run(args, tool, work):
     count = args.plots + 1
     output = work / "plots"
@@ -43,8 +89,9 @@ def run(args, tool, work):
     )
     if tool != "xchplot2":
         env["DGX_POS2_BENCHMARK_BATCH"] = "1"
+        env.update(dgx_options(args))
         cmd = [
-            args.dgx, "--device", "0", "--k", "28", "--strength", "2",
+            args.dgx, "--device", str(args.dgx_device), "--k", "28", "--strength", "2",
             "--farmer-key", FARMER, "--contract", "44" * 32,
             "--memory-mib", str(args.dgx_memory_mib),
             "--max-work", "10000000000", "--count", str(count), "--output", output,
@@ -53,7 +100,7 @@ def run(args, tool, work):
             cmd.extend(["--max-entries", str(args.dgx_max_entries)])
     else:
         cmd = [
-            args.xchplot2, "bench", "--devices", "gpu0", "--tier", "auto",
+            args.xchplot2, "bench", "--devices", f"gpu{args.xch_device}", "--tier", "auto",
             "-k", "28", "-s", "2", "-n", str(args.plots), "--warmup", "1",
             "--no-auto-spill", "--keep", "--json", "-o", output,
         ]
@@ -92,6 +139,7 @@ def run(args, tool, work):
                     f"{tool} plot {ordinal} used {backend} encoding. "
                     "Every retained plot, including the warmup, must use CUDA group packing."
                 )
+        check_dgx_options(args, proc.stdout, count)
         seconds = (float(rows[-1][1]) - float(rows[0][1])) / args.plots
     else:
         report = json.loads(proc.stdout)["passes"][0]
@@ -99,11 +147,12 @@ def run(args, tool, work):
             raise SystemExit("Unexpected xchplot2 measurement window")
         seconds = report["s_per_plot"]
     mean_size = statistics.mean(f.stat().st_size for f in files)
-    print(f"{tool}  {seconds:.6f} s/plot  {wall:.3f} s wall  {mean_size:.0f} bytes/plot  "
+    print(f"{tool}  warm {seconds:.6f} s/plot  wall {wall:.3f} s "
+          f"({wall / count:.6f} s/plot)  {mean_size:.0f} bytes/plot  "
           f"input/output blocks {io[:2]}  system swap pages in/out {io[2:]}", flush=True)
     if any(io):
         raise SystemExit("Physical I/O or system swapping detected. Repeat on an idle, warmed host.")
-    return seconds
+    return seconds, wall / count
 
 
 def main():
@@ -112,6 +161,17 @@ def main():
     parser.add_argument("xchplot2", type=Path, help="path to the native CUDA reference binary")
     parser.add_argument("--plots", type=int, default=10, help="measured plots per run, plus one warmup")
     parser.add_argument("--ram", type=Path, default=Path("/dev/shm"))
+    parser.add_argument("--dgx-device", type=int, default=0, help="DGX CUDA device ordinal")
+    parser.add_argument("--xch-device", type=int,
+                        help="xchplot2 GPU ordinal (defaults to --dgx-device)")
+    parser.add_argument("--dgx-cub", choices=("auto", "off", "on"), default="auto",
+                        help="use helper defaults, disable CUB, or require CUB T1-T3 on every plot")
+    parser.add_argument("--dgx-cub-t0", action="store_true", help="require CUB T0-T3 on every plot")
+    parser.add_argument("--dgx-group-scan", choices=("auto", "off", "on"), default="auto",
+                        help="use helper defaults or require a host (off) or GPU (on) directory scan")
+    parser.add_argument("--dgx-early-slot", action="store_true", help="require a preallocated host slot")
+    parser.add_argument("--dgx-early-release", action="store_true",
+                        help="release the workspace before joining the last publisher")
     parser.add_argument("--dgx-memory-mib", type=int, default=12288,
                         help="DGX managed memory budget in MiB")
     parser.add_argument("--dgx-max-entries", type=int,
@@ -119,6 +179,12 @@ def main():
     parser.add_argument("--max-vram-mib", type=int,
                         help="optional xchplot2 VRAM cap in MiB")
     args = parser.parse_args()
+    if args.xch_device is None:
+        args.xch_device = args.dgx_device
+    if args.dgx_device < 0 or args.xch_device < 0:
+        parser.error("device ordinals must be nonnegative")
+    if args.dgx_cub == "off" and args.dgx_cub_t0:
+        parser.error("--dgx-cub-t0 requires CUB")
     if args.plots < 1:
         parser.error("--plots must be positive")
     if args.dgx_memory_mib < 1:
@@ -135,8 +201,9 @@ def main():
         parser.error("--ram must reside on a tmpfs mount")
     cap = f"{args.max_vram_mib} MiB" if args.max_vram_mib is not None else "auto"
     rows = f"{args.dgx_max_entries} rows" if args.dgx_max_entries is not None else "auto"
-    print(f"DGX managed memory budget {args.dgx_memory_mib} MiB, "
-          f"table limit {rows}, xchplot2 VRAM limit {cap}", flush=True)
+    print(f"DGX GPU {args.dgx_device}, managed memory budget {args.dgx_memory_mib} MiB, "
+          f"table limit {rows}, options {dgx_options(args)}, "
+          f"xchplot2 GPU {args.xch_device}, VRAM limit {cap}", flush=True)
 
     order = ["xchplot2", "dgx"]
     times = {tool: [] for tool in order}
@@ -146,10 +213,12 @@ def main():
             parser.error("insufficient free tmpfs space, reduce --plots")
         with tempfile.TemporaryDirectory(dir=ram, prefix="pos2-") as directory:
             times[tool].append(run(args, tool, Path(directory)))
-    dgx = statistics.mean(times["dgx"])
-    ref = statistics.mean(times["xchplot2"])
-    print(f"{args.plots * 2} measured plots each  DGX {dgx:.6f} s/plot  "
-          f"xchplot2 {ref:.6f} s/plot  DGX throughput change {ref / dgx - 1:+.2%}")
+    # Both processes publish a warmup file. Include it in the wall denominator.
+    for i, (label, plots) in enumerate([("warm", args.plots), ("wall", args.plots + 1)]):
+        dgx = statistics.mean(run[i] for run in times["dgx"])
+        ref = statistics.mean(run[i] for run in times["xchplot2"])
+        print(f"{label} {plots * 2} measured plots each  DGX {dgx:.6f} s/plot  "
+              f"xchplot2 {ref:.6f} s/plot  DGX throughput change {ref / dgx - 1:+.2%}")
 
 
 if __name__ == "__main__":

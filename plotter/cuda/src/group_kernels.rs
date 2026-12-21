@@ -6,6 +6,9 @@ use cuda_device::{cuda_module, kernel, thread};
 pub(super) const REGIONS: usize = 1 << 22;
 const SLOT_WORDS: usize = 128;
 pub(super) const SLOT_BYTES: usize = SLOT_WORDS * size_of::<u32>();
+// radix_prefix_chunks scans four words per thread in each 256-thread block.
+pub(super) const SCAN_CHUNK: usize = crate::radix_kernels::PREFIX_ITEMS;
+const _: () = assert!(REGIONS * SLOT_BYTES <= u32::MAX as usize);
 const SPAN_BITS: u32 = 34;
 const LOW_BITS: u32 = 20;
 const SYMBOLS: u32 = 178;
@@ -243,6 +246,24 @@ fn compact(idx: usize, slots: *const u8, offsets: &[u32], output: *mut u8, capac
 pub mod kernels {
     use super::*;
 
+    // The radix kernels leave one exclusive prefix per slot, one per
+    // chunk, and the total in status[1]. Include the end sentinel in the
+    // same pass. All three contributions fit because each region has at
+    // most SLOT_BYTES payload bytes, including across window boundaries.
+    #[kernel]
+    pub fn group_offsets(offsets: *mut u32, sums: &[u32], status: &[u32], count: u32, base: u32) {
+        let i = thread::index_1d().get();
+        if i < count as usize {
+            unsafe {
+                let slot = offsets.add(i);
+                slot.write(base + sums[i / SCAN_CHUNK] + slot.read());
+                if i == 0 {
+                    offsets.add(count as usize).write(base + status[1]);
+                }
+            }
+        }
+    }
+
     #[kernel]
     pub fn group_compact(slots: *const u8, offsets: &[u32], output: *mut u8, capacity: u32) {
         compact(thread::index_1d().get(), slots, offsets, output, capacity);
@@ -328,9 +349,13 @@ pub mod kernels {
             let slot = unsafe { output.add(local * SLOT_WORDS) };
             encode(entries, count as usize, region, transforms, states, slot)
         };
-        unsafe { sizes.add(local).write(size) };
-        if size == 0 {
+        if size == 0 || size > SLOT_BYTES as u32 {
+            // A failed lane still participates in the on-device scan before
+            // the host reads the error flag. Never scan a stale slot size.
+            unsafe { sizes.add(local).write(0) };
             unsafe { DeviceAtomicU32::from_ptr(errors) }.fetch_or(1, AtomicOrdering::Relaxed);
+        } else {
+            unsafe { sizes.add(local).write(size) };
         }
     }
 }

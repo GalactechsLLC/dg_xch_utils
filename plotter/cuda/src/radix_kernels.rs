@@ -5,7 +5,7 @@ const THREADS: usize = 256;
 const ITEMS: usize = 2048;
 const BINS: usize = 256;
 const WARPS: usize = 8;
-const PREFIX_ITEMS: usize = 1024;
+pub(super) const PREFIX_ITEMS: usize = 1024;
 
 // The high digit of a 28-bit info key has only four live bits.
 #[inline(always)]

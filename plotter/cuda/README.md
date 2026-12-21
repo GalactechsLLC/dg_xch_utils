@@ -57,10 +57,12 @@ dg_xch_plotter_cuda --k 28 --strength 2 --count 11 --output "$PLOT_DIRECTORY" \
 
 For fully resident strength-2 groups, the warp matcher carries unfinished work into the next group of inputs within the same warp. This keeps more lanes busy when the number of hits varies. Two independent batch options can also overlap host work with GPU execution.
 
-- `DGX_CUDA_EARLY_SLOT=1` prepares the single pinned output buffer during the first table build when GPU packing is enabled. If the allocation runs out of memory, the helper can still stream the output.
+- `DGX_CUDA_EARLY_SLOT=1` prepares the single pinned output buffer after the first table workspace has been allocated, while computation runs. If the allocation runs out of memory, the helper can still stream the output.
 - `DGX_CUDA_EARLY_RELEASE=1` releases the table workspace while the last file is being published. The helper still waits for the writer and reports any error before it exits.
 
 Both options are off by default. With `DGX_POS2_PROFILE=1`, the `pos2_cuda_batch_edge` lines report elapsed time from batch start. For end-to-end timing, unset `DGX_POS2_PROFILE` and include process startup and shutdown. To precompile for a known target, add `--materialize-cubin` before the `--` in the build command above and use the architecture of the target GPU.
+
+CUDA group compression computes directory offsets on the GPU and downloads them for the file writer. Set `DGX_CUDA_GROUP_SCAN=0` to scan the sizes on the CPU and upload the offsets for compaction.
 
 **Automatic sizing** applies to compact k28 strength-2 creation, including single files, batches and DGXP v1. The helper checks free VRAM on the selected GPU and the managed memory budget before allocating tables. It normally allows 269,484,032 entries, leaving 1,048,576 rows above 2²⁸. With less space it can reduce that margin to 524,288 rows to keep a faster layout. A batch sizes its reusable buffers once.
 
@@ -101,6 +103,8 @@ python3 bench_ram.py /path/to/dg_xch_plotter_cuda /path/to/xchplot2 --plots 60
 ```
 
 The script checks each standard file's header and reports mean file size. For the [RTX 3070 Ti comparison](../README.md#standard-plot-throughput), use `--plots 4 --max-vram-mib 7000`. The cap applies to xchplot2. DGX uses automatic table sizing unless you set `--dgx-max-entries`. To measure DGXP space savings, [compare the same group in both formats](../README.md#dgxp-v1-compression).
+
+Use `--dgx-device` and `--xch-device` to match the same physical GPU if the tools enumerate devices differently. The script clears ambient DGX and XCHPlot2 tuning variables. Pass `--dgx-group-scan on`, `--dgx-cub on`, `--dgx-cub-t0`, `--dgx-early-slot` or `--dgx-early-release` to require the corresponding path and check the helper's markers. CUB requires full-resident tables and a helper built with `--features cub`.
 
 This uses GPU 0, disposable BLS identities, k28 strength 2 and `/dev/shm`. Allow 62 GiB of free tmpfs space for 60 measured plots and enough additional RAM for the plotters. The script reports elapsed time between completed plots and total process time separately. It rejects comparisons when either process incurs physical block I/O or the host swaps pages.
 

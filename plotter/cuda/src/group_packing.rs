@@ -1,6 +1,6 @@
 //! Compress grouped k28 regions directly from sorted CUDA fragments. The CPU
 //! writes the directory and streams the compacted bytes to the file.
-use crate::{gpu_error, group_kernels, packing::wait};
+use crate::{gpu_error, group_kernels, packing::wait, radix_kernels::kernels as radix};
 use cuda_core::simt::{LaunchConfig, memory};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, PinnedHostBuffer};
 use dg_xch_plotter::format::{group_encoding_tables, write_encoded_group};
@@ -15,7 +15,8 @@ const REGIONS: usize = group_kernels::REGIONS;
 const SLOT_BYTES: usize = group_kernels::SLOT_BYTES;
 const CHUNK_REGIONS: usize = 1 << 16;
 const CHUNKED_PAYLOAD: usize = 1 << 30;
-// Covers host and device offsets, FSE tables, transfer staging and the Rice directory.
+// Covers host and device offsets, 16 KiB of scan sums, FSE tables, transfer
+// staging and the Rice directory.
 pub(super) const METADATA_BYTES: u64 = 128 << 20;
 pub(super) const ENCODER_BYTES: u64 = 2 * (REGIONS * SLOT_BYTES) as u64 + METADATA_BYTES;
 pub(super) const CHUNKED_ENCODER_BYTES: u64 =
@@ -79,6 +80,100 @@ fn scan_sizes(sizes: &mut [u32], mut bytes: u32) -> Result<u32, Error> {
             .ok_or_else(|| Error::other("CUDA group payload length overflow"))?;
     }
     Ok(bytes)
+}
+
+struct DeviceScan {
+    prefix: radix::LoadedModule,
+    sums: DeviceBuffer<u32>,
+}
+
+fn checked_end(directory: &[u32], base: u32, length: u32) -> Result<u32, Error> {
+    let count = directory.len().saturating_sub(1);
+    let end = base.checked_add(length);
+    if !(1..=REGIONS).contains(&count)
+        || !(count..=count * SLOT_BYTES).contains(&(length as usize))
+        || directory[0] != base
+        || end != Some(directory[count])
+    {
+        return Err(Error::other("invalid CUDA group scan result"));
+    }
+    Ok(directory[count])
+}
+
+impl DeviceScan {
+    fn new(
+        stream: &Arc<CudaStream>,
+        encoder: &group_kernels::kernels::LoadedModule,
+        count: usize,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            prefix: radix::from_module(encoder.as_cuda_module().clone()).map_err(gpu_error)?,
+            sums: DeviceBuffer::zeroed(stream, count.div_ceil(group_kernels::SCAN_CHUNK))
+                .map_err(gpu_error)?,
+        })
+    }
+
+    fn enqueue(
+        &self,
+        stream: &Arc<CudaStream>,
+        encoder: &group_kernels::kernels::LoadedModule,
+        ranges: &mut DeviceBuffer<u32>,
+        status: &DeviceBuffer<u32>,
+        count: usize,
+        base: u32,
+    ) -> Result<(), Error> {
+        let chunks = count.div_ceil(group_kernels::SCAN_CHUNK);
+        if count == 0
+            || count > REGIONS
+            || ranges.len() <= count
+            || status.len() < 2
+            || chunks > self.sums.len()
+            || base as usize > (REGIONS - count) * SLOT_BYTES
+        {
+            return Err(Error::other("invalid CUDA group scan bounds"));
+        }
+        let grid = |blocks| LaunchConfig {
+            grid_dim: (blocks, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let offsets = ranges.cu_deviceptr() as *mut u32;
+        let sums = self.sums.cu_deviceptr() as *mut u32;
+        // One radix bucket scans this window in place. Preserve status[0]
+        // from the encoder and use the next word for the batch length.
+        unsafe {
+            self.prefix
+                .radix_prefix_chunks(
+                    stream,
+                    grid(chunks as u32),
+                    offsets,
+                    count as u32,
+                    chunks as u32,
+                    sums,
+                )
+                .map_err(gpu_error)?;
+            self.prefix
+                .radix_prefix_totals(
+                    stream,
+                    grid(1),
+                    sums,
+                    chunks as u32,
+                    (status.cu_deviceptr() as *mut u32).wrapping_add(1),
+                )
+                .map_err(gpu_error)?;
+            encoder
+                .group_offsets(
+                    stream,
+                    LaunchConfig::for_num_elems(count as u32),
+                    offsets,
+                    &self.sums,
+                    status,
+                    count as u32,
+                    base,
+                )
+                .map_err(gpu_error)
+        }
+    }
 }
 
 pub(super) struct Encoded {
@@ -205,8 +300,12 @@ pub(super) fn encode(
         }
         return Ok(None);
     };
-    let errors = DeviceBuffer::<u32>::zeroed(stream, 1).map_err(gpu_error)?;
+    let errors = DeviceBuffer::<u32>::zeroed(stream, 2).map_err(gpu_error)?;
     let encoder = group_kernels::kernels::load(context).map_err(gpu_error)?;
+    let scan = std::env::var("DGX_CUDA_GROUP_SCAN")
+        .map_or(true, |value| value != "0")
+        .then(|| DeviceScan::new(stream, &encoder, batch))
+        .transpose()?;
     let (transforms, states) = group_encoding_tables()?;
     let tables = DeviceBuffer::from_host(stream, &transforms).map_err(gpu_error)?;
     let transitions = DeviceBuffer::from_host(stream, &states).map_err(gpu_error)?;
@@ -214,6 +313,8 @@ pub(super) fn encode(
     offsets.resize(REGIONS + 1, 0u32);
     let mut bytes = 0u32;
     let mut compact_time = Duration::ZERO;
+    // Drain previously enqueued work if a later launch in the scan fails.
+    let _drain = Drain(stream);
     for first in (0..REGIONS).step_by(batch) {
         check_cancelled(cancelled)?;
         let end = first + batch;
@@ -250,8 +351,11 @@ pub(super) fn encode(
             }
         }
         .map_err(gpu_error)?;
+        if let Some(scan) = &scan {
+            scan.enqueue(stream, &encoder, ranges, &errors, batch, bytes)?;
+        }
         wait(context, stream, cancelled)?;
-        let mut status = [0];
+        let mut status = [0; 2];
         errors
             .copy_to_host(stream, &mut status)
             .map_err(gpu_error)?;
@@ -266,21 +370,25 @@ pub(super) fn encode(
         }
 
         let compact = Instant::now();
-        // Sizes and offsets never coexist on the GPU. The checked buffer
-        // holds batch + 1 words and only its live prefix crosses the bus.
-        let sizes = &mut offsets[first..end];
+        // The directory is needed by the host writer. The device path
+        // downloads absolute offsets once, including the end sentinel.
+        let directory = &mut offsets[first..end + usize::from(scan.is_some())];
         unsafe {
             memory::memcpy_dtoh_async(
-                sizes.as_mut_ptr(),
+                directory.as_mut_ptr(),
                 ranges.cu_deviceptr(),
-                size_of_val(sizes),
+                size_of_val(directory),
                 stream.cu_stream(),
             )
         }
         .map_err(gpu_error)?;
         stream.synchronize().map_err(gpu_error)?;
-        bytes = scan_sizes(&mut offsets[first..end], bytes)?;
-        offsets[end] = bytes;
+        if scan.is_some() {
+            bytes = checked_end(directory, bytes, status[1])?;
+        } else {
+            bytes = scan_sizes(&mut offsets[first..end], bytes)?;
+            offsets[end] = bytes;
+        }
         check_cancelled(cancelled)?;
         let output = if let Some(ref buffer) = packed {
             buffer
@@ -306,11 +414,17 @@ pub(super) fn encode(
             }
             return Ok(None);
         }
-        let prefix = &offsets[first..=end];
-        unsafe {
-            memory::memcpy_htod_sync(ranges.cu_deviceptr(), prefix.as_ptr(), size_of_val(prefix))
+        if scan.is_none() {
+            let prefix = &offsets[first..=end];
+            unsafe {
+                memory::memcpy_htod_sync(
+                    ranges.cu_deviceptr(),
+                    prefix.as_ptr(),
+                    size_of_val(prefix),
+                )
+            }
+            .map_err(gpu_error)?;
         }
-        .map_err(gpu_error)?;
         // Disjoint absolute ranges write into the same payload. Wait before
         // reusing the slot buffer and its offsets for the next window.
         unsafe {
@@ -328,11 +442,15 @@ pub(super) fn encode(
         compact_time += compact.elapsed();
     }
     let packed = packed.ok_or_else(|| Error::other("missing CUDA group payload"))?;
+    if std::env::var_os("DGX_POS2_BENCHMARK_BATCH").is_some() {
+        println!("benchmark_group_scan device={}", scan.is_some());
+    }
     if std::env::var_os("DGX_POS2_PROFILE").is_some() {
         eprintln!(
-            "pos2_cuda_group encode={:.3} compact={:.3} bytes={bytes} batch_regions={batch}",
+            "pos2_cuda_group encode={:.3} compact={:.3} bytes={bytes} batch_regions={batch} device_scan={}",
             (start.elapsed() - compact_time).as_secs_f64(),
-            compact_time.as_secs_f64()
+            compact_time.as_secs_f64(),
+            scan.is_some()
         );
     }
     Ok(Some(Encoded {
@@ -483,6 +601,60 @@ mod tests {
         assert!(scan_sizes(&mut [0], 0).is_err());
         assert!(scan_sizes(&mut [SLOT_BYTES as u32 + 1], 0).is_err());
         assert!(scan_sizes(&mut [1], u32::MAX).is_err());
+    }
+
+    #[test]
+    fn scan_checks_continuity_and_exclusive_sentinel() {
+        assert_eq!(checked_end(&[4, 7, 10], 4, 6).unwrap(), 10);
+        assert!(checked_end(&[], 0, 0).is_err());
+        assert!(checked_end(&[4], 4, 0).is_err());
+        assert!(checked_end(&[5, 10], 4, 6).is_err());
+        assert!(checked_end(&[4, 9], 4, 6).is_err());
+        assert!(checked_end(&[4, 4], 4, 0).is_err());
+        let oversized = SLOT_BYTES as u32 + 1;
+        assert!(checked_end(&[0, oversized], 0, oversized).is_err());
+        assert!(checked_end(&[u32::MAX, 0], u32::MAX, 1).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected CUDA device"]
+    fn group_scan_matches_host_windows_and_sentinel() -> Result<(), Error> {
+        let device = std::env::var("DGX_CUDA_TEST_DEVICE")
+            .map_err(Error::other)?
+            .parse::<usize>()
+            .map_err(Error::other)?;
+        let context = CudaContext::new(device).map_err(gpu_error)?;
+        let stream = context.default_stream();
+        let encoder = group_kernels::kernels::load(&context).map_err(gpu_error)?;
+        let scan = DeviceScan::new(&stream, &encoder, REGIONS)?;
+        let status = DeviceBuffer::from_host(&stream, &[17u32, 0]).map_err(gpu_error)?;
+        let cancelled = AtomicBool::new(false);
+        let mut base = 0;
+        for count in [1, 1023, 1024, 1025, CHUNK_REGIONS, REGIONS] {
+            // Full-sized windows start a new plot. All-maximum sizes
+            // produce the largest legal end offset, exactly 2 GiB.
+            if count == REGIONS {
+                base = 0;
+            }
+            let mut sizes = (0..count)
+                .map(|i| if count == REGIONS { SLOT_BYTES } else { 1 + (i * 17) % SLOT_BYTES } as u32)
+                .collect::<Vec<_>>();
+            sizes.extend([0, 0xdead_beef]);
+            let mut ranges = DeviceBuffer::from_host(&stream, &sizes).map_err(gpu_error)?;
+            let _drain = Drain(&stream);
+            scan.enqueue(&stream, &encoder, &mut ranges, &status, count, base)?;
+            wait(&context, &stream, &cancelled)?;
+            let end = scan_sizes(&mut sizes[..count], base)?;
+            sizes[count] = end;
+            assert_eq!(
+                status.to_host_vec(&stream).map_err(gpu_error)?,
+                [17, end - base]
+            );
+            let actual = ranges.to_host_vec(&stream).map_err(gpu_error)?;
+            assert_eq!(actual, sizes);
+            base = end;
+        }
+        context.check_err().map_err(gpu_error)
     }
 
     #[test]

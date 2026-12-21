@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 const ITEMS: usize = 2048;
 const BINS: usize = 256;
-const PREFIX_ITEMS: usize = 1024;
+use crate::radix_kernels::PREFIX_ITEMS;
 const PARTITIONS: usize = 16;
 const CHUNKS: usize = PARTITIONS / 2;
 const ROW_BYTES: usize = size_of::<[u32; 4]>();
@@ -406,20 +406,42 @@ impl Sorter {
         count: usize,
         cancelled: &AtomicBool,
     ) -> Result<bool, Error> {
+        if count != 1 << 28 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "expected a full k28 T0",
+            ));
+        }
+        self.sort_cub_prefix(input, scratch, count, usize::MAX, cancelled)
+    }
+
+    // Process whole blocks so the packed prefix ends at an aligned CUB
+    // workspace. Smaller prefixes and budgets exercise both expansion paths.
+    #[cfg(feature = "cub")]
+    fn sort_cub_prefix(
+        &mut self,
+        input: &mut DeviceBuffer<[u32; 4]>,
+        scratch: &mut DeviceBuffer<[u32; 4]>,
+        count: usize,
+        temp_limit: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<bool, Error> {
         use std::ffi::c_void;
         unsafe extern "C" {
             fn dgx_cub_sort_initial(
                 input: *mut c_void,
                 scratch: *mut c_void,
                 count: u32,
-                bytes: usize,
+                temp_bytes: usize,
                 errors: *mut u32,
                 stream: *mut c_void,
                 selected: *mut i32,
             ) -> i32;
         }
         check_cancelled(cancelled)?;
-        if count != 1 << 28
+        if count == 0
+            || !count.is_multiple_of(256)
+            || count > 1 << 28
             || count > self.max_entries
             || count > input.len()
             || count > scratch.len()
@@ -431,6 +453,7 @@ impl Sorter {
                 "invalid CUDA CUB T0 buffers",
             ));
         }
+        let temp_bytes = (input.num_bytes() - count * size_of::<u64>()).min(temp_limit);
         let mut selected = -1;
         self.run(cancelled, |sorter| {
             // SAFETY: Each distinct allocation holds count full rows, the
@@ -442,7 +465,7 @@ impl Sorter {
                     input.cu_deviceptr() as *mut c_void,
                     scratch.cu_deviceptr() as *mut c_void,
                     count as u32,
-                    input.num_bytes(),
+                    temp_bytes,
                     sorter.errors.cu_deviceptr() as *mut u32,
                     sorter.stream.cu_stream().cast(),
                     &mut selected,
@@ -1592,6 +1615,65 @@ mod tests {
         assert!(overflow);
         expected.sort_by_key(|entry| entry[2]);
         assert_eq!(rows[..count], expected);
+    }
+
+    #[cfg(feature = "cub")]
+    #[test]
+    #[ignore = "requires an explicitly selected CUDA GPU"]
+    fn cub_initial_expands_before_rust_fallback() {
+        let ordinal = std::env::var("DGX_CUDA_TEST_DEVICE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let context = CudaContext::new(ordinal).unwrap();
+        let stream = context.default_stream();
+        let cancelled = AtomicBool::new(false);
+        let count = 1 << 21;
+        let mut sorter = Sorter::new(context.clone(), stream.clone(), count).unwrap();
+        let mut rows: Vec<_> = (0..count as u32)
+            .map(|i| {
+                let info = match i % 7 {
+                    0 => (1 << 28) - 1,
+                    1 => 0,
+                    _ => i.wrapping_mul(3_201_771_437) & 0x0fff_ffff,
+                };
+                [i, 0, info, 0]
+            })
+            .collect();
+        let mut packed = vec![[0u32; 4]; count];
+        for (pair, row) in packed.as_flattened_mut().chunks_exact_mut(2).zip(&rows) {
+            pair.copy_from_slice(&[row[0], row[2]]);
+        }
+        let mut a = DeviceBuffer::from_host(&stream, &packed).unwrap();
+        let mut b = DeviceBuffer::zeroed(&stream, count).unwrap();
+        // No workspace. The fallback expects unsorted full rows in a.
+        assert!(
+            !sorter
+                .sort_cub_prefix(&mut a, &mut b, count, 0, &cancelled)
+                .unwrap()
+        );
+        assert!(a.to_host_vec(&stream).unwrap() == rows);
+        rows.sort_by_key(|row| row[2]);
+        sorter
+            .sort_initial(&mut a, &mut b, count, &cancelled)
+            .unwrap();
+        assert!(a.to_host_vec(&stream).unwrap() == rows);
+        a.copy_from_host(&stream, &packed).unwrap();
+        assert!(
+            sorter
+                .sort_cub_prefix(&mut a, &mut b, count, usize::MAX, &cancelled)
+                .unwrap()
+        );
+        assert!(a.to_host_vec(&stream).unwrap() == rows);
+        packed[0][1] = 1 << 28;
+        a.copy_from_host(&stream, &packed).unwrap();
+        assert_eq!(
+            sorter
+                .sort_cub_prefix(&mut a, &mut b, count, 0, &cancelled)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
     }
 
     #[cfg(feature = "cub")]

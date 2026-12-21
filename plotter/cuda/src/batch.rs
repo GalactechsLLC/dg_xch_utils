@@ -32,6 +32,23 @@ fn allocate_slot(context: &Arc<CudaContext>) -> Result<Option<Slot>, Error> {
     }
 }
 
+// None means the GPU encoder fell back to fragments. Consume and drop
+// unused slots before either streaming writer allocates pinned buffers.
+fn publication_slot<T>(
+    payload_bytes: Option<usize>,
+    slot: Option<T>,
+    attempted_early: bool,
+    allocate: impl FnOnce() -> Result<Option<T>, Error>,
+) -> Result<Option<T>, Error> {
+    if payload_bytes.is_none_or(|bytes| bytes > HOST_BYTES) {
+        return Ok(None);
+    }
+    if slot.is_some() || attempted_early {
+        return Ok(slot);
+    }
+    allocate()
+}
+
 fn download_stream(context: &Arc<CudaContext>) -> Result<Option<Arc<CudaStream>>, Error> {
     match context.new_stream() {
         Ok(stream) => Ok(Some(stream)),
@@ -126,17 +143,8 @@ pub(super) fn create(
     edge("initialized");
     let meta_group = request.meta_group;
     scope(|threads| {
-        // The batch already reserves HOST_RESERVE. Prepare its single publisher
-        // slot during the first table build, while the GPU owns no host slot.
-        let mut first_slot =
-            (group_pack && count > 1 && std::env::var("DGX_CUDA_EARLY_SLOT").as_deref() == Ok("1"))
-                .then(|| {
-                    threads.spawn(|| {
-                        let result = allocate_slot(&context);
-                        edge("early_slot");
-                        result
-                    })
-                });
+        let early_slot =
+            group_pack && count > 1 && std::env::var("DGX_CUDA_EARLY_SLOT").as_deref() == Ok("1");
         let mut pending: Option<Publisher<'_>> = None;
         let mut batch = full_resident::Batch::new(context.clone(), limits);
         for ordinal in 1..=count {
@@ -145,27 +153,42 @@ pub(super) fn create(
             let path = directory.join(plot_name(job.params().plot_id().const_bytes()));
             // A failed download also disconnects the waiting producer. Join
             // first so the caller sees the original CUDA or publication error.
-            let plot = batch.try_build(job.params(), group_pack, cancelled);
+            let mut first_slot = None;
+            let plot = batch.try_build_with_publisher(job.params(), group_pack, cancelled, || {
+                if ordinal == 1 && early_slot {
+                    first_slot = Some(threads.spawn(|| {
+                        let result = allocate_slot(&context);
+                        edge("early_slot");
+                        result
+                    }));
+                }
+            });
             if ordinal == 1 {
                 edge("first_built");
             }
-            let slot = pending.take().map(finish).transpose()?;
-            let prepared = first_slot
-                .take()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .map_err(|_| Error::other("CUDA slot allocation panicked"))
-                })
-                .transpose()?;
+            let attempted_early = first_slot.is_some();
+            let slot = if let Some(handle) = first_slot {
+                handle
+                    .join()
+                    .map_err(|_| Error::other("CUDA slot allocation panicked"))??
+            } else {
+                pending.take().map(finish).transpose()?
+            };
+            if benchmark && attempted_early {
+                println!("benchmark_early_slot allocated={}", slot.is_some());
+            }
             let plot = plot?.ok_or_else(|| {
                 Error::other("insufficient free VRAM or managed memory for CUDA batch tables")
             })?;
             check_cancelled(cancelled)?;
+            let bytes = match &plot {
+                full_resident::BatchPlot::Packed(encoded) => Some(encoded.bytes),
+                full_resident::BatchPlot::Fragments(_) => None,
+            };
+            let slot = publication_slot(bytes, slot, attempted_early, || allocate_slot(&context))?;
             let encoded = match plot {
                 full_resident::BatchPlot::Packed(encoded) => encoded,
                 full_resident::BatchPlot::Fragments(plot) => {
-                    drop(slot);
                     let info = job.publish(&path, cancelled, |_, file, memo| {
                         plot.write_streaming(
                             file,
@@ -181,11 +204,6 @@ pub(super) fn create(
                 }
             };
             let bytes = encoded.bytes;
-            let slot = match slot {
-                _ if bytes > HOST_BYTES => None,
-                Some(slot) => Some(slot),
-                None => prepared.unwrap_or_else(|| allocate_slot(&context))?,
-            };
             if ordinal == 1 {
                 edge("first_slot_ready");
             }
@@ -259,6 +277,9 @@ pub(super) fn create(
         if std::env::var("DGX_CUDA_EARLY_RELEASE").as_deref() == Ok("1") {
             drop(batch);
             edge("workspace_freed");
+            if benchmark {
+                println!("benchmark_early_release publisher={}", pending.is_some());
+            }
             if let Some(writer) = pending {
                 finish(writer)?;
             }
@@ -281,6 +302,39 @@ mod tests {
     fn batch_names_keep_the_member_id() {
         let id = [0xab; 32];
         assert_eq!(plot_name(id), format!("{}.gplot", hex::encode(id)));
+    }
+
+    #[test]
+    fn streaming_releases_early_and_recycled_slots_before_readback() {
+        for payload in [None, Some(HOST_BYTES + 1)] {
+            for attempted_early in [false, true] {
+                let slot = Arc::new(());
+                let released = Arc::downgrade(&slot);
+                let selected = publication_slot(payload, Some(slot), attempted_early, || {
+                    panic!("streaming must not allocate a publisher slot")
+                })
+                .unwrap();
+                assert!(selected.is_none());
+                assert!(released.upgrade().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn publisher_reuses_slots_and_does_not_retry_early_oom() {
+        for (slot, attempted_early) in [(None, true), (Some(1), true), (Some(1), false)] {
+            assert_eq!(
+                publication_slot(Some(HOST_BYTES), slot, attempted_early, || {
+                    panic!("unexpected second allocation")
+                })
+                .unwrap(),
+                slot
+            );
+        }
+        assert_eq!(
+            publication_slot(Some(HOST_BYTES), None, false, || Ok(Some(2))).unwrap(),
+            Some(2)
+        );
     }
 
     #[test]
