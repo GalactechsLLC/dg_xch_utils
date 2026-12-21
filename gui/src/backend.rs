@@ -15,7 +15,7 @@ use dg_xch_wallet::accounts::{Account, AccountSecret, WalletSession, WalletSnaps
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -331,6 +331,13 @@ fn update(state: &Arc<Mutex<State>>, action: impl FnOnce(&mut State)) {
     action(&mut state.lock().unwrap_or_else(|error| error.into_inner()));
 }
 
+fn record_plot(state: &mut State, message: String) {
+    state.plot_history.push(message);
+    if state.plot_history.len() > 100 {
+        state.plot_history.remove(0);
+    }
+}
+
 async fn node_worker(mut configuration: watch::Receiver<Settings>, state: Arc<Mutex<State>>) {
     let mut client = None;
     loop {
@@ -536,29 +543,25 @@ async fn command_worker(
     let mut farming_keys = HashMap::new();
     let mut payout_keys: HashMap<String, PayoutKey> = HashMap::new();
     let mut plot_queue = VecDeque::new();
+    // A helper emits at most one intermediate completion per queued job.
+    let (published, mut publications) = mpsc::unbounded_channel::<String>();
+    let advance = |queue: &mut VecDeque<Command>, message| {
+        // Keep pending requests in the queue until the helper advances.
+        // After cancellation the queue may already contain new jobs.
+        if !cancelled.load(Ordering::Acquire) {
+            queue.pop_front();
+        }
+        update(&state, |state| {
+            state.plot_queued = queue.len();
+            record_plot(state, message);
+        });
+    };
     let mut farmer: Option<FarmerService> = None;
     let mut plot: Option<JoinHandle<()>> = None;
     let mut inventory: Option<JoinHandle<()>> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        if plot.as_ref().is_some_and(|job| job.is_finished())
-            && let Some(job) = plot.take()
-        {
-            let outcome = job.await;
-            update(&state, |state| {
-                state.plot_active = false;
-                if let Err(error) = outcome {
-                    state.plot_job = Some(format!("Job stopped: {error}"));
-                }
-                if let Some(job) = &state.plot_job {
-                    state.plot_history.push(job.clone());
-                }
-                if state.plot_history.len() > 100 {
-                    state.plot_history.remove(0);
-                }
-            });
-        }
         let command = if plot.is_none() && !plot_queue.is_empty() {
             // Process pending commands before starting another plot.
             match commands.try_recv() {
@@ -574,6 +577,32 @@ async fn command_worker(
             }
         } else {
             tokio::select! {
+                Some(message) = publications.recv() => {
+                    advance(&mut plot_queue, message);
+                    continue;
+                }
+                outcome = async {
+                    match &mut plot {
+                        Some(job) => job.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    plot = None;
+                    // A short batch may have finished between worker polls.
+                    while let Ok(message) = publications.try_recv() {
+                        advance(&mut plot_queue, message);
+                    }
+                    update(&state, |state| {
+                        state.plot_active = false;
+                        if let Err(error) = outcome {
+                            state.plot_job = Some(format!("Job stopped: {error}"));
+                        }
+                        if let Some(message) = state.plot_job.clone() {
+                            record_plot(state, message);
+                        }
+                    });
+                    continue;
+                }
                 command = commands.recv() => match command { Some(command) => command, None => break },
                 _ = tick.tick() => {
                     if let Some(error) = farmer.as_mut().and_then(FarmerService::failure) {
@@ -786,6 +815,7 @@ async fn command_worker(
                     let started = time::OffsetDateTime::now_utc();
                     let staging = tempfile::Builder::new().prefix(".dgx-plot-").tempdir_in(&output)?;
                     let grouped = settings.constants()?.uses_chia_hf2();
+                    let directory = output;
                     let output = staging.path().join(if grouped {"plot.gplot"} else {"plot.partial"});
                     cancelled.store(false, Ordering::Release);
                     let cancelled = cancelled.clone();
@@ -795,7 +825,12 @@ async fn command_worker(
                     update(&state, |state| state.plot_active = true);
                     if selection.as_ref().is_some_and(|selection| selection.backend == SelectedGpuBackend::Cuda) {
                         use std::ffi::OsString;
-                        let mut args: Vec<OsString> = vec!["--output".into(), output.clone().into_os_string(), "--farmer-key".into(), hex::encode(request.farmer_public_key).into(),
+                        let count = if grouped && profile.is_bls() {
+                            cuda_batch_size(&plot_queue, &directory, &request, limits)
+                        } else {
+                            1
+                        };
+                        let mut args: Vec<OsString> = vec!["--farmer-key".into(), hex::encode(request.farmer_public_key).into(),
                             "--k".into(), request.k.to_string().into(), "--strength".into(), request.strength.to_string().into(),
                             "--index".into(), request.index.to_string().into(), "--meta-group".into(), request.meta_group.to_string().into(),
                             "--memory-mib".into(), (limits.memory_bytes / 1024 / 1024).to_string().into(), "--max-work".into(), limits.max_work.to_string().into()];
@@ -810,7 +845,15 @@ async fn command_worker(
                         if request.testnet { args.push("--testnet".into()); }
                         if !profile.is_bls() { args.push("--falcon".into()); }
                         update(&state, |state| state.plot_job = Some(format!("Running {job_label}")));
+                        let published = published.clone();
                         plot = Some(tokio::spawn(async move {
+                            if count > 1 {
+                                let batch = CudaBatch { staging, request, count, label: &job_label, published };
+                                let result = batch.run(&settings, args, &cancelled).await;
+                                update(&state, |state| state.plot_job = Some(result.unwrap_or_else(|error| format!("{job_label}: GPU job stopped: {error}"))));
+                                return;
+                            }
+                            args.extend(["--output".into(), output.clone().into_os_string()]);
                             let result = run_cuda(&settings, args, &cancelled, Duration::from_secs(3600)).await;
                             let result = result.and_then(|_| {
                                 let info = dg_xch_plotter::inspect(&output)?;
@@ -838,7 +881,7 @@ async fn command_worker(
                 },
                 Command::CancelPlot => { plot_queue.clear(); update(&state, |state| state.plot_queued = 0); cancelled.store(true, Ordering::Release); update(&state, |state| state.notice = "Queue cleared. The active job will stop at its next cancellation checkpoint.".into()); },
                 Command::ProvePlot { path, challenge, testnet, gpu, memory_bytes, max_work } => {
-                    if plot.as_ref().is_some_and(|job| !job.is_finished()) { return Err(Error::other("a plot job is already running")); }
+                    if plot.is_some() { return Err(Error::other("a plot job is already running")); }
                     let info = dg_xch_plotter::inspect(&path)?;
                     let proof_limits = PlotLimits { memory_bytes, max_work, max_entries: 256usize << (info.k / 2) };
                     cancelled.store(false, Ordering::Release);
@@ -1114,11 +1157,237 @@ async fn resolve_execution(
     Ok((Some(selection), label))
 }
 
+fn pool_bytes(pool: &dg_xch_plotter::PoolBinding) -> &[u8] {
+    match pool {
+        dg_xch_plotter::PoolBinding::Contract(hash) => hash,
+        dg_xch_plotter::PoolBinding::PublicKey(key) => key,
+    }
+}
+
+fn cuda_batch_size(
+    queue: &VecDeque<Command>,
+    output: &Path,
+    request: &PlotRequest,
+    limits: PlotLimits,
+) -> usize {
+    if (request.k, request.strength, request.index) != (28, 2, 0) {
+        return 1;
+    }
+    1 + queue
+        .iter()
+        .take_while(|job| {
+            let Command::Plot {
+                request: next,
+                output: path,
+                limits: budget,
+                gpu: true,
+            } = job
+            else {
+                return false;
+            };
+            path == output
+                && next.k == request.k
+                && next.strength == request.strength
+                && next.index == request.index
+                && next.meta_group == request.meta_group
+                && next.testnet == request.testnet
+                && next.farmer_public_key == request.farmer_public_key
+                && pool_bytes(&next.pool) == pool_bytes(&request.pool)
+                && budget.memory_bytes == limits.memory_bytes
+                && budget.max_entries == limits.max_entries
+                && budget.max_work == limits.max_work
+        })
+        .count()
+}
+
+struct CudaBatch<'a> {
+    staging: tempfile::TempDir,
+    request: PlotRequest,
+    count: usize,
+    label: &'a str,
+    published: mpsc::UnboundedSender<String>,
+}
+
+impl CudaBatch<'_> {
+    fn memory_refusal(error: &Error) -> bool {
+        // The helper uses the same exit code for preflight and execution
+        // failures. Retry only its two explicit batch memory diagnostics.
+        let detail = error.to_string();
+        detail.starts_with("GPU process ")
+            && (detail.contains("insufficient batch memory budget")
+                || detail
+                    .contains("insufficient free VRAM or managed memory for CUDA batch tables"))
+    }
+
+    fn publish(&mut self, path: &Path, named_by_id: bool) -> Result<String, Error> {
+        if !path.symlink_metadata()?.is_file() {
+            return Err(Error::other("unexpected CUDA batch output"));
+        }
+        let metadata = dg_xch_plotter::read_metadata(path)?;
+        let info = metadata.info;
+        let pool = pool_bytes(&self.request.pool);
+        if info.group_id.is_none()
+            || info.is_packed()
+            || !info.signature_profile.is_bls()
+            || info.group_size != 1
+            || info.k != self.request.k
+            || info.strength != self.request.strength
+            || info.meta_group != self.request.meta_group
+            || metadata.memo.len() != pool.len() + 48 + 32
+            || !metadata.memo.starts_with(pool)
+            || metadata.memo[pool.len()..pool.len() + 48] != self.request.farmer_public_key
+            || (named_by_id
+                && path.file_stem().and_then(|name| name.to_str())
+                    != Some(&hex::encode(info.plot_id)))
+        {
+            return Err(Error::other(
+                "unexpected CUDA batch plot identity or layout",
+            ));
+        }
+        let output = publish_staged(
+            &mut self.staging,
+            path,
+            &info,
+            time::OffsetDateTime::now_utc(),
+        )?;
+        Ok(format!(
+            "{}: complete: {} ({} bytes)",
+            self.label,
+            output.display(),
+            info.file_bytes
+        ))
+    }
+
+    async fn run(
+        mut self,
+        settings: &Settings,
+        args: Vec<std::ffi::OsString>,
+        cancelled: &AtomicBool,
+    ) -> Result<String, Error> {
+        let mut batch_args = args.clone();
+        batch_args.extend([
+            "--output".into(),
+            self.staging.path().into(),
+            "--count".into(),
+            self.count.to_string().into(),
+        ]);
+        let mut completed = 0;
+        let mut last = None;
+        // Each report follows atomic publication. Treat stdout only as a wakeup:
+        // never follow a helper-supplied path or expose an unfinished .partial.
+        let mut collect = || {
+            for entry in std::fs::read_dir(self.staging.path())? {
+                let entry = entry?;
+                let path = entry.path();
+                if !path.extension().is_some_and(|ext| ext == "gplot") {
+                    continue;
+                }
+                if completed >= self.count {
+                    return Err(Error::other("unexpected CUDA batch output"));
+                }
+                let message = self.publish(&path, true)?;
+                completed += 1;
+                if completed == self.count {
+                    last = Some(message);
+                } else {
+                    let _ = self.published.send(message);
+                }
+            }
+            Ok(())
+        };
+        let result = run_cuda_inner(
+            settings,
+            batch_args,
+            cancelled,
+            Duration::from_secs(3600),
+            Some(&mut collect),
+        )
+        .await;
+        // A helper may exit between the atomic rename and its stdout report.
+        if let Err(error) = collect() {
+            let recovery = self.staging.keep();
+            return Err(Error::new(
+                error.kind(),
+                format!("{error}. Check {}", recovery.display()),
+            ));
+        }
+        match (result, last) {
+            (Ok(_), Some(message)) => Ok(message),
+            (Err(error), Some(message)) => Ok(format!("{message}. Helper exited with {error}")),
+            (Err(error), None) if completed == 0 && Self::memory_refusal(&error) => {
+                self.run_singly(settings, args, cancelled).await
+            }
+            (Err(error), None) => Err(error),
+            (Ok(_), None) => Err(Error::other(format!(
+                "CUDA helper produced {completed} of {} plots",
+                self.count
+            ))),
+        }
+    }
+
+    // The batch helper reserves a pinned publisher slot and requires
+    // resident tables. Single-file creation can use the whole memory
+    // budget and fall back to hybrid plotting on a smaller card.
+    async fn run_singly(
+        mut self,
+        settings: &Settings,
+        mut args: Vec<std::ffi::OsString>,
+        cancelled: &AtomicBool,
+    ) -> Result<String, Error> {
+        let path = self.staging.path().join("plot.gplot");
+        args.extend(["--output".into(), path.clone().into_os_string()]);
+        for ordinal in 1..=self.count {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "GPU job cancelled",
+                ));
+            }
+            let result =
+                run_cuda(settings, args.clone(), cancelled, Duration::from_secs(3600)).await;
+            // A cancellation can race atomic publication, just as in a batch.
+            let message = match self.publish(&path, false) {
+                Ok(message) => message,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    result?;
+                    return Err(Error::other("CUDA helper did not publish a plot"));
+                }
+                Err(error) => {
+                    let recovery = self.staging.keep();
+                    return Err(Error::new(
+                        error.kind(),
+                        format!("{error}. Check {}", recovery.display()),
+                    ));
+                }
+            };
+            let message = match result {
+                Ok(_) => message,
+                Err(error) => format!("{message}. Helper exited with {error}"),
+            };
+            if ordinal == self.count {
+                return Ok(message);
+            }
+            let _ = self.published.send(message);
+        }
+        Err(Error::other("empty CUDA batch"))
+    }
+}
+
 async fn run_cuda(
+    settings: &Settings,
+    args: Vec<std::ffi::OsString>,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+) -> Result<String, Error> {
+    run_cuda_inner(settings, args, cancelled, timeout, None).await
+}
+
+async fn run_cuda_inner(
     settings: &Settings,
     mut args: Vec<std::ffi::OsString>,
     cancelled: &AtomicBool,
     timeout: Duration,
+    progress: Option<&mut (dyn FnMut() -> Result<(), Error> + Send)>,
 ) -> Result<String, Error> {
     use tokio::io::AsyncReadExt;
     let executable = PathBuf::from(&settings.cuda_executable);
@@ -1143,21 +1412,56 @@ async fn run_cuda(
         .stderr
         .take()
         .ok_or_else(|| Error::other("missing GPU stderr"))?;
-    async fn bounded(reader: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>, Error> {
+    // Preserve the single-job output cap. A profiled batch can log up to
+    // 100 plots, but keep only the last 64 KiB of diagnostics in the UI.
+    const LOG_BYTES: usize = 65_536;
+    let limit = if progress.is_some() {
+        100 * LOG_BYTES
+    } else {
+        LOG_BYTES
+    };
+    async fn bounded(
+        reader: impl tokio::io::AsyncRead + Unpin,
+        limit: usize,
+    ) -> Result<Vec<u8>, Error> {
         let mut bytes = Vec::new();
-        reader.take(65_537).read_to_end(&mut bytes).await?;
-        if bytes.len() > 65_536 {
+        reader
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() > limit {
             return Err(Error::other("GPU process output limit exceeded"));
         }
         Ok(bytes)
     }
+    let read_output = async {
+        let Some(progress) = progress else {
+            return bounded(stdout, limit).await;
+        };
+        let mut stdout = stdout;
+        let mut buffer = [0u8; 4096];
+        let mut remaining = limit;
+        loop {
+            let read = stdout.read(&mut buffer).await?;
+            if read == 0 {
+                return Ok(Vec::new());
+            }
+            remaining = remaining
+                .checked_sub(read)
+                .ok_or_else(|| Error::other("GPU process output limit exceeded"))?;
+            if buffer[..read].contains(&b'\n') {
+                progress()?;
+            }
+        }
+    };
     let execution = async {
         let (status, stdout, stderr) =
-            tokio::try_join!(child.wait(), bounded(stdout), bounded(stderr))?;
+            tokio::try_join!(child.wait(), read_output, bounded(stderr, limit))?;
         if !status.success() {
+            let tail = &stderr[stderr.len().saturating_sub(LOG_BYTES)..];
             return Err(Error::other(format!(
                 "GPU process {status}: {}",
-                String::from_utf8_lossy(&stderr)
+                String::from_utf8_lossy(tail)
             )));
         }
         let output = String::from_utf8_lossy(&stdout).into_owned();
@@ -1167,15 +1471,35 @@ async fn run_cuda(
             output
         })
     };
-    tokio::select! {
+    let result = tokio::select! {
         result = execution => result,
         _ = async { while !cancelled.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(100)).await; } } => Err(Error::new(std::io::ErrorKind::Interrupted, "GPU job cancelled")),
         _ = tokio::time::sleep(timeout) => Err(Error::new(std::io::ErrorKind::TimedOut, "GPU process timed out")),
+    };
+    if result.is_err() {
+        // Do not race a still-running producer when collecting staged files.
+        let _ = child.kill().await;
     }
+    result
 }
 
 fn publish_plot(
-    staging: tempfile::TempDir,
+    mut staging: tempfile::TempDir,
+    info: &dg_xch_plotter::PlotInfo,
+    started: time::OffsetDateTime,
+) -> Result<PathBuf, Error> {
+    let name = if info.group_id.is_some() {
+        "plot.gplot"
+    } else {
+        "plot.partial"
+    };
+    let path = staging.path().join(name);
+    publish_staged(&mut staging, &path, info, started)
+}
+
+fn publish_staged(
+    staging: &mut tempfile::TempDir,
+    path: &Path,
     info: &dg_xch_plotter::PlotInfo,
     started: time::OffsetDateTime,
 ) -> Result<PathBuf, Error> {
@@ -1198,20 +1522,15 @@ fn publish_plot(
         )
     };
     let destination = directory.join(filename);
-    let staged_name = if info.group_id.is_some() {
-        "plot.gplot"
-    } else {
-        "plot.partial"
-    };
-    let mut temporary = tempfile::TempPath::try_from_path(staging.path().join(staged_name))?;
+    let mut temporary = tempfile::TempPath::try_from_path(path)?;
     temporary.disable_cleanup(true);
     if let Err(error) = temporary.persist_noclobber(&destination) {
-        let recovery = staging.keep();
+        staging.disable_cleanup(true);
         return Err(Error::new(
             error.error.kind(),
             format!(
                 "could not publish plot: {error}; completed plot retained at {}",
-                recovery.join(staged_name).display()
+                path.display()
             ),
         ));
     }
@@ -1329,6 +1648,217 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    fn cuda_request() -> PlotRequest {
+        let key = blst::min_pk::SecretKey::key_gen_v3(&[7; 32], &[]).unwrap();
+        PlotRequest {
+            farmer_public_key: key.sk_to_pk().to_bytes(),
+            pool: dg_xch_plotter::PoolBinding::Contract([8; 32]),
+            k: 28,
+            strength: 2,
+            index: 0,
+            meta_group: 3,
+            testnet: false,
+        }
+    }
+
+    fn cuda_job(directory: &Path) -> Command {
+        Command::Plot {
+            request: cuda_request(),
+            output: directory.into(),
+            limits: PlotLimits {
+                memory_bytes: 12 << 30,
+                max_entries: 310_000_000,
+                max_work: 10_000_000_000,
+            },
+            gpu: true,
+        }
+    }
+
+    #[test]
+    fn cuda_batches_only_take_the_compatible_prefix() {
+        let path = Path::new("plots");
+        let Command::Plot {
+            request, limits, ..
+        } = cuda_job(path)
+        else {
+            unreachable!()
+        };
+        for change in 0..10 {
+            let mut other = cuda_job(path);
+            let Command::Plot {
+                request,
+                output,
+                limits: budget,
+                gpu,
+            } = &mut other
+            else {
+                unreachable!()
+            };
+            match change {
+                0 => *gpu = false,
+                1 => request.index += 1,
+                2 => request.meta_group += 1,
+                3 => request.pool = dg_xch_plotter::PoolBinding::PublicKey([8; 48]),
+                4 => request.farmer_public_key[0] ^= 1,
+                5 => request.testnet = true,
+                6 => request.strength += 1,
+                7 => budget.max_work -= 1,
+                8 => budget.memory_bytes -= 1,
+                _ => *output = "another-folder".into(),
+            }
+            let queue = VecDeque::from([cuda_job(path), other, cuda_job(path)]);
+            assert_eq!(cuda_batch_size(&queue, path, &cuda_request(), limits), 2);
+        }
+        let mut nonstandard = request;
+        nonstandard.k = 18;
+        assert_eq!(
+            cuda_batch_size(
+                &VecDeque::from([cuda_job(path)]),
+                path,
+                &nonstandard,
+                limits
+            ),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    fn mock_group(directory: &Path) -> PathBuf {
+        use std::io::Write;
+        let job = dg_xch_plotter::PreparedGroup::new(&cuda_request(), Default::default()).unwrap();
+        let path = directory.join(format!(
+            "{}.gplot",
+            hex::encode(job.params().plot_id().const_bytes())
+        ));
+        // Only the metadata and directory length are needed for desktop inspection.
+        let info = job
+            .publish(&path, &AtomicBool::new(false), |params, file, memo| {
+                file.write_all(b"PoS2\x02")?;
+                file.write_all(params.group_id().unwrap().as_ref())?;
+                file.write_all(&[28, 2, 1, 0, 3])?;
+                let index = 52 + memo.len() as u64;
+                file.write_all(&index.to_le_bytes())?;
+                file.write_all(&[memo.len() as u8])?;
+                file.write_all(memo)?;
+                file.set_len(index + (4 << 20))
+            })
+            .unwrap();
+        directory.join(format!(
+            "plot-k28-{}.gplot",
+            hex::encode(info.group_id.unwrap())
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cuda_helper_batches_publish_each_plot_and_keep_completions_on_interrupt() {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [
+            "success", "cancel", "error", "budget", "resident", "partial",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let first = mock_group(dir);
+            let retry = matches!(mode, "budget" | "resident");
+            let second = (mode == "success" || retry).then(|| mock_group(dir));
+            let executable = dir.join("fake helper");
+            std::fs::write(
+                &executable,
+                format!(
+                    r#"#!/bin/sh
+set -eu
+if [ "$1" = --probe-device ]; then
+    printf 'DGX_CUDA_DEVICE_V1\t0\t475055\n'
+    exit 0
+fi
+dir=$(dirname "$0")
+count=1
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+       --count) count=$2 ;;
+       --output) out=$2 ;;
+    esac
+    shift 2
+done
+echo "$count" >> "$dir/calls"
+if [ "$count" = 1 ]; then
+    [ ! -d "$out" ]
+    for plot in "$dir/"*.gplot; do
+        case "$plot" in "$dir/"plot-*) continue ;; esac
+        mv "$plot" "$out"
+        exit 0
+    done
+    exit 1
+fi
+[ "$count" = 2 ]
+if [ "{mode}" = budget ]; then
+    echo 'Error: insufficient batch memory budget' >&2
+    exit 1
+fi
+if [ "{mode}" = resident ] || [ "{mode}" = partial ]; then
+    if [ "{mode}" = partial ]; then mv "$dir/"*.gplot "$out/"; fi
+    echo 'Error: insufficient free VRAM or managed memory for CUDA batch tables' >&2
+    exit 1
+fi
+touch "$out/unfinished.partial"
+mv "$dir/"*.gplot "$out/"
+if [ "{mode}" = error ]; then exit 1; fi
+echo 'plot=1 path=not-trusted'
+if [ "{mode}" = cancel ]; then exec sleep 15; fi
+"#
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let settings = Settings {
+                cuda_executable: executable.to_string_lossy().into_owned(),
+                gpu_backend: GpuBackend::Cuda,
+                ..Settings::default()
+            };
+            let paths = AppPaths {
+                config: dir.join("config"),
+                data: dir.join("data"),
+            };
+            let backend = Backend::for_smoke_test(paths, settings).unwrap();
+            backend.command(Command::BatchPlots(vec![cuda_job(dir), cuda_job(dir)]));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut cancelled = false;
+            loop {
+                let state = backend.snapshot();
+                if mode == "cancel" && !cancelled && state.plot_history.len() == 1 {
+                    assert!(state.plot_active && first.is_file());
+                    backend.command(Command::CancelPlot);
+                    cancelled = true;
+                }
+                if !state.plot_active && state.plot_history.len() == 2 {
+                    assert_eq!(state.plot_queued, 0);
+                    assert!(first.is_file(), "{:?}", state.plot_history);
+                    assert!(state.plot_history[0].contains("complete:"));
+                    if let Some(path) = &second {
+                        assert!(path.is_file());
+                        assert!(state.plot_history[1].contains("complete:"));
+                    } else {
+                        assert!(state.plot_history[1].contains("stopped:"));
+                    }
+                    assert_eq!(cancelled, mode == "cancel");
+                    assert_eq!(
+                        std::fs::read_to_string(dir.join("calls")).unwrap(),
+                        if retry { "2\n1\n1\n" } else { "2\n" },
+                        "{mode}"
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{mode}: {:?} {}",
+                    state.plot_history,
+                    state.notice
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 
     #[test]
