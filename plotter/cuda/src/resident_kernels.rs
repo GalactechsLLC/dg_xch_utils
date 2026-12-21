@@ -1175,32 +1175,46 @@ pub mod kernels {
                 errors.fetch_or(4, AtomicOrdering::Relaxed);
             } else {
                 left = record(input[position as usize]);
-                for target in 0..4 {
-                    let wanted = pass.target::<REPLICAS, COMPACT>(
-                        number,
-                        left,
-                        target as u32,
-                        keys,
-                        table,
-                        replica,
-                    );
-                    let first = index[wanted as usize];
-                    let last = index[wanted as usize + 1];
-                    if first > last || last > configuration[28] || last as usize > input.len() {
-                        errors.fetch_or(4, AtomicOrdering::Relaxed);
-                    } else if last - first > MAX_RANGE {
-                        errors.fetch_or(8, AtomicOrdering::Relaxed);
-                    } else {
-                        // Compact ranges store an offset and an exclusive cumulative end.
-                        // Adding an ordinal in this interval recovers first..last.
-                        let start = if COMPACT {
-                            first.wrapping_sub(pair_count)
+                // Keep target slots statically addressed. A variable subscript
+                // forces these per-lane ranges into CUDA local memory.
+                macro_rules! collect_range {
+                    ($target:expr) => {{
+                        let wanted = pass.target::<REPLICAS, COMPACT>(
+                            number,
+                            left,
+                            $target as u32,
+                            keys,
+                            table,
+                            replica,
+                        );
+                        let first = index[wanted as usize];
+                        let last = index[wanted as usize + 1];
+                        if first > last || last > configuration[28] || last as usize > input.len() {
+                            errors.fetch_or(4, AtomicOrdering::Relaxed);
+                        } else if last - first > MAX_RANGE {
+                            errors.fetch_or(8, AtomicOrdering::Relaxed);
                         } else {
-                            first
-                        };
-                        pair_count += last - first;
-                        ranges[target] = [start, if COMPACT { pair_count } else { last }];
-                        match_infos[target] = wanted;
+                            // Compact ranges store an offset and an exclusive cumulative end.
+                            // Adding an ordinal in this interval recovers first..last.
+                            let start = if COMPACT {
+                                first.wrapping_sub(pair_count)
+                            } else {
+                                first
+                            };
+                            pair_count += last - first;
+                            ranges[$target] = [start, if COMPACT { pair_count } else { last }];
+                            match_infos[$target] = wanted;
+                        }
+                    }};
+                }
+                if COMPACT {
+                    collect_range!(0);
+                    collect_range!(1);
+                    collect_range!(2);
+                    collect_range!(3);
+                } else {
+                    for target in 0..4 {
+                        collect_range!(target);
                     }
                 }
             }

@@ -27,7 +27,9 @@ const MIN_AUTO_ENTRIES: usize = INITIAL_ENTRIES + (1 << 19);
 const MATCHING_BATCH: usize = crate::resident_kernels::MAX_MATCH_ROWS as usize;
 const STAGING_ENTRIES: usize = 1 << 22;
 const STAGING_BYTES: u64 = STAGING_ENTRIES as u64 * size_of::<Entry>() as u64;
-const WARP_MATCH_THREADS: u32 = 416;
+// Nine full warps fit alongside three other blocks at 56 registers per
+// thread on sm_89. Leave enough output slots for ordinary count variation.
+const WARP_MATCH_THREADS: u32 = 288;
 const SECTION_THREADS: u32 = 512;
 // The full-size endpoint histograms live in the idle index. Middle
 // digits need only one partition, and matching borrows this allocation.
