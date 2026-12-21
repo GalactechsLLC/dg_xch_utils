@@ -952,8 +952,40 @@ pub mod kernels {
     ) {
         static mut AES: SharedArray<[u32; 32], 256> = SharedArray::UNINIT;
         let shared_aes = unsafe { SharedArray::as_raw_mut_ptr(&raw mut AES) };
+        match_warps::<true>(configuration, input, index, output, counters, shared_aes);
+    }
+
+    #[kernel]
+    pub fn resident_match_full_warps(
+        configuration: [u32; 32],
+        input: &[[u32; 4]],
+        index: &[u32],
+        output: *mut [u32; 4],
+        counters: *mut u32,
+    ) {
+        static mut AES: SharedArray<[u32; 32], 256> = SharedArray::UNINIT;
+        let shared_aes = unsafe { SharedArray::as_raw_mut_ptr(&raw mut AES) };
+        match_warps::<false>(configuration, input, index, output, counters, shared_aes);
+    }
+
+    // Carry partially occupied warps across groups of 32 inputs. Only the
+    // index representation and final output stride differ between layouts.
+    #[inline(always)]
+    fn match_warps<const SECTIONS: bool>(
+        configuration: [u32; 32],
+        input: &[[u32; 4]],
+        index: &[u32],
+        output: *mut [u32; 4],
+        counters: *mut u32,
+        shared_aes: *mut [u32; 32],
+    ) {
         let errors = unsafe { DeviceAtomicU32::from_ptr(counters.add(2)) };
-        let bad_index = configuration[31] != 0 || index.len() < SECTION_INDEX_WORDS;
+        let bad_index = configuration[31] != 0
+            || if SECTIONS {
+                index.len() < SECTION_INDEX_WORDS
+            } else {
+                index.len() <= INFO_COUNT as usize
+            };
         if thread::blockDim_x() & 31 != 0
             || configuration[27] > MAX_MATCH_ROWS
             || configuration[28] as usize > input.len()
@@ -982,7 +1014,14 @@ pub mod kernels {
         let replica = local % 32;
         let number = configuration[24];
         let pass = MatchPass(0);
-        let lookup = |key: u32| unsafe { section_range(index, key) };
+        let packed = !SECTIONS && number == 3 && configuration[25] & PACK_ENDPOINTS != 0;
+        let lookup = |key: u32| {
+            if SECTIONS {
+                unsafe { section_range(index, key) }
+            } else {
+                (key, index[key as usize], index[key as usize + 1])
+            }
+        };
         // A warp owns several groups of consecutive inputs. All its lanes
         // stay live for the shuffles, including the final partial group.
         let warp = (thread::blockIdx_x() * thread::blockDim_x() + local as u32) >> 5;
@@ -1090,7 +1129,7 @@ pub mod kernels {
                         output,
                         (dst + (mask & warp::lanemask_lt()).count_ones()) as usize,
                         value,
-                        false,
+                        packed,
                     );
                 }
             }

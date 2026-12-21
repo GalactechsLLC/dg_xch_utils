@@ -31,18 +31,19 @@ const STAGING_BYTES: u64 = STAGING_ENTRIES as u64 * size_of::<Entry>() as u64;
 // thread on sm_89. Leave enough output slots for ordinary count variation.
 const WARP_MATCH_THREADS: u32 = 288;
 const SECTION_THREADS: u32 = 512;
+const FULL_WARP_THREADS: u32 = 320;
 // The full-size endpoint histograms live in the idle index. Middle
 // digits need only one partition, and matching borrows this allocation.
 const SPLIT_TILE_ROWS: usize = 192 << 20;
 
 fn section_launch(count: u32) -> LaunchConfig {
+    carry_launch(count, SECTION_THREADS)
+}
+
+fn carry_launch(count: u32, threads: u32) -> LaunchConfig {
     LaunchConfig {
-        grid_dim: (
-            count.div_ceil(SECTION_THREADS / 32 * SECTION_WARP_ROWS),
-            1,
-            1,
-        ),
-        block_dim: (SECTION_THREADS, 1, 1),
+        grid_dim: (count.div_ceil(threads / 32 * SECTION_WARP_ROWS), 1, 1),
+        block_dim: (threads, 1, 1),
         shared_mem_bytes: 0,
     }
 }
@@ -791,8 +792,11 @@ fn build_tables(
     }
     let mut count = INITIAL_ENTRIES;
     let mut table_counts = [count, 0, 0, 0];
+    let carry = warp_match && emit_pairs;
     let launch_match = if split {
         kernels::LoadedModule::resident_match_sections
+    } else if carry {
+        kernels::LoadedModule::resident_match_full_warps
     } else if warp_match {
         kernels::LoadedModule::resident_match_table_warp
     } else if replicated_aes {
@@ -924,6 +928,8 @@ fn build_tables(
                         &gpu.stream,
                         if split {
                             section_launch(length as u32)
+                        } else if carry {
+                            carry_launch(length as u32, FULL_WARP_THREADS)
                         } else {
                             matching_launch(length as u32, warp_match)
                         },
@@ -1201,11 +1207,15 @@ mod tests {
             assert_eq!(threads % 32, 0);
             let launched = launch.grid_dim.0 * threads;
             assert!(launched >= count && launched - count < threads);
-            let launch = section_launch(count);
-            assert_eq!(launch.block_dim.0 % 32, 0);
-            let rows = launch.block_dim.0 / 32 * SECTION_WARP_ROWS;
-            let covered = launch.grid_dim.0 * rows;
-            assert!(covered >= count && covered - count < rows);
+            for launch in [
+                section_launch(count),
+                carry_launch(count, FULL_WARP_THREADS),
+            ] {
+                assert_eq!(launch.block_dim.0 % 32, 0);
+                let rows = launch.block_dim.0 / 32 * SECTION_WARP_ROWS;
+                let covered = launch.grid_dim.0 * rows;
+                assert!(covered >= count && covered - count < rows);
+            }
         }
     }
 
@@ -1326,11 +1336,11 @@ mod tests {
             unsafe { memory::memcpy_htod_sync(destination, range.as_ptr(), bytes) }
                 .map_err(gpu_error)?;
         }
-        for split in [false, true] {
+        for (split, carry) in [(false, false), (false, true), (true, false)] {
+            if (split || carry) && params.strength() != 2 {
+                continue;
+            }
             if split {
-                if params.strength() != 2 {
-                    continue;
-                }
                 for entry in &mut entries[..length] {
                     entry[2] = 0;
                 }
@@ -1364,11 +1374,15 @@ mod tests {
             }
             let kernel = if split {
                 kernels::LoadedModule::resident_match_sections
+            } else if carry {
+                kernels::LoadedModule::resident_match_full_warps
             } else {
                 kernels::LoadedModule::resident_match_table_warp
             };
             let launch = if split {
                 section_launch(length as u32)
+            } else if carry {
+                carry_launch(length as u32, FULL_WARP_THREADS)
             } else {
                 matching_launch(length as u32, true)
             };
@@ -1381,12 +1395,17 @@ mod tests {
                     u64::from(budget),
                     &cancelled,
                 )?;
+                let packed = carry && number == 3;
+                let mut arguments = gpu.parameters;
+                if packed {
+                    arguments[25] |= PACK_ENDPOINTS;
+                }
                 unsafe {
                     kernel(
                         &gpu.module,
                         &gpu.stream,
                         launch,
-                        gpu.parameters,
+                        arguments,
                         &gpu.input,
                         &gpu.index,
                         gpu.scratch.cu_deviceptr() as *mut [u32; 4],
@@ -1409,10 +1428,24 @@ mod tests {
                     gpu.scratch
                         .copy_to_host(&gpu.stream, &mut actual)
                         .map_err(gpu_error)?;
-                    actual.truncate(expected.len());
-                    actual.sort_unstable();
-                    expected.sort_unstable();
-                    assert_eq!(actual, expected);
+                    if packed {
+                        let mut values = actual
+                            .as_flattened()
+                            .chunks_exact(2)
+                            .take(expected.len())
+                            .map(|v| [v[0], v[1]])
+                            .collect::<Vec<_>>();
+                        let mut fragments =
+                            expected.iter().map(|v| [v[0], v[1]]).collect::<Vec<_>>();
+                        values.sort_unstable();
+                        fragments.sort_unstable();
+                        assert_eq!(values, fragments);
+                    } else {
+                        actual.truncate(expected.len());
+                        actual.sort_unstable();
+                        expected.sort_unstable();
+                        assert_eq!(actual, expected);
+                    }
                 }
             }
         }
