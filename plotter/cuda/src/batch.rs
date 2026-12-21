@@ -23,6 +23,15 @@ fn finish(publisher: Publisher<'_>) -> Result<Slot, Error> {
         .map_err(|_| Error::other("plot publisher panicked"))?
 }
 
+fn allocate_slot(context: &Arc<CudaContext>) -> Result<Option<Slot>, Error> {
+    context.bind_to_thread().map_err(gpu_error)?;
+    match Slot::zeroed(context, HOST_BYTES) {
+        Ok(slot) => Ok(Some(slot)),
+        Err(e) if e.0 == cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY => Ok(None),
+        Err(e) => Err(gpu_error(e)),
+    }
+}
+
 fn download_stream(context: &Arc<CudaContext>) -> Result<Option<Arc<CudaStream>>, Error> {
     match context.new_stream() {
         Ok(stream) => Ok(Some(stream)),
@@ -105,8 +114,29 @@ pub(super) fn create(
     if std::env::var_os("DGX_POS2_PROFILE").is_some() {
         eprintln!("pos2_cuda_batch overlap_download={}", transfer.is_some());
     }
+    let profile = std::env::var_os("DGX_POS2_PROFILE").is_some();
+    let edge = move |label: &str| {
+        if profile {
+            eprintln!(
+                "pos2_cuda_batch_edge {label} seconds={:.6}",
+                started.elapsed().as_secs_f64()
+            );
+        }
+    };
+    edge("initialized");
     let meta_group = request.meta_group;
     scope(|threads| {
+        // The batch already reserves HOST_RESERVE. Prepare its single publisher
+        // slot during the first table build, while the GPU owns no host slot.
+        let mut first_slot =
+            (group_pack && count > 1 && std::env::var("DGX_CUDA_EARLY_SLOT").as_deref() == Ok("1"))
+                .then(|| {
+                    threads.spawn(|| {
+                        let result = allocate_slot(&context);
+                        edge("early_slot");
+                        result
+                    })
+                });
         let mut pending: Option<Publisher<'_>> = None;
         let mut batch = full_resident::Batch::new(context.clone(), limits);
         for ordinal in 1..=count {
@@ -116,7 +146,18 @@ pub(super) fn create(
             // A failed download also disconnects the waiting producer. Join
             // first so the caller sees the original CUDA or publication error.
             let plot = batch.try_build(job.params(), group_pack, cancelled);
+            if ordinal == 1 {
+                edge("first_built");
+            }
             let slot = pending.take().map(finish).transpose()?;
+            let prepared = first_slot
+                .take()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| Error::other("CUDA slot allocation panicked"))
+                })
+                .transpose()?;
             let plot = plot?.ok_or_else(|| {
                 Error::other("insufficient free VRAM or managed memory for CUDA batch tables")
             })?;
@@ -143,14 +184,11 @@ pub(super) fn create(
             let slot = match slot {
                 _ if bytes > HOST_BYTES => None,
                 Some(slot) => Some(slot),
-                None => match Slot::zeroed(&context, HOST_BYTES) {
-                    Ok(slot) => Some(slot),
-                    Err(e) if e.0 == cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY => {
-                        None
-                    }
-                    Err(e) => return Err(gpu_error(e)),
-                },
+                None => prepared.unwrap_or_else(|| allocate_slot(&context))?,
             };
+            if ordinal == 1 {
+                edge("first_slot_ready");
+            }
             let Some(mut slot) = slot else {
                 // Keep already encoded bytes if a full pinned buffer is unavailable.
                 // Publish synchronously with the smaller single-file transfer buffers.
@@ -215,10 +253,22 @@ pub(super) fn create(
                 Ok(slot)
             }));
         }
-        if let Some(writer) = pending {
-            finish(writer)?;
+        edge("producer_done");
+        // The last transfer owns its payload. Its return channel may close
+        // without a receiver because no more plots will reclaim the index.
+        if std::env::var("DGX_CUDA_EARLY_RELEASE").as_deref() == Ok("1") {
+            drop(batch);
+            edge("workspace_freed");
+            if let Some(writer) = pending {
+                finish(writer)?;
+            }
+        } else {
+            if let Some(writer) = pending {
+                finish(writer)?;
+            }
+            drop(batch);
         }
-        drop(batch);
+        edge("shutdown");
         context.check_err().map_err(gpu_error)
     })
 }

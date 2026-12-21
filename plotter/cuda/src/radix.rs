@@ -396,6 +396,154 @@ impl Sorter {
         }
     }
 
+    /// Sort the packed T0 prefix and restore full rows in the alternate
+    /// table. On insufficient scratch, return expanded rows for sort_initial.
+    #[cfg(feature = "cub")]
+    pub(super) fn try_cub_initial(
+        &mut self,
+        input: &mut DeviceBuffer<[u32; 4]>,
+        scratch: &mut DeviceBuffer<[u32; 4]>,
+        count: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<bool, Error> {
+        use std::ffi::c_void;
+        unsafe extern "C" {
+            fn dgx_cub_sort_initial(
+                input: *mut c_void,
+                scratch: *mut c_void,
+                count: u32,
+                bytes: usize,
+                errors: *mut u32,
+                stream: *mut c_void,
+                selected: *mut i32,
+            ) -> i32;
+        }
+        check_cancelled(cancelled)?;
+        if count != 1 << 28
+            || count > self.max_entries
+            || count > input.len()
+            || count > scratch.len()
+            || !Arc::ptr_eq(input.context(), &self.context)
+            || !Arc::ptr_eq(scratch.context(), &self.context)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid CUDA CUB T0 buffers",
+            ));
+        }
+        let mut selected = -1;
+        self.run(cancelled, |sorter| {
+            // SAFETY: Each distinct allocation holds count full rows, the
+            // packed prefix needs half the capacity, and count * 8 is aligned.
+            // The same stream finishes the sort before expansion, and run()
+            // drains that stream before the allocations can be reused.
+            let status = unsafe {
+                dgx_cub_sort_initial(
+                    input.cu_deviceptr() as *mut c_void,
+                    scratch.cu_deviceptr() as *mut c_void,
+                    count as u32,
+                    input.num_bytes(),
+                    sorter.errors.cu_deviceptr() as *mut u32,
+                    sorter.stream.cu_stream().cast(),
+                    &mut selected,
+                )
+            };
+            if status != 0 {
+                return Err(Error::other(format!(
+                    "CUDA CUB T0 failed with status {status}"
+                )));
+            }
+            Ok(())
+        })?;
+        match selected {
+            -1 | 1 => std::mem::swap(input, scratch),
+            0 => {}
+            _ => return Err(Error::other("invalid CUB T0 buffer selection")),
+        }
+        Ok(selected != -1)
+    }
+
+    /// Use the previous match index as scratch. The next stage rebuilds
+    /// every index entry or overwrites it with the encoded payload.
+    #[cfg(feature = "cub")]
+    pub(super) fn try_cub(
+        &mut self,
+        input: &mut DeviceBuffer<[u32; 4]>,
+        scratch: &mut DeviceBuffer<[u32; 4]>,
+        count: usize,
+        fragments: bool,
+        index: &mut DeviceBuffer<u32>,
+        cancelled: &AtomicBool,
+    ) -> Result<bool, Error> {
+        use std::ffi::c_void;
+        unsafe extern "C" {
+            fn dgx_cub_sort(
+                input: *mut c_void,
+                scratch: *mut c_void,
+                count: u32,
+                fragments: u32,
+                temp: *mut c_void,
+                bytes: usize,
+                errors: *mut u32,
+                stream: *mut c_void,
+                selected: *mut i32,
+            ) -> i32;
+        }
+
+        check_cancelled(cancelled)?;
+        if count > self.max_entries
+            || count > input.len()
+            || count > scratch.len()
+            || !Arc::ptr_eq(index.context(), &self.context)
+            || !Arc::ptr_eq(input.context(), &self.context)
+            || !Arc::ptr_eq(scratch.context(), &self.context)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid CUDA CUB buffers",
+            ));
+        }
+        if count == 0 {
+            return Ok(true);
+        }
+        if index.is_empty() {
+            return Ok(false);
+        }
+        let mut selected = -1;
+        self.run(cancelled, |sorter| {
+            // SAFETY: Both distinct, aligned device allocations have at
+            // least count full rows. Packed fragments need only half that
+            // space. The wrapper writes selected synchronously. run() drains
+            // the stream before releasing any of the borrowed buffers.
+            let status = unsafe {
+                dgx_cub_sort(
+                    input.cu_deviceptr() as *mut c_void,
+                    scratch.cu_deviceptr() as *mut c_void,
+                    count as u32,
+                    u32::from(fragments),
+                    index.cu_deviceptr() as *mut c_void,
+                    index.num_bytes(),
+                    sorter.errors.cu_deviceptr() as *mut u32,
+                    sorter.stream.cu_stream().cast(),
+                    &mut selected,
+                )
+            };
+            if status != 0 {
+                return Err(Error::other(format!(
+                    "CUDA CUB sort failed with status {status}"
+                )));
+            }
+            Ok(())
+        })?;
+        match selected {
+            -1 => return Ok(false),
+            0 => {}
+            1 => std::mem::swap(input, scratch),
+            _ => return Err(Error::other("invalid CUB radix buffer selection")),
+        }
+        Ok(true)
+    }
+
     pub fn sort(
         &mut self,
         input: &mut DeviceBuffer<[u32; 4]>,
@@ -1444,6 +1592,107 @@ mod tests {
         assert!(overflow);
         expected.sort_by_key(|entry| entry[2]);
         assert_eq!(rows[..count], expected);
+    }
+
+    #[cfg(feature = "cub")]
+    #[test]
+    #[ignore = "requires an explicitly selected CUDA GPU"]
+    fn cub_matches_stable_rows_and_packed_fragments() {
+        let ordinal = std::env::var("DGX_CUDA_TEST_DEVICE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let context = CudaContext::new(ordinal).unwrap();
+        let stream = context.default_stream();
+        let cancelled = AtomicBool::new(false);
+        let max = 2_097_169;
+        let mut sorter = Sorter::new(context.clone(), stream.clone(), max).unwrap();
+        let mut index = DeviceBuffer::<u32>::zeroed(&stream, 8 << 20).unwrap();
+        for n in [0, 1, 31, 257, 2049, 65_537, max] {
+            let mut rows: Vec<_> = (0..n as u32)
+                .map(|i| {
+                    let key = match i % 7 {
+                        0 => (1 << 28) - 1,
+                        1 => 0,
+                        _ => i.wrapping_mul(3_201_771_437) & 0x0fff_ffff,
+                    };
+                    [i, !i, key, i.rotate_left(16)]
+                })
+                .collect();
+            let mut a = DeviceBuffer::from_host(&stream, &rows).unwrap();
+            let mut b = DeviceBuffer::zeroed(&stream, n).unwrap();
+            if n == max {
+                let mut tiny = DeviceBuffer::zeroed(&stream, 1).unwrap();
+                assert!(
+                    !sorter
+                        .try_cub(&mut a, &mut b, n, false, &mut tiny, &cancelled)
+                        .unwrap()
+                );
+                assert!(a.to_host_vec(&stream).unwrap() == rows);
+            }
+            assert!(
+                sorter
+                    .try_cub(&mut a, &mut b, n, false, &mut index, &cancelled)
+                    .unwrap()
+            );
+            rows.sort_by_key(|row| row[2]);
+            assert!(a.to_host_vec(&stream).unwrap() == rows);
+
+            let mut keys = (0..n as u64)
+                .map(|i| {
+                    if i.is_multiple_of(7) {
+                        (1u64 << 56) - 1
+                    } else {
+                        i.wrapping_mul(0x9e37_79b9_7f4a_7c15) & ((1u64 << 56) - 1)
+                    }
+                })
+                .collect::<Vec<_>>();
+            keys.resize(n * 2, 0);
+            a.copy_from_host(&stream, bytemuck::cast_slice(&keys))
+                .unwrap();
+            assert!(
+                sorter
+                    .try_cub(&mut a, &mut b, n, true, &mut index, &cancelled)
+                    .unwrap()
+            );
+            keys[..n].sort_unstable();
+            let result = a
+                .cast_chunks::<u64>()
+                .map_err(|_| "packed buffer alignment")
+                .unwrap()
+                .to_host_vec(&stream)
+                .unwrap();
+            assert!(result[..n] == keys[..n]);
+        }
+        for (fragments, invalid) in [(false, [0, 0, 1 << 28, 0]), (true, [0, 1 << 24, 0, 0])] {
+            let mut a = DeviceBuffer::from_host(&stream, &[invalid]).unwrap();
+            let mut b = DeviceBuffer::zeroed(&stream, 1).unwrap();
+            let err = sorter
+                .try_cub(&mut a, &mut b, 1, fragments, &mut index, &cancelled)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert_eq!(
+                sorter
+                    .try_cub(&mut a, &mut b, 2, fragments, &mut index, &cancelled)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                sorter
+                    .try_cub(
+                        &mut a,
+                        &mut b,
+                        1,
+                        fragments,
+                        &mut index,
+                        &AtomicBool::new(true)
+                    )
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Interrupted
+            );
+        }
     }
 
     #[test]
