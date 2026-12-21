@@ -1,6 +1,6 @@
 # dg_xch_plotter_cuda
 
-Optional NVIDIA PoS2 backend. Kernels and host orchestration are Rust, using pinned cuda-oxide revision `b9847e9515ed3a23096f22567d3eaf0a6e3e440c`.
+Optional NVIDIA PoS2 backend. The default kernels and host orchestration are Rust, using pinned cuda-oxide revision `b9847e9515ed3a23096f22567d3eaf0a6e3e440c`.
 
 ## Install and connect
 
@@ -22,6 +22,25 @@ CUDA_TOOLKIT_PATH=/path/to/cuda cargo oxide build --arch sm_86 -- --release
 This directory pins `nightly-2026-08-28`. Choose your card's architecture (`sm_86` for the RTX A4000 or `sm_120` for the RTX 5090). Place the resulting `dg_xch_plotter_cuda` executable in your Cargo bin directory, then launch `dgx gui` and select its absolute path in Settings. The desktop does not download helpers or search for them automatically.
 
 For the farmer, set `backend: cuda`, the CUDA device ordinal, and the same absolute `cuda_helper` path. No private farming keys are passed to the helper.
+
+### Optional CUB sorting on Linux
+
+The default build uses the Rust sorter. To try the CUDA Toolkit's CUB radix sort on a full-resident k28 strength-2 group, build with the `cub` feature. This adds a small CUDA C++ translation unit and requires `nvcc`, the CUB headers, a compatible C++17 host compiler and the static CUDA runtime under `CUDA_TOOLKIT_PATH`. Tested with CUDA 13.0 on `sm_89`.
+
+```sh
+export CUDA_TOOLKIT_PATH=/path/to/cuda
+cargo oxide build --arch sm_89 -- --release --locked --features cub
+```
+
+When the helper emits packed fragments, it can borrow the idle match index for the T1 and T2 row sorts and the final T3 fragment sort. T0 keeps the Rust sorter so the previous plot can finish downloading. Split and host-staged tables also keep the Rust sorter. If the CUB workspace query exceeds the available index space the helper uses the Rust sorter for that table. A CUDA error ends the operation.
+
+Set `DGX_POS2_PROFILE=1` to check for `pos2_cuda_resident cub_sort=1`, `2` and `3` in the log. Use `DGX_CUDA_CUB=0` to compare the two sorters in the same build. The settings for table sizing, work limits and group encoding apply to both.
+
+To test stability, key widths, workspace fallback and cancellation on one idle device, adjust the architecture and ordinal and run this from `plotter/cuda`.
+
+```sh
+DGX_CUDA_TEST_DEVICE=0 cargo oxide test --arch sm_89 -- --locked --release --features cub cub_matches_stable_rows_and_packed_fragments -- --ignored
+```
 
 ## Standard Chia plots
 

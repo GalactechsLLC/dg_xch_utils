@@ -425,6 +425,27 @@ impl Resident {
     }
 
     fn sort(&mut self, count: usize, table: u32, cancelled: &AtomicBool) -> Result<(), Error> {
+        // At T0 the previous plot may still be downloading from the index.
+        // After matching it is free until the next index build or packing.
+        #[cfg(feature = "cub")]
+        if table != 0
+            && self.mode == Mode::Full
+            && self.packed_fragments
+            && std::env::var("DGX_CUDA_CUB").map_or(true, |value| value != "0")
+            && self.sorter.try_cub(
+                &mut self.input,
+                &mut self.scratch,
+                count,
+                table == 3,
+                &mut self.index,
+                cancelled,
+            )?
+        {
+            if std::env::var_os("DGX_POS2_PROFILE").is_some() {
+                eprintln!("pos2_cuda_resident cub_sort={table}");
+            }
+            return Ok(());
+        }
         if self.mode == Mode::Split {
             if table == 0 {
                 return self.sorter.sort_packed(
