@@ -1,6 +1,6 @@
 # dg_xch_plotter_cuda
 
-Optional NVIDIA PoS2 backend. Kernels and host orchestration are Rust, using pinned cuda-oxide revision `b9847e9515ed3a23096f22567d3eaf0a6e3e440c`.
+Optional NVIDIA PoS2 backend. The default kernels and host orchestration are Rust, using pinned cuda-oxide revision `b9847e9515ed3a23096f22567d3eaf0a6e3e440c`.
 
 ## Install and connect
 
@@ -23,6 +23,27 @@ This directory pins `nightly-2026-08-28`. Choose your card's architecture (`sm_8
 
 For the farmer, set `backend: cuda`, the CUDA device ordinal, and the same absolute `cuda_helper` path. No private farming keys are passed to the helper.
 
+### Optional CUB sorting on Linux
+
+The default build uses the Rust sorter. To try the CUDA Toolkit's CUB radix sort on a full-resident k28 strength-2 group, build with the `cub` feature. This adds a small CUDA C++ translation unit and requires `nvcc`, the CUB headers, a compatible C++17 host compiler and the static CUDA runtime under `CUDA_TOOLKIT_PATH`. Tested with CUDA 13.0 on `sm_89`.
+
+```sh
+export CUDA_TOOLKIT_PATH=/path/to/cuda
+cargo oxide build --arch sm_89 -- --release --locked --features cub
+```
+
+When the helper emits packed fragments, it can borrow the idle match index for the T1 and T2 row sorts and the final T3 fragment sort. Split and host-staged tables keep the Rust sorter. If CUB needs more workspace than is available, the helper uses the Rust sorter for that table. A CUDA error ends the operation.
+
+T0 uses the Rust sorter by default. Set `DGX_CUDA_CUB_T0=1` to generate packed 64-bit rows, sort them by the 28-bit key and expand them into full rows before matching. This uses the unused half of the input allocation for scratch, leaving the index available for the previous plot's download. If the scratch space is too small, the helper expands the rows before running the Rust sort.
+
+Set `DGX_POS2_PROFILE=1` to check for `pos2_cuda_resident cub_sort=1`, `2` and `3` in the log, plus `cub_sort=0` when the optional T0 sort runs. Use `DGX_CUDA_CUB=0` to disable all CUB sorts in the same build. The settings for table sizing, work limits and group encoding apply to both.
+
+To test stability, key widths, workspace fallback and cancellation on one idle device, adjust the architecture and ordinal and run this from `plotter/cuda`.
+
+```sh
+DGX_CUDA_TEST_DEVICE=0 cargo oxide test --arch sm_89 -- --locked --release --features cub cub_matches_stable_rows_and_packed_fragments -- --ignored
+```
+
 ## Standard Chia plots
 
 Use BLS keys for Chia. For one standard grouped PoS2 file, pass `--output group.gplot` and leave `--count` at one. For a single plot on a chain using earlier PoS2 rules, use `--output single.plot`.
@@ -33,6 +54,13 @@ Use BLS keys for Chia. For one standard grouped PoS2 file, pass `--output group.
 dg_xch_plotter_cuda --k 28 --strength 2 --count 11 --output "$PLOT_DIRECTORY" \
   --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH"
 ```
+
+For fully resident strength-2 groups, the warp matcher carries unfinished work into the next group of inputs within the same warp. This keeps more lanes busy when the number of hits varies. Two independent batch options can also overlap host work with GPU execution.
+
+- `DGX_CUDA_EARLY_SLOT=1` prepares the single pinned output buffer during the first table build when GPU packing is enabled. If the allocation runs out of memory, the helper can still stream the output.
+- `DGX_CUDA_EARLY_RELEASE=1` releases the table workspace while the last file is being published. The helper still waits for the writer and reports any error before it exits.
+
+Both options are off by default. With `DGX_POS2_PROFILE=1`, the `pos2_cuda_batch_edge` lines report elapsed time from batch start. For end-to-end timing, unset `DGX_POS2_PROFILE` and include process startup and shutdown. To precompile for a known target, add `--materialize-cubin` before the `--` in the build command above and use the architecture of the target GPU.
 
 **Automatic sizing** applies to compact k28 strength-2 creation, including single files, batches and DGXP v1. The helper checks free VRAM on the selected GPU and the managed memory budget before allocating tables. It normally allows 269,484,032 entries, leaving 1,048,576 rows above 2²⁸. With less space it can reduce that margin to 524,288 rows to keep a faster layout. A batch sizes its reusable buffers once.
 
