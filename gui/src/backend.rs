@@ -823,13 +823,23 @@ async fn command_worker(
                     update(&state, |state| state.plot_job = Some("Selecting plotting backend".into()));
                     let (selection, job_label) = resolve_execution(&settings, gpu, &cancelled).await?;
                     update(&state, |state| state.plot_active = true);
+                    let count = if grouped && profile.is_bls() {
+                        plot_batch_size(&plot_queue, &directory, &request, limits, gpu)
+                    } else {
+                        1
+                    };
+                    if !gpu && count > 1 {
+                        let published = published.clone();
+                        update(&state, |state| state.plot_job = Some(format!("Running {job_label} batch of {count} plots")));
+                        plot = Some(tokio::task::spawn_blocking(move || {
+                            let batch = PlotBatch::new(staging, &request, count, &job_label, published);
+                            let result = batch.run_cpu(limits, &cancelled);
+                            update(&state, |state| state.plot_job = Some(result.unwrap_or_else(|error| format!("{job_label}: stopped: {error}"))));
+                        }));
+                        return Ok(());
+                    }
                     if selection.as_ref().is_some_and(|selection| selection.backend == SelectedGpuBackend::Cuda) {
                         use std::ffi::OsString;
-                        let count = if grouped && profile.is_bls() {
-                            cuda_batch_size(&plot_queue, &directory, &request, limits)
-                        } else {
-                            1
-                        };
                         let mut args: Vec<OsString> = vec!["--farmer-key".into(), hex::encode(request.farmer_public_key).into(),
                             "--k".into(), request.k.to_string().into(), "--strength".into(), request.strength.to_string().into(),
                             "--index".into(), request.index.to_string().into(), "--meta-group".into(), request.meta_group.to_string().into(),
@@ -848,8 +858,8 @@ async fn command_worker(
                         let published = published.clone();
                         plot = Some(tokio::spawn(async move {
                             if count > 1 {
-                                let batch = CudaBatch { staging, request, count, label: &job_label, published };
-                                let result = batch.run(&settings, args, &cancelled).await;
+                                let batch = PlotBatch::new(staging, &request, count, &job_label, published);
+                                let result = batch.run_cuda(&settings, args, &cancelled).await;
                                 update(&state, |state| state.plot_job = Some(result.unwrap_or_else(|error| format!("{job_label}: GPU job stopped: {error}"))));
                                 return;
                             }
@@ -1164,11 +1174,12 @@ fn pool_bytes(pool: &dg_xch_plotter::PoolBinding) -> &[u8] {
     }
 }
 
-fn cuda_batch_size(
+fn plot_batch_size(
     queue: &VecDeque<Command>,
     output: &Path,
     request: &PlotRequest,
     limits: PlotLimits,
+    gpu: bool,
 ) -> usize {
     if (request.k, request.strength, request.index) != (28, 2, 0) {
         return 1;
@@ -1180,12 +1191,13 @@ fn cuda_batch_size(
                 request: next,
                 output: path,
                 limits: budget,
-                gpu: true,
+                gpu: next_gpu,
             } = job
             else {
                 return false;
             };
-            path == output
+            *next_gpu == gpu
+                && path == output
                 && next.k == request.k
                 && next.strength == request.strength
                 && next.index == request.index
@@ -1200,15 +1212,35 @@ fn cuda_batch_size(
         .count()
 }
 
-struct CudaBatch<'a> {
+struct PlotBatch<'a> {
     staging: tempfile::TempDir,
-    request: PlotRequest,
+    request: &'a PlotRequest,
     count: usize,
     label: &'a str,
     published: mpsc::UnboundedSender<String>,
+    completed: usize,
+    last: Option<String>,
 }
 
-impl CudaBatch<'_> {
+impl<'a> PlotBatch<'a> {
+    fn new(
+        staging: tempfile::TempDir,
+        request: &'a PlotRequest,
+        count: usize,
+        label: &'a str,
+        published: mpsc::UnboundedSender<String>,
+    ) -> Self {
+        Self {
+            staging,
+            request,
+            count,
+            label,
+            published,
+            completed: 0,
+            last: None,
+        }
+    }
+
     fn memory_refusal(error: &Error) -> bool {
         // The helper uses the same exit code for preflight and execution
         // failures. Retry only its two explicit batch memory diagnostics.
@@ -1220,8 +1252,8 @@ impl CudaBatch<'_> {
     }
 
     fn publish(&mut self, path: &Path, named_by_id: bool) -> Result<String, Error> {
-        if !path.symlink_metadata()?.is_file() {
-            return Err(Error::other("unexpected CUDA batch output"));
+        if path.parent() != Some(self.staging.path()) || !path.symlink_metadata()?.is_file() {
+            return Err(Error::other("unexpected plot batch output"));
         }
         let metadata = dg_xch_plotter::read_metadata(path)?;
         let info = metadata.info;
@@ -1240,9 +1272,7 @@ impl CudaBatch<'_> {
                 && path.file_stem().and_then(|name| name.to_str())
                     != Some(&hex::encode(info.plot_id)))
         {
-            return Err(Error::other(
-                "unexpected CUDA batch plot identity or layout",
-            ));
+            return Err(Error::other("unexpected batch plot identity or layout"));
         }
         let output = publish_staged(
             &mut self.staging,
@@ -1258,7 +1288,72 @@ impl CudaBatch<'_> {
         ))
     }
 
-    async fn run(
+    fn report(&mut self, path: &Path) -> Result<(), Error> {
+        if self.completed >= self.count {
+            return Err(Error::other("unexpected extra batch plot"));
+        }
+        let message = self.publish(path, true)?;
+        self.completed += 1;
+        // Intermediate completions advance the queue. The job's return value
+        // records the final completion once all workers have stopped.
+        if self.completed == self.count {
+            self.last = Some(message);
+        } else {
+            let _ = self.published.send(message);
+        }
+        Ok(())
+    }
+
+    fn collect(&mut self) -> Result<(), Error> {
+        for entry in std::fs::read_dir(self.staging.path())? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "gplot") {
+                self.report(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self) -> Result<(), Error> {
+        // A worker can exit between atomically publishing a file and reporting it.
+        if let Err(error) = self.collect() {
+            self.staging.disable_cleanup(true);
+            return Err(Error::new(
+                error.kind(),
+                format!("{error}. Check {}", self.staging.path().display()),
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish(self, result: Result<(), Error>) -> Result<String, Error> {
+        match (result, self.last) {
+            (Ok(()), Some(message)) => Ok(message),
+            (Err(error), Some(message)) => Ok(format!("{message}. Batch exited with {error}")),
+            (Err(error), None) => Err(error),
+            (Ok(()), None) => Err(Error::other(format!(
+                "Batch produced {} of {} plots",
+                self.completed, self.count
+            ))),
+        }
+    }
+
+    fn run_cpu(mut self, limits: PlotLimits, cancelled: &AtomicBool) -> Result<String, Error> {
+        let directory = self.staging.path().to_path_buf();
+        let result = dg_xch_plotter::cpu::create_batch(
+            self.request,
+            &directory,
+            u32::try_from(self.count).map_err(Error::other)?,
+            limits,
+            cancelled,
+            None,
+            |_, path, _| self.report(path),
+        );
+        self.drain()?;
+        self.finish(result)
+    }
+
+    async fn run_cuda(
         mut self,
         settings: &Settings,
         args: Vec<std::ffi::OsString>,
@@ -1271,58 +1366,21 @@ impl CudaBatch<'_> {
             "--count".into(),
             self.count.to_string().into(),
         ]);
-        let mut completed = 0;
-        let mut last = None;
         // Each report follows atomic publication. Treat stdout only as a wakeup:
         // never follow a helper-supplied path or expose an unfinished .partial.
-        let mut collect = || {
-            for entry in std::fs::read_dir(self.staging.path())? {
-                let entry = entry?;
-                let path = entry.path();
-                if !path.extension().is_some_and(|ext| ext == "gplot") {
-                    continue;
-                }
-                if completed >= self.count {
-                    return Err(Error::other("unexpected CUDA batch output"));
-                }
-                let message = self.publish(&path, true)?;
-                completed += 1;
-                if completed == self.count {
-                    last = Some(message);
-                } else {
-                    let _ = self.published.send(message);
-                }
-            }
-            Ok(())
-        };
         let result = run_cuda_inner(
             settings,
             batch_args,
             cancelled,
             Duration::from_secs(3600),
-            Some(&mut collect),
+            Some(&mut || self.collect()),
         )
         .await;
-        // A helper may exit between the atomic rename and its stdout report.
-        if let Err(error) = collect() {
-            let recovery = self.staging.keep();
-            return Err(Error::new(
-                error.kind(),
-                format!("{error}. Check {}", recovery.display()),
-            ));
+        self.drain()?;
+        if self.completed == 0 && result.as_ref().is_err_and(Self::memory_refusal) {
+            return self.run_singly(settings, args, cancelled).await;
         }
-        match (result, last) {
-            (Ok(_), Some(message)) => Ok(message),
-            (Err(error), Some(message)) => Ok(format!("{message}. Helper exited with {error}")),
-            (Err(error), None) if completed == 0 && Self::memory_refusal(&error) => {
-                self.run_singly(settings, args, cancelled).await
-            }
-            (Err(error), None) => Err(error),
-            (Ok(_), None) => Err(Error::other(format!(
-                "CUDA helper produced {completed} of {} plots",
-                self.count
-            ))),
-        }
+        self.finish(result.map(drop))
     }
 
     // The batch helper reserves a pinned publisher slot and requires
@@ -1650,7 +1708,7 @@ mod tests {
         )
     }
 
-    fn cuda_request() -> PlotRequest {
+    fn batch_request() -> PlotRequest {
         let key = blst::min_pk::SecretKey::key_gen_v3(&[7; 32], &[]).unwrap();
         PlotRequest {
             farmer_public_key: key.sk_to_pk().to_bytes(),
@@ -1663,16 +1721,16 @@ mod tests {
         }
     }
 
-    fn cuda_job(directory: &Path) -> Command {
+    fn batch_job(directory: &Path, gpu: bool) -> Command {
         Command::Plot {
-            request: cuda_request(),
+            request: batch_request(),
             output: directory.into(),
             limits: PlotLimits {
                 memory_bytes: 12 << 30,
                 max_entries: 310_000_000,
                 max_work: 10_000_000_000,
             },
-            gpu: true,
+            gpu,
         }
     }
 
@@ -1681,12 +1739,12 @@ mod tests {
         let path = Path::new("plots");
         let Command::Plot {
             request, limits, ..
-        } = cuda_job(path)
+        } = batch_job(path, true)
         else {
             unreachable!()
         };
         for change in 0..10 {
-            let mut other = cuda_job(path);
+            let mut other = batch_job(path, true);
             let Command::Plot {
                 request,
                 output,
@@ -1708,26 +1766,49 @@ mod tests {
                 8 => budget.memory_bytes -= 1,
                 _ => *output = "another-folder".into(),
             }
-            let queue = VecDeque::from([cuda_job(path), other, cuda_job(path)]);
-            assert_eq!(cuda_batch_size(&queue, path, &cuda_request(), limits), 2);
+            let queue = VecDeque::from([batch_job(path, true), other, batch_job(path, true)]);
+            assert_eq!(
+                plot_batch_size(&queue, path, &batch_request(), limits, true),
+                2
+            );
         }
         let mut nonstandard = request;
         nonstandard.k = 18;
         assert_eq!(
-            cuda_batch_size(
-                &VecDeque::from([cuda_job(path)]),
+            plot_batch_size(
+                &VecDeque::from([batch_job(path, true)]),
                 path,
                 &nonstandard,
-                limits
+                limits,
+                true,
             ),
             1
         );
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn cpu_batches_stop_at_gpu_or_budget_changes() {
+        let path = Path::new("plots");
+        let cpu_job = || batch_job(path, false);
+        let Command::Plot {
+            request, limits, ..
+        } = cpu_job()
+        else {
+            unreachable!()
+        };
+        let mut queue = VecDeque::from([cpu_job(), cpu_job(), batch_job(path, true), cpu_job()]);
+        assert_eq!(plot_batch_size(&queue, path, &request, limits, false), 3);
+        assert_eq!(plot_batch_size(&queue, path, &request, limits, true), 1);
+        let Command::Plot { limits: budget, .. } = &mut queue[1] else {
+            unreachable!()
+        };
+        budget.memory_bytes *= 2;
+        assert_eq!(plot_batch_size(&queue, path, &request, limits, false), 2);
+    }
+
     fn mock_group(directory: &Path) -> PathBuf {
         use std::io::Write;
-        let job = dg_xch_plotter::PreparedGroup::new(&cuda_request(), Default::default()).unwrap();
+        let job = dg_xch_plotter::PreparedGroup::new(&batch_request(), Default::default()).unwrap();
         let path = directory.join(format!(
             "{}.gplot",
             hex::encode(job.params().plot_id().const_bytes())
@@ -1749,6 +1830,43 @@ mod tests {
             "plot-k28-{}.gplot",
             hex::encode(info.group_id.unwrap())
         ))
+    }
+
+    #[test]
+    fn cpu_batch_reports_published_plots_once_and_drains_completed_files_on_cancel() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir_in(root.path()).unwrap();
+        let Command::Plot {
+            request, limits, ..
+        } = batch_job(root.path(), false)
+        else {
+            unreachable!()
+        };
+        let (sender, mut completions) = mpsc::unbounded_channel();
+        let mut batch = PlotBatch::new(staging, &request, 3, "CPU", sender);
+        let first = mock_group(batch.staging.path());
+        let staged = std::fs::read_dir(batch.staging.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        batch.report(&staged).unwrap();
+        let second = mock_group(batch.staging.path());
+        std::fs::write(batch.staging.path().join("unfinished.partial"), []).unwrap();
+        let error = batch.run_cpu(limits, &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        for generated in [first, second] {
+            let path = root.path().join(generated.file_name().unwrap());
+            assert!(path.is_file());
+            assert!(
+                completions
+                    .try_recv()
+                    .unwrap()
+                    .contains(&path.display().to_string())
+            );
+        }
+        assert!(completions.try_recv().is_err());
     }
 
     #[cfg(unix)]
@@ -1822,7 +1940,10 @@ if [ "{mode}" = cancel ]; then exec sleep 15; fi
                 data: dir.join("data"),
             };
             let backend = Backend::for_smoke_test(paths, settings).unwrap();
-            backend.command(Command::BatchPlots(vec![cuda_job(dir), cuda_job(dir)]));
+            backend.command(Command::BatchPlots(vec![
+                batch_job(dir, true),
+                batch_job(dir, true),
+            ]));
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut cancelled = false;
             loop {

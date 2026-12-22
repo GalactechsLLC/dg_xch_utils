@@ -14,6 +14,7 @@ pub mod backend;
 #[cfg(test)]
 mod benchmark;
 pub mod c30;
+pub mod cpu;
 pub mod falcon;
 pub mod format;
 pub mod gh3;

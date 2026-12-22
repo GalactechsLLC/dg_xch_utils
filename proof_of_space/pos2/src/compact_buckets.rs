@@ -21,8 +21,10 @@ const PAGE: usize = (1 << 18) / PARTS;
 const KEYS: usize = 4;
 // K28 and the smaller equivalence fixtures have two section bits.
 const PARTS_PER_SECTION: usize = PARTS / 4;
-// Limit the distance between cache hints and the consuming pass.
 const BATCH: usize = 256;
+// Keep independent directory probes and their input/output lanes close
+// enough to stay in L1 while still filling the larger pair batches.
+const TARGET_BATCH: usize = 128;
 const QUERY_BINS: usize = 512;
 
 #[inline]
@@ -176,32 +178,39 @@ fn with_writers<T: Copy + Send>(
 }
 
 impl<T: Copy> Writer<'_, '_, T> {
-    fn push(&mut self, part: usize, row: T) -> Result<(), Error> {
+    #[cold]
+    #[inline(never)]
+    fn refill(&mut self, part: usize) -> Result<(), Error> {
         let tail = &mut self.tails[part];
-        if tail.is_empty() {
-            if self.slab.is_empty() {
-                let (index, slab) = self
-                    .slabs
-                    .lock()
-                    .map_err(|_| Error::other("PoS2 arena lock poisoned"))?
-                    .next()
-                    .ok_or_else(|| Error::other("PoS2 arena exhausted"))?;
-                self.slab = slab;
-                self.next_page = index * SLAB_PAGES;
-            }
-            let ids = &mut self.parts[part].ids;
-            ids.try_reserve(1)
-                .map_err(|_| Error::other("PoS2 page allocation failed"))?;
-            ids.push(
-                u32::try_from(self.next_page).map_err(|_| Error::other("too many PoS2 pages"))?,
-            );
-            *tail = self
-                .slab
-                .split_off_mut(..PAGE)
-                .expect("whole pages per slab");
-            self.next_page += 1;
+        if self.slab.is_empty() {
+            let (index, slab) = self
+                .slabs
+                .lock()
+                .map_err(|_| Error::other("PoS2 arena lock poisoned"))?
+                .next()
+                .ok_or_else(|| Error::other("PoS2 arena exhausted"))?;
+            self.slab = slab;
+            self.next_page = index * SLAB_PAGES;
         }
-        tail.split_off_first_mut()
+        let ids = &mut self.parts[part].ids;
+        ids.try_reserve(1)
+            .map_err(|_| Error::other("PoS2 page allocation failed"))?;
+        ids.push(u32::try_from(self.next_page).map_err(|_| Error::other("too many PoS2 pages"))?);
+        *tail = self
+            .slab
+            .split_off_mut(..PAGE)
+            .expect("whole pages per slab");
+        self.next_page += 1;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push(&mut self, part: usize, row: T) -> Result<(), Error> {
+        if self.tails[part].is_empty() {
+            self.refill(part)?;
+        }
+        self.tails[part]
+            .split_off_first_mut()
             .expect("nonempty page")
             .write(row);
         Ok(())
@@ -685,25 +694,43 @@ impl<const N: usize, T: Copy> Pairs<N, T> {
             .chunks(16)
             .enumerate()
         {
-            let mut mask = 0u32;
-            for (bit, lanes) in hashes.iter().enumerate() {
-                mask |= u32::from(lanes[3] & 3 == 0) << bit;
-            }
+            let select = |mask, (bit, lanes): (usize, &[u32; 4])| {
+                mask | (u32::from(lanes[3] & 3 == 0) << bit)
+            };
+            let mut mask = if let Some(full) = hashes.first_chunk::<16>() {
+                full.iter().enumerate().fold(0u32, select)
+            } else {
+                hashes.iter().enumerate().fold(0u32, select)
+            };
             while mask != 0 {
                 let bit = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let i = chunk * 16 + bit;
-                let lanes = hashes[bit];
-                let [a, b, c, d] = self.hashes.inputs[i];
-                let (x, y) = if N == 3 { self.x_bits[i] } else { (0, 0) };
-                let result = device::pair_fields_from_hash(
-                    context.configuration,
-                    N as u32,
-                    record([a, b, x]),
-                    record([c, d, y]),
-                    lanes,
-                );
-                debug_assert_ne!(result.valid, 0);
+                let result = if N == 3 {
+                    // The survivor mask already tested validity. Only the fragment
+                    // is retained by the last stage, so skip rebuilding metadata.
+                    let (x, y) = self.x_bits[i];
+                    let config = context.configuration;
+                    let input = (u64::from(x) << config.k) | u64::from(y);
+                    let fragment = if config.k == 28 {
+                        device::fragment(device::Config { k: 28, ..config }, input)
+                    } else {
+                        device::fragment(config, input)
+                    };
+                    Record {
+                        fragment,
+                        ..Record::default()
+                    }
+                } else {
+                    let [a, b, c, d] = self.hashes.inputs[i];
+                    device::pair_fields_from_hash(
+                        context.configuration,
+                        N as u32,
+                        record([a, b]),
+                        record([c, d]),
+                        hashes[bit],
+                    )
+                };
                 self.valid.push(pack(result));
             }
         }
@@ -731,6 +758,21 @@ fn partition_job(job: usize) -> (usize, u32) {
         section * PARTS_PER_SECTION + job % PARTS_PER_SECTION,
         key as u32,
     )
+}
+
+// T3 packs four keys per line. Fusing scatter and packing keeps the
+// original arena alive alongside the 12-byte payload, 16-byte directory
+// entries and one occupancy bit per key. Budget using the actual T2 count.
+fn fused_t3_bytes(arena: usize, rows: usize, keys: usize, workers: usize) -> u64 {
+    let cursors = workers * (keys / PARTS + 1) * size_of::<u32>();
+    let directory =
+        (keys / Line::width::<3>()) as u64 * size_of::<Line>() as u64 + (keys / 8) as u64;
+    (arena as u64) * size_of::<Tagged<3>>() as u64
+        + (rows as u64) * size_of::<Payload<3>>() as u64
+        + directory
+        + cursors as u64
+        + crate::compute::SCRATCH_BYTES
+        + 64 * 1024 * 1024
 }
 
 // The tightest stage is T2. Payloads, offsets and output occupy at most
@@ -857,21 +899,34 @@ fn stage<const CACHED: bool, const N: usize, T: Send + Copy>(
     counts: &mut [usize; 4],
     pack: impl Fn(Record) -> (usize, T) + Sync,
 ) -> Result<Output<T>, Error> {
-    let workers = input.producers.len();
+    // The input arena belongs to the preceding stage. Query buffers and
+    // output writers use the width of this stage's matching pool.
+    let workers = context
+        .matching_pool
+        .map_or_else(
+            rayon::current_num_threads,
+            rayon::ThreadPool::current_num_threads,
+        )
+        .min(MAX_WORKERS);
     let shift = context.configuration.k - PREFIX;
 
     let profile = std::env::var_os("DGX_POS2_PROFILE").is_some();
     context.charge(counts[N - 1] as u64 * KEYS as u64)?;
     let start = Instant::now();
-    // T3 releases its 16-byte arena before allocating the directory.
-    // For T1/T2, up to 12 bytes of arena and 8 bytes of payload per
-    // capacity row coexist with 16 bytes per key,
-    // leaving at least 4 bytes per key under the cached budget. Local
-    // cursors use at most 32 * (keys / PARTS + 1) words.
+    // T1/T2 fit in the cached layout by construction. When T3 does not,
+    // release the original arena before allocating its full directory.
+    let fuse = CACHED
+        && (N != 3
+            || fused_t3_bytes(
+                input.rows.capacity(),
+                counts[N - 1],
+                1 << context.configuration.k,
+                input.producers.len(),
+            ) <= context.memory_bytes);
     let use_bins = !CACHED
         && cfg!(all(target_os = "macos", target_arch = "aarch64"))
         && query_bins_fit(1 << context.configuration.k, workers);
-    let mut parts = index(&input, shift, CACHED && N != 3, context.cancelled)?;
+    let mut parts = index(&input, shift, fuse, context.cancelled)?;
     drop(input);
     if CACHED && parts.lines.is_empty() {
         (parts.lines, parts.occupied) = pack_lines(&parts, context.cancelled)?;
@@ -891,89 +946,103 @@ fn stage<const CACHED: bool, const N: usize, T: Send + Copy>(
     let start = Instant::now();
     let remaining = AtomicUsize::new(context.capacity);
     let next_job = AtomicUsize::new(0);
-    let result = if use_bins {
-        with_writers(workers, context.capacity, |writers| {
-            match_bins(context, &parts, writers, &remaining, &pack)
-        })?
-    } else {
-        produce(workers, context.capacity, |_, out| {
-            let mut targets = HashBatch::new(BATCH)?;
-            let mut ranges = allocate(BATCH)?;
-            let mut lookups = [(0u32, 0u32); BATCH];
-            let mut pairs = Pairs::<N, _>::new()?;
-            // One pass per key preserves all four targets per row.
-            loop {
-                let job = next_job.fetch_add(1, Ordering::Relaxed);
-                if job >= PARTS * KEYS {
-                    break;
+    let fill = |_: usize, out: &mut Writer<'_, '_, T>| {
+        let mut inputs = [[0u32; 4]; TARGET_BATCH];
+        let mut hashes = [[0u32; 4]; TARGET_BATCH];
+        let mut ranges: [&[Payload<N>]; TARGET_BATCH] = [&[]; TARGET_BATCH];
+        let mut lookups = [(0u32, 0u32); TARGET_BATCH];
+        let mut pairs = Pairs::<N, _>::new()?;
+        // Revisit each contiguous left partition once per key. Each
+        // left row still contributes exactly four targets. The order of
+        // intermediate entries is immaterial to the final fragment sort.
+        loop {
+            let job = next_job.fetch_add(1, Ordering::Relaxed);
+            if job >= PARTS * KEYS {
+                break;
+            }
+            let (part, key) = partition_job(job);
+            // target_from_hash only needs the section from the left info.
+            // The partition prefix retains every section bit.
+            let section = Record {
+                info: (part as u32) << shift,
+                ..Record::default()
+            };
+            // Each (section, key) addresses one contiguous target range.
+            // Only the low bits of the hash vary across this whole partition.
+            let target = |value| {
+                device::target_from_hash(context.configuration, N as u32, section, key, value)
+            };
+            let prefix = target(0);
+            let mask = target(u32::MAX) ^ prefix;
+            for rows in parts.rows[parts.starts[part]..parts.starts[part + 1]].chunks(TARGET_BATCH)
+            {
+                let inputs = &mut inputs[..rows.len()];
+                let hashes = &mut hashes[..rows.len()];
+                for (input, &row) in inputs.iter_mut().zip(rows) {
+                    let meta = record(row).meta;
+                    *input = [N as u32, key, meta as u32, (meta >> 32) as u32];
                 }
-                let (part, key) = partition_job(job);
-                // target_from_hash only needs the section from the left info.
-                // The partition prefix retains every section bit.
-                let section = Record {
-                    info: (part as u32) << shift,
-                    ..Record::default()
-                };
-                for rows in parts.rows[parts.starts[part]..parts.starts[part + 1]].chunks(BATCH) {
-                    targets.inputs.clear();
-                    for &row in rows {
-                        let meta = record(row).meta;
-                        let a = meta as u32;
-                        let b = (meta >> 32) as u32;
-                        targets.inputs.push([N as u32, key, a, b]);
+                context
+                    .backend
+                    .hash(inputs, 16, hashes, context.cancelled)?;
+                // Gather offsets before visiting payloads so independent
+                // random index reads can be in flight together.
+                let mut len = 0;
+                for (i, lanes) in hashes.iter().enumerate() {
+                    let target = prefix | (lanes[0] & mask);
+                    // Compact in place. An empty key leaves the slot for
+                    // the next candidate. Save its left index for pairing.
+                    lookups[len] = (target, i as u32);
+                    if CACHED {
+                        let word = occupied[target as usize / 64];
+                        len += ((word >> (target % 64)) & 1) as usize;
+                    } else {
+                        len += 1;
                     }
-                    targets.hash(context, 16)?;
-                    // Gather offsets before visiting payloads so independent
-                    // random index reads can be in flight together.
-                    ranges.clear();
-                    let mut len = 0;
-                    for (i, lanes) in targets.output[..targets.inputs.len()].iter().enumerate() {
-                        let target = device::target_from_hash(
-                            context.configuration,
-                            N as u32,
-                            section,
-                            key,
-                            lanes[0],
-                        );
-                        // Compact in place. An empty key leaves the slot for
-                        // the next candidate. Save its left index for pairing.
-                        lookups[len] = (target, i as u32);
-                        if CACHED {
-                            let word = occupied[target as usize / 64];
-                            len += ((word >> (target % 64)) & 1) as usize;
-                        } else {
-                            len += 1;
-                        }
+                }
+                let lookups = &lookups[..len];
+                for &(target, _) in lookups {
+                    if CACHED {
+                        prefetch(&lines[target as usize / Line::width::<N>()]);
+                    } else {
+                        prefetch(&parts.offsets[target as usize]);
                     }
-                    let lookups = &lookups[..len];
-                    for &(target, _) in lookups {
-                        if CACHED {
-                            prefetch(&lines[target as usize / Line::width::<N>()]);
-                        } else {
-                            prefetch(&parts.offsets[target as usize]);
-                        }
+                }
+                let ranges = &mut ranges[..len];
+                for (range, &(target, _)) in ranges.iter_mut().zip(lookups) {
+                    if CACHED {
+                        let line = &lines[target as usize / Line::width::<N>()];
+                        *range = line.lookup(target as usize, || &parts.rows);
+                    } else {
+                        let slot = target as usize;
+                        let first = parts.offsets[slot] as usize;
+                        let end = parts.offsets[slot + 1] as usize;
+                        let hits = &parts.rows[first..end];
+                        prefetch(hits.as_ptr());
+                        *range = hits;
                     }
-                    for &(target, _) in lookups {
-                        if CACHED {
-                            let line = &lines[target as usize / Line::width::<N>()];
-                            ranges.push(line.lookup(target as usize, || &parts.rows));
-                        } else {
-                            let slot = target as usize;
-                            let first = parts.offsets[slot] as usize;
-                            let end = parts.offsets[slot + 1] as usize;
-                            let hits = &parts.rows[first..end];
-                            prefetch(hits.as_ptr());
-                            ranges.push(hits);
-                        }
-                    }
-                    for (&(_, left), &hits) in lookups.iter().zip(&ranges) {
-                        pairs.extend(rows[left as usize], hits, context, &remaining, out, &pack)?;
-                    }
+                }
+                for (&(_, left), &hits) in lookups.iter().zip(ranges.iter()) {
+                    pairs.extend(rows[left as usize], hits, context, &remaining, out, &pack)?;
                 }
             }
-            pairs.flush(context, &remaining, out, &pack)
-        })?
+        }
+        pairs.flush(context, &remaining, out, &pack)
     };
+    let run = || {
+        if use_bins {
+            with_writers(workers, context.capacity, |writers| {
+                match_bins(context, &parts, writers, &remaining, &pack)
+            })
+        } else {
+            produce(workers, context.capacity, fill)
+        }
+    };
+    let result = if let Some(pool) = context.matching_pool {
+        pool.install(run)
+    } else {
+        run()
+    }?;
     counts[N] = context.capacity - remaining.load(Ordering::Relaxed);
     if profile {
         eprintln!(
@@ -1119,6 +1188,8 @@ mod tests {
             remaining: u64::MAX.into(),
             cancelled: &cancelled,
             capacity: 1 << 18,
+            memory_bytes: 0,
+            matching_pool: None,
             batch_size: BATCH,
         };
         let rows: Vec<_> = (0..8195u32).map(|i| [i, i * 3, i * 5]).collect();
@@ -1202,6 +1273,17 @@ mod tests {
         assert_eq!(layout(initial, u64::MAX, true), Layout::Radix);
     }
 
+    #[test]
+    fn fused_t3_budget_tracks_live_tables() {
+        let keys = 1usize << 28;
+        let capacity = keys + keys / 8 + 65_536;
+        let workers = 16;
+        let arena = (capacity / SLAB_ROWS + 2 * workers) * SLAB_ROWS;
+        let budget = 12u64 << 30;
+        assert!(fused_t3_bytes(arena, keys, keys, workers) <= budget);
+        assert!(fused_t3_bytes(arena, capacity, keys, workers) > budget);
+    }
+
     fn compare(params: ProofParams) {
         let cancelled = AtomicBool::new(false);
         let mut limits = PlotLimits {
@@ -1213,17 +1295,24 @@ mod tests {
         limits.memory_bytes = base + EXTRA_BYTES - 1;
         let reference = super::super::build(params.clone(), limits, &cancelled).unwrap();
         let cached = base + cached_headroom(1 << params.k());
+        let matching = rayon::ThreadPoolBuilder::new()
+            .num_threads(if params.k() == 28 { 16 } else { 5 })
+            .build()
+            .unwrap();
         if params.k() < 28 {
-            for budget in [base + EXTRA_BYTES, cached - 1] {
+            for (budget, pool) in [(base + EXTRA_BYTES, None), (cached - 1, Some(&matching))] {
                 limits.memory_bytes = budget;
-                let bucketed = super::super::build(params.clone(), limits, &cancelled).unwrap();
+                let bucketed =
+                    super::super::build_with_pool(params.clone(), limits, &cancelled, pool)
+                        .unwrap();
                 assert_eq!(bucketed.params(), reference.params());
                 assert_eq!(bucketed.table_counts, reference.table_counts);
                 assert!(bucketed.fragments() == reference.fragments());
             }
         }
-        limits.memory_bytes = cached;
-        let candidate = super::super::build(params, limits, &cancelled).unwrap();
+        limits.memory_bytes = if params.k() == 28 { 12 << 30 } else { cached };
+        let candidate =
+            super::super::build_with_pool(params, limits, &cancelled, Some(&matching)).unwrap();
         assert_eq!(candidate.params(), reference.params());
         assert_eq!(candidate.table_counts, reference.table_counts);
         assert!(candidate.fragments() == reference.fragments());
@@ -1293,6 +1382,11 @@ mod tests {
 
     #[test]
     fn fused_and_deferred_directories_agree_across_partition_boundaries() {
+        compare_directories::<2>();
+        compare_directories::<3>();
+    }
+
+    fn compare_directories<const N: usize>() {
         let cancelled = AtomicBool::new(false);
         let shift = 6;
         let producers = produce(3, 96, |worker, out| {
@@ -1304,7 +1398,9 @@ mod tests {
                         part,
                         Tagged {
                             info: key as u32,
-                            data: [part as u32, i as u32],
+                            data: std::array::from_fn::<_, N, _>(|lane| {
+                                (part * 100 + i + lane) as u32
+                            }),
                         },
                     )?;
                 }
@@ -1321,7 +1417,7 @@ mod tests {
         assert_eq!(fused.rows, plain.rows);
         assert_eq!(fused.lines.len(), deferred.len());
         for key in 0..PARTS << shift {
-            let line = key / Line::width::<2>();
+            let line = key / Line::width::<N>();
             let hits = fused.lines[line].lookup(key, || &fused.rows);
             let expected =
                 &plain.rows[plain.offsets[key] as usize..plain.offsets[key + 1] as usize];
@@ -1447,6 +1543,8 @@ mod tests {
             remaining: AtomicU64::new(10_000_000),
             cancelled: &cancelled,
             capacity: 0,
+            memory_bytes: 0,
+            matching_pool: None,
             batch_size: BATCH,
         };
         let initial = 1 << params.k();
