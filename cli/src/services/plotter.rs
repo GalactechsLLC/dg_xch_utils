@@ -21,12 +21,16 @@ struct Cli {
 
 #[derive(clap::Args)]
 struct Resources {
-    #[arg(env = "DGX_PLOTTER_MEMORY_MIB", long, default_value_t = 512)]
-    memory_mib: u64,
-    #[arg(env = "DGX_PLOTTER_MAX_ENTRIES", long, default_value_t = 4_194_304)]
-    max_entries: usize,
-    #[arg(env = "DGX_PLOTTER_MAX_WORK", long, default_value_t = 1_000_000_000)]
-    max_work: u64,
+    /// Total managed memory in MiB. CPU batches auto-size for available RAM
+    /// with 12288 MiB per active worker. Other commands default to 512 MiB.
+    #[arg(env = "DGX_PLOTTER_MEMORY_MIB", long)]
+    memory_mib: Option<u64>,
+    /// Per-plot entry limit. CPU batches default to 310000000, otherwise 4194304.
+    #[arg(env = "DGX_PLOTTER_MAX_ENTRIES", long)]
+    max_entries: Option<usize>,
+    /// Per-plot work limit. CPU batches default to 10000000000, otherwise 1000000000.
+    #[arg(env = "DGX_PLOTTER_MAX_WORK", long)]
+    max_work: Option<u64>,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -149,19 +153,26 @@ impl Engine {
 
 impl Resources {
     fn limits(&self) -> Result<PlotLimits, Error> {
+        self.with_defaults(PlotLimits::default())
+    }
+
+    fn with_defaults(&self, defaults: PlotLimits) -> Result<PlotLimits, Error> {
         Ok(PlotLimits {
             memory_bytes: self
                 .memory_mib
+                .unwrap_or(defaults.memory_bytes >> 20)
                 .checked_mul(1024 * 1024)
                 .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "memory limit overflow"))?,
-            max_entries: self.max_entries,
-            max_work: self.max_work,
+            max_entries: self.max_entries.unwrap_or(defaults.max_entries),
+            max_work: self.max_work.unwrap_or(defaults.max_work),
         })
     }
 }
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(hide = true)]
+    CpuWorker(dg_xch_plotter::cpu::Worker),
     #[command(
         name = "create-gh3",
         visible_alias = "create-c30",
@@ -236,10 +247,15 @@ enum Command {
         engine: Engine,
     },
     Create {
-        /// Write separate .gplot files with --backend vulkan. Counts above one
-        /// require BLS, k28, strength 2, index 0 and an existing output directory.
+        /// Write separate .gplot files using CPU or Vulkan. Counts above one require
+        /// BLS, k28, strength 2, index 0, group size 1 and an existing output directory.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         count: u32,
+        /// Target threads per CPU batch worker, limited by available physical cores
+        /// and a maximum of 32. Automatic placement can also use SMT for matching.
+        /// An explicit width keeps all stages on the same physical cores.
+        #[arg(long)]
+        cpu_threads_per_worker: Option<std::num::NonZeroUsize>,
         /// Number of plots in a .gplot or .dgplot group.
         #[arg(long, default_value_t = 1)]
         group_size: u16,
@@ -376,6 +392,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
     )
     .command
     {
+        Command::CpuWorker(worker) => return worker.run(),
         Command::CreateC30 {
             level,
             output,
@@ -493,6 +510,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
         }
         Command::Create {
             count,
+            cpu_threads_per_worker,
             group_size,
             output,
             farmer_key,
@@ -509,14 +527,24 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             resources,
             engine,
         } => {
-            if count > 1
-                && (!matches!(engine.backend, Backend::Vulkan)
-                    || group_size != 1
-                    || falcon_key_file.is_some())
+            if cpu_threads_per_worker.is_some()
+                && (count == 1 || !matches!(engine.backend, Backend::Cpu))
             {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
-                    "--count above one requires --backend vulkan, BLS and --group-size 1",
+                    "--cpu-threads-per-worker requires --backend cpu and --count above one",
+                ));
+            }
+            if count > 1 && (group_size != 1 || falcon_key_file.is_some()) {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "--count above one requires BLS and --group-size 1",
+                ));
+            }
+            if count > 1 && matches!(engine.backend, Backend::Cpu) && engine.device != 0 {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "--device requires --backend vulkan",
                 ));
             }
             let packed_group = count == 1 && dg_xch_plotter::packed::destination(&output);
@@ -630,9 +658,11 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                     ));
                 }
             };
-            eprintln!(
-                "Compact in-memory pipeline; set explicit memory, entry and work budgets for large plots. Network mode is not stored in the plot."
-            );
+            if count == 1 || !matches!(engine.backend, Backend::Cpu) {
+                eprintln!(
+                    "Compact in-memory pipeline; set explicit memory, entry and work budgets for large plots. Network mode is not stored in the plot."
+                );
+            }
             let request = PlotRequest {
                 farmer_public_key: bytes(
                     &farmer_key.ok_or_else(|| Error::other("missing farmer public key"))?,
@@ -645,9 +675,32 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                 testnet,
             };
             if count > 1 {
+                let started = std::time::Instant::now();
+                let report =
+                    |number: u32, path: &std::path::Path, info: &dg_xch_plotter::PlotInfo| {
+                        println!(
+                            "plot={number} elapsed={:.6} bytes={} path={}",
+                            started.elapsed().as_secs_f64(),
+                            info.file_bytes,
+                            path.display()
+                        );
+                    };
+                if matches!(engine.backend, Backend::Cpu) {
+                    return dg_xch_plotter::cpu::create_batch(
+                        &request,
+                        &output,
+                        count,
+                        resources.with_defaults(dg_xch_plotter::cpu::batch_limits(count))?,
+                        &cancelled,
+                        cpu_threads_per_worker.map(std::num::NonZeroUsize::get),
+                        |number, path, info| {
+                            report(number, path, info);
+                            Ok(())
+                        },
+                    );
+                }
                 #[cfg(feature = "vulkan")]
                 {
-                    let started = std::time::Instant::now();
                     return dg_xch_plotter::vulkan::create_batch(
                         &request,
                         &output,
@@ -655,14 +708,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                         resources.limits()?,
                         &cancelled,
                         engine.device,
-                        |number, path, info| {
-                            println!(
-                                "plot={number} elapsed={:.6} bytes={} path={}",
-                                started.elapsed().as_secs_f64(),
-                                info.file_bytes,
-                                path.display()
-                            );
-                        },
+                        report,
                     );
                 }
                 #[cfg(not(feature = "vulkan"))]
@@ -704,7 +750,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             let chains = plot.qualities(
                 challenge,
                 SearchLimits {
-                    max_hashes: resources.max_work,
+                    max_hashes: resources.limits()?.max_work,
                     max_results: 1024,
                 },
                 &cancelled,
@@ -799,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn vulkan_batch_count_is_independent_of_group_size() {
+    fn batch_count_is_independent_of_group_size() {
         let base = [
             "plotter",
             "create",
@@ -817,25 +863,22 @@ mod tests {
             Command::Create { count: 1, .. }
         ));
         assert!(parse(&["--count", "0"]).is_err());
-        assert!(matches!(
-            parse(&["--count", "3", "--backend", "vulkan"])
-                .unwrap()
-                .command,
-            Command::Create {
-                count: 3,
-                group_size: 1,
-                ..
-            }
-        ));
-        for extra in [
-            &["--backend", "cpu"][..],
-            &["--backend", "vulkan", "--group-size", "2"],
-        ] {
+        for backend in ["cpu", "vulkan"] {
+            assert!(matches!(
+                parse(&["--count", "3", "--backend", backend])
+                    .unwrap()
+                    .command,
+                Command::Create {
+                    count: 3,
+                    group_size: 1,
+                    cpu_threads_per_worker: None,
+                    ..
+                }
+            ));
             let args = base[1..]
                 .iter()
                 .copied()
-                .chain(["--count", "2"])
-                .chain(extra.iter().copied())
+                .chain(["--count", "2", "--backend", backend, "--group-size", "2"])
                 .map(std::ffi::OsString::from)
                 .collect::<Vec<_>>();
             assert!(
@@ -845,6 +888,77 @@ mod tests {
                     .contains("--count above one")
             );
         }
+    }
+
+    #[test]
+    fn cpu_batch_defaults_respect_explicit_resource_limits() {
+        let mut resources = Resources {
+            memory_mib: None,
+            max_entries: None,
+            max_work: None,
+        };
+        let batch = dg_xch_plotter::cpu::batch_limits(8);
+        let limits = resources.with_defaults(batch).unwrap();
+        assert_eq!(limits.max_entries, 310_000_000);
+        assert_eq!(limits.max_work, 10_000_000_000);
+        assert_eq!(resources.limits().unwrap().memory_bytes, 512 << 20);
+        resources.memory_mib = Some(512);
+        resources.max_entries = Some(4_194_304);
+        resources.max_work = Some(1_000_000_000);
+        let limits = resources.with_defaults(batch).unwrap();
+        assert_eq!(limits.memory_bytes, 512 << 20);
+        assert_eq!(limits.max_entries, 4_194_304);
+        assert_eq!(limits.max_work, 1_000_000_000);
+    }
+
+    #[test]
+    fn cpu_batch_worker_width_must_be_positive_and_cpu_only() {
+        let args = [
+            "create",
+            "--output",
+            "plots",
+            "--farmer-key",
+            "ff",
+            "--contract",
+            "ff",
+            "--cpu-threads-per-worker",
+        ];
+        let parse = |width| {
+            Cli::try_parse_from(std::iter::once("plotter").chain(args).chain([
+                width,
+                "--count",
+                "2",
+                "--backend",
+                "cpu",
+            ]))
+        };
+        assert!(parse("0").is_err());
+        assert!(matches!(
+            parse("4").unwrap().command,
+            Command::Create { cpu_threads_per_worker: Some(width), .. } if width.get() == 4
+        ));
+
+        // Stop at pool key validation so no plot is built.
+        let check = |count, backend, device| {
+            let args = args
+                .into_iter()
+                .chain([
+                    "4",
+                    "--count",
+                    count,
+                    "--backend",
+                    backend,
+                    "--device",
+                    device,
+                ])
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>();
+            run(&args).unwrap_err().to_string()
+        };
+        assert_eq!(check("2", "cpu", "0"), "expected 32 bytes");
+        assert!(check("1", "cpu", "0").contains("--cpu-threads-per-worker"));
+        assert!(check("2", "vulkan", "0").contains("--cpu-threads-per-worker"));
+        assert!(check("2", "cpu", "1").contains("--device"));
     }
 
     #[test]

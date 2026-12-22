@@ -27,7 +27,10 @@ fn main() -> Result<(), std::io::Error> {
     let native_worker = matches!(&cli.action, RootCommands::Timelord(args)
         if args.arguments.first().and_then(|value| value.to_str()).is_some_and(|mode|
             matches!(mode, "worker" | "regular-worker" | "regular-stream-worker")));
-    if native_worker {
+    // A CPU plotting child sets its affinity before starting its own Rayon pool.
+    let plot_worker = matches!(&cli.action, RootCommands::Plotter(args)
+        if args.arguments.first().is_some_and(|mode| mode == "cpu-worker"));
+    if native_worker || plot_worker {
         run_on_runtime(
             dg_xch_cli_lib::run_cli_with(cli),
             std::time::Duration::from_secs(5),

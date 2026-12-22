@@ -62,6 +62,8 @@ struct Context<'engine, 'cancel> {
     remaining: AtomicU64,
     cancelled: &'cancel AtomicBool,
     capacity: usize,
+    memory_bytes: u64,
+    matching_pool: Option<&'cancel rayon::ThreadPool>,
     batch_size: usize,
 }
 
@@ -302,8 +304,17 @@ pub(super) fn build(
     limits: PlotLimits,
     cancelled: &AtomicBool,
 ) -> Result<CompactPlot, Error> {
+    build_with_pool(params, limits, cancelled, None)
+}
+
+pub(super) fn build_with_pool(
+    params: ProofParams,
+    limits: PlotLimits,
+    cancelled: &AtomicBool,
+    matching_pool: Option<&rayon::ThreadPool>,
+) -> Result<CompactPlot, Error> {
     let backend = Backend::Cpu(CpuHasher::new(&params));
-    build_inner(params, limits, cancelled, backend)
+    build_inner(params, limits, cancelled, backend, matching_pool)
 }
 
 pub(super) fn build_with_engine(
@@ -317,6 +328,7 @@ pub(super) fn build_with_engine(
         limits,
         cancelled,
         Backend::Accelerator(Mutex::new(engine)),
+        None,
     )
 }
 
@@ -325,6 +337,7 @@ fn build_inner(
     limits: PlotLimits,
     cancelled: &AtomicBool,
     backend: Backend<'_>,
+    matching_pool: Option<&rayon::ThreadPool>,
 ) -> Result<CompactPlot, Error> {
     check_cancelled(cancelled)?;
     if limits.max_work < CompactPlot::minimum_work(&params) {
@@ -355,6 +368,8 @@ fn build_inner(
         remaining: AtomicU64::new(limits.max_work),
         cancelled,
         capacity,
+        memory_bytes: limits.memory_bytes,
+        matching_pool,
         batch_size: if accelerated { GPU_BATCH_SIZE } else { BATCH },
     };
     context.charge(initial as u64)?;
@@ -697,6 +712,8 @@ mod tests {
             remaining: AtomicU64::new(3),
             cancelled: &cancelled,
             capacity: 2,
+            memory_bytes: 0,
+            matching_pool: None,
             batch_size: 2,
         };
         context.charge(2).unwrap();
