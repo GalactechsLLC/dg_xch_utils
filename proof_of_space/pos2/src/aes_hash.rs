@@ -173,6 +173,35 @@ impl AesHash {
         }
     }
 
+    // AESE adds its key before substitution. Carry each post-round XOR
+    // into the following AESE, leaving just the last XOR to do separately.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    #[target_feature(enable = "aes")]
+    fn rounds_aarch64<const N: usize>(
+        blocks: &mut [uint8x16_t; N],
+        rounds: u32,
+        key1: uint8x16_t,
+        key2: uint8x16_t,
+    ) {
+        if rounds == 0 {
+            return;
+        }
+        let mut previous = vdupq_n_u8(0);
+        for _ in 0..rounds {
+            for block in &mut *blocks {
+                *block = vaesmcq_u8(vaeseq_u8(*block, previous));
+            }
+            for block in &mut *blocks {
+                *block = vaesmcq_u8(vaeseq_u8(*block, key1));
+            }
+            previous = key2;
+        }
+        for block in blocks {
+            *block = veorq_u8(*block, key2);
+        }
+    }
+
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[target_feature(enable = "aes")]
     unsafe fn hash_words_batch_aarch64(
@@ -182,7 +211,6 @@ impl AesHash {
         output: &mut [[u32; 4]],
     ) {
         unsafe {
-            let zero = vdupq_n_u8(0);
             let key1 = std::ptr::read_unaligned(self.key1.as_ptr().cast::<uint8x16_t>());
             let key2 = std::ptr::read_unaligned(self.key2.as_ptr().cast::<uint8x16_t>());
             let (input_chunks, input_tail) = inputs.as_chunks::<8>();
@@ -191,25 +219,17 @@ impl AesHash {
                 let mut blocks: [uint8x16_t; 8] = std::array::from_fn(|index| {
                     std::ptr::read_unaligned(inputs[index].as_ptr().cast::<uint8x16_t>())
                 });
-                for _ in 0..rounds {
-                    for block in &mut blocks {
-                        *block = veorq_u8(vaesmcq_u8(vaeseq_u8(*block, zero)), key1);
-                    }
-                    for block in &mut blocks {
-                        *block = veorq_u8(vaesmcq_u8(vaeseq_u8(*block, zero)), key2);
-                    }
-                }
+                Self::rounds_aarch64(&mut blocks, rounds, key1, key2);
                 for (block, output) in blocks.into_iter().zip(output) {
                     std::ptr::write_unaligned(output.as_mut_ptr().cast::<uint8x16_t>(), block);
                 }
             }
             for (input, output) in input_tail.iter().zip(output_tail) {
-                let mut block = std::ptr::read_unaligned(input.as_ptr().cast::<uint8x16_t>());
-                for _ in 0..rounds {
-                    block = veorq_u8(vaesmcq_u8(vaeseq_u8(block, zero)), key1);
-                    block = veorq_u8(vaesmcq_u8(vaeseq_u8(block, zero)), key2);
-                }
-                std::ptr::write_unaligned(output.as_mut_ptr().cast::<uint8x16_t>(), block);
+                let mut block = [std::ptr::read_unaligned(
+                    input.as_ptr().cast::<uint8x16_t>(),
+                )];
+                Self::rounds_aarch64(&mut block, rounds, key1, key2);
+                std::ptr::write_unaligned(output.as_mut_ptr().cast::<uint8x16_t>(), block[0]);
             }
         }
     }
@@ -291,22 +311,18 @@ impl AesHash {
         }
     }
 
-    /// `aesenc(state, key)` is `MixColumns(SubBytes(ShiftRows(state))) ^ key`; on aarch64 that is
-    /// `vaeseq_u8` against a zero key, then `vaesmcq_u8`, then the key xor.
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "aes")]
     unsafe fn apply_aarch64(&self, state: [u8; 16], rounds: u32) -> [u8; 16] {
         unsafe {
-            let zero = vdupq_n_u8(0);
             let key1 = std::ptr::read_unaligned(self.key1.as_ptr().cast::<uint8x16_t>());
             let key2 = std::ptr::read_unaligned(self.key2.as_ptr().cast::<uint8x16_t>());
-            let mut block = std::ptr::read_unaligned(state.as_ptr().cast::<uint8x16_t>());
-            for _ in 0..rounds {
-                block = veorq_u8(vaesmcq_u8(vaeseq_u8(block, zero)), key1);
-                block = veorq_u8(vaesmcq_u8(vaeseq_u8(block, zero)), key2);
-            }
+            let mut block = [std::ptr::read_unaligned(
+                state.as_ptr().cast::<uint8x16_t>(),
+            )];
+            Self::rounds_aarch64(&mut block, rounds, key1, key2);
             let mut out = [0u8; 16];
-            std::ptr::write_unaligned(out.as_mut_ptr().cast::<uint8x16_t>(), block);
+            std::ptr::write_unaligned(out.as_mut_ptr().cast::<uint8x16_t>(), block[0]);
             out
         }
     }

@@ -36,6 +36,30 @@ const ITEMS: u32 = 1024u;
 const BINS: u32 = 256u;
 const SHARD_MASK: u32 = 0x03ffffffu;
 
+// Metal reports a range of SIMD widths. Check each pipeline's actual width
+// before indexing the eight histograms or scan totals. All threads must take
+// the same branch because the radix passes synchronize the whole workgroup.
+override metal: bool = false;
+var<workgroup> bad_shape: atomic<u32>;
+
+fn supported_shape(width: u32, subgroups: u32, lane: u32, subgroup: u32) -> bool {
+    if !metal { return true; }
+    // Metal skips automatic workgroup initialization. Finish the reset
+    // before any subgroup can flag an unsupported width.
+    if subgroup == 0u && lane == 0u {
+        atomicStore(&bad_shape, 0u);
+    }
+    workgroupBarrier();
+    if width < 32u || width > 128u || width * subgroups != 256u {
+        atomicStore(&bad_shape, 1u);
+    }
+    if workgroupUniformLoad(&bad_shape) != 0u {
+        atomicOr(&errors[0], 8u);
+        return false;
+    }
+    return true;
+}
+
 fn load_row(shard: u32, offset: u32) -> Row {
     switch shard {
         case 0u: { return input_first[offset]; }
@@ -141,10 +165,14 @@ fn radix_histogram(
     @builtin(subgroup_size) width: u32,
     @builtin(num_subgroups) subgroups: u32,
 ) {
+    if !supported_shape(width, subgroups, lane, subgroup) { return; }
     let block = group.y * groups.x + group.x;
     if block >= configuration.blocks { return; }
     let local = subgroup * width + lane;
-    for (var index = local; index < subgroups * BINS; index += 256u) {
+    // Counting needs no stable order. Metal can share one histogram and
+    // skip the subgroup ballot for each of the eight digit bits.
+    let histograms = select(subgroups, 1u, metal);
+    for (var index = local; index < histograms * BINS; index += 256u) {
         atomicStore(&group_histogram[index], 0u);
     }
     workgroupBarrier();
@@ -154,9 +182,13 @@ fn radix_histogram(
         var entry = Row(0u);
         if valid { entry = load_entry(position); }
         let bucket = digit(entry);
-        let matching = matching_lanes(bucket, valid);
-        if valid && lane == first_lane(matching) {
-            atomicAdd(&group_histogram[subgroup * BINS + bucket], lane_count(matching));
+        if metal {
+            if valid { atomicAdd(&group_histogram[bucket], 1u); }
+        } else {
+            let matching = matching_lanes(bucket, valid);
+            if valid && lane == first_lane(matching) {
+                atomicAdd(&group_histogram[subgroup * BINS + bucket], lane_count(matching));
+            }
         }
         if valid && ((configuration.final_table == 0u && match_info(entry) >= 0x10000000u)
             || (configuration.final_table != 0u && entry.y >= 0x01000000u)) {
@@ -165,7 +197,7 @@ fn radix_histogram(
     }
     workgroupBarrier();
     var total = 0u;
-    for (var index = 0u; index < subgroups; index += 1u) {
+    for (var index = 0u; index < histograms; index += 1u) {
         total += atomicLoad(&group_histogram[index * BINS + local]);
     }
     histogram[local * configuration.histogram_stride + block] = total;
@@ -179,6 +211,7 @@ fn radix_prefix_chunks(
     @builtin(subgroup_size) width: u32,
     @builtin(num_subgroups) subgroups: u32,
 ) {
+    if !supported_shape(width, subgroups, lane, subgroup) { return; }
     let local = subgroup * width + lane;
     let first = group.x * 1024u + local * 4u;
     let base = group.y * configuration.histogram_stride;
@@ -210,6 +243,7 @@ fn radix_prefix_totals(
     @builtin(subgroup_size) width: u32,
     @builtin(num_subgroups) subgroups: u32,
 ) {
+    if !supported_shape(width, subgroups, lane, subgroup) { return; }
     let local = subgroup * width + lane;
     var start = 0u;
     var carry = 0u;
@@ -237,25 +271,17 @@ fn radix_prefix_bins(
     @builtin(subgroup_size) width: u32,
     @builtin(num_subgroups) subgroups: u32,
 ) {
+    if !supported_shape(width, subgroups, lane, subgroup) { return; }
     let local = subgroup * width + lane;
     let value = bins[local];
     let inclusive = block_inclusive(value, lane, subgroup, width, subgroups);
     bins[local] = inclusive - value;
 }
 
-@compute @workgroup_size(256)
-fn radix_scatter(
-    @builtin(workgroup_id) group: vec3<u32>,
-    @builtin(num_workgroups) groups: vec3<u32>,
-    @builtin(subgroup_invocation_id) lane: u32,
-    @builtin(subgroup_id) subgroup: u32,
-    @builtin(subgroup_size) width: u32,
-    @builtin(num_subgroups) subgroups: u32,
-) {
-    let block = group.y * groups.x + group.x;
-    if block >= configuration.blocks { return; }
+fn rank_tile(
+    block: u32, tile_count: u32, lane: u32, subgroup: u32, width: u32, subgroups: u32,
+) -> u32 {
     let local = subgroup * width + lane;
-    let tile_count = min(configuration.count - block * ITEMS, ITEMS);
     for (var index = local; index < subgroups * BINS; index += 256u) {
         atomicStore(&group_histogram[index], 0u);
     }
@@ -284,6 +310,106 @@ fn radix_scatter(
         atomicStore(&group_histogram[index * BINS + local], preceding);
         preceding += count;
     }
+    return preceding;
+}
+
+// The same lane ranks and writes its rows, so it can retain them across the scan.
+struct RankedRow {
+    entry: Row,
+    bucket: u32,
+    rank: u32,
+}
+
+fn rank_row(position: u32, lane: u32, subgroup: u32, width: u32) -> RankedRow {
+    let valid = position < configuration.count;
+    var row = Row(0u);
+    if valid { row = load_entry(position); }
+    let bucket = digit(row);
+    let matching = matching_lanes(bucket, valid);
+    var leader = 0u;
+    var amount = 0u;
+    var before = 0u;
+    if width == 32u {
+        leader = select(0u, firstTrailingBit(matching.x), matching.x != 0u);
+        amount = countOneBits(matching.x);
+        before = countOneBits(matching.x & ((1u << lane) - 1u));
+    } else {
+        leader = first_lane(matching);
+        amount = lane_count(matching);
+        before = preceding_lanes(matching, lane);
+    }
+    var base = 0u;
+    if valid && lane == leader {
+        base = atomicAdd(&group_histogram[subgroup * BINS + bucket], amount);
+    }
+    return RankedRow(row, bucket, subgroupShuffle(base, leader) + before);
+}
+
+fn scatter_ranked(row: RankedRow, subgroup: u32, position: u32) {
+    if position >= configuration.count { return; }
+    let destination = global_bases[row.bucket] + row.rank
+        + atomicLoad(&group_histogram[subgroup * BINS + row.bucket]);
+    if destination < configuration.count {
+        store_entry(destination, row.entry);
+    } else {
+        atomicOr(&errors[0], 2u);
+    }
+}
+
+@compute @workgroup_size(256)
+fn radix_scatter_direct(
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+    @builtin(subgroup_invocation_id) lane: u32,
+    @builtin(subgroup_id) subgroup: u32,
+    @builtin(subgroup_size) width: u32,
+    @builtin(num_subgroups) subgroups: u32,
+) {
+    if !supported_shape(width, subgroups, lane, subgroup) { return; }
+    let block = group.y * groups.x + group.x;
+    if block >= configuration.blocks { return; }
+    let local = subgroup * width + lane;
+    for (var i = local; i < subgroups * BINS; i += 256u) {
+        atomicStore(&group_histogram[i], 0u);
+    }
+    global_bases[local] = histogram[local * configuration.histogram_stride + block]
+        + sums[local * configuration.chunks + block / 1024u] + bins[local];
+    workgroupBarrier();
+    let start = block * ITEMS + subgroup * width * 4u + lane;
+    let r0 = rank_row(start, lane, subgroup, width);
+    let r1 = rank_row(start + width, lane, subgroup, width);
+    let r2 = rank_row(start + 2u * width, lane, subgroup, width);
+    let r3 = rank_row(start + 3u * width, lane, subgroup, width);
+    workgroupBarrier();
+    var preceding = 0u;
+    for (var i = 0u; i < subgroups; i += 1u) {
+        let slot = i * BINS + local;
+        let count = atomicLoad(&group_histogram[slot]);
+        atomicStore(&group_histogram[slot], preceding);
+        preceding += count;
+    }
+    workgroupBarrier();
+    scatter_ranked(r0, subgroup, start);
+    scatter_ranked(r1, subgroup, start + width);
+    scatter_ranked(r2, subgroup, start + 2u * width);
+    scatter_ranked(r3, subgroup, start + 3u * width);
+}
+
+@compute @workgroup_size(256)
+fn radix_scatter(
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+    @builtin(subgroup_invocation_id) lane: u32,
+    @builtin(subgroup_id) subgroup: u32,
+    @builtin(subgroup_size) width: u32,
+    @builtin(num_subgroups) subgroups: u32,
+) {
+    if !supported_shape(width, subgroups, lane, subgroup) { return; }
+    let block = group.y * groups.x + group.x;
+    if block >= configuration.blocks { return; }
+    let local = subgroup * width + lane;
+    let tile_count = min(configuration.count - block * ITEMS, ITEMS);
+    let preceding = rank_tile(block, tile_count, lane, subgroup, width, subgroups);
     let inclusive = block_inclusive(preceding, lane, subgroup, width, subgroups);
     local_bases[local] = inclusive - preceding;
     workgroupBarrier();

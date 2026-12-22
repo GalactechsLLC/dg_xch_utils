@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use dg_xch_plotter::{PlotRequest, PoolBinding};
 use dg_xch_pos2::{
     chainer::SearchLimits,
+    compute::GPU_BACKEND,
     params::ProofParams,
     plotting::{NativePlot, PlotLimits},
     validator::ProofValidator,
@@ -36,7 +37,16 @@ struct Resources {
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Backend {
     Cpu,
-    Vulkan,
+    #[value(name = GPU_BACKEND)]
+    Gpu,
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn gpu_unavailable() -> Error {
+    Error::new(
+        ErrorKind::Unsupported,
+        format!("rebuild dg_xch_cli with --features vulkan to enable --backend {GPU_BACKEND}"),
+    )
 }
 
 #[derive(clap::Args)]
@@ -56,7 +66,7 @@ impl Engine {
         cancelled: &AtomicBool,
     ) -> Result<dg_xch_plotter::PlotInfo, Error> {
         #[cfg(feature = "vulkan")]
-        if matches!(self.backend, Backend::Vulkan) {
+        if matches!(self.backend, Backend::Gpu) {
             return dg_xch_plotter::vulkan::create(
                 request,
                 destination,
@@ -97,9 +107,9 @@ impl Engine {
             }
             Backend::Cpu => Err(Error::new(
                 ErrorKind::InvalidInput,
-                "--device requires --backend vulkan",
+                format!("--device requires --backend {GPU_BACKEND}"),
             )),
-            Backend::Vulkan => {
+            Backend::Gpu => {
                 #[cfg(feature = "vulkan")]
                 {
                     Ok(Box::new(dg_xch_pos2::vulkan::Hasher::for_params(
@@ -109,10 +119,7 @@ impl Engine {
                 }
                 #[cfg(not(feature = "vulkan"))]
                 {
-                    Err(Error::new(
-                        ErrorKind::Unsupported,
-                        "rebuild dg_xch_plotter with --features vulkan",
-                    ))
+                    Err(gpu_unavailable())
                 }
             }
         }
@@ -129,22 +136,19 @@ impl Engine {
                 if self.device != 0 {
                     return Err(Error::new(
                         ErrorKind::InvalidInput,
-                        "--device requires --backend vulkan",
+                        format!("--device requires --backend {GPU_BACKEND}"),
                     ));
                 }
                 NativePlot::build(params, limits, cancelled)
             }
-            Backend::Vulkan => {
+            Backend::Gpu => {
                 #[cfg(feature = "vulkan")]
                 {
                     dg_xch_pos2::vulkan::build(params, limits, cancelled, self.device)
                 }
                 #[cfg(not(feature = "vulkan"))]
                 {
-                    Err(Error::new(
-                        ErrorKind::Unsupported,
-                        "rebuild dg_xch_plotter with --features vulkan",
-                    ))
+                    Err(gpu_unavailable())
                 }
             }
         }
@@ -214,7 +218,7 @@ enum Command {
         #[arg(long, default_value_t = 32)]
         challenges: u64,
     },
-    #[command(about = "List hardware Vulkan devices; software adapters are excluded")]
+    #[command(about = "List hardware GPUs and their plotting backend")]
     Devices,
     /// Convert a standard .gplot group to DGXP v1 (.dgplot) or restore it to .gplot.
     ///
@@ -247,7 +251,7 @@ enum Command {
         engine: Engine,
     },
     Create {
-        /// Write separate .gplot files using CPU or Vulkan. Counts above one require
+        /// Write separate .gplot files using the CPU or GPU backend. Counts above one require
         /// BLS, k28, strength 2, index 0, group size 1 and an existing output directory.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         count: u32,
@@ -465,19 +469,20 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
         Command::Devices => {
             #[cfg(feature = "vulkan")]
             {
-                for adapter in dg_xch_pos2::vulkan::adapters() {
+                let adapters = dg_xch_pos2::vulkan::adapters();
+                if adapters.is_empty() {
+                    eprintln!("No hardware adapters found for --backend {GPU_BACKEND}");
+                }
+                for adapter in adapters {
                     println!(
-                        "{}: {} vendor={:#06x} device={:#06x}",
+                        "{}: {} vendor={:#06x} device={:#06x} backend={GPU_BACKEND}",
                         adapter.ordinal, adapter.name, adapter.vendor, adapter.device
                     );
                 }
             }
             #[cfg(not(feature = "vulkan"))]
             {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "rebuild dg_xch_plotter with --features vulkan",
-                ));
+                return Err(gpu_unavailable());
             }
         }
         Command::ProvePlot {
@@ -500,7 +505,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             let limits = resources.limits()?;
             // The scan callback needs a concrete engine to hash pairing batches.
             #[cfg(feature = "vulkan")]
-            if matches!(engine.backend, Backend::Vulkan) {
+            if matches!(engine.backend, Backend::Gpu) {
                 let mut gpu =
                     dg_xch_pos2::vulkan::Hasher::for_params(plot.params(), engine.device)?;
                 return prove_plot(&mut plot, challenge, limits, &cancelled, &mut gpu);
@@ -544,7 +549,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             if count > 1 && matches!(engine.backend, Backend::Cpu) && engine.device != 0 {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
-                    "--device requires --backend vulkan",
+                    format!("--device requires --backend {GPU_BACKEND}"),
                 ));
             }
             let packed_group = count == 1 && dg_xch_plotter::packed::destination(&output);
@@ -572,7 +577,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                 if packed_group {
                     eprintln!("{DGXP_NOTICE}");
                     #[cfg(feature = "vulkan")]
-                    if matches!(engine.backend, Backend::Vulkan) {
+                    if matches!(engine.backend, Backend::Gpu) {
                         return dg_xch_plotter::vulkan::create_layered(
                             request,
                             profile,
@@ -712,10 +717,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                     );
                 }
                 #[cfg(not(feature = "vulkan"))]
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "rebuild with --features vulkan",
-                ));
+                return Err(gpu_unavailable());
             }
             let info = if group_size > 1 || packed_group {
                 build_group(&request, dg_xch_plotter::SignatureProfile::Bls12381Aug)?
@@ -845,6 +847,40 @@ mod tests {
     }
 
     #[test]
+    fn plot_creation_selects_the_native_gpu_backend() {
+        let (native, other) = if cfg!(target_vendor = "apple") {
+            ("metal", "vulkan")
+        } else {
+            ("vulkan", "metal")
+        };
+        let parse = |backend: &str| {
+            Cli::try_parse_from([
+                "plotter",
+                "create",
+                "--output",
+                "group.gplot",
+                "--farmer-key",
+                "ff",
+                "--contract",
+                "ff",
+                "--backend",
+                backend,
+            ])
+        };
+        assert!(matches!(
+            parse(native).unwrap().command,
+            Command::Create {
+                engine: Engine {
+                    backend: Backend::Gpu,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(parse(other).is_err());
+    }
+
+    #[test]
     fn batch_count_is_independent_of_group_size() {
         let base = [
             "plotter",
@@ -863,7 +899,7 @@ mod tests {
             Command::Create { count: 1, .. }
         ));
         assert!(parse(&["--count", "0"]).is_err());
-        for backend in ["cpu", "vulkan"] {
+        for backend in ["cpu", GPU_BACKEND] {
             assert!(matches!(
                 parse(&["--count", "3", "--backend", backend])
                     .unwrap()
@@ -957,8 +993,11 @@ mod tests {
         };
         assert_eq!(check("2", "cpu", "0"), "expected 32 bytes");
         assert!(check("1", "cpu", "0").contains("--cpu-threads-per-worker"));
-        assert!(check("2", "vulkan", "0").contains("--cpu-threads-per-worker"));
-        assert!(check("2", "cpu", "1").contains("--device"));
+        assert!(check("2", GPU_BACKEND, "0").contains("--cpu-threads-per-worker"));
+        assert_eq!(
+            check("2", "cpu", "1"),
+            format!("--device requires --backend {GPU_BACKEND}")
+        );
     }
 
     #[test]

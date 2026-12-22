@@ -1,3 +1,5 @@
+//! Native wgpu compute using Metal on Apple platforms and Vulkan elsewhere.
+
 use crate::device::{self, Config, Record};
 use crate::params::ProofParams;
 use crate::plotting::{NativePlot, PlotLimits, Witness};
@@ -7,6 +9,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 mod scan;
+
+pub use crate::compute::GPU_BACKEND as BACKEND_NAME;
+
+#[cfg(target_vendor = "apple")]
+const BACKEND: wgpu::Backends = wgpu::Backends::METAL;
+#[cfg(not(target_vendor = "apple"))]
+const BACKEND: wgpu::Backends = wgpu::Backends::VULKAN;
 
 const BATCH_SIZE: usize = crate::compute::BATCH_SIZE;
 const GPU_BATCH_SIZE: usize = crate::compute::GPU_BATCH_SIZE;
@@ -23,18 +32,18 @@ pub struct AdapterInfo {
     pub device: u32,
 }
 
-pub(crate) fn instance() -> Option<wgpu::Instance> {
-    if !wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::VULKAN) {
+fn instance() -> Option<wgpu::Instance> {
+    if !wgpu::Instance::enabled_backend_features().contains(BACKEND) {
         return None;
     }
     Some(wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
+        backends: BACKEND,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     }))
 }
 
-pub(crate) fn hardware_adapters(instance: &wgpu::Instance) -> Vec<wgpu::Adapter> {
-    pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+fn hardware_adapters(instance: &wgpu::Instance) -> Vec<wgpu::Adapter> {
+    pollster::block_on(instance.enumerate_adapters(BACKEND))
         .into_iter()
         .filter(|adapter| {
             matches!(
@@ -43,6 +52,24 @@ pub(crate) fn hardware_adapters(instance: &wgpu::Instance) -> Vec<wgpu::Adapter>
             )
         })
         .collect()
+}
+
+pub(crate) fn adapter(ordinal: usize) -> Result<wgpu::Adapter, Error> {
+    let instance = instance().ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unsupported,
+            format!("{BACKEND_NAME} backend is unavailable on this target"),
+        )
+    })?;
+    hardware_adapters(&instance)
+        .into_iter()
+        .nth(ordinal)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::NotFound,
+                format!("hardware {BACKEND_NAME} adapter {ordinal} unavailable"),
+            )
+        })
 }
 
 pub fn adapters() -> Vec<AdapterInfo> {
@@ -75,7 +102,7 @@ fn cancelled_check(cancelled: &AtomicBool) -> Result<(), Error> {
 }
 
 fn gpu_error(error: impl std::fmt::Display) -> Error {
-    Error::other(format!("Vulkan compute: {error}"))
+    Error::other(format!("{BACKEND_NAME} compute: {error}"))
 }
 
 fn allocation<T>(capacity: usize) -> Result<Vec<T>, Error> {
@@ -129,23 +156,9 @@ impl Hasher {
     }
 
     fn new(config: Config, ordinal: usize) -> Result<Self, Error> {
-        let instance = instance().ok_or_else(|| {
-            Error::new(
-                ErrorKind::Unsupported,
-                "Vulkan backend is not supported on this target",
-            )
-        })?;
-        let adapter = hardware_adapters(&instance)
-            .into_iter()
-            .nth(ordinal)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::NotFound,
-                    "requested hardware Vulkan adapter unavailable; CPU/software fallback is disabled",
-                )
-            })?;
+        let adapter = adapter(ordinal)?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("PoS2 Vulkan hashing"),
+            label: Some("PoS2 GPU hashing"),
             required_limits: wgpu::Limits::downlevel_defaults(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
@@ -659,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a real hardware Vulkan GPU; never falls back to a software adapter"]
+    #[ignore = "requires a hardware Metal or Vulkan GPU"]
     fn vulkan_hashes_match_native_for_all_supported_rounds() {
         let config = Config {
             plot_id: std::array::from_fn(|index| (index * 7) as u8),
@@ -671,7 +684,10 @@ mod tests {
         let ordinal = std::env::var("DGX_VULKAN_TEST_DEVICE")
             .map(|value| value.parse::<usize>().expect("device ordinal"))
             .unwrap_or(0);
-        eprintln!("Vulkan test device: {:?}", adapters().get(ordinal).unwrap());
+        eprintln!(
+            "{BACKEND_NAME} test device: {:?}",
+            adapters().get(ordinal).unwrap()
+        );
         let hasher = Hasher::new(config, ordinal).unwrap();
         let inputs = [
             [0; 4],
