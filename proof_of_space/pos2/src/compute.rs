@@ -5,6 +5,13 @@ use rayon::prelude::*;
 use std::io::{Error, ErrorKind};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Native wgpu backend selected on this target when GPU support is built.
+pub const GPU_BACKEND: &str = if cfg!(target_vendor = "apple") {
+    "metal"
+} else {
+    "vulkan"
+};
+
 pub const BATCH_SIZE: usize = 65_536;
 pub const GPU_BATCH_SIZE: usize = 262_144;
 pub const SCRATCH_BYTES: u64 = 32 * 1024 * 1024;

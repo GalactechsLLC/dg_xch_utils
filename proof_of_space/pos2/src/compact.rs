@@ -129,6 +129,20 @@ impl CompactPlot {
         Self::build_with_engine(params, limits, cancelled, &mut engine)
     }
 
+    /// Use a separate pool for the bandwidth and latency profile of K28
+    /// matching. Generation, indexing and sorting stay on the caller's pool.
+    pub fn build_with_matching_pool(
+        params: ProofParams,
+        limits: PlotLimits,
+        cancelled: &AtomicBool,
+        matching: &rayon::ThreadPool,
+    ) -> Result<Self, Error> {
+        if params.k() != 28 || params.strength() != 2 {
+            return Self::build(params, limits, cancelled);
+        }
+        cpu::build_with_pool(params, limits, cancelled, Some(matching))
+    }
+
     pub fn build_with_engine(
         params: ProofParams,
         limits: PlotLimits,

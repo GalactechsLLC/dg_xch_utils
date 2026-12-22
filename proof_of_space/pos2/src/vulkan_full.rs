@@ -1,6 +1,6 @@
 use crate::compact::resident::{INDEX_BYTES, TRANSFER_BYTES};
 use crate::compact::{CompactPlot, Entry};
-use crate::compute::{SCRATCH_BYTES, allocate, check_cancelled, config};
+use crate::compute::{GPU_BACKEND, SCRATCH_BYTES, allocate, check_cancelled, config};
 use crate::device;
 use crate::params::ProofParams;
 use crate::plotting::PlotLimits;
@@ -12,12 +12,14 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 pub use crate::vulkan_packing::PackedReader;
+mod targets;
 
 pub(crate) const SHARD_ENTRIES: usize = 1 << 26;
 pub(crate) const SHARDS: usize = 5;
 const INITIAL_ENTRIES: usize = 1 << 28;
 const GENERATION_BATCH: usize = 1 << 24;
 const MATCHING_BATCH: usize = 1 << 23;
+const AES_BYTES: u64 = size_of_val(&device::AES_TABLE) as u64;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct Context {
@@ -28,22 +30,10 @@ pub(crate) struct Context {
 
 impl Context {
     pub(crate) fn new(ordinal: usize) -> Result<Option<Arc<Self>>, Error> {
-        let instance = crate::vulkan::instance()
-            .ok_or_else(|| Error::new(ErrorKind::Unsupported, "Vulkan backend unavailable"))?;
-        let adapter = crate::vulkan::hardware_adapters(&instance)
-            .into_iter()
-            .nth(ordinal)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::NotFound,
-                    "requested Vulkan plotting adapter unavailable",
-                )
-            })?;
+        let adapter = crate::vulkan::adapter(ordinal)?;
         let limits = adapter.limits();
-        let information = adapter.get_info();
         if !adapter.features().contains(wgpu::Features::SUBGROUP)
-            || information.subgroup_min_size < 32
-            || information.subgroup_max_size > 128
+            || !vulkan_radix::supports_subgroups(&adapter.get_info())
             || limits.max_storage_buffers_per_shader_stage < 14
             || limits.max_storage_buffer_binding_size < INDEX_BYTES
             || limits.max_buffer_size < INDEX_BYTES
@@ -73,7 +63,7 @@ impl Context {
             required_features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("PoS2 full-resident Vulkan plotting"),
+            label: Some("PoS2 full-resident GPU plotting"),
             required_features,
             required_limits,
             memory_hints: wgpu::MemoryHints::MemoryUsage,
@@ -170,32 +160,42 @@ impl Context {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = self.encoder("PoS2 Vulkan readback command");
-        encoder.copy_buffer_to_buffer(buffer, offset, &staging, 0, size);
-        let submission = self.queue.submit([encoder.finish()]);
-        let slice = staging.slice(..);
-        let (sender, receiver) = mpsc::sync_channel(1);
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
         let result = (|| {
-            self.wait(submission, cancelled)?;
-            receiver
-                .recv_timeout(Duration::from_secs(1))
-                .map_err(|_| Error::other("Vulkan readback callback unavailable"))?
-                .map_err(|error| Error::other(format!("Vulkan readback mapping: {error}")))?;
-            let mapped = slice
-                .get_mapped_range()
-                .map_err(|error| Error::other(format!("Vulkan readback range: {error}")))?;
+            let mapped = self.map_copy(buffer, offset, &staging, size, cancelled)?;
             let mut bytes = allocate(size as usize)?;
             bytes.extend_from_slice(&mapped);
-            drop(mapped);
             self.check()?;
             check_cancelled(cancelled)?;
             Ok(bytes)
         })();
         staging.unmap();
         result
+    }
+
+    fn map_copy(
+        &self,
+        buffer: &wgpu::Buffer,
+        offset: u64,
+        staging: &wgpu::Buffer,
+        size: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<wgpu::BufferView, Error> {
+        let mut encoder = self.encoder("PoS2 readback command");
+        encoder.copy_buffer_to_buffer(buffer, offset, staging, 0, size);
+        let submission = self.queue.submit([encoder.finish()]);
+        let slice = staging.slice(..size);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        self.wait(submission, cancelled)?;
+        receiver
+            .recv_timeout(Duration::from_secs(1))
+            .map_err(|_| Error::other("GPU readback callback unavailable"))?
+            .map_err(|error| Error::other(format!("GPU readback mapping: {error}")))?;
+        slice
+            .get_mapped_range()
+            .map_err(|error| Error::other(format!("GPU readback range: {error}")))
     }
 }
 
@@ -243,6 +243,17 @@ struct MemoryPlan {
     capacity: usize,
     device_bytes: u64,
     managed_bytes: u64,
+}
+
+impl MemoryPlan {
+    fn reserve_targets(&mut self, budget: u64) -> bool {
+        if budget.saturating_sub(self.managed_bytes) < targets::MEMORY {
+            return false;
+        }
+        self.managed_bytes += targets::MEMORY;
+        self.device_bytes += targets::BYTES * 2; // Readback and device storage.
+        true
+    }
 }
 
 fn memory_plan(max_entries: usize) -> Result<MemoryPlan, Error> {
@@ -396,6 +407,7 @@ fn pipelines(
     gpu: &Context,
     layout: &wgpu::BindGroupLayout,
     names: &[&str],
+    prepared: bool,
 ) -> Result<Vec<wgpu::ComputePipeline>, Error> {
     let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let shader = gpu
@@ -411,6 +423,11 @@ fn pipelines(
             bind_group_layouts: &[Some(layout)],
             immediate_size: 0,
         });
+    let match_options = [
+        ("prepared_targets", f64::from(prepared)),
+        ("match_lanes", 256.0),
+    ];
+    let metal = gpu.device.adapter_info().backend == wgpu::Backend::Metal;
     let pipelines = names
         .iter()
         .map(|name| {
@@ -420,7 +437,18 @@ fn pipelines(
                     layout: Some(&pipeline_layout),
                     module: &shader,
                     entry_point: Some(name),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: if cfg!(target_vendor = "apple") && *name == "match_table" {
+                            &match_options
+                        } else {
+                            &[]
+                        },
+                        // Metal otherwise clears all shared arrays on one lane.
+                        // Both kernels fill the AES table before use. Matching
+                        // also resets its counters and reads only queued slots.
+                        zero_initialize_workgroup_memory: !metal
+                            || !matches!(*name, "generate" | "match_table"),
+                    },
                     cache: None,
                 })
         })
@@ -509,13 +537,18 @@ struct Resident {
     configuration: wgpu::Buffer,
     buckets: wgpu::Buffer,
     counters: wgpu::Buffer,
-    aes_table: wgpu::Buffer,
+    match_data: wgpu::Buffer,
     sorter: vulkan_radix::Sorter,
     parameters: [u32; 32],
 }
 
 impl Resident {
-    fn new(gpu: Arc<Context>, params: &ProofParams, capacity: usize) -> Result<Self, Error> {
+    fn new(
+        gpu: Arc<Context>,
+        params: &ProofParams,
+        capacity: usize,
+        prepared: bool,
+    ) -> Result<Self, Error> {
         let inputs = allocate_entries(&gpu, capacity, "PoS2 full-resident input shard")?;
         // A host-visible output table keeps the randomly accessed input table
         // and match index on the device. Actual heap placement is driver-specific.
@@ -530,7 +563,12 @@ impl Resident {
         };
         let scratch = entry_buffers(&gpu, capacity, "PoS2 scratch shard", scratch_usage)?;
         let layout = layout(&gpu);
-        let mut pipelines = pipelines(&gpu, &layout, &["generate", "build_index", "match_table"])?;
+        let mut pipelines = pipelines(
+            &gpu,
+            &layout,
+            &["generate", "build_index", "match_table"],
+            prepared,
+        )?;
         let matching = pipelines
             .pop()
             .ok_or_else(|| Error::other("Vulkan matching pipeline unavailable"))?;
@@ -558,9 +596,12 @@ impl Resident {
         };
         let buckets = storage("PoS2 full-resident dense index", INDEX_BYTES);
         let counters = storage("PoS2 full-resident counters", 16);
-        let aes_table = storage("PoS2 full-resident AES table", 1024);
+        let match_data = storage(
+            "PoS2 match data",
+            AES_BYTES + if prepared { targets::BYTES } else { 0 },
+        );
         gpu.queue
-            .write_buffer(&aes_table, 0, bytemuck::cast_slice(&device::AES_TABLE));
+            .write_buffer(&match_data, 0, bytemuck::cast_slice(&device::AES_TABLE));
         let sorter = vulkan_radix::Sorter::new(gpu.clone(), capacity)?;
         gpu.check()?;
         Ok(Self {
@@ -574,7 +615,7 @@ impl Resident {
             configuration,
             buckets,
             counters,
-            aes_table,
+            match_data,
             sorter,
             parameters: parameters(params),
         })
@@ -599,7 +640,7 @@ impl Resident {
         let buffers: Vec<_> = std::iter::once(&self.configuration)
             .chain(&self.inputs)
             .chain(&self.scratch)
-            .chain([&self.buckets, &self.counters, &self.aes_table])
+            .chain([&self.buckets, &self.counters, &self.match_data])
             .collect();
         binding(&self.gpu, &self.layout, &buffers)
     }
@@ -667,7 +708,7 @@ impl DevicePlot {
             ..
         } = self;
         let layout = layout(&gpu);
-        let extraction = pipelines(&gpu, &layout, &["extract_fragments"])?
+        let extraction = pipelines(&gpu, &layout, &["extract_fragments"], false)?
             .pop()
             .ok_or_else(|| Error::other("Vulkan fragment extraction pipeline unavailable"))?;
         let configuration = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -732,7 +773,7 @@ impl DevicePlot {
         }
         if std::env::var_os("DGX_POS2_PROFILE").is_some() {
             eprintln!(
-                "pos2_vulkan_resident download seconds={:.3} bytes={}",
+                "pos2_{GPU_BACKEND}_resident download seconds={:.3} bytes={}",
                 started.elapsed().as_secs_f64(),
                 count as u64 * 8
             );
@@ -869,7 +910,7 @@ fn build_tables(
     if params.k() != 28 || params.strength() != 2 || !cfg!(target_endian = "little") {
         return Ok(None);
     }
-    let plan = memory_plan(limits.max_entries)?;
+    let mut plan = memory_plan(limits.max_entries)?;
     if limits.max_work < CompactPlot::minimum_work(params) {
         return Err(Error::new(
             ErrorKind::InvalidInput,
@@ -879,6 +920,12 @@ fn build_tables(
     if plan.managed_bytes > limits.memory_bytes {
         return Ok(None);
     }
+    let prepared = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && std::env::var_os("DGX_METAL_CPU_TARGETS").is_none_or(|v| v != "0")
+        && plan.reserve_targets(limits.memory_bytes);
+    // A publisher can change the available budget between plots. The
+    // matching pipeline and its storage must agree on the target source.
+    let previous = previous.filter(|p| (p.match_data.size() > AES_BYTES) == prepared);
     let reused = previous.is_some();
     let mut resident = if let Some(mut previous) = previous {
         previous.parameters = parameters(params);
@@ -895,13 +942,13 @@ fn build_tables(
             return Ok(None);
         };
         check_cancelled(cancelled)?;
-        Resident::new(context, params, plan.capacity)?
+        Resident::new(context, params, plan.capacity, prepared)?
     };
     let context = resident.gpu.clone();
     let profile = std::env::var_os("DGX_POS2_PROFILE").is_some();
     if profile {
         eprintln!(
-            "pos2_vulkan_resident selected capacity={} managed_bytes={} device_bytes={} host_scratch={} reused={reused}",
+            "pos2_{GPU_BACKEND}_resident selected capacity={} managed_bytes={} device_bytes={} cpu_targets={prepared} host_scratch={} reused={reused}",
             plan.capacity,
             plan.managed_bytes,
             plan.device_bytes,
@@ -911,6 +958,9 @@ fn build_tables(
                 .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
         );
     }
+    let mut targets = prepared
+        .then(|| targets::Targets::new(&context, params))
+        .transpose()?;
     let mut remaining_work = limits.max_work;
     let started = Instant::now();
     let bindings = resident.bindings();
@@ -932,7 +982,7 @@ fn build_tables(
     std::mem::swap(&mut resident.inputs, &mut resident.scratch);
     if profile {
         eprintln!(
-            "pos2_vulkan_resident generation seconds={:.3}",
+            "pos2_{GPU_BACKEND}_resident generation seconds={:.3}",
             started.elapsed().as_secs_f64()
         );
     }
@@ -940,32 +990,63 @@ fn build_tables(
     let mut table_counts = [count, 0, 0, 0];
     for table in 1..=3u32 {
         let started = Instant::now();
-        resident.sort(count, table - 1, cancelled)?;
+        let indexed = resident.sorter.try_sort_and_index(
+            &mut resident.inputs,
+            &mut resident.scratch,
+            count,
+            table - 1,
+            &resident.buckets,
+            cancelled,
+        )?;
+        if !indexed {
+            resident.sort(count, table - 1, cancelled)?;
+        }
         if profile {
             eprintln!(
-                "pos2_vulkan_resident sort_{} seconds={:.3}",
+                "pos2_{GPU_BACKEND}_resident sort_{} seconds={:.3} indexed={indexed}",
                 table - 1,
                 started.elapsed().as_secs_f64()
             );
         }
         let bindings = resident.bindings();
         let started = Instant::now();
-        if count != 0 {
+        if count != 0 && !indexed {
             resident.configure(table, 0..count, count, 0..0, 0, cancelled)?;
             dispatch(&context, &resident.index, &bindings, count)?;
             read_status(&context, &resident.counters, cancelled)?;
         }
         if profile {
             eprintln!(
-                "pos2_vulkan_resident index_{table} seconds={:.3}",
+                "pos2_{GPU_BACKEND}_resident index_{table} seconds={:.3}",
                 started.elapsed().as_secs_f64()
             );
         }
         let started = Instant::now();
         let mut output_count = 0usize;
-        for start in (0..count).step_by(MATCHING_BATCH) {
-            let length = MATCHING_BATCH.min(count - start);
-            charge(&mut remaining_work, length as u64 * 4, cancelled)?;
+        let batch = if prepared {
+            targets::BATCH
+        } else {
+            MATCHING_BATCH
+        };
+        // Charge all four lookups per left row before starting lookahead.
+        charge(&mut remaining_work, count as u64 * 4, cancelled)?;
+        if let Some(t) = &mut targets
+            && count > 0
+        {
+            let first = t.read_left(&resident, 0, count, cancelled)?;
+            t.prepare(&resident, table, first, cancelled)?;
+        }
+        for start in (0..count).step_by(batch) {
+            let length = batch.min(count - start);
+            // Read the next batch before dispatch so the readback doesn't
+            // wait for this batch. The CPU can then work during the dispatch.
+            let next = if let Some(t) = &targets
+                && start + length < count
+            {
+                Some(t.read_left(&resident, start + length, count, cancelled)?)
+            } else {
+                None
+            };
             let capacity = plan.capacity - output_count;
             resident.configure(
                 table,
@@ -976,6 +1057,9 @@ fn build_tables(
                 cancelled,
             )?;
             dispatch(&context, &resident.matching, &bindings, length)?;
+            if let (Some(t), Some(rows)) = (&mut targets, next) {
+                t.prepare(&resident, table, rows, cancelled)?;
+            }
             let status = read_status(&context, &resident.counters, cancelled)?;
             if status[0] as usize > capacity || u64::from(status[1]) > remaining_work {
                 return Err(Error::other(
@@ -991,7 +1075,7 @@ fn build_tables(
         std::mem::swap(&mut resident.inputs, &mut resident.scratch);
         if profile {
             eprintln!(
-                "pos2_vulkan_resident matching_{table} seconds={:.3} entries={count}",
+                "pos2_{GPU_BACKEND}_resident matching_{table} seconds={:.3} entries={count}",
                 started.elapsed().as_secs_f64()
             );
         }
@@ -1000,7 +1084,7 @@ fn build_tables(
     resident.sort(count, 3, cancelled)?;
     if profile {
         eprintln!(
-            "pos2_vulkan_resident sort_3 seconds={:.3} work={}",
+            "pos2_{GPU_BACKEND}_resident sort_3 seconds={:.3} work={}",
             started.elapsed().as_secs_f64(),
             limits.max_work - remaining_work
         );
@@ -1024,6 +1108,17 @@ mod tests {
             max_entries: 310_000_000,
             max_work: 100_000_000_000,
         }
+    }
+
+    #[test]
+    fn target_buffers_fit_only_within_remaining_budget() {
+        let mut plan = memory_plan(limits().max_entries).unwrap();
+        let total = plan.managed_bytes + targets::MEMORY;
+        let device = plan.device_bytes;
+        assert!(!plan.reserve_targets(total - 1));
+        assert!(plan.reserve_targets(total));
+        assert_eq!(plan.managed_bytes, total);
+        assert_eq!(plan.device_bytes, device + 2 * targets::BYTES);
     }
 
     #[test]
@@ -1097,18 +1192,26 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an explicit DGX_VULKAN_TEST_DEVICE and full-resident Vulkan support"]
+    #[ignore = "requires an explicit DGX_VULKAN_TEST_DEVICE and full-resident GPU support"]
     fn full_resident_gpu_generation_download_and_limits_match_cpu() {
         let ordinal = std::env::var("DGX_VULKAN_TEST_DEVICE")
-            .expect("set selected Vulkan device")
+            .expect("set selected GPU device")
             .parse::<usize>()
             .expect("device ordinal must be an integer");
         let gpu = Context::new(ordinal)
             .unwrap()
             .expect("selected adapter must support full-resident plotting");
+        assert_eq!(gpu.device.adapter_info().backend.to_str(), GPU_BACKEND);
+        check_resident(gpu.clone(), false);
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            check_resident(gpu, true);
+        }
+    }
+
+    fn check_resident(gpu: Arc<Context>, prepared: bool) {
         let params = params();
         let cancelled = AtomicBool::new(false);
-        let mut resident = Resident::new(gpu.clone(), &params, 1024).unwrap();
+        let mut resident = Resident::new(gpu.clone(), &params, 1024, prepared).unwrap();
         let start = INITIAL_ENTRIES - 257;
         resident
             .configure(0, start..INITIAL_ENTRIES, 0, 13..1024, 0, &cancelled)
@@ -1144,6 +1247,8 @@ mod tests {
         ] {
             let configuration = config(&fixture_params);
             resident.parameters = parameters(&fixture_params);
+            let mut targets =
+                prepared.then(|| targets::Targets::new(&gpu, &fixture_params).unwrap());
             for table in 1..=3 {
                 let left = Entry {
                     meta: if table == 1 {
@@ -1213,6 +1318,12 @@ mod tests {
                     .unwrap();
                 gpu.queue
                     .write_buffer(&resident.inputs[0], 0, bytemuck::cast_slice(&entries));
+                if let Some(t) = &mut targets {
+                    let rows = t
+                        .read_left(&resident, left_index, left_index + left_count, &cancelled)
+                        .unwrap();
+                    t.prepare(&resident, table, rows, &cancelled).unwrap();
+                }
                 for (key, right_count) in (0..4).zip(right_counts) {
                     let wanted = device::target(configuration, table, record(left), key);
                     let position = entries.partition_point(|entry| entry.info < wanted);

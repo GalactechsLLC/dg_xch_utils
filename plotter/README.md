@@ -1,10 +1,10 @@
 # dg_xch_plotter
 
-Create, inspect, convert and prove plots without a synchronized node. **For Chia PoS2, choose standard `.gplot` output and BLS keys.** The desktop uses this format for grouped plots, and CUDA and Vulkan batches write standard groups. For a single output file, the extension selects the format.
+Create, inspect, convert and prove plots without a synchronized node. **For Chia PoS2, choose standard `.gplot` output and BLS keys.** The desktop uses this format for grouped plots, and Metal, Vulkan and CUDA batches write standard groups. For a single output file, the extension selects the format.
 
 **DGXP v1 is experimental and opt-in.** Select `.dgplot` explicitly to try compression. Installing or upgrading DGX leaves existing plots in their original formats.
 
-[Compare k28 file sizes, plotting times and memory use](#k28-plot-comparison) · [Standard plot throughput vs. xchplot2](#standard-plot-throughput)
+[Apple Silicon benchmarks](#apple-silicon-k28-results) · [Compare k28 file sizes, plotting times and memory use](#k28-plot-comparison) · [Standard plot throughput](#standard-plot-throughput)
 
 ## Choose a format
 
@@ -86,9 +86,13 @@ For one member, add `--exhaustive` to compare every fragment. For multiple membe
 
 ## GPUs and proof checks
 
-**Vulkan** is included in the default CLI build. Run `dgx plotter devices` and add `--backend vulkan --device 0` to the PoS2 creation or proving command, replacing `0` with the listed device ordinal. Software adapters are excluded.
+**Metal and Vulkan** share the PoS2 WGSL kernels. The default CLI includes the `vulkan` Cargo feature, which selects native Metal on Apple platforms and Vulkan elsewhere. Run `dgx plotter devices`, then use `--backend metal --device 0` on macOS or `--backend vulkan --device 0` on other platforms. Replace `0` with the listed device ordinal. CPU remains the default. Software adapters are excluded.
 
-To make a batch of independent standard plots, pass an existing directory to `--output` and set `--count` above one. Vulkan reuses GPU buffers and can write the previous file while building the next plot when the memory budget permits.
+**Apple Silicon k28 strength 2** uses the CPU to prepare the next batch of lookup targets while Metal matches the current batch. This requires 128 MiB of headroom within `--memory-mib`. With less headroom or `DGX_METAL_CPU_TARGETS=0`, Metal also computes the targets. Set `DGX_POS2_PROFILE=1` to check `cpu_targets` and the three matching times. Both paths keep the main tables on the GPU when full-resident plotting is available.
+
+For a smaller macOS CLI build use `cargo build --release --locked -p dg_xch_cli --no-default-features --features vulkan`. No Vulkan SDK or CUDA helper is needed for Metal. See [RAM-backed CPU and Metal tests](#ram-backed-cpu-and-metal-tests) before building if you want to isolate build storage.
+
+To make a batch of independent standard plots, pass an existing directory to `--output` and set `--count` above one. Metal and Vulkan reuse GPU buffers and can write the previous file while building the next plot when the memory budget permits. On macOS, replace `--backend vulkan` with `--backend metal` in this example.
 
 ```sh
 dgx plotter create --backend vulkan --device 0 --count 3 --output ./plots \
@@ -97,7 +101,7 @@ dgx plotter create --backend vulkan --device 0 --count 3 --output ./plots \
   --memory-mib 12288 --max-entries 310000000 --max-work 10000000000
 ```
 
-This writes three separate `.gplot` files named by plot ID. Vulkan batches require BLS, k28, strength 2, index zero and a group size of one. For multiple members in one file, use `--group-size` and keep the default `--count 1`.
+This writes three separate `.gplot` files named by plot ID. Metal and Vulkan batches require BLS, k28, strength 2, index zero and a group size of one. For multiple members in one file, use `--group-size` and keep the default `--count 1`.
 
 **CUDA** uses the separate [NVIDIA helper](cuda/README.md). After building it for your GPU, put the executable on your path or invoke it by absolute path. This example probes device zero and creates a standard Chia group.
 
@@ -114,11 +118,11 @@ For a batch of independent standard BLS groups, set `--count` above one and pass
 
 For a slower disk, try a single member with `--strength 3 --max-work 20000000000` or `--strength 4 --max-work 40000000000` on the CUDA helper. Include `--memory-mib 12288 --max-entries 310000000` for either strength at k28. These are **plotting** work limits. In our k28 trials strength 2 produced the smallest files. Strengths 3 and 4 needed more plotting work but had smaller cold reads and fewer passing groups. Check the network's filter schedule and test proof recovery on the intended farmer.
 
-Both backends can generate, sort and match k28 strength-2 tables on the GPU. For single-member standard `.gplot` files, Vulkan can encode regions on the GPU and assemble them on the CPU. It uses the streaming CPU encoder if encoding would exceed the buffer limits. Set `DGX_VULKAN_GROUP_PACK=0` to select that encoder explicitly.
+Metal, Vulkan and CUDA can generate, sort and match k28 strength-2 tables on the GPU. For single-member standard `.gplot` files, Metal and Vulkan can encode regions on the GPU and assemble them on the CPU. They use the streaming CPU encoder if encoding would exceed the buffer limits. Set `DGX_VULKAN_GROUP_PACK=0` to select that encoder explicitly.
 
 For a Vulkan card with limited VRAM, try `DGX_VULKAN_HOST_SCRATCH=1` with `--memory-mib 12288`. This requests one host-visible scratch table and sorts partitions on the GPU. The driver determines where the table resides. The 12 GiB budget covers managed host and device buffers together. Allow extra memory for the driver and application. Set `DGX_POS2_PROFILE=1` to check which path ran.
 
-For DGXP v1, Vulkan passes sorted fragments to the CPU encoder. CUDA can also find rectangles, count residual labels and compute suffix intervals on the GPU. The CPU selects rectangles, constructs the guide and writes the range codes. Explicit GPU errors stop the job. CUDA and Vulkan ordinals are independent.
+For DGXP v1, Metal and Vulkan pass sorted fragments to the CPU encoder. CUDA can also find rectangles, count residual labels and compute suffix intervals on the GPU. The CPU selects rectangles, constructs the guide and writes the range codes. Explicit GPU errors stop the job. CUDA and Vulkan ordinals are independent.
 
 To recover proofs, set `CHALLENGE_HEX` to a 32-byte challenge in hex. Use `--index` for a group member, defaulting to the first. An arbitrary challenge can return no proofs.
 
@@ -224,6 +228,60 @@ Use `create` or `create_group` with a `.gplot` destination for standard grouped 
 `create_in_memory` and `create_in_memory_with_engine` return bounded legacy plot bytes. `reader::PlotReader::from_reader` accepts a cursor or other seekable reader. Set explicit memory, entry, work and cancellation limits. Managed budgets exclude driver allocations and total process RSS.
 
 ## Validation and benchmarks
+
+### RAM-backed CPU and Metal tests
+
+The macOS comparison uses a fixed public BLS test identity and writes one standard single-member strength-2 `.gplot` at a time. **Never farm these test plots.** Each run checks the group metadata, recovers a proof and validates it on the CPU. The runner hashes the file, deletes it and compares the CPU and Metal digests. At k28 look for `device_resident=true`. Smaller plots use Metal hashing with CPU sorting and matching.
+
+Use two fresh RAM disks, for example a 3 GiB build volume named `DGXPlotRAM` and a 1.25 GiB test volume named `DGXPlots`. Both must be mounted `ram://` images. The following example runs from the repository root with the standard Apple Silicon Rust toolchain and a populated Cargo cache. The offline build stops if a dependency is missing.
+
+```sh
+(
+  set -eu
+  build=/Volumes/DGXPlotRAM
+  plots=/Volumes/DGXPlots
+  python3 -B -c 'from pathlib import Path
+from plotter.mac_ram import require_ram_disk
+import sys
+for path in sys.argv[1:]:
+    require_ram_disk(Path(path))' "$build" "$plots"
+  export RUSTUP_HOME="$HOME/.rustup"
+  toolchain="$RUSTUP_HOME/toolchains/stable-aarch64-apple-darwin"
+  export PATH="$toolchain/bin:$PATH"
+  export DYLD_FALLBACK_LIBRARY_PATH="$toolchain/lib:/usr/local/lib:/usr/lib"
+  export CARGO_HOME="$build/cargo" CARGO_TARGET_DIR="$build/target"
+  export CARGO_BUILD_BUILD_DIR="$build/target" CARGO_INCREMENTAL=0
+  export TMPDIR="$build/tmp/" TEMP="$build/tmp" TMP="$build/tmp"
+  export CLANG_MODULE_CACHE_PATH="$build/clang" XDG_CACHE_HOME="$build/cache"
+  mkdir -p "$TMPDIR" "$build/home" "$build/cache" "$CARGO_HOME/registry"
+  cp -R "$HOME/.cargo/registry/index" "$HOME/.cargo/registry/cache" "$CARGO_HOME/registry/"
+  cp -R "$HOME/.cargo/git" "$CARGO_HOME/"
+  export HOME="$build/home"
+  cargo build --release --frozen -j 6 -p dg_xch_plotter --features vulkan --example mac_gplot
+  cp "$CARGO_TARGET_DIR/release/examples/mac_gplot" "$plots/mac_gplot"
+)
+```
+
+Eject the build RAM disk to reclaim its memory before running k28. Start with k18 and check memory pressure before scaling up.
+
+```sh
+plots=/Volumes/DGXPlots
+python3 -B plotter/mac_ram.py "$plots" --binary "$plots/mac_gplot" --k 18
+DGX_POS2_PROFILE=1 python3 -B plotter/mac_ram.py "$plots" --binary "$plots/mac_gplot" --k 28
+```
+
+Use `--backend cpu` or `--backend metal` to run just one backend. For this fixture the k28 entry limit is 272 million and the managed budgets are 9,216 MiB for CPU and 10,240 MiB for Metal. These limits exclude the RAM disk, process overhead and driver allocations. The runner checks macOS memory pressure and system swap-outs every 250 ms during plotting. It stops on elevated pressure or new swap-outs. The OS can still page memory between checks. The regular CLI stages partial files beside `--output`, so keep the output on the RAM disk too.
+
+#### Apple Silicon k28 results
+
+Five paired runs on an M4 Pro with 24 GiB of unified memory and 20 GPU cores used the k28 strength-2 fixture above and a 1.375 GiB RAM disk. CPU ran first in three pairs and Metal ran first in two. Times include plotting and writing the group and exclude proof recovery and file hashing.
+
+| Backend | Median plot time | Range |
+|---|---:|---:|
+| CPU, 14 workers | 6.591 s | 6.582–6.701 s |
+| Metal, CPU targets | 6.545 s | 6.537–6.676 s |
+
+Metal finished 25–58 ms earlier in each pair. Sorting and index construction took a combined median of 0.999 s on Metal. With `DGX_POS2_PROFILE=1`, `indexed=true` means the sort timing includes index construction. All ten files were 1,002,673,128 bytes, had the same SHA-256 digest and passed proof verification. The system recorded no additional swap-outs.
 
 ### k28 plot comparison
 

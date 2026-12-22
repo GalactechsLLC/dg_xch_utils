@@ -2,7 +2,7 @@ use crate::{
     PlotInfo, PlotRequest, PreparedGroup, SignatureProfile, create_with_writer_for_profile, format,
 };
 use dg_xch_pos2::compact::CompactPlot;
-use dg_xch_pos2::compute::check_cancelled;
+use dg_xch_pos2::compute::{GPU_BACKEND, check_cancelled};
 use dg_xch_pos2::params::ProofParams;
 use dg_xch_pos2::plotting::PlotLimits;
 use dg_xch_pos2::vulkan_full::{DevicePlot, GroupBatch, GroupOutput, build_device};
@@ -77,7 +77,7 @@ impl Plot {
         let (transforms, states) = format::group_encoding_tables()?;
         let encoded = plot.encode_group(&transforms, &states, memory_bytes, None, cancelled)?;
         if encoded.is_none() && std::env::var_os("DGX_POS2_PROFILE").is_some() {
-            eprintln!("pos2_vulkan_group fallback=host");
+            eprintln!("pos2_{GPU_BACKEND}_group fallback=host");
         }
         Ok(encoded)
     }
@@ -148,7 +148,7 @@ fn finish<T>(
 ) -> Result<(T, EncodedGroup), Error> {
     let published = writer
         .join()
-        .unwrap_or_else(|_| Err(Error::other("Vulkan plot publisher panicked")));
+        .unwrap_or_else(|_| Err(Error::other("GPU plot publisher panicked")));
     match (published, next) {
         (Ok(group), next) => next.map(|value| (value, group)),
         (Err(error), Ok(_)) => Err(error),
@@ -181,7 +181,7 @@ pub fn create_batch(
     {
         return Err(Error::new(
             ErrorKind::InvalidInput,
-            "Vulkan batches require an existing directory, positive count, k28, strength 2 and index zero",
+            "GPU batches require an existing directory, positive count, k28, strength 2 and index zero",
         ));
     }
     let group_pack = std::env::var_os("DGX_VULKAN_GROUP_PACK").is_none_or(|value| value != "0");

@@ -127,6 +127,7 @@ pub struct Desktop {
     plot_meta: u8,
     plot_testnet: bool,
     plot_memory_mib: u64,
+    auto_cpu_batch_memory: bool,
     plot_max_work: u64,
     plot_directory: String,
     plot_gpu: bool,
@@ -217,6 +218,7 @@ impl Desktop {
             plot_meta: 0,
             plot_testnet: false,
             plot_memory_mib: 12288,
+            auto_cpu_batch_memory: true,
             plot_max_work: 10_000_000_000,
             plot_directory: String::new(),
             plot_gpu: false,
@@ -1651,11 +1653,16 @@ impl Desktop {
                             self.feedback("The queue holds up to 100 waiting plots. Choose a smaller batch.", true);
                             return;
                         }
+                        let memory_bytes = if self.cpu_batch() && self.auto_cpu_batch_memory {
+                            dg_xch_plotter::cpu::batch_limits(u32::from(self.plot_count)).memory_bytes
+                        } else {
+                            self.plot_memory_mib * 1024 * 1024
+                        };
                         let jobs = requests.into_iter().map(|request| Command::Plot {
                             request,
                             output: PathBuf::from(self.plot_output.trim()),
                             limits: PlotLimits {
-                                memory_bytes: self.plot_memory_mib * 1024 * 1024,
+                                memory_bytes,
                                 max_entries: usize::try_from(
                                     (1u64 << self.plot_k) + (1u64 << self.plot_k) / 8 + 65_536,
                                 )
@@ -1677,7 +1684,9 @@ impl Desktop {
                 self.backend.command(Command::CancelPlot);
             }
         });
-        ui.weak("Plots run one at a time using the selected memory budget.");
+        if self.cpu_batch() {
+            ui.weak("Compatible CPU plots share the memory budget. Allow about 12 GiB per concurrent plot.");
+        }
         section(ui, "Plot jobs", |ui| {
             ui.horizontal(|ui| {
                 if state.plot_active {
@@ -1745,6 +1754,17 @@ impl Desktop {
         });
     }
 
+    fn cpu_batch(&self) -> bool {
+        !self.plot_gpu
+            && self.plot_count > 1
+            && self.plot_k == 28
+            && self.plot_strength == 2
+            && self
+                .settings
+                .constants()
+                .is_ok_and(|c| c.uses_chia_hf2() && c.signature_profile.is_bls())
+    }
+
     fn plot_performance(&mut self, ui: &mut Ui) {
         section(ui, "Size & performance", |ui| {
             ui.weak("PoS2 in-memory plotting supports even sizes k18–k32. Larger sizes need more memory.");
@@ -1773,9 +1793,19 @@ impl Desktop {
                     ui.selectable_value(&mut self.plot_gpu, true, "GPU (Settings backend)");
                 });
                 ui.end_row();
-                ui.label("Memory budget (MiB)").on_hover_text("A maximum, not a reservation. Leave memory for the node and other applications.");
-                ui.add_sized([120.0, 28.0], egui::DragValue::new(&mut self.plot_memory_mib).range(128..=524288));
-                ui.end_row();
+                let batch = self.cpu_batch();
+                if batch {
+                    ui.label("CPU batch memory");
+                    ui.checkbox(&mut self.auto_cpu_batch_memory, "Use available RAM").on_hover_text("Size the batch when queued. Leave at least 20% of available RAM for other work.");
+                    ui.end_row();
+                }
+                if !batch || !self.auto_cpu_batch_memory {
+                    ui.label("Memory budget (MiB)").on_hover_text("Leave memory for the node and other applications.");
+                    if ui.add_sized([120.0, 28.0], egui::DragValue::new(&mut self.plot_memory_mib).range(128..=524288)).changed() && !self.plot_gpu {
+                        self.auto_cpu_batch_memory = false;
+                    }
+                    ui.end_row();
+                }
             });
         });
     }

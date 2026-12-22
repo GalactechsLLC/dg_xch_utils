@@ -27,7 +27,10 @@ struct Counters {
 @group(0) @binding(6) var<storage, read_write> output: array<vec4<u32>>;
 @group(0) @binding(7) var<storage, read_write> match_index: array<u32>;
 @group(0) @binding(8) var<storage, read_write> counters: Counters;
-@group(0) @binding(9) var<storage, read> aes_table_source: array<u32, 256>;
+// The first 256 words initialize the shared table. On Apple Silicon the
+// optional CPU-prepared targets follow it, four words per batch row.
+@group(0) @binding(9) var<storage, read> match_data: array<u32>;
+override prepared_targets: bool = false;
 
 struct Candidate {
     owner: u32,
@@ -59,7 +62,7 @@ fn flat_position(group: vec3<u32>, groups: vec3<u32>, local: u32) -> u32 {
 
 fn initialize_aes(local: u32) {
     for (var position = local; position < 256u; position += 64u) {
-        aes_table[position] = aes_table_source[position];
+        aes_table[position] = match_data[position];
     }
 }
 
@@ -264,9 +267,14 @@ struct MatchRange {
     info: u32,
 }
 
-fn lookup_range(left: vec4<u32>, partner: u32, key: u32) -> MatchRange {
-    let hashed = hash_value(vec4<u32>(configuration.table, key, left.x, left.y));
-    let info = (partner << 26u) | (key << 24u) | (hashed.x & 0x00ffffffu);
+fn lookup_range(left: vec4<u32>, partner: u32, key: u32, row: u32) -> MatchRange {
+    var value: u32;
+    if prepared_targets {
+        value = match_data[256u + row * 4u + key];
+    } else {
+        value = hash_value(vec4<u32>(configuration.table, key, left.x, left.y)).x;
+    }
+    let info = (partner << 26u) | (key << 24u) | (value & 0x00ffffffu);
     let first = match_index[info];
     let last = match_index[info + 1u];
     if first > last || last > configuration.input_len {
@@ -292,7 +300,10 @@ fn evaluate_range(left: vec4<u32>, hits: MatchRange) {
     }
 }
 
-@compute @workgroup_size(64)
+// Both layouts consume 64 rows. Metal assigns one lane per key so the
+// four independent index lookups can run concurrently.
+override match_lanes: u32 = 64u;
+@compute @workgroup_size(match_lanes)
 fn match_table(
     @builtin(workgroup_id) group: vec3<u32>,
     @builtin(num_workgroups) groups: vec3<u32>,
@@ -302,7 +313,11 @@ fn match_table(
         atomicOr(&counters.error_flags, 4u);
         return;
     }
-    initialize_aes(local);
+    let owner = local / (match_lanes / 64u);
+    let key = local % (match_lanes / 64u);
+    for (var i = local; i < 256u; i += match_lanes) {
+        aes_table[i] = match_data[i];
+    }
     if local == 0u {
         atomicStore(&group_output_count, 0u);
         atomicStore(&group_pair_count, 0u);
@@ -311,7 +326,7 @@ fn match_table(
         group_output_length = 0u;
     }
     workgroupBarrier();
-    let offset = flat_position(group, groups, local);
+    let offset = flat_position(group, groups, owner);
     let position = configuration.start + offset;
     var left = vec4<u32>(0u);
     var hits0: MatchRange;
@@ -329,20 +344,24 @@ fn match_table(
             let rotated = (section << 1u) | (section >> 1u);
             let bumped = (rotated + 1u) & 3u;
             let partner = ((bumped >> 1u) | (bumped << 1u)) & 3u;
-            hits0 = lookup_range(left, partner, 0u);
-            hits1 = lookup_range(left, partner, 1u);
-            hits2 = lookup_range(left, partner, 2u);
-            hits3 = lookup_range(left, partner, 3u);
+            if key == 0u { group_left[owner] = left; }
+            hits0 = lookup_range(left, partner, key, offset);
+            if match_lanes == 64u {
+                hits1 = lookup_range(left, partner, 1u, offset);
+                hits2 = lookup_range(left, partner, 2u, offset);
+                hits3 = lookup_range(left, partner, 3u, offset);
+            }
         }
     }
     let pair_count = hits0.count + hits1.count + hits2.count + hits3.count;
     let begin = atomicAdd(&group_pair_count, pair_count);
     if pair_count != 0u && begin + pair_count <= QUEUE_CAPACITY {
-        group_left[local] = left;
-        queue_range(local, begin, hits0);
-        queue_range(local, begin + hits0.count, hits1);
-        queue_range(local, begin + hits0.count + hits1.count, hits2);
-        queue_range(local, begin + pair_count - hits3.count, hits3);
+        queue_range(owner, begin, hits0);
+        if match_lanes == 64u {
+            queue_range(owner, begin + hits0.count, hits1);
+            queue_range(owner, begin + hits0.count + hits1.count, hits2);
+            queue_range(owner, begin + pair_count - hits3.count, hits3);
+        }
     }
     workgroupBarrier();
     if local == 0u {
@@ -353,12 +372,14 @@ fn match_table(
     if approved_pairs > QUEUE_CAPACITY {
         // Ignore the entire partial queue so each pair is evaluated once.
         evaluate_range(left, hits0);
-        evaluate_range(left, hits1);
-        evaluate_range(left, hits2);
-        evaluate_range(left, hits3);
+        if match_lanes == 64u {
+            evaluate_range(left, hits1);
+            evaluate_range(left, hits2);
+            evaluate_range(left, hits3);
+        }
     } else {
         // Tail lanes can process work contributed by any active lane.
-        for (var slot = local; slot < approved_pairs; slot += 64u) {
+        for (var slot = local; slot < approved_pairs; slot += match_lanes) {
             let pair = candidates[slot];
             evaluate_pair(group_left[pair.owner], pair.position, pair.info);
         }
@@ -373,7 +394,7 @@ fn match_table(
         }
     }
     workgroupBarrier();
-    for (var index = local; index < group_output_length; index += 64u) {
+    for (var index = local; index < group_output_length; index += match_lanes) {
         store_output(group_output_start + index, group_output[index]);
     }
 }

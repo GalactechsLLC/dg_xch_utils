@@ -1,7 +1,7 @@
 //! Encode standard single-member groups in bounded batches. One readback
 //! can be compacted on the host while the next batch runs on the GPU.
 use crate::compact::resident::TRANSFER_BYTES;
-use crate::compute::{allocate, check_cancelled};
+use crate::compute::{GPU_BACKEND, allocate, check_cancelled};
 use crate::vulkan_full::{Context, DevicePlot, SHARD_ENTRIES, SHARDS};
 use std::io::Error;
 use std::sync::{atomic::AtomicBool, mpsc};
@@ -292,7 +292,7 @@ impl DevicePlot {
         gpu.check()?;
         if std::env::var_os("DGX_POS2_PROFILE").is_some() {
             eprintln!(
-                "pos2_vulkan_group seconds={:.3} host_compact_seconds={:.3} bytes={}",
+                "pos2_{GPU_BACKEND}_group seconds={:.3} host_compact_seconds={:.3} bytes={}",
                 start.elapsed().as_secs_f64(),
                 compact_time.as_secs_f64(),
                 result.payload.len()
