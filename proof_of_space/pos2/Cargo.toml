@@ -19,7 +19,7 @@ bytemuck = { version = "1.25", features = ["derive"], optional = true }
 dg_xch_core = { workspace = true }
 pollster = { version = "1.0.1", optional = true }
 rayon = "1.12.0"
-wgpu = { version = "30.0.1", default-features = false, features = ["std", "vulkan", "wgsl"], optional = true }
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "vulkan", "metal", "wgsl"], optional = true }
 
 [dev-dependencies]
 naga = { version = "30.0.0", features = ["wgsl-in"] }

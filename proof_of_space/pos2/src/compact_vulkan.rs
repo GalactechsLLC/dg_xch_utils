@@ -34,12 +34,7 @@ struct Resident {
 
 impl Resident {
     fn new(params: &ProofParams, ordinal: usize) -> Result<Option<Self>, Error> {
-        let instance =
-            crate::vulkan::instance().ok_or_else(|| Error::other("Vulkan backend unavailable"))?;
-        let adapter = crate::vulkan::hardware_adapters(&instance)
-            .into_iter()
-            .nth(ordinal)
-            .ok_or_else(|| Error::other("requested Vulkan plotting adapter unavailable"))?;
+        let adapter = crate::vulkan::adapter(ordinal)?;
         let supported = adapter.limits();
         if supported.max_storage_buffers_per_shader_stage < 9
             || supported.max_storage_buffer_binding_size < INDEX_BYTES

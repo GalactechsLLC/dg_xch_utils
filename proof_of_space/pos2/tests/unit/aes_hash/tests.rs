@@ -131,7 +131,7 @@ fn complete_state_batches_match_portable_and_scalar_paths() {
         })
         .collect();
     for length in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 37] {
-        for rounds in [1, 16, 32, 64, 1024] {
+        for rounds in [0, 1, 2, 15, 16, 32, 64, 1024] {
             let inputs = &inputs[..length];
             let mut actual = vec![[0; 4]; length];
             let mut portable = vec![[0; 4]; length];
@@ -149,6 +149,7 @@ fn complete_state_batches_match_portable_and_scalar_paths() {
             for (input, actual) in inputs.iter().zip(actual) {
                 let state = AesHash::state(input[0], input[1], input[2], input[3]);
                 let expected = hasher.apply_portable(state, rounds);
+                assert_eq!(hasher.apply(state, rounds), expected);
                 assert_eq!(
                     actual,
                     std::array::from_fn(|index| AesHash::lane(&expected, index)),
