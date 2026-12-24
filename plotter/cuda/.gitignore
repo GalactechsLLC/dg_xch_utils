@@ -1,5 +1,6 @@
 /target/
 /.oxide-artifacts/
+/reports/
 /*.ll
 /*.ptx
 /*.cubin

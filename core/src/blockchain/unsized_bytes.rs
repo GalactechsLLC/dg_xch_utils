@@ -7,6 +7,7 @@ use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::io::{Cursor, Error, ErrorKind};
+use std::str::FromStr;
 
 #[derive(Clone)]
 pub struct UnsizedBytes {
@@ -45,6 +46,14 @@ impl TryFrom<&str> for UnsizedBytes {
     type Error = hex::FromHexError;
     fn try_from(hex: &str) -> Result<Self, Self::Error> {
         decode(prep_hex_str(hex)).map(Self::new)
+    }
+}
+
+impl FromStr for UnsizedBytes {
+    type Err = hex::FromHexError;
+
+    fn from_str(hex: &str) -> Result<Self, Self::Err> {
+        hex.try_into()
     }
 }
 

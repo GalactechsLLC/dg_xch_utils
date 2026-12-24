@@ -100,7 +100,7 @@ pub(super) struct Sections {
 }
 
 // Both buffers are from the same stream's resident workspace. All calls
-// transfer between separate allocations, never overlapping device ranges.
+// transfer between disjoint device ranges.
 fn copy<T>(
     stream: &CudaStream,
     target: (u64, usize),
@@ -238,6 +238,114 @@ impl Sections {
         }
         if used != available {
             return Err(Error::other("unconsumed CUDA section output"));
+        }
+        Ok(())
+    }
+}
+
+// In the packed layout the full index occupies only the first 1 GiB
+// plus its sentinel. During T2 both the rest of that allocation and the
+// primary index can hold complete rows. Keep the active T2 index immutable.
+const INDEX_PREFIX: usize =
+    (dg_xch_pos2::compact::resident::INDEX_BYTES as usize).next_multiple_of(128);
+
+#[derive(Default)]
+pub(super) struct DirectSections {
+    kept: [usize; 4],
+    saved: [usize; 2],
+}
+
+impl DirectSections {
+    fn storage(index: &DeviceBuffer<u32>, boundaries: &DeviceBuffer<u32>) -> [(u64, usize); 2] {
+        [
+            (index.cu_deviceptr(), index.num_bytes() / STRIDE),
+            (
+                boundaries.cu_deviceptr() + INDEX_PREFIX as u64,
+                boundaries.num_bytes().saturating_sub(INDEX_PREFIX) / STRIDE,
+            ),
+        ]
+    }
+
+    // The dispatch must fit before its first unread left row. Section 3
+    // remains a live right partner until all four sections have finished.
+    // Return the cursor to advance by the actual row count after validation.
+    pub(super) fn destination(
+        &mut self,
+        plan: &Sections,
+        (section, start, limit): (usize, usize, usize),
+        input: &DeviceBuffer<Row>,
+        index: &DeviceBuffer<u32>,
+        boundaries: &DeviceBuffer<u32>,
+    ) -> Result<(u64, &mut usize), Error> {
+        let dst = plan.bounds[section] + self.kept[section];
+        if start > input.len() || start > plan.bounds[section + 1] || start < dst {
+            return Err(Error::other("invalid CUDA direct section retirement"));
+        }
+        if section != 3 && limit <= start - dst {
+            return Ok((
+                input.cu_deviceptr() + (dst * STRIDE) as u64,
+                &mut self.kept[section],
+            ));
+        }
+        for ((base, rows), used) in Self::storage(index, boundaries)
+            .into_iter()
+            .zip(&mut self.saved)
+        {
+            if limit <= rows.saturating_sub(*used) {
+                return Ok((base + (*used * STRIDE) as u64, used));
+            }
+        }
+        Err(Error::other("CUDA direct section spill exceeds workspace"))
+    }
+
+    pub(super) fn finish(
+        self,
+        plan: &Sections,
+        count: usize,
+        input: &mut DeviceBuffer<Row>,
+        index: &DeviceBuffer<u32>,
+        boundaries: &DeviceBuffer<u32>,
+        stream: &CudaStream,
+    ) -> Result<(), Error> {
+        if count > input.len()
+            || self.saved.iter().sum::<usize>() + self.kept.iter().sum::<usize>() != count
+        {
+            return Err(Error::other("CUDA direct section counts do not match"));
+        }
+        let rows = (input.cu_deviceptr(), input.len());
+        let mut sources = Self::storage(index, boundaries)
+            .into_iter()
+            .zip(self.saved)
+            .map(|((base, _), len)| (base, len))
+            .chain((0..4).map(|i| {
+                // If the table shrank, retained rows beyond the final end
+                // can move directly below it. These ranges never overlap.
+                let start = plan.bounds[i].max(count);
+                let end = plan.bounds[i] + self.kept[i];
+                (rows.0 + (start * STRIDE) as u64, end.saturating_sub(start))
+            }))
+            .filter(|&(_, len)| len != 0);
+        let mut source = (0, 0);
+        let mut used = 0;
+        for i in 0..4 {
+            let mut dst = (plan.bounds[i] + self.kept[i]).min(count);
+            let end = if i == 3 {
+                count
+            } else {
+                plan.bounds[i + 1].min(count)
+            };
+            while dst < end {
+                if used == source.1 {
+                    source = sources
+                        .next()
+                        .ok_or_else(|| Error::other("missing CUDA direct section output"))?;
+                    used = 0;
+                }
+                let n = (end - dst).min(source.1 - used);
+                copy::<Row>(stream, rows, dst, source, used, n)?;
+                dst += n;
+                used += n;
+            }
         }
         Ok(())
     }
@@ -585,5 +693,92 @@ mod tests {
                 .is_err()
         );
         stream.synchronize().map_err(gpu_error)
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected CUDA device"]
+    fn cuda_direct_spans_preserve_live_rows_and_fill_disjoint_gaps() -> Result<(), Error> {
+        let ordinal = std::env::var("DGX_CUDA_TEST_DEVICE")
+            .map_err(Error::other)?
+            .parse::<usize>()
+            .map_err(Error::other)?;
+        let context = CudaContext::new(ordinal).map_err(gpu_error)?;
+        let stream = context.default_stream();
+        // Provide two tiny spill ranges in their actual allocations, with a
+        // guard at the end of the active boundary prefix.
+        let index = DeviceBuffer::<u32>::zeroed(&stream, 4 * 4).map_err(gpu_error)?;
+        let boundaries =
+            DeviceBuffer::<u32>::zeroed(&stream, INDEX_PREFIX / 4 + 4 * 4).map_err(gpu_error)?;
+        let sentinel = boundaries.cu_deviceptr() + INDEX_PREFIX as u64 - 4;
+        let plan = Sections::new([0, 8, 16, 24, 32])?;
+        for n in [1, 3, 4] {
+            let mut input =
+                DeviceBuffer::from_host(&stream, &[[u32::MAX; 4]; 32]).map_err(gpu_error)?;
+            let mut outputs = DirectSections::default();
+            let mut expected = Vec::new();
+            stream.synchronize().map_err(gpu_error)?;
+            unsafe { memcpy_htod_sync(sentinel, &37u32, size_of::<u32>()) }.map_err(gpu_error)?;
+            // Two dispatches fill the primary spill and two fill its alternate.
+            // Subsequent writes fit into previously consumed left windows.
+            for (section, start, rows, in_place) in [
+                (3, 24, 2, false),
+                (3, 28, 2, false),
+                (0, 0, 2, false),
+                (0, 4, n, true),
+                (2, 16, 2, false),
+                (2, 20, n, true),
+                (1, 12, n, true),
+            ] {
+                let (address, cursor) = outputs.destination(
+                    &plan,
+                    (section, start, rows),
+                    &input,
+                    &index,
+                    &boundaries,
+                )?;
+                if in_place {
+                    assert_eq!(
+                        address,
+                        input.cu_deviceptr() + (plan.bounds[section] * STRIDE) as u64
+                    );
+                } else {
+                    assert!(
+                        address < input.cu_deviceptr()
+                            || address >= input.cu_deviceptr() + input.num_bytes() as u64
+                    );
+                }
+                let batch: Vec<Row> = (0..rows)
+                    .map(|i| [(expected.len() + i) as u32; 4])
+                    .collect();
+                unsafe { memcpy_htod_sync(address, batch.as_ptr(), rows * STRIDE) }
+                    .map_err(gpu_error)?;
+                *cursor += rows;
+                expected.extend(batch);
+            }
+            assert!(
+                outputs
+                    .destination(&plan, (3, 31, 1), &input, &index, &boundaries)
+                    .is_err()
+            );
+            outputs.finish(
+                &plan,
+                expected.len(),
+                &mut input,
+                &index,
+                &boundaries,
+                &stream,
+            )?;
+            let mut actual = input.to_host_vec(&stream).map_err(gpu_error)?;
+            actual.truncate(expected.len());
+            actual.sort_unstable();
+            assert_eq!(actual, expected);
+            use cuda_core::IntoResult;
+            let mut guard = 0u32;
+            unsafe { cuda_core::sys::cuMemcpyDtoH_v2((&raw mut guard).cast(), sentinel, 4) }
+                .result()
+                .map_err(gpu_error)?;
+            assert_eq!(guard, 37);
+        }
+        Ok(())
     }
 }

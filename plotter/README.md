@@ -31,16 +31,24 @@ dgx plotter -- --help
 
 Set `FARMER_PUBLIC_KEY` to your 48-byte BLS farmer public key and `POOL_CONTRACT_HASH` to your 32-byte pool-contract puzzle hash, both as hex without `0x`. For a pool-public-key memo, replace `--contract "$POOL_CONTRACT_HASH"` with `--pool-key "$POOL_PUBLIC_KEY"` using a 48-byte public key. Supply exactly one binding. Pool farming also needs an on-chain PlotNFT and [pool setup](../farmer/README.md#pool-settings).
 
-This example makes a standard Chia PoS2 group with one member on the CPU. Use an existing, private output directory. The writer refuses to overwrite an existing file.
+This example makes a standard Chia PoS2 group with one member at k28 strength 2. Use an existing, private output directory. The writer refuses to overwrite an existing file.
 
 ```sh
 dgx plotter create --output k28.gplot \
-  --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH" \
-  --k 28 --strength 2 \
-  --memory-mib 12288 --max-entries 310000000 --max-work 10000000000
-
+  --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH"
 dgx plotter inspect k28.gplot
 ```
+
+For a batch, pass an existing directory and a total plot count. With the [CUDA helper](cuda/README.md#install-and-connect) installed beside `dgx`, automatic mode shares standard batches across visible NVIDIA GPUs and CPU workers as cores, memory and batch size allow. Without the helper or a visible CUDA device, automatic mode uses the CPU.
+
+```sh
+dgx plotter create --count 100 --output ./plots \
+  --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH"
+```
+
+Add `--gpu-only` for CUDA plotting and matching, `--gpu-only --device 0` for the first visible GPU, or `--cpu-only` to skip CUDA. Set `--cpu-workers N` to cap concurrent CPU plots in a batch. Specifying `--cpu-threads-per-worker N` selects CPU-only plotting with a fixed target width. See [hardware selection](cuda/README.md#hardware-selection) for mixed GPU builds and matching controls.
+
+For other k28 strength-2 formats, start with the single-file command and add `--memory-mib 12288 --max-entries 310000000 --max-work 10000000000`.
 
 - For **standard groups**, increase the memory budget for larger groups. The writer retains fragments from previous members.
 - To opt into **experimental DGXP v1**, change the output to `k28.dgplot`. The writer encodes one member at a time. Run `dgx plotter inspect k28.dgplot` and look for `layout=dgxp-v1`.
@@ -48,7 +56,7 @@ dgx plotter inspect k28.gplot
 
 For either grouped format, add `--group-size 3` to write three members in one file. Members start at index zero. Grouped plots use the same hashing rules across networks.
 
-For sizes other than k28, add `--experimental-size`. Grouped plots support even k18–k28 and legacy plots support even k18–k32. CPU table budgets are roughly 9.04 GiB for k28, 36.04 GiB for k30 and 144.04 GiB for k32, plus process overhead. The default 512 MiB budget is for small tests. Higher strengths increase work sharply.
+For sizes other than k28, add `--experimental-size`. Grouped plots support even k18–k28 and legacy plots support even k18–k32. CPU table budgets are roughly 9.04 GiB for k28, 36.04 GiB for k30 and 144.04 GiB for k32, plus process overhead. The CLI sizes standard single-member k28 strength-2 BLS groups automatically on CPU and CUDA. Other sizes default to 512 MiB for small tests. Higher strengths increase work sharply.
 
 PoS2 creation sorts in RAM. Checkpoint/resume, disk sorting and format-2 Benes plots are unsupported. Full k32 PoS2 creation remains unvalidated.
 
@@ -86,7 +94,7 @@ For one member, add `--exhaustive` to compare every fragment. For multiple membe
 
 ## GPUs and proof checks
 
-**Metal and Vulkan** share the PoS2 WGSL kernels. The default CLI includes the `vulkan` Cargo feature, which selects native Metal on Apple platforms and Vulkan elsewhere. Run `dgx plotter devices`, then use `--backend metal --device 0` on macOS or `--backend vulkan --device 0` on other platforms. Replace `0` with the listed device ordinal. CPU remains the default. Software adapters are excluded.
+**Metal and Vulkan** share the PoS2 WGSL kernels. The default CLI includes the `vulkan` Cargo feature, which selects native Metal on Apple platforms and Vulkan elsewhere. Run `dgx plotter devices`, then use `--backend metal --device 0` on macOS or `--backend vulkan --device 0` on other platforms. Replace `0` with the listed device ordinal. These backends require explicit selection. Software adapters are excluded.
 
 **Apple Silicon k28 strength 2** uses the CPU to prepare the next batch of lookup targets while Metal matches the current batch. This requires 128 MiB of headroom within `--memory-mib`. With less headroom or `DGX_METAL_CPU_TARGETS=0`, Metal also computes the targets. Set `DGX_POS2_PROFILE=1` to check `cpu_targets` and the three matching times. Both paths keep the main tables on the GPU when full-resident plotting is available.
 
@@ -103,7 +111,7 @@ dgx plotter create --backend vulkan --device 0 --count 3 --output ./plots \
 
 This writes three separate `.gplot` files named by plot ID. Metal and Vulkan batches require BLS, k28, strength 2, index zero and a group size of one. For multiple members in one file, use `--group-size` and keep the default `--count 1`.
 
-**CUDA** uses the separate [NVIDIA helper](cuda/README.md). After building it for your GPU, put the executable on your path or invoke it by absolute path. This example probes device zero and creates a standard Chia group.
+**CUDA** uses the separate [NVIDIA helper](cuda/README.md). Install it beside `dgx` or pass `--cuda-helper PATH` to `dgx plotter create`. This example probes device zero and creates a standard Chia group.
 
 ```sh
 dg_xch_plotter_cuda --probe-device --device 0
@@ -115,6 +123,8 @@ dg_xch_plotter_cuda --output gpu.gplot \
 For compact k28 strength-2 creation, the helper sizes tables using free VRAM and a default 12 GiB budget for managed host and device memory. The desktop app uses the same automatic sizing. Set `--max-entries` to override it.
 
 For a batch of independent standard BLS groups, set `--count` above one and pass an existing directory to `--output`. To try experimental DGXP v1 instead, use `--output group.dgplot` with the default `--count 1`. Add `--group-members 3` to store three members in that file.
+
+For cards with different architectures, install [matching CUDA builds](cuda/README.md#mixed-gpu-builds) side by side. The scheduler picks the right build for each visible GPU.
 
 For a slower disk, try a single member with `--strength 3 --max-work 20000000000` or `--strength 4 --max-work 40000000000` on the CUDA helper. Include `--memory-mib 12288 --max-entries 310000000` for either strength at k28. These are **plotting** work limits. In our k28 trials strength 2 produced the smallest files. Strengths 3 and 4 needed more plotting work but had smaller cold reads and fewer passing groups. Check the network's filter schedule and test proof recovery on the intended farmer.
 

@@ -112,7 +112,7 @@ fn discover(root: &Path, allowed: &CpuSet) -> Option<Topology> {
 
 /// Apply before starting Rayon so that every worker thread inherits the mask.
 #[cfg(target_os = "linux")]
-pub(super) fn pin(cpus: &[usize]) -> io::Result<()> {
+pub fn pin(cpus: &[usize]) -> io::Result<()> {
     let allowed = sched_getaffinity(None)?;
     let mut mask = CpuSet::new();
     for &cpu in cpus {
@@ -141,7 +141,7 @@ pub(super) fn pin(cpus: &[usize]) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn pin(_cpus: &[usize]) -> io::Result<()> {
+pub fn pin(_cpus: &[usize]) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
