@@ -14,7 +14,9 @@ use std::{
     time::Duration,
 };
 
-pub(super) struct Placement {
+/// Physical cores for a CPU plot worker and its optional wider matching mask.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placement {
     pub cpus: Vec<usize>,
     pub matching: Option<Vec<usize>>,
 }
@@ -46,12 +48,22 @@ fn bytes<const N: usize>(s: &str) -> io::Result<[u8; N]> {
 }
 
 impl Worker {
-    fn launch(
+    /// Start a k28 strength-2 worker via the current executable's
+    /// `plotter cpu-worker` command. Write one byte of value 1 per plot to
+    /// stdin and read one hex ID per published file from stdout. Close stdin
+    /// to request cancellation and wait for the child before returning.
+    pub fn launch(
         request: &PlotRequest,
         directory: &Path,
         limits: PlotLimits,
         placement: &Placement,
     ) -> io::Result<Child> {
+        if (request.k, request.strength, request.index) != (28, 2, 0) {
+            return Err(Error::new(
+                io::ErrorKind::InvalidInput,
+                "CPU workers require k28, strength 2 and index zero",
+            ));
+        }
         let mut command = Command::new(std::env::current_exe()?);
         command.args(["plotter", "cpu-worker", "--cpus"]).arg(
             placement

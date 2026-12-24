@@ -36,8 +36,13 @@ fn batch_regions(budget: u64, free: u64) -> Option<usize> {
 // The table workspace has already been charged to the memory budget. The
 // publisher owns the index until it finishes transferring the payload.
 pub(super) struct Workspace<'a> {
+    pub module: &'a crate::resident_kernels::kernels::LoadedModule,
+    /// The publisher has returned the previous index and its stream is idle.
+    pub directory_stream: Option<&'a CudaStream>,
     /// Packed fragments leave the tail of the input available for slots.
     pub packed: bool,
+    /// When slots live in the input tail, the separate allocation is idle.
+    pub prepare: &'a mut dyn FnMut(&mut DeviceBuffer<[u32; 4]>) -> Result<(), Error>,
     pub slots: &'a mut DeviceBuffer<[u32; 4]>,
     pub offsets: &'a mut DeviceBuffer<u32>,
     pub index: DeviceBuffer<u32>,
@@ -235,13 +240,20 @@ pub(super) fn encode(
         return Err(Error::other("invalid CUDA group input"));
     }
     const { assert!(REGIONS.is_multiple_of(CHUNK_REGIONS)) }
+    const { assert!(CHUNK_REGIONS.is_multiple_of(group_kernels::SLOT_STRIDE)) }
     let budget = memory_bytes.saturating_sub(entries.num_bytes() as u64);
     context.check_err().map_err(gpu_error)?;
     let free = crate::free_device_bytes(context)?;
     let allocated;
     let mut allocated_offsets;
+    let mut idle = None;
+    let mut resident = None;
+    let mut copy_stream = None;
     let (batch, slots, ranges, mut packed, packed_input) = if let Some(Workspace {
+        module,
+        directory_stream,
         packed,
+        prepare,
         slots,
         offsets,
         index,
@@ -250,6 +262,7 @@ pub(super) fn encode(
         if !Arc::ptr_eq(context, offsets.context())
             || !Arc::ptr_eq(context, slots.context())
             || !Arc::ptr_eq(context, index.context())
+            || directory_stream.is_some_and(|s| !Arc::ptr_eq(context, s.context()))
         {
             return Err(Error::other(
                 "CUDA group workspace belongs to a different context",
@@ -258,12 +271,15 @@ pub(super) fn encode(
         if budget.min(free) < METADATA_BYTES {
             return Ok(None);
         }
+        resident = Some(module);
+        copy_stream = directory_stream;
         let (batch, slot_ptr) = if packed {
             // A single batch computes the exact payload length before
             // compaction. Oversize groups can still use the host writer.
             let Some(ptr) = packed_slots(entries.cu_deviceptr(), entries.num_bytes(), count) else {
                 return Ok(None);
             };
+            idle = Some((prepare, slots));
             (REGIONS, ptr)
         } else {
             let Some(batch) = workspace_regions(slots.num_bytes(), index.num_bytes()) else {
@@ -301,7 +317,13 @@ pub(super) fn encode(
         return Ok(None);
     };
     let errors = DeviceBuffer::<u32>::zeroed(stream, 2).map_err(gpu_error)?;
-    let encoder = group_kernels::kernels::load(context).map_err(gpu_error)?;
+    // The resident module already contains the group kernels. Keep it
+    // loaded across plots instead of loading a second copy for every file.
+    let encoder = match resident {
+        Some(module) => group_kernels::kernels::from_module(module.as_cuda_module().clone())
+            .map_err(gpu_error)?,
+        None => group_kernels::kernels::load(context).map_err(gpu_error)?,
+    };
     let scan = std::env::var("DGX_CUDA_GROUP_SCAN")
         .map_or(true, |value| value != "0")
         .then(|| DeviceScan::new(stream, &encoder, batch))
@@ -310,11 +332,16 @@ pub(super) fn encode(
     let tables = DeviceBuffer::from_host(stream, &transforms).map_err(gpu_error)?;
     let transitions = DeviceBuffer::from_host(stream, &states).map_err(gpu_error)?;
     let mut offsets = allocate(REGIONS + 1)?;
-    offsets.resize(REGIONS + 1, 0u32);
     let mut bytes = 0u32;
     let mut compact_time = Duration::ZERO;
     // Drain previously enqueued work if a later launch in the scan fails.
     let _drain = Drain(stream);
+    // Allocate the encoder metadata first. A device allocation can otherwise
+    // synchronize the independent stream before the encoder even starts.
+    if let Some((prepare, scratch)) = idle {
+        check_cancelled(cancelled)?;
+        prepare(scratch)?;
+    }
     for first in (0..REGIONS).step_by(batch) {
         check_cancelled(cancelled)?;
         let end = first + batch;
@@ -354,6 +381,11 @@ pub(super) fn encode(
         if let Some(scan) = &scan {
             scan.enqueue(stream, &encoder, ranges, &errors, batch, bytes)?;
         }
+        // Touch the host directory pages while the first encoding kernel
+        // runs. The vector was reserved before launching either stream.
+        if first == 0 {
+            offsets.resize(REGIONS + 1, 0u32);
+        }
         wait(context, stream, cancelled)?;
         let mut status = [0; 2];
         errors
@@ -370,19 +402,48 @@ pub(super) fn encode(
         }
 
         let compact = Instant::now();
+        // With a single device scan the exact length is already known.
+        // The copy and compaction both read the completed offsets. The
+        // kernel validates each range and writes only the separate index.
+        let launch_compact = |output: &DeviceBuffer<u8>, length| {
+            unsafe {
+                encoder.group_compact(
+                    stream,
+                    LaunchConfig::for_num_elems((batch * 32) as u32),
+                    slots as *const u8,
+                    ranges,
+                    output.cu_deviceptr() as *mut u8,
+                    length,
+                )
+            }
+            .map_err(gpu_error)
+        };
+        let transfer = if let Some(copy) = copy_stream
+            && batch == REGIONS
+            && scan.is_some()
+            && let Some(output) = &packed
+            && (REGIONS..=output.len()).contains(&(status[1] as usize))
+        {
+            launch_compact(output, status[1])?;
+            Some(copy)
+        } else {
+            None
+        };
         // The directory is needed by the host writer. The device path
         // downloads absolute offsets once, including the end sentinel.
+        let copy = transfer.unwrap_or(stream);
+        let _drain_copy = transfer.map(Drain);
         let directory = &mut offsets[first..end + usize::from(scan.is_some())];
         unsafe {
             memory::memcpy_dtoh_async(
                 directory.as_mut_ptr(),
                 ranges.cu_deviceptr(),
                 size_of_val(directory),
-                stream.cu_stream(),
+                copy.cu_stream(),
             )
         }
         .map_err(gpu_error)?;
-        stream.synchronize().map_err(gpu_error)?;
+        copy.synchronize().map_err(gpu_error)?;
         if scan.is_some() {
             bytes = checked_end(directory, bytes, status[1])?;
         } else {
@@ -427,17 +488,9 @@ pub(super) fn encode(
         }
         // Disjoint absolute ranges write into the same payload. Wait before
         // reusing the slot buffer and its offsets for the next window.
-        unsafe {
-            encoder.group_compact(
-                stream,
-                LaunchConfig::for_num_elems((batch * 32) as u32),
-                slots as *const u8,
-                ranges,
-                output.cu_deviceptr() as *mut u8,
-                bytes,
-            )
+        if transfer.is_none() {
+            launch_compact(output, bytes)?;
         }
-        .map_err(gpu_error)?;
         wait(context, stream, cancelled)?;
         compact_time += compact.elapsed();
     }

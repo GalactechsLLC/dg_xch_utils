@@ -3,7 +3,7 @@ use super::WORKER_BYTES;
 use dg_xch_pos2::plotting::PlotLimits;
 
 /// Leave headroom for the OS, other applications and unmanaged allocations.
-fn budget(available: u64, count: u32) -> u64 {
+pub(super) fn budget(available: u64, count: u32) -> u64 {
     let usable = available.saturating_sub((available / 5).max(2 << 30));
     let full_workers = (usable / WORKER_BYTES).min(u64::from(count));
     if full_workers > 0 {
@@ -14,7 +14,7 @@ fn budget(available: u64, count: u32) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-fn available_bytes() -> Option<u64> {
+pub(super) fn available_bytes() -> Option<u64> {
     use std::{fs, path::Path};
     let info = fs::read_to_string("/proc/meminfo").ok()?;
     let mut available = info
@@ -53,14 +53,15 @@ fn available_bytes() -> Option<u64> {
     Some(available)
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(super) fn available_bytes() -> Option<u64> {
+    None
+}
+
 /// Defaults for K28/S2 batch creation. The caller may provide smaller limits.
 pub fn batch_limits(count: u32) -> PlotLimits {
-    #[cfg(target_os = "linux")]
-    let available = available_bytes();
-    #[cfg(not(target_os = "linux"))]
-    let available: Option<u64> = None;
     PlotLimits {
-        memory_bytes: available.map_or(WORKER_BYTES, |bytes| budget(bytes, count)),
+        memory_bytes: available_bytes().map_or(WORKER_BYTES, |bytes| budget(bytes, count)),
         max_entries: 310_000_000,
         max_work: 10_000_000_000,
     }

@@ -11,6 +11,8 @@ use std::io::{Error, ErrorKind};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
+mod create;
+
 const DGXP_NOTICE: &str = "DGXP v1 requires a compatible DGX farmer. At k28 allow 256 MiB per active reader and up to 92 MiB of cold metadata reads per member. Use fast storage for large groups.";
 
 #[derive(Parser)]
@@ -22,14 +24,13 @@ struct Cli {
 
 #[derive(clap::Args)]
 struct Resources {
-    /// Total managed memory in MiB. CPU batches auto-size for available RAM
-    /// with 12288 MiB per active worker. Other commands default to 512 MiB.
+    /// Managed memory in MiB. CPU batches share a total budget. CUDA uses a per-worker budget.
     #[arg(env = "DGX_PLOTTER_MEMORY_MIB", long)]
     memory_mib: Option<u64>,
-    /// Per-plot entry limit. CPU batches default to 310000000, otherwise 4194304.
+    /// Per-plot entry limit. CPU and CUDA select a default for standard k28 plots.
     #[arg(env = "DGX_PLOTTER_MAX_ENTRIES", long)]
     max_entries: Option<usize>,
-    /// Per-plot work limit. CPU batches default to 10000000000, otherwise 1000000000.
+    /// Per-plot work limit. CPU and CUDA default to 10000000000 for standard k28 strength-2 plots.
     #[arg(env = "DGX_PLOTTER_MAX_WORK", long)]
     max_work: Option<u64>,
 }
@@ -250,14 +251,15 @@ enum Command {
         #[command(flatten)]
         engine: Engine,
     },
+    /// Create plots using available CPU and CUDA resources by default.
     Create {
         /// Write separate .gplot files using the CPU or GPU backend. Counts above one require
         /// BLS, k28, strength 2, index 0, group size 1 and an existing output directory.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         count: u32,
-        /// Target threads per CPU batch worker, limited by available physical cores
-        /// and a maximum of 32. Automatic placement can also use SMT for matching.
-        /// An explicit width keeps all stages on the same physical cores.
+        /// Select CPU-only batch plotting with up to 32 physical cores per worker.
+        /// An explicit width keeps all stages on the same cores. Automatic
+        /// placement can also use SMT for matching.
         #[arg(long)]
         cpu_threads_per_worker: Option<std::num::NonZeroUsize>,
         /// Number of plots in a .gplot or .dgplot group.
@@ -303,7 +305,7 @@ enum Command {
         #[command(flatten)]
         resources: Resources,
         #[command(flatten)]
-        engine: Engine,
+        hardware: create::Hardware,
     },
     Inspect {
         path: PathBuf,
@@ -530,39 +532,22 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             testnet,
             experimental_size,
             resources,
-            engine,
+            hardware,
         } => {
-            if cpu_threads_per_worker.is_some()
-                && (count == 1 || !matches!(engine.backend, Backend::Cpu))
-            {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "--cpu-threads-per-worker requires --backend cpu and --count above one",
-                ));
-            }
             if count > 1 && (group_size != 1 || falcon_key_file.is_some()) {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
                     "--count above one requires BLS and --group-size 1",
                 ));
             }
-            if count > 1 && matches!(engine.backend, Backend::Cpu) && engine.device != 0 {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("--device requires --backend {GPU_BACKEND}"),
-                ));
-            }
             let packed_group = count == 1 && dg_xch_plotter::packed::destination(&output);
+            let gplot = output
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gplot"));
             if packed_group && index != 0 {
                 return Err(Error::other("DGXP v1 groups must start at member zero"));
             }
-            if group_size == 0
-                || (!packed_group
-                    && group_size != 1
-                    && !output
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gplot")))
-            {
+            if group_size == 0 || (group_size != 1 && !packed_group && !gplot) {
                 return Err(Error::other(
                     "specify a positive group size and use .gplot or .dgplot for multiple members",
                 ));
@@ -573,6 +558,41 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                     "non-k28 plots require --experimental-size",
                 ));
             }
+            let standard = falcon_key_file.is_none()
+                && (k, strength, index, group_size) == (28, 2, 0, 1)
+                && (count > 1 || gplot);
+            let selection = hardware.select(count, cpu_threads_per_worker.is_some(), standard)?;
+            let bls_request = || -> Result<PlotRequest, Error> {
+                let pool = match (pool_key.as_deref(), contract.as_deref()) {
+                    (Some(key), None) => PoolBinding::PublicKey(bytes(key)?),
+                    (None, Some(hash)) => PoolBinding::Contract(bytes(hash)?),
+                    _ => {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "provide exactly one pool binding",
+                        ));
+                    }
+                };
+                Ok(PlotRequest {
+                    farmer_public_key: bytes(
+                        farmer_key
+                            .as_deref()
+                            .ok_or_else(|| Error::other("missing farmer public key"))?,
+                    )?,
+                    pool,
+                    k,
+                    strength,
+                    index,
+                    meta_group,
+                    testnet,
+                })
+            };
+            let engine = match selection {
+                create::Selection::Native(engine) => engine,
+                create::Selection::Cuda(helper) => {
+                    return hardware.run_cuda(&helper, &bls_request()?, &output, count, &resources);
+                }
+            };
             let build_group = |request: &PlotRequest, profile| {
                 if packed_group {
                     eprintln!("{DGXP_NOTICE}");
@@ -614,8 +634,8 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                     let pair = keys.plots.get(plot_key_index.unwrap_or(0)).ok_or_else(|| {
                         Error::other("plot key index exceeds Falcon keyring size")
                     })?;
-                    let pool = match contract {
-                        Some(hash) => PoolBinding::Contract(bytes(&hash)?),
+                    let pool = match contract.as_deref() {
+                        Some(hash) => PoolBinding::Contract(bytes(hash)?),
                         None => PoolBinding::PublicKey(
                             public_key_id(&pair.pool.public_key()).const_bytes(),
                         ),
@@ -653,32 +673,12 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                     return Ok(());
                 }
             }
-            let pool = match (pool_key, contract) {
-                (Some(key), None) => PoolBinding::PublicKey(bytes(&key)?),
-                (None, Some(hash)) => PoolBinding::Contract(bytes(&hash)?),
-                _ => {
-                    return Err(Error::new(
-                        ErrorKind::InvalidInput,
-                        "provide exactly one pool binding",
-                    ));
-                }
-            };
-            if count == 1 || !matches!(engine.backend, Backend::Cpu) {
+            let request = bls_request()?;
+            if !standard || matches!(engine.backend, Backend::Gpu) {
                 eprintln!(
                     "Compact in-memory pipeline; set explicit memory, entry and work budgets for large plots. Network mode is not stored in the plot."
                 );
             }
-            let request = PlotRequest {
-                farmer_public_key: bytes(
-                    &farmer_key.ok_or_else(|| Error::other("missing farmer public key"))?,
-                )?,
-                pool,
-                k,
-                strength,
-                index,
-                meta_group,
-                testnet,
-            };
             if count > 1 {
                 let started = std::time::Instant::now();
                 let report =
@@ -695,7 +695,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                         &request,
                         &output,
                         count,
-                        resources.with_defaults(dg_xch_plotter::cpu::batch_limits(count))?,
+                        hardware.cpu_limits(&resources, count)?,
                         &cancelled,
                         cpu_threads_per_worker.map(std::num::NonZeroUsize::get),
                         |number, path, info| {
@@ -722,7 +722,12 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             let info = if group_size > 1 || packed_group {
                 build_group(&request, dg_xch_plotter::SignatureProfile::Bls12381Aug)?
             } else {
-                engine.create(&request, &output, resources.limits()?, &cancelled)?
+                let limits = if standard && matches!(engine.backend, Backend::Cpu) {
+                    hardware.cpu_limits(&resources, 1)?
+                } else {
+                    resources.limits()?
+                };
+                engine.create(&request, &output, limits, &cancelled)?
             };
             println!("{info:?}");
         }
@@ -870,8 +875,8 @@ mod tests {
         assert!(matches!(
             parse(native).unwrap().command,
             Command::Create {
-                engine: Engine {
-                    backend: Backend::Gpu,
+                hardware: create::Hardware {
+                    backend: create::Backend::Gpu,
                     ..
                 },
                 ..

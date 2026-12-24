@@ -685,29 +685,65 @@ pub fn write_encoded_group<W: Write + Seek>(
         return Err(invalid("invalid encoded group directory"));
     }
     let (expected, rice) = index_params(1);
-    let mut index = Writer::default();
-    index
-        .bytes
-        .try_reserve(offsets.len())
-        .map_err(Error::other)?;
-    for (i, pair) in offsets.windows(2).enumerate() {
-        if i % 65536 == 0 {
-            check_cancelled(cancelled)?;
+    // Validate the full directory before writing any payload. The unary
+    // part of the code has room for at most 63 one bits.
+    const CHECK_ROWS: usize = 1 << 16;
+    for start in (0..offsets.len() - 1).step_by(CHECK_ROWS) {
+        check_cancelled(cancelled)?;
+        let end = (start + CHECK_ROWS + 1).min(offsets.len());
+        if offsets[start..end]
+            .windows(2)
+            .any(|p| p[0] >= p[1] || (u64::from(p[1] - p[0]).abs_diff(expected) >> rice) >= 64)
+        {
+            return Err(invalid("invalid encoded group region size"));
         }
-        if pair[0] >= pair[1] {
-            return Err(invalid("empty or reversed encoded group region"));
-        }
-        index_size(&mut index, u64::from(pair[1] - pair[0]), expected, rice)?;
     }
-    index.finish();
+    let directory = || {
+        let mut index = Writer::default();
+        index
+            .bytes
+            .try_reserve(offsets.len())
+            .map_err(Error::other)?;
+        for (i, pair) in offsets.windows(2).enumerate() {
+            if i % CHECK_ROWS == 0 {
+                check_cancelled(cancelled)?;
+            }
+            index_size(&mut index, u64::from(pair[1] - pair[0]), expected, rice)?;
+        }
+        index.finish();
+        Ok::<_, Error>(index.bytes)
+    };
     let offset = HEADER_BYTES + memo.len() as u64 + u64::from(offsets[offsets.len() - 1]);
-    write_header(output, MAGIC, params, meta_group, 1, memo, offset)?;
-    payload(output)?;
-    check_cancelled(cancelled)?;
-    if output.stream_position()? != offset {
-        return Err(invalid("encoded group payload length mismatch"));
-    }
-    output.write_all(&index.bytes)
+    let write = |out: &mut W| {
+        write_header(out, MAGIC, params, meta_group, 1, memo, offset)?;
+        payload(out)?;
+        check_cancelled(cancelled)?;
+        if out.stream_position()? != offset {
+            return Err(invalid("encoded group payload length mismatch"));
+        }
+        Ok(())
+    };
+    // Large GPU batches can spend tens of milliseconds building a Rice
+    // directory. Write the payload concurrently so the pinned slot can
+    // be reused sooner. Only the calling thread touches the output.
+    let bytes = std::thread::scope(|scope| {
+        if offsets.len() > 1 << 20
+            && let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, directory)
+        {
+            let result = write(output);
+            let bytes = worker
+                .join()
+                .map_err(|_| Error::other("group directory worker panicked"))?;
+            result?;
+            bytes
+        } else {
+            // Small directories and hosts without a spare thread stay serial.
+            let bytes = directory()?;
+            write(output)?;
+            Ok(bytes)
+        }
+    })?;
+    output.write_all(&bytes)
 }
 
 /// `fill` appends one region to the batch in increasing chunk order. It must
@@ -1239,6 +1275,41 @@ mod tests {
         .unwrap();
         assert_eq!(dest.position(), expected.len() as u64);
         assert_eq!(dest.into_inner(), expected);
+    }
+
+    #[test]
+    fn large_preencoded_directory_overlaps_payload_and_checks_boundaries() {
+        let memo = memo();
+        let id =
+            crate::group_id_for_profile(&memo, 2, crate::SignatureProfile::Bls12381Aug).unwrap();
+        let params = ProofParams::for_group(id, 0, 0, 26, 2).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut offsets: Vec<u32> = (0..=1 << 20).collect();
+        let mut dest = Cursor::new(Vec::new());
+        let end = offsets.len() - 1;
+        for (i, bad) in [(65536, 65535), (65537, 65535), (end, end as u32 + 2048)] {
+            offsets[i] = bad;
+            let err =
+                write_encoded_group(&mut dest, &params, 0, &memo, &offsets, &cancelled, |_| {
+                    panic!("invalid directory reached the payload writer")
+                })
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(dest.get_ref().is_empty());
+            offsets[i] = i as u32;
+        }
+        write_encoded_group(&mut dest, &params, 0, &memo, &offsets, &cancelled, |out| {
+            out.write_all(&vec![0; end])
+        })
+        .unwrap();
+        let start = HEADER_BYTES as usize + memo.len() + end;
+        let mut serial = Writer::default();
+        let (expected, rice) = index_params(1);
+        for _ in 0..end {
+            index_size(&mut serial, 1, expected, rice).unwrap();
+        }
+        serial.finish();
+        assert_eq!(&dest.get_ref()[start..], serial.bytes);
     }
 
     #[test]

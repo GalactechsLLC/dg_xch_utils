@@ -724,6 +724,45 @@ pub struct PreparedGroup {
     memo: zeroize::Zeroizing<Vec<u8>>,
 }
 
+/// An unpublished partial file. Dropping the reservation removes the file.
+pub struct GroupReservation {
+    destination: std::path::PathBuf,
+    temporary: tempfile::NamedTempFile,
+}
+
+impl GroupReservation {
+    /// Allow tmpfs to allocate pages during computation. On a disk or when
+    /// space is tight, let the normal writer allocate on demand.
+    pub fn try_tmpfs(destination: &Path, bytes: u64) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{FallocateFlags, fallocate, statfs};
+            let parent = destination.parent()?;
+            let stats = statfs(parent).ok()?;
+            let block = u64::try_from(stats.f_bsize).ok()?;
+            // Leave room for a previous plot still draining to the mount.
+            let needed = bytes.checked_add(1 << 30)?;
+            if bytes == 0
+                || stats.f_type as u32 != cpu::TMPFS_MAGIC
+                || stats.f_bavail.saturating_mul(block) < needed
+            {
+                return None;
+            }
+            let temporary = partial_file(parent).ok()?;
+            fallocate(temporary.as_file(), FallocateFlags::KEEP_SIZE, 0, bytes).ok()?;
+            Some(Self {
+                destination: destination.to_owned(),
+                temporary,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (destination, bytes);
+            None
+        }
+    }
+}
+
 impl PreparedGroup {
     pub fn new(request: &PlotRequest, profile: SignatureProfile) -> Result<Self, Error> {
         let (params, memo) = identity_for_request(request, profile, true)?;
@@ -740,7 +779,25 @@ impl PreparedGroup {
         cancelled: &AtomicBool,
         writer: impl FnOnce(ProofParams, &mut File, &[u8]) -> Result<(), Error>,
     ) -> Result<PlotInfo, Error> {
-        publish_with_writer(self.params, &self.memo, destination, cancelled, writer)
+        self.publish_reserved(destination, None, cancelled, writer)
+    }
+
+    /// Use a previously allocated partial only for its original destination.
+    pub fn publish_reserved(
+        self,
+        destination: &Path,
+        reservation: Option<GroupReservation>,
+        cancelled: &AtomicBool,
+        writer: impl FnOnce(ProofParams, &mut File, &[u8]) -> Result<(), Error>,
+    ) -> Result<PlotInfo, Error> {
+        publish_output(
+            self.params,
+            &self.memo,
+            destination,
+            reservation,
+            cancelled,
+            writer,
+        )
     }
 }
 
@@ -801,6 +858,24 @@ fn publish_with_writer(
     cancelled: &AtomicBool,
     writer: impl FnOnce(ProofParams, &mut File, &[u8]) -> Result<(), Error>,
 ) -> Result<PlotInfo, Error> {
+    publish_output(params, memo, destination, None, cancelled, writer)
+}
+
+fn partial_file(parent: &Path) -> Result<tempfile::NamedTempFile, Error> {
+    tempfile::Builder::new()
+        .prefix(".pos2-")
+        .suffix(".partial")
+        .tempfile_in(parent)
+}
+
+fn publish_output(
+    params: ProofParams,
+    memo: &[u8],
+    destination: &Path,
+    reservation: Option<GroupReservation>,
+    cancelled: &AtomicBool,
+    writer: impl FnOnce(ProofParams, &mut File, &[u8]) -> Result<(), Error>,
+) -> Result<PlotInfo, Error> {
     if destination.exists() {
         return Err(Error::new(
             ErrorKind::AlreadyExists,
@@ -815,10 +890,10 @@ fn publish_with_writer(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".pos2-")
-        .suffix(".partial")
-        .tempfile_in(parent)?;
+    let mut temporary = match reservation {
+        Some(output) if output.destination == destination => output.temporary,
+        _ => partial_file(parent)?,
+    };
     writer(params, temporary.as_file_mut(), memo)?;
     let info = inspect(temporary.path())?;
     if info.is_packed() != packed::destination(destination) {
@@ -842,4 +917,42 @@ fn publish_with_writer(
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(info)
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+
+    #[test]
+    fn a_reserved_output_is_removed_on_cancellation_error_or_collision() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let destination = dir.path().join("plot.gplot");
+        let publish = |cancelled: bool| {
+            let reserved = GroupReservation {
+                destination: destination.clone(),
+                temporary: partial_file(dir.path())?,
+            };
+            let job = PreparedGroup {
+                params: ProofParams::new([0; 32].into(), 28, 2, false)?,
+                memo: Default::default(),
+            };
+            job.publish_reserved(
+                &destination,
+                Some(reserved),
+                &AtomicBool::new(cancelled),
+                |_, file, _| {
+                    assert_eq!(file.metadata()?.len(), 0);
+                    Err(Error::other("writer failed"))
+                },
+            )
+        };
+        assert_eq!(publish(true).unwrap_err().kind(), ErrorKind::Interrupted);
+        assert_eq!(publish(false).unwrap_err().kind(), ErrorKind::Other);
+        assert_eq!(dir.path().read_dir()?.count(), 0);
+        std::fs::write(&destination, b"existing")?;
+        assert_eq!(publish(false).unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&destination)?, b"existing");
+        assert_eq!(dir.path().read_dir()?.count(), 1);
+        Ok(())
+    }
 }
