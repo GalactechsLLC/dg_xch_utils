@@ -242,71 +242,6 @@ impl DecompressorPool {
     }
 }
 
-#[cfg(test)]
-mod pool_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn pool_resizes_in_both_directions() {
-        let mut pool = DecompressorPool::new(0, 1);
-        for depth in [2, 1, 1, 3, 0] {
-            pool.init(depth).await;
-            assert_eq!(pool.depth, depth);
-            assert_eq!(pool.len().await, usize::from(depth));
-        }
-    }
-
-    #[tokio::test]
-    async fn pool_waits_without_blocking_returns_and_observes_timeout() {
-        let pool = DecompressorPool::new(0, 1);
-        assert_eq!(
-            pool.pull_wait(0).await.unwrap_err().kind(),
-            ErrorKind::TimedOut
-        );
-        let (received, ()) = tokio::join!(pool.pull_wait(1000), async {
-            tokio::task::yield_now().await;
-            pool.push(Decompressor::default()).await;
-        });
-        pool.push(received.unwrap()).await;
-        // An immediately available decompressor still succeeds with no wait.
-        assert!(pool.pull_wait(0).await.is_ok());
-        assert!(pool.is_empty().await);
-    }
-
-    #[tokio::test]
-    async fn pool_wakes_multiple_waiters_without_losing_returns() {
-        let pool = Arc::new(DecompressorPool::new(0, 1));
-        let first = {
-            let pool = pool.clone();
-            tokio::spawn(async move { pool.pull_wait(1000).await })
-        };
-        let second = {
-            let pool = pool.clone();
-            tokio::spawn(async move { pool.pull_wait(1000).await })
-        };
-        tokio::task::yield_now().await;
-        pool.push(Decompressor::default()).await;
-        pool.push(Decompressor::default()).await;
-        assert!(first.await.unwrap().is_ok());
-        assert!(second.await.unwrap().is_ok());
-        assert!(pool.is_empty().await);
-    }
-
-    #[tokio::test]
-    async fn pool_cancelled_waiter_does_not_consume_a_returned_item() {
-        let pool = Arc::new(DecompressorPool::new(0, 1));
-        let cancelled = {
-            let pool = pool.clone();
-            tokio::spawn(async move { pool.pull_wait(1000).await })
-        };
-        tokio::task::yield_now().await;
-        cancelled.abort();
-        assert!(cancelled.await.unwrap_err().is_cancelled());
-        pool.push(Decompressor::default()).await;
-        assert!(pool.pull_wait(0).await.is_ok());
-    }
-}
-
 #[derive(Debug)]
 pub struct Decompressor {
     pub config: DecompressorConfig,
@@ -2134,4 +2069,69 @@ fn scan_bc_group(
         }
     }
     group_count as usize
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pool_resizes_in_both_directions() {
+        let mut pool = DecompressorPool::new(0, 1);
+        for depth in [2, 1, 1, 3, 0] {
+            pool.init(depth).await;
+            assert_eq!(pool.depth, depth);
+            assert_eq!(pool.len().await, usize::from(depth));
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_waits_without_blocking_returns_and_observes_timeout() {
+        let pool = DecompressorPool::new(0, 1);
+        assert_eq!(
+            pool.pull_wait(0).await.unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        let (received, ()) = tokio::join!(pool.pull_wait(1000), async {
+            tokio::task::yield_now().await;
+            pool.push(Decompressor::default()).await;
+        });
+        pool.push(received.unwrap()).await;
+        // An immediately available decompressor still succeeds with no wait.
+        assert!(pool.pull_wait(0).await.is_ok());
+        assert!(pool.is_empty().await);
+    }
+
+    #[tokio::test]
+    async fn pool_wakes_multiple_waiters_without_losing_returns() {
+        let pool = Arc::new(DecompressorPool::new(0, 1));
+        let first = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.pull_wait(1000).await })
+        };
+        let second = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.pull_wait(1000).await })
+        };
+        tokio::task::yield_now().await;
+        pool.push(Decompressor::default()).await;
+        pool.push(Decompressor::default()).await;
+        assert!(first.await.unwrap().is_ok());
+        assert!(second.await.unwrap().is_ok());
+        assert!(pool.is_empty().await);
+    }
+
+    #[tokio::test]
+    async fn pool_cancelled_waiter_does_not_consume_a_returned_item() {
+        let pool = Arc::new(DecompressorPool::new(0, 1));
+        let cancelled = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.pull_wait(1000).await })
+        };
+        tokio::task::yield_now().await;
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        pool.push(Decompressor::default()).await;
+        assert!(pool.pull_wait(0).await.is_ok());
+    }
 }
