@@ -208,7 +208,15 @@ where
     }
 
     pub async fn update_synced(&self) {
-        let peak = self.store.get_peak().await.ok().flatten();
+        // On a failed read keep the last known state: reporting "not synced" would close the
+        // gossip gates and could start index maintenance decisions from a peak of zero.
+        let peak = match self.store.get_peak().await {
+            Ok(peak) => peak,
+            Err(e) => {
+                warn!("could not read the chain peak; keeping the synced state error={e}");
+                return;
+            }
+        };
         let synced = match peak {
             Some((hash, _)) => self.chain_is_current(&hash).await,
             None => false,

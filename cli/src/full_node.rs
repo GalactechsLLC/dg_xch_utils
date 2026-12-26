@@ -125,8 +125,11 @@ pub struct FullNodeArgs {
     #[arg(
         env = "DGX_FULL_NODE_COALESCE_COIN_WRITES",
         long,
-        default_value_t = false,
-        help = "Coalesce coin writes within each bulk confirmation transaction"
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        help = "Coalesce coin writes within each bulk confirmation transaction (=false to disable)"
     )]
     coalesce_coin_writes: bool,
     /// Total outbound slots, including those reserved by --peer while offline.

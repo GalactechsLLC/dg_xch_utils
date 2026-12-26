@@ -291,15 +291,24 @@ where
     /// Forward sync starts at the next height. Rank only claims that advance both height
     /// and weight so a heavier competing fork cannot hide a reachable target.
     pub(crate) async fn sync_target(&self) -> Option<PeakClaim> {
-        // Only an empty store allows an unrestricted target. Retry an unreadable peak
-        // on the next tick without clearing the last confirmed height and weight.
-        let Some((hash, height)) = self.store.get_peak().await.ok()? else {
-            return self.peak_book.forward_target(None);
+        self.try_sync_target().await.ok().flatten()
+    }
+
+    /// The forward target, with "the store could not be read" kept apart from "no peer is
+    /// ahead". The two must not look alike to a caller that treats no target as caught up.
+    pub(crate) async fn try_sync_target(
+        &self,
+    ) -> Result<Option<PeakClaim>, dg_xch_stores::StoreError> {
+        // Only an empty store allows an unrestricted target.
+        let Some((hash, height)) = self.store.get_peak().await? else {
+            return Ok(self.peak_book.forward_target(None));
         };
-        let record = self.store.get_block_record(&hash).await.ok()??;
-        if record.height != height || record.header_hash != hash {
-            return None;
-        }
-        self.peak_book.forward_target(Some((height, record.weight)))
+        let record = self.store.get_block_record(&hash).await?;
+        let Some(record) = record.filter(|r| r.height == height && r.header_hash == hash) else {
+            return Err(dg_xch_stores::StoreError::Corrupt(format!(
+                "peak {hash} at height {height} has no matching block record"
+            )));
+        };
+        Ok(self.peak_book.forward_target(Some((height, record.weight))))
     }
 }

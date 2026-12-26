@@ -328,7 +328,7 @@ impl Default for PerformanceConfig {
             sqlite_writer_cache_mb: None,
             sqlite_indexes: SqliteIndexes::Full,
             sqlite_shed_indexes: false,
-            coalesce_coin_writes: false,
+            coalesce_coin_writes: true,
         }
     }
 }

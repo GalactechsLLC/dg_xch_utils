@@ -161,7 +161,6 @@ impl<S: CoinStore + Send + Sync> CoinStore for FaultStore<S> {
     async fn apply_hints(&self, pairs: &[(Bytes32, Bytes32)]) -> Result<(), StoreError> {
         self.inner.apply_hints(pairs).await
     }
-    #[cfg(feature = "hint")]
     async fn get_coins_for_hint(
         &self,
         hint: &Bytes32,

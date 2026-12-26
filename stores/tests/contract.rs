@@ -6,11 +6,12 @@ include!("common/block_contract_cases.rs");
 async fn deferred_index_build_creates_service_indexes() {
     let path = common::unique_db_path();
     let store = common::new_store_at(&path).await;
-    // Every secondary index is deferred out of open-time migration (the coin-record index-cost
-    // report: during bulk sync they are pure write-amplification).
+    // The service indexes are deferred out of open-time migration: during bulk sync they
+    // multiply the write cost. The two rollback indexes are cheap and exist from the start.
     assert!(!common::index_exists(&path, "coin_record_puzzle_hash").await);
-    assert!(!common::index_exists(&path, "coin_record_confirmed_index").await);
-    assert!(!common::index_exists(&path, "coin_record_spent_index").await);
+    assert!(!common::index_exists(&path, "coin_record_summary_cursor").await);
+    assert!(common::index_exists(&path, "coin_record_confirmed_index").await);
+    assert!(common::index_exists(&path, "coin_record_spent_index").await);
     store.build_indexes().await.unwrap();
     assert!(
         common::index_exists(&path, "coin_record_confirmed_index").await,
@@ -47,10 +48,9 @@ async fn falling_edge_shed_drops_secondary_indexes_and_build_restores_them() {
 
     store.shed_service_indexes().await.unwrap();
     for idx in [
-        "coin_record_confirmed_index",
-        "coin_record_spent_index",
-        "coin_record_puzzle_hash",
-        "coin_record_coin_parent",
+        "coin_record_summary_cursor",
+        "coin_record_history_page",
+        "coin_record_parent_page",
         "coin_record_unspent_by_ph",
     ] {
         assert!(
@@ -64,8 +64,7 @@ async fn falling_edge_shed_drops_secondary_indexes_and_build_restores_them() {
         "the coin_hint secondary phases with the service tier"
     );
 
-    // A reorg requested while shed still works: ensure_reorg_indexes rebuilds the reorg tier on
-    // demand, then the rollback runs over it.
+    // The rollback indexes survive the shed, so a reorg requested while shed runs over them.
     let (adds, _) = common::load_adds_rems(5_000_000);
     store.apply_block(10, 0, &adds[..4], &[]).await.unwrap();
     store.ensure_reorg_indexes().await.unwrap();
@@ -74,7 +73,7 @@ async fn falling_edge_shed_drops_secondary_indexes_and_build_restores_them() {
     assert_eq!(
         store.rollback_to(9).await.unwrap(),
         4,
-        "rollback over the on-demand indexes reverts the applied coins"
+        "rollback over the kept indexes reverts the applied coins"
     );
 
     // The rising edge restores the full set on top of whatever subset an interrupted shed left.

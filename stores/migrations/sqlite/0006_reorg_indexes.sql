@@ -1,5 +1,5 @@
--- Reorg-speed indexes (see the postgres twin): deferred to build_indexes at the sync->tip
--- transition. Never maintained during bulk sync.
+-- Reorg-speed indexes (see the postgres twin). Created with a new database and kept through bulk
+-- sync; a database that predates that gets them at its first reorg or at the sync->tip build.
 CREATE INDEX IF NOT EXISTS coin_record_confirmed_index ON coin_record (confirmed_index);
 -- Partial: only spent coins are indexed. A full index also holds every unspent coin under key 0,
 -- ordered by its random coin name, so each new coin costs a random b-tree write. Rollback and

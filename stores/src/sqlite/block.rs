@@ -869,8 +869,8 @@ impl BlockStore for SqliteStore {
     }
 
     async fn shed_service_indexes(&self) -> Result<(), StoreError> {
-        // SQLite has no BRIN: shed both reorg btrees to avoid bulk write amplification.
-        // ensure_reorg_indexes attempts to restore them before rollback queries.
+        // Only the service tier is shed. The rollback indexes stay: they add a few percent to
+        // bulk writes, and without them the next reorg would rebuild both over the whole table.
         let statements = [
             "DROP INDEX IF EXISTS coin_record_puzzle_hash",
             "DROP INDEX IF EXISTS coin_record_history_page",
@@ -878,8 +878,6 @@ impl BlockStore for SqliteStore {
             "DROP INDEX IF EXISTS coin_record_summary_cursor",
             "DROP INDEX IF EXISTS coin_record_coin_parent",
             "DROP INDEX IF EXISTS coin_record_unspent_by_ph",
-            "DROP INDEX IF EXISTS coin_record_spent_index",
-            "DROP INDEX IF EXISTS coin_record_confirmed_index",
             #[cfg(feature = "hint")]
             "DROP INDEX IF EXISTS coin_hint_coin_name",
         ];

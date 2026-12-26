@@ -184,8 +184,17 @@ pub(crate) async fn sync_driver<S: BlockStore + CoinStore + Send + Sync + 'stati
     // the thin orchestrator that runs gossip + weight-proof fork anchoring, services the peer-free
     // consumer's recovery requests, and rebases the queue to keep the head invariant. A slow confirm no longer gates
     // the next fetch and a slow fetch no longer gates the confirm — the whole point of the refactor.
+    let head = loop {
+        if let Some(head) = follow_head(&node).await {
+            break head;
+        }
+        if !node.run.load(Ordering::Relaxed) {
+            return;
+        }
+        tokio::time::sleep(DRIVER_TICK).await;
+    };
     let queue = Arc::new(BlockQueue::new(
-        follow_head(&node).await,
+        head,
         prefetch_config_for(&node).byte_budget,
         node.sync_metrics.clone(),
     ));
@@ -233,7 +242,9 @@ pub(crate) async fn sync_driver<S: BlockStore + CoinStore + Send + Sync + 'stati
                 Ok(()) => warn!("fetch scheduler exited unexpectedly; restarting"),
                 Err(e) => warn!("fetch scheduler failed; restarting error={e}"),
             }
-            queue.rebase(follow_head(&node).await);
+            if let Some(head) = follow_head(&node).await {
+                queue.rebase(head);
+            }
             fetch_task = tokio::spawn(fetch_scheduler(
                 node.clone(),
                 registry.clone(),
@@ -253,11 +264,11 @@ pub(crate) async fn sync_driver<S: BlockStore + CoinStore + Send + Sync + 'stati
         // (`follow_inflight_since != 0`) — the consumer's `low_water` legitimately leads the not-yet-
         // advanced peak across its drain→confirm window, and a rebase then would drop the live window.
         // The rebase bumps the generation; the fetch_scheduler treats that as its abort-and-replan signal.
-        if node.follow_inflight_since.load(Ordering::Relaxed) == 0 {
-            let head = follow_head(&node).await;
-            if queue.low_water() != head {
-                queue.rebase(head);
-            }
+        if node.follow_inflight_since.load(Ordering::Relaxed) == 0
+            && let Some(head) = follow_head(&node).await
+            && queue.low_water() != head
+        {
+            queue.rebase(head);
         }
         // Recompute the synced flag every tick: it
         // opens the tip-context gossip gates only when the confirmed chain is CURRENT (last tx
@@ -276,9 +287,16 @@ pub(crate) async fn sync_driver<S: BlockStore + CoinStore + Send + Sync + 'stati
             u64::from(node.peak_book.outbound_tip().unwrap_or(0)),
             Ordering::Relaxed,
         );
-        let target = node.sync_target().await;
+        // A failed read is not an empty chain and not a missing target: acting on either would
+        // put the database in its near-tip profile mid-sync. Hold everything for this tick.
+        let (target, peak) = match (node.try_sync_target().await, node.store.get_peak().await) {
+            (Ok(target), Ok(peak)) => (target, peak),
+            (Err(e), _) | (_, Err(e)) => {
+                warn!("sync driver could not read the chain peak; holding this tick error={e}");
+                continue;
+            }
+        };
         let claimed = target.as_ref().map_or(0, |t| t.height);
-        let peak = node.store.get_peak().await.ok().flatten();
         let local = peak.map_or(0, |(_, h)| h);
         // With no forward target the node is either caught up (peers are announcing peaks it
         // already has) or knows nothing about the network's tip (no live claim at all). Only

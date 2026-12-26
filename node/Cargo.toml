@@ -25,7 +25,9 @@ log = "0.4"
 [dev-dependencies]
 # mmap: the reorg atomicity suite (tests/reorg.rs) drives the engine over all in-process backends.
 # coin-index: the t060 fast-forward suite needs the store's unspent-lineage lookup live.
-dg_xch_stores = { path = "../stores", version = "3.0.0", features = ["mmap", "coin-index"] }
+# `hint` is always on for tests: the mock stores implement the hint-gated trait method, and a
+# workspace build that unifies a hint-enabled backend would otherwise leave them incomplete.
+dg_xch_stores = { path = "../stores", version = "3.0.0", features = ["mmap", "coin-index", "hint"] }
 # t060 dedup/fast-forward fixtures: real singleton_top_layer_v1_1 spends built from the puzzle set.
 dg_xch_puzzles = { path = "../puzzles", version = "3.0.0" }
 dg_xch_servers = { path = "../servers", version = "3.0.0" }

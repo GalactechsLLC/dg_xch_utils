@@ -261,8 +261,21 @@ async fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
     sqlx::raw_sql(include_str!("../../migrations/sqlite/0002_block.sql"))
         .execute(&mut *conn)
         .await?;
-    // Defer 0003 (service) and 0006 (rollback) to the selected at-tip build.
-    // Reorgs can request 0006 on demand during catch-up.
+    // The rollback indexes (0006) cost a few percent of bulk-sync write time, so a new database
+    // has them from its first coin and a reorg never waits for a build. A database that
+    // already holds coins without them keeps deferring: creating them here would scan the
+    // whole table before the node could start. Its first reorg, or the at-tip build, adds them.
+    let empty: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM coin_record)")
+        .fetch_one(&mut *conn)
+        .await?;
+    if empty {
+        sqlx::raw_sql(include_str!(
+            "../../migrations/sqlite/0006_reorg_indexes.sql"
+        ))
+        .execute(&mut *conn)
+        .await?;
+    }
+    // Defer 0003 (service) to the selected at-tip build.
     #[cfg(feature = "hint")]
     sqlx::raw_sql(include_str!("../../migrations/sqlite/0004_hint.sql"))
         .execute(&mut *conn)

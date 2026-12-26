@@ -1076,7 +1076,7 @@ async fn automatic_sync_uses_confirmed_state_instead_of_candidate_headers() {
             weight: u128::MAX,
         };
         node.peak_book.record(outbound.key(), false, claim());
-        assert_eq!(super::super::sync::test_follow_head(&node).await, 0);
+        assert_eq!(super::super::sync::test_follow_head(&node).await, Some(0));
         assert_eq!(follow_fill_claimed(&node).await, Some(9_000_000));
         assert!(!needs_long_sync_anchor(&node.config, None, 9_000_000));
 
@@ -1089,7 +1089,7 @@ async fn automatic_sync_uses_confirmed_state_instead_of_candidate_headers() {
             .await
             .unwrap();
         assert_eq!(node.store.get_peak().await.unwrap(), None);
-        assert_eq!(super::super::sync::test_follow_head(&node).await, 0);
+        assert_eq!(super::super::sync::test_follow_head(&node).await, Some(0));
         assert_eq!(follow_fill_claimed(&node).await, Some(9_000_000));
 
         let hash_at = |height: u32| {
@@ -1117,7 +1117,7 @@ async fn automatic_sync_uses_confirmed_state_instead_of_candidate_headers() {
             node.store.set_peak(&hash_at(height)).await.unwrap();
             assert_eq!(
                 super::super::sync::test_follow_head(&node).await,
-                height + 1
+                Some(height + 1)
             );
             assert!(needs_long_sync_anchor(
                 &node.config,
@@ -1138,7 +1138,10 @@ async fn automatic_sync_uses_confirmed_state_instead_of_candidate_headers() {
         let resumed = Arc::new(FullNode::boot(config.clone()).await.unwrap());
         let outbound = resumed.peak_book.outbound_guard();
         resumed.peak_book.record(outbound.key(), false, claim());
-        assert_eq!(super::super::sync::test_follow_head(&resumed).await, 1501);
+        assert_eq!(
+            super::super::sync::test_follow_head(&resumed).await,
+            Some(1501)
+        );
         assert_eq!(follow_fill_claimed(&resumed).await, None);
         *resumed.long_sync_anchor.write().await = Some(Bytes32::const_new([0xAA; 32]));
         assert_eq!(follow_fill_claimed(&resumed).await, Some(9_000_000));
@@ -2431,7 +2434,18 @@ async fn sqlite_index_steps_resume_at_tip_and_stop_on_shutdown() {
     run_index_pass(&node).await;
     assert_eq!(store.build_calls.load(Ordering::Relaxed), 0);
 
+    // A new database already has the rollback indexes, so the Reorg set has nothing to build.
     node.config.performance.sqlite_indexes = SqliteIndexes::Reorg;
+    run_index_pass(&node).await;
+    assert_eq!(telemetry.schema_statements.load(Ordering::Relaxed), 0);
+    let (_directory, mut node) = index_test_node().await;
+    let store = node.store.clone();
+    let telemetry = store.inner.telemetry().unwrap();
+    confirm_index_test_peak(&store, 100, 0).await;
+    node.claimed_peak.store(100, Ordering::Relaxed);
+
+    // The service indexes are built one statement per pass.
+    node.config.performance.sqlite_indexes = SqliteIndexes::Basic;
     run_index_pass(&node).await;
     assert_eq!(telemetry.schema_statements.load(Ordering::Relaxed), 1);
     advance_index_delay().await;
@@ -2443,7 +2457,9 @@ async fn sqlite_index_steps_resume_at_tip_and_stop_on_shutdown() {
     assert_eq!(telemetry.schema_statements.load(Ordering::Relaxed), 2);
     advance_index_delay().await;
     run_index_pass(&node).await;
-    assert_eq!(store.build_calls.load(Ordering::Relaxed), 2);
+    // The Basic set has more statements left, so the next pass takes another step.
+    assert_eq!(store.build_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(telemetry.schema_statements.load(Ordering::Relaxed), 3);
 
     // A late sync update after shutdown would otherwise start an opted-in drop.
     node.config.performance.sqlite_shed_indexes = true;
