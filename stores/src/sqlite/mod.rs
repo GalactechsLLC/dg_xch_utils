@@ -172,7 +172,7 @@ impl SqliteStore {
                 .pragma("temp_store", "FILE")
                 .pragma("cache_size", "-16384")
                 .pragma("mmap_size", "0")
-                .pragma("threads", "2")
+                .pragma("threads", index_sort_threads().to_string())
                 .pragma("wal_autocheckpoint", "0"),
             schema_gate: Arc::new(Mutex::new(())),
         })
@@ -245,6 +245,13 @@ impl SqliteStore {
             }
         });
     }
+}
+
+/// Sorter threads for an index build. The sort dominates `CREATE INDEX` on a large table and
+/// scales to SQLite's compiled limit of 8; each thread's memory is bounded by the maintenance
+/// connection's 16 MiB cache.
+pub(crate) fn index_sort_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8))
 }
 
 async fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {

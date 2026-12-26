@@ -435,10 +435,19 @@ fn div_with_limits(
     flags: u32,
 ) -> Result<(u64, OpOut), ClvmError> {
     let ((a0, l0), (a1, l1)) = two_ints(arena, args, "/")?;
-    if flags & (DISABLE_OP | NEW_COST_MODEL) == DISABLE_OP && l0 > 2048 {
+    let new_cost_model = (flags & NEW_COST_MODEL) != 0;
+    if (flags & DISABLE_OP) != 0 && !new_cost_model && l0 > 2048 {
         return Err(ClvmError::Unsupported("div operand too large".to_string()));
     }
-    let cost = DIV_BASE_COST + ((l0 + l1) as u64) * DIV_COST_PER_BYTE;
+    if (flags & LIMITS) != 0 && !new_cost_model && (l0 > 256 || l1 > 1024) {
+        return Err(ClvmError::Unsupported("div operand too large".to_string()));
+    }
+    // All three division operators share one cost under the new model.
+    let cost = if new_cost_model {
+        compute_new_div_cost(l0, l1)?
+    } else {
+        DIV_BASE_COST + ((l0 + l1) as u64) * DIV_COST_PER_BYTE
+    };
     check_operand_cost(cost, max_cost)?;
     if a1.sign() == Sign::NoSign {
         Err(ClvmError::Unsupported(format!(
@@ -608,12 +617,23 @@ pub fn op_divmod<D: Dialect>(
     dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     let ((a0, l0), (a1, l1)) = two_ints(arena, args, "/")?;
-    if dialect.flags() & (DISABLE_OP | NEW_COST_MODEL) == DISABLE_OP && l0 > 2048 {
+    let flags = dialect.flags();
+    let new_cost_model = (flags & NEW_COST_MODEL) != 0;
+    if (flags & DISABLE_OP) != 0 && !new_cost_model && l0 > 2048 {
         return Err(ClvmError::Unsupported(
             "divmod operand too large".to_string(),
         ));
     }
-    let cost = DIV_MOD_BASE_COST + ((l0 + l1) as u64) * DIV_MOD_COST_PER_BYTE;
+    if (flags & LIMITS) != 0 && !new_cost_model && (l0 > 256 || l1 > 1024) {
+        return Err(ClvmError::Unsupported(
+            "divmod operand too large".to_string(),
+        ));
+    }
+    let cost = if new_cost_model {
+        compute_new_div_cost(l0, l1)?
+    } else {
+        DIV_MOD_BASE_COST + ((l0 + l1) as u64) * DIV_MOD_COST_PER_BYTE
+    };
     check_operand_cost(cost, max_cost)?;
     if a1.sign() == Sign::NoSign {
         Err(ClvmError::Unsupported(format!(

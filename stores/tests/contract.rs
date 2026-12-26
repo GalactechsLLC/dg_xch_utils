@@ -20,11 +20,15 @@ async fn deferred_index_build_creates_service_indexes() {
         common::index_exists(&path, "coin_record_spent_index").await,
         "reorg indexes build on every profile"
     );
+    // The full set serves puzzle-hash lookups from the summary cursor, which is the same
+    // b-tree as a plain puzzle-hash index, so the plain one is not built.
     #[cfg(feature = "coin-index")]
     assert!(
-        common::index_exists(&path, "coin_record_puzzle_hash").await,
+        common::index_exists(&path, "coin_record_summary_cursor").await,
         "service indexes build under coin-index"
     );
+    assert!(!common::index_exists(&path, "coin_record_puzzle_hash").await);
+    assert!(!common::index_exists(&path, "coin_record_coin_parent").await);
     #[cfg(not(feature = "coin-index"))]
     assert!(
         !common::index_exists(&path, "coin_record_puzzle_hash").await,
@@ -79,8 +83,8 @@ async fn falling_edge_shed_drops_secondary_indexes_and_build_restores_them() {
     assert!(common::index_exists(&path, "coin_record_spent_index").await);
     #[cfg(feature = "coin-index")]
     for idx in [
-        "coin_record_puzzle_hash",
-        "coin_record_coin_parent",
+        "coin_record_summary_cursor",
+        "coin_record_parent_page",
         "coin_record_unspent_by_ph",
     ] {
         assert!(

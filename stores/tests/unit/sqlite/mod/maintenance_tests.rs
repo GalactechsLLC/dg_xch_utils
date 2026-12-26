@@ -140,7 +140,7 @@ async fn maintenance_has_an_isolated_disk_backed_sort_profile() {
         ("PRAGMA temp_store", 1i64),
         ("PRAGMA cache_size", -16384),
         ("PRAGMA mmap_size", 0),
-        ("PRAGMA threads", 2),
+        ("PRAGMA threads", crate::sqlite::index_sort_threads() as i64),
     ] {
         let value: i64 = sqlx::query_scalar(pragma)
             .fetch_one(&mut maintenance)

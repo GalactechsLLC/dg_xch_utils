@@ -6,10 +6,12 @@ mod fetch;
 mod processing;
 mod progress;
 mod recovery;
+mod refresh;
 
 use fetch::{fetch_scheduler, prefetch_config_for};
 use processing::{block_processor, peak_announcer};
 use recovery::{follow_head, handle_recovery};
+use refresh::peak_refresher;
 
 #[cfg(test)]
 pub(super) use recovery::follow_head as test_follow_head;
@@ -194,6 +196,7 @@ pub(crate) async fn sync_driver<S: BlockStore + CoinStore + Send + Sync + 'stati
         node.clone(),
         registry.clone(),
     ));
+    pipeline_tasks.spawn(peak_refresher(node.clone(), registry.clone()));
     pipeline_tasks.spawn(block_processor(
         node.clone(),
         queue.clone(),
@@ -277,9 +280,16 @@ pub(crate) async fn sync_driver<S: BlockStore + CoinStore + Send + Sync + 'stati
         let claimed = target.as_ref().map_or(0, |t| t.height);
         let peak = node.store.get_peak().await.ok().flatten();
         let local = peak.map_or(0, |(_, h)| h);
+        // With no forward target the node is either caught up (peers are announcing peaks it
+        // already has) or knows nothing about the network's tip (no live claim at all). Only
+        // the first is evidence of being near the tip.
+        let database_claimed = match &target {
+            Some(target) => Some(target.height),
+            None => node.peak_book.has_live_claims().then_some(local),
+        };
         node.store.set_near_tip(database_near_tip(
             local,
-            claimed,
+            database_claimed,
             peak.is_some(),
             node.store.near_tip(),
         ));

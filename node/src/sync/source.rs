@@ -7,7 +7,8 @@ use dg_xch_core::blockchain::weight_proof::WeightProof;
 use dg_xch_core::protocols::ChiaMessage;
 use dg_xch_core::protocols::ProtocolMessageTypes;
 use dg_xch_core::protocols::full_node::{
-    RejectBlocks, RequestBlocks, RequestProofOfWeight, RespondBlocks, RespondProofOfWeight,
+    RejectBlock, RejectBlocks, RequestBlock, RequestBlocks, RequestProofOfWeight, RespondBlock,
+    RespondBlocks, RespondProofOfWeight,
 };
 use dg_xch_p2p::OutboundPeer;
 use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
@@ -296,6 +297,88 @@ pub async fn request_weight_proof(
     )
     .await?;
     Ok(resp.wp)
+}
+
+/// Fetch the single block a peer holds at `height`, without its transactions generator. This is
+/// `RequestBlock`, which has its own in-flight window, so it never queues behind the
+/// `RequestBlocks` ranges a catch-up keeps in flight on the same connection.
+///
+/// # Errors
+/// Returns [`SyncError`] if the peer rejects the height, answers for another height, the reply
+/// fails to decode, or it times out.
+pub async fn request_block(
+    peer: &OutboundPeer,
+    height: u32,
+    timeout: Duration,
+) -> Result<FullBlock, SyncError> {
+    let version = ChiaProtocolVersion::default();
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+    let request = async {
+        let msg = ChiaMessage::new(
+            ProtocolMessageTypes::RequestBlock,
+            version,
+            &RequestBlock {
+                height,
+                include_transaction_block: false,
+            },
+            None,
+        )?;
+        let reply = oneshot_message(
+            peer.client.connection.clone(),
+            msg,
+            None,
+            None,
+            Some(timeout_ms),
+        )
+        .await?;
+        decode_block_reply(&reply, version, height)
+    };
+    match tokio::time::timeout(timeout, request).await {
+        Ok(result) => result,
+        Err(_) => Err(SyncError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "RequestBlock timed out",
+        ))),
+    }
+}
+
+fn decode_block_reply(
+    reply: &ChiaMessage,
+    version: ChiaProtocolVersion,
+    height: u32,
+) -> Result<FullBlock, SyncError> {
+    let mut cursor = Cursor::new(reply.data.bytes.as_slice());
+    match reply.msg_type {
+        ProtocolMessageTypes::RespondBlock => {
+            let resp = RespondBlock::from_bytes(&mut cursor, version).map_err(|e| {
+                SyncError::Io(std::io::Error::other(format!("decode RespondBlock: {e}")))
+            })?;
+            if resp.block.height() != height {
+                return Err(SyncError::RangeMismatch {
+                    start: height,
+                    end: height,
+                    got: 1,
+                });
+            }
+            Ok(resp.block)
+        }
+        ProtocolMessageTypes::RejectBlock => {
+            let rejection = RejectBlock::from_bytes(&mut cursor, version)?;
+            if rejection.height != height {
+                return Err(SyncError::Io(std::io::Error::other(
+                    "RejectBlock echoed a different height",
+                )));
+            }
+            Err(SyncError::RangeRejected {
+                start: height,
+                end: height,
+            })
+        }
+        _ => Err(SyncError::Io(std::io::Error::other(format!(
+            "unexpected block response: {:?}",
+            reply.msg_type
+        )))),
+    }
 }
 
 #[cfg(test)]

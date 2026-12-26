@@ -4,14 +4,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
 fn database_phase_includes_caught_up_and_has_hysteresis() {
-    assert!(!database_near_tip(0, 0, false, false));
-    assert!(database_near_tip(100, 100, true, false));
-    assert!(database_near_tip(100, 120, true, false));
-    assert!(!database_near_tip(100, 121, true, false));
-    assert!(database_near_tip(100, 121, true, true));
-    assert!(database_near_tip(100, 164, true, true));
-    assert!(!database_near_tip(100, 165, true, true));
+    assert!(!database_near_tip(0, Some(0), false, false));
+    assert!(database_near_tip(100, Some(100), true, false));
+    assert!(database_near_tip(100, Some(120), true, false));
+    assert!(!database_near_tip(100, Some(121), true, false));
+    assert!(database_near_tip(100, Some(121), true, true));
+    assert!(database_near_tip(100, Some(164), true, true));
+    assert!(!database_near_tip(100, Some(165), true, true));
     assert!(!in_near_tip_band(100, 100, true));
+}
+
+// With no live peer claim the gap is unknown: a catch-up must stay in the catch-up write
+// profile and a caught-up node must stay in the near-tip one.
+#[test]
+fn database_phase_holds_when_no_peer_claim_is_live() {
+    assert!(!database_near_tip(4_978_118, None, true, false));
+    assert!(database_near_tip(4_978_118, None, true, true));
+    assert!(!database_near_tip(0, None, false, true));
 }
 
 #[test]

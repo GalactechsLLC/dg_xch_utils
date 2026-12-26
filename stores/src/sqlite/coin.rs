@@ -21,7 +21,7 @@ const SELECT_COIN: &str = "SELECT confirmed_index, spent_index, coinbase, puzzle
 #[cfg(feature = "coin-index")]
 const ROLLED_BACK_COINS: &str = "SELECT confirmed_index, spent_index, coinbase, puzzle_hash, \
     coin_parent, amount, timestamp FROM coin_record \
-    WHERE confirmed_index BETWEEN ?1 AND ?2 OR spent_index BETWEEN ?1 AND ?2 \
+    WHERE confirmed_index BETWEEN ?1 AND ?2 OR (spent_index > 0 AND spent_index BETWEEN ?1 AND ?2) \
     ORDER BY CASE WHEN confirmed_index BETWEEN ?1 AND ?2 THEN confirmed_index ELSE spent_index END, \
     (confirmed_index BETWEEN ?1 AND ?2) DESC, coin_name";
 
@@ -145,11 +145,13 @@ async fn rollback_to_on(
         .execute(&mut *conn)
         .await?
         .rows_affected();
-    let unspent = sqlx::query("UPDATE coin_record SET spent_index = 0 WHERE spent_index > ?")
-        .bind(i64::from(fork_height))
-        .execute(&mut *conn)
-        .await?
-        .rows_affected();
+    let unspent = sqlx::query(
+        "UPDATE coin_record SET spent_index = 0 WHERE spent_index > 0 AND spent_index > ?",
+    )
+    .bind(i64::from(fork_height))
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
     Ok(deleted + unspent)
 }
 
@@ -591,7 +593,7 @@ impl CoinStore for SqliteStore {
     ) -> Result<Vec<CoinRecord>, StoreError> {
         let rows = sqlx::query(
             "SELECT confirmed_index, spent_index, coinbase, puzzle_hash, coin_parent, amount, \
-             timestamp FROM coin_record WHERE spent_index = ?",
+             timestamp FROM coin_record WHERE spent_index = ? AND spent_index > 0",
         )
         .bind(i64::from(height))
         .fetch_all(&self.read)

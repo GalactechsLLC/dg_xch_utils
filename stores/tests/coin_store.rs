@@ -25,7 +25,7 @@ async fn service_index_present_when_enabled() {
     );
     store.build_indexes().await.unwrap();
     assert!(
-        common::index_exists(&path, "coin_record_puzzle_hash").await,
-        "puzzle_hash index must exist after the deferred build"
+        common::index_exists(&path, "coin_record_summary_cursor").await,
+        "the puzzle-hash lookup index must exist after the deferred build"
     );
 }

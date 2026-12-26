@@ -41,7 +41,7 @@ pub use prefetch::{
     READAHEAD_MAX_PER_PEER, READAHEAD_MIN_DEPTH, READAHEAD_START_DEPTH, WindowReadahead,
     depth_within_budget,
 };
-pub use source::{BlockRangeSource, OutboundPeerSource, request_weight_proof};
+pub use source::{BlockRangeSource, OutboundPeerSource, request_block, request_weight_proof};
 pub use watchdog::StallWatchdog;
 pub use window::{Claim, Reservation, ReservationWindow};
 
