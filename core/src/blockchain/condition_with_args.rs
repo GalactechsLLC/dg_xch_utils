@@ -147,7 +147,10 @@ impl ChiaSerialize for Message {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum ConditionWithArgs {
     Unknown,
-    Remark(Message),
+    /// REMARK is always true and has no effect on consensus, but its arguments are what the puzzle
+    /// chose to publish, so they are kept for readers of the conditions: any number of arguments,
+    /// of any size, in order. A pair argument is held as its serialized CLVM bytes.
+    Remark(Vec<Vec<u8>>),
     AggSigParent(Bytes48, Message),
     AggSigPuzzle(Bytes48, Message),
     AggSigAmount(Bytes48, Message),
@@ -216,7 +219,12 @@ impl ConditionWithArgs {
     pub fn op_code_with_args(&self) -> (ConditionOpcode, Vec<SExp<'static>>) {
         match self {
             ConditionWithArgs::Unknown => (ConditionOpcode::Unknown, vec![]),
-            ConditionWithArgs::Remark(msg) => (ConditionOpcode::Remark, vec![msg.into()]),
+            ConditionWithArgs::Remark(args) => (
+                ConditionOpcode::Remark,
+                args.iter()
+                    .map(|arg| SExp::Atom(AtomBuf::new(arg.clone())))
+                    .collect(),
+            ),
             ConditionWithArgs::AggSigParent(key, msg) => {
                 (ConditionOpcode::AggSigParent, vec![key.into(), msg.into()])
             }
@@ -425,11 +433,11 @@ impl ChiaSerialize for ConditionWithArgs {
                 bytes.extend(ChiaSerialize::to_bytes(&ConditionOpcode::Unknown, version)?);
                 Ok(bytes)
             }
-            ConditionWithArgs::Remark(msg) => {
+            ConditionWithArgs::Remark(args) => {
                 let mut bytes = vec![];
                 bytes.extend(ChiaSerialize::to_bytes(&ConditionOpcode::Remark, version)?);
-                let vars = vec![ChiaSerialize::to_bytes(msg, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
+                //written as `from_bytes` reads them back: the list of arguments, each as given
+                bytes.extend(ChiaSerialize::to_bytes(args, version)?);
                 Ok(bytes)
             }
             ConditionWithArgs::AggSigParent(key, msg) => {
@@ -830,8 +838,9 @@ fn from_opcode_with_args(
     Ok(match op_code {
         ConditionOpcode::Unknown => ConditionWithArgs::Unknown,
         ConditionOpcode::Remark => {
-            //REMARK is always true and ignores all of its arguments, so they are discarded
-            ConditionWithArgs::Remark(Message::new(Vec::new())?)
+            //REMARK is always true whatever its arguments, so no count or size is enforced;
+            //the arguments are kept as given for readers of the conditions
+            ConditionWithArgs::Remark(args)
         }
         ConditionOpcode::AggSigParent => {
             if args.len() != 2 {

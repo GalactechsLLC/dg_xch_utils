@@ -153,3 +153,118 @@ fn message_modes_reject_reserved_high_bits() {
 
     assert!(ConditionWithArgs::try_from(&condition).is_err());
 }
+
+fn remark(args: Vec<SExp<'static>>) -> SExp<'static> {
+    let mut sexp = NULL_SEXP;
+    for arg in args.into_iter().rev() {
+        sexp = arg.cons(sexp);
+    }
+    SExp::from(ConditionOpcode::Remark).cons(sexp)
+}
+
+fn atom(bytes: &[u8]) -> SExp<'static> {
+    SExp::Atom(AtomBuf::new(bytes.to_vec()))
+}
+
+#[test]
+fn remark_keeps_its_argument() {
+    let sexp = remark(vec![atom(&[0xaa, 0xbb])]);
+
+    assert_eq!(
+        ConditionWithArgs::try_from(&sexp).unwrap(),
+        ConditionWithArgs::Remark(vec![vec![0xaa, 0xbb]])
+    );
+}
+
+#[test]
+fn remark_keeps_every_argument_in_order() {
+    let sexp = remark(vec![atom(&[0x01]), atom(&[]), atom(&[0x03, 0x04])]);
+
+    assert_eq!(
+        ConditionWithArgs::try_from(&sexp).unwrap(),
+        ConditionWithArgs::Remark(vec![vec![0x01], vec![], vec![0x03, 0x04]])
+    );
+}
+
+#[test]
+fn remark_without_arguments_is_accepted() {
+    let sexp = remark(vec![]);
+
+    assert_eq!(
+        ConditionWithArgs::try_from(&sexp).unwrap(),
+        ConditionWithArgs::Remark(vec![])
+    );
+}
+
+#[test]
+fn remark_keeps_an_argument_longer_than_a_message() {
+    let long = vec![0x5a; 4096];
+    assert!(Message::new(long.clone()).is_err());
+    let sexp = remark(vec![atom(&long)]);
+
+    assert_eq!(
+        ConditionWithArgs::try_from(&sexp).unwrap(),
+        ConditionWithArgs::Remark(vec![long])
+    );
+}
+
+#[test]
+fn remark_holds_a_pair_argument_as_serialized_clvm() {
+    let pair = atom(&[0x01]).cons(atom(&[0x02]));
+    let sexp = remark(vec![pair, atom(&[0x03])]);
+
+    assert_eq!(
+        ConditionWithArgs::try_from(&sexp).unwrap(),
+        ConditionWithArgs::Remark(vec![vec![0xff, 0x01, 0x02], vec![0x03]])
+    );
+}
+
+#[test]
+fn remark_round_trips_through_sexp_and_bytes() {
+    let version = ChiaProtocolVersion::default();
+    for args in [
+        vec![],
+        vec![vec![0xaa, 0xbb]],
+        vec![vec![0x01], vec![], vec![0x5a; 4096]],
+    ] {
+        let condition = ConditionWithArgs::Remark(args.clone());
+
+        let (op_code, shown) = condition.op_code_with_args();
+        assert_eq!(op_code, ConditionOpcode::Remark);
+        assert_eq!(
+            shown
+                .iter()
+                .map(|arg| arg.atom().unwrap().as_ref().to_vec())
+                .collect::<Vec<_>>(),
+            args
+        );
+
+        let sexp = SExp::from(&condition);
+        assert_eq!(ConditionWithArgs::try_from(&sexp).unwrap(), condition);
+
+        let bytes = condition.to_bytes(version).unwrap();
+        let reparsed =
+            ConditionWithArgs::from_bytes(&mut Cursor::new(bytes.as_slice()), version).unwrap();
+        assert_eq!(reparsed, condition);
+    }
+}
+
+#[test]
+fn remark_arguments_reach_the_conditions_of_a_spend() {
+    use crate::clvm::condition_utils::conditions_for_solution;
+    use crate::constants::NULL_PROGRAM;
+
+    //`(q . ((1 0xaabb 0xcc)))` returns one REMARK with two arguments
+    let conditions = remark(vec![atom(&[0xaa, 0xbb]), atom(&[0xcc])]).cons(NULL_SEXP);
+    let puzzle = Program::new(atom(&[0x01]).cons(conditions));
+
+    let (conditions, _) = conditions_for_solution(&puzzle, &NULL_PROGRAM, u64::MAX).unwrap();
+
+    assert_eq!(
+        conditions,
+        vec![ConditionWithArgs::Remark(vec![
+            vec![0xaa, 0xbb],
+            vec![0xcc]
+        ])]
+    );
+}
