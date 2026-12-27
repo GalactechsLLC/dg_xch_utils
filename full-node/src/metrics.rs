@@ -194,8 +194,10 @@ pub(crate) const CHAIN_FRESHNESS_SECS: u64 = 7 * 60;
 // progress — it covers the cold from-zero start where peak legitimately sits at 0 for a while.
 const BOOT_GRACE_SECS: u64 = 120;
 const CONFIRM_MAX_SECS: u64 = 300;
-// A confirmation queued behind a long index build may already exceed CONFIRM_MAX_SECS.
-const MAINTENANCE_RECOVERY_SECS: u64 = 60;
+// A confirmation queued behind a long index build may already exceed CONFIRM_MAX_SECS, and it
+// then waits for the checkpoint of a WAL as large as the index (40 GB on mainnet took over five
+// minutes). Only a statement that itself ran for five minutes grants this window.
+const MAINTENANCE_RECOVERY_SECS: u64 = 1800;
 
 // Seconds since the Unix epoch (0 on a clock before the epoch — never panics).
 fn unix_now() -> u64 {

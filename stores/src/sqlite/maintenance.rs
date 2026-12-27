@@ -23,6 +23,38 @@ impl Drop for ActiveSchema {
     }
 }
 
+// Runs a step SQLite reports no progress for (a checkpoint, a wait for the writer) and
+// keeps the maintenance progress clock moving while it does.
+pub(super) async fn ticking<F: std::future::Future>(telemetry: &StoreTelemetry, step: F) -> F::Output {
+    tokio::pin!(step);
+    loop {
+        tokio::select! {
+            output = &mut step => return output,
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                telemetry.schema_progress_unix.store(now(), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+// Marks the store as under maintenance for a step outside the schema runner.
+pub(super) struct Maintenance(Arc<StoreTelemetry>);
+
+impl Maintenance {
+    pub(super) fn begin(telemetry: Arc<StoreTelemetry>) -> Self {
+        telemetry.schema_started_unix.store(now(), Ordering::Relaxed);
+        telemetry.schema_progress_unix.store(now(), Ordering::Relaxed);
+        telemetry.schema_active.store(1, Ordering::Release);
+        Self(telemetry)
+    }
+}
+
+impl Drop for Maintenance {
+    fn drop(&mut self) {
+        self.0.schema_active.store(0, Ordering::Release);
+    }
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -204,6 +236,24 @@ impl SqliteStore {
                 }
                 log::info!("SQLite index statement completed elapsed_ms={} sql={statement}", started.elapsed().as_millis());
                 executed = true;
+                // A build leaves its whole index in the WAL (48 GB for one mainnet index).
+                // Until that is copied back, every page read searches the WAL index first,
+                // which made the next build and the next rollback many times slower. Copy
+                // it back before the writer is released. A reader that pins an older
+                // snapshot only makes this pass partial; the checkpointer finishes it.
+                if index.is_some() {
+                    let reset = Instant::now();
+                    let outcome = ticking(
+                        &telemetry,
+                        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").fetch_one(&mut connection),
+                    )
+                    .await;
+                    match outcome {
+                        Ok(_) => log::info!("SQLite WAL reset after index build elapsed_ms={}", reset.elapsed().as_millis()),
+                        Err(error) => log::warn!("SQLite WAL reset after index build failed elapsed_ms={} error={error}", reset.elapsed().as_millis()),
+                    }
+                    telemetry.schema_progress_unix.store(now(), Ordering::Relaxed);
+                }
                 drop(_writer_guard);
                 checkpoint.notify_one();
                 tokio::task::yield_now().await;
