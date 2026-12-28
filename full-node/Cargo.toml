@@ -70,11 +70,11 @@ labrador = ["falcon", "dg_xch_node/labrador"]
 # Sampling CPU profiler and jemalloc heap-dump endpoints on the shared server listener. Off by default:
 # the same data is available from external tooling against a normal build.
 profiling = ["dep:pprof", "dep:inferno"]
-default = ["sqlite"]
+default = ["sqlite", "rocksdb"]
 sqlite = []
 coin-index = ["dg_xch_stores/coin-index"]
 hint = ["coin-index", "dg_xch_stores/hint", "dg_xch_node/hint"]
 postgres = ["coin-index", "hint", "dg_xch_stores/postgres"]
 mmap = ["dg_xch_stores/mmap"]
-
+# The default store. Without it a node can only open the legacy SQLite store or an opt-in backend.
 rocksdb = ["dg_xch_stores/rocksdb"]

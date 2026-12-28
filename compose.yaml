@@ -28,7 +28,7 @@ x-node-command: &node-command
   - --chain-config
   - /common/chain.json
   - --db
-  - sqlite:///data/chain.db
+  - rocksdb:///data/rocks
   - --introducer
   - introducer:8445
   - --target-outbound

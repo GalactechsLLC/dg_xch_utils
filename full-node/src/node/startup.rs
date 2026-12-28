@@ -141,6 +141,7 @@ where
             maintenance_tasks: Mutex::new(tokio::task::JoinSet::new()),
             constants,
             claimed_peak: claimed_peak.clone(),
+            outbound_peer_count: Arc::default(),
             primitives,
             peak_book: Arc::new(PeakBook::new(claimed_peak)),
             new_peak_signal: Arc::new(Notify::new()),

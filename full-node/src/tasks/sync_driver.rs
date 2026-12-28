@@ -1,5 +1,5 @@
 use crate::server::{ActiveNode, NodeServices};
-use log::info;
+use log::debug;
 use portfu::prelude::{PortfuError, State, task};
 
 /// Drive batch and bulk synchronization.
@@ -11,8 +11,8 @@ pub async fn sync_driver(server: State<portfu::prelude::Server>) -> Result<(), P
     let Some(services) = super::node_state::<NodeServices>(&server.0).await else {
         return Ok(());
     };
-    info!("sync driver task starting");
+    debug!("sync driver task starting");
     active.0.run_sync_driver(&services.0).await;
-    info!("sync driver task stopped");
+    debug!("sync driver task stopped");
     Ok(())
 }

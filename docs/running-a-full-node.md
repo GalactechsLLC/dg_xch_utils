@@ -16,7 +16,7 @@ The binary is written to `target/release/dgx`.
 mkdir -p "$HOME/dg-xch-data"
 ./target/release/dgx full-node \
   --listen 0.0.0.0:8444 \
-  --db "sqlite://$HOME/dg-xch-data/chain.db" \
+  --db "rocksdb://$HOME/dg-xch-data/rocks" \
   --ssl-dir "$HOME/dg-xch-data/ssl" \
   --network mainnet
 ```
@@ -66,11 +66,35 @@ window phase metrics to distinguish that limit from validation capacity.
 
 Supported database URLs are:
 
-- `sqlite://<path>` for the embedded default
+- `rocksdb://<directory>` for the embedded default
+- `sqlite://<path>` for the legacy embedded store
 - `postgres://<connection-string>` with the `postgres` feature
 - `mmap://<directory>` with the `mmap` feature
 
-The mmap directory must be writable by the node process.
+The RocksDB and mmap directories must be writable by the node process.
+
+RocksDB keeps every secondary index up to date as blocks are written, so there is no index
+build when the node reaches the tip. `--rocksdb-cache-mb` sets the block cache; the default
+is 2 GiB. A RocksDB directory written by a build before schema 2 does not open; sync a new
+one.
+
+Without `--db`, the node opens `rocks` inside its data directory (`--data-dir`, or the
+profile's data directory). A bare `--db` path selects RocksDB unless it ends in `.db`,
+`.sqlite` or `.sqlite3`.
+
+### Nodes that already have a SQLite database
+
+SQLite was the default store before RocksDB and is kept so existing nodes keep running.
+Nothing is converted automatically:
+
+- A data directory that holds `chain.db` and no RocksDB store keeps using `chain.db` when
+  `--db` is not given. The node logs a warning at startup.
+- `--db sqlite://<path>` still works and logs the same warning.
+- To move to RocksDB, start the node with `--db rocksdb://<directory>` and let it sync. A
+  `chain.db` left beside the new store is reported at startup and is never read; delete it
+  when it is no longer wanted.
+
+The rest of this section applies to the legacy SQLite store only.
 
 ### SQLite's transition to tip
 

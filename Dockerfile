@@ -73,7 +73,7 @@ RUN apt-get update && apt-get upgrade -y \
 USER 1000
 WORKDIR /data
 ENV DGX_CONFIG_DIR=/data/config \
-    DGX_FULL_NODE_DB=sqlite:///data/chain.db \
+    DGX_FULL_NODE_DATA_DIR=/data \
     DGX_FULL_NODE_SSL_DIR=/data/config/ssl
 ENTRYPOINT ["/usr/local/bin/dgx", "full-node"]
 

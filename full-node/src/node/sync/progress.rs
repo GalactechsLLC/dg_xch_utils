@@ -2,6 +2,7 @@ use super::*;
 use std::time::Instant;
 
 const SYNC_LOG_INTERVAL: Duration = Duration::from_secs(30);
+const PEER_COUNT_INTERVAL: Duration = Duration::from_secs(5);
 
 struct SyncProgress {
     last_report: Instant,
@@ -37,7 +38,13 @@ pub(super) async fn report_sync_progress<S: BlockStore + CoinStore + Send + Sync
         last_height: height,
     };
     while node.run.load(Ordering::Relaxed) {
-        tokio::time::sleep(SYNC_LOG_INTERVAL).await;
+        // Counted every few seconds so the per-block line at the tip reports a recent figure.
+        for _ in 0..SYNC_LOG_INTERVAL.as_secs() / PEER_COUNT_INTERVAL.as_secs() {
+            let live = registry.live_peers().await.len();
+            node.outbound_peer_count
+                .store(u32::try_from(live).unwrap_or(u32::MAX), Ordering::Relaxed);
+            tokio::time::sleep(PEER_COUNT_INTERVAL).await;
+        }
         if !node.run.load(Ordering::Relaxed) {
             break;
         }
@@ -53,14 +60,16 @@ pub(super) async fn report_sync_progress<S: BlockStore + CoinStore + Send + Sync
         }
         let local = height.unwrap_or(0);
         let target = node.claimed_peak.load(Ordering::Relaxed);
-        let peers = registry.live_peers().await.len();
+        let mempool = node.mempool.lock().await.len();
         info!(
-            "sync progress height={} target={} remaining={} blocks_per_sec={:.1} outbound_peers={}",
+            "sync progress height={} target={} remaining={} blocks_per_sec={:.1} mempool_txs={} peers_out={} peers_in={}",
             local,
             target,
             target.saturating_sub(local),
             rate,
-            peers
+            mempool,
+            node.outbound_peer_count.load(Ordering::Relaxed),
+            node.inbound_peers.read().await.len()
         );
     }
 }

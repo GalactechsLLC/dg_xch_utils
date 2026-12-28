@@ -214,6 +214,9 @@ pub struct FullNode<S = SqliteStore> {
     constants: ConsensusConstants,
     primitives: ChainPrimitives,
     claimed_peak: Arc<AtomicU32>,
+    // Live outbound connections as last counted by the sync progress task, which holds the
+    // peer registry. Read by the per-block log line.
+    outbound_peer_count: Arc<AtomicU32>,
     // Retain competing peer claims and publish the forward sync target's height to
     // `claimed_peak` for sync progress and lag reporting.
     peak_book: Arc<PeakBook>,

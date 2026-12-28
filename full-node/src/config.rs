@@ -4,7 +4,7 @@ use dg_xch_p2p::P2pSettings;
 pub use dg_xch_stores::sqlite::SqliteIndexes;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 // Storage backend selected by --db; optional backends require their Cargo feature.
@@ -17,8 +17,8 @@ pub enum Backend {
 }
 
 impl Backend {
-    /// Parse a `--db` value: SQLite files, RocksDB/mmap directories, or PostgreSQL URLs.
-    /// A bare path selects SQLite.
+    /// Parse a `--db` value: RocksDB/mmap directories, SQLite files, or PostgreSQL URLs.
+    /// A bare path selects RocksDB, unless it names a SQLite file (`.db`, `.sqlite`, `.sqlite3`).
     #[must_use]
     pub fn parse(db: &str) -> Self {
         if let Some(rest) = db
@@ -34,10 +34,57 @@ impl Backend {
             Backend::Sqlite(PathBuf::from(rest))
         } else if db.starts_with("postgres://") || db.starts_with("postgresql://") {
             Backend::Postgres(db.to_string())
-        } else {
+        } else if Path::new(db).extension().is_some_and(|extension| {
+            ["db", "sqlite", "sqlite3"]
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        }) {
             Backend::Sqlite(PathBuf::from(db))
+        } else {
+            Backend::Rocksdb(PathBuf::from(db))
         }
     }
+
+    /// The store a node opens when none is named: RocksDB in `<data_dir>/rocks`. A data
+    /// directory that holds a legacy SQLite `chain.db` and no RocksDB store keeps running on
+    /// the SQLite file, so an upgraded node never starts over from genesis on its own.
+    #[must_use]
+    pub fn default_url(data_dir: &Path) -> String {
+        let rocks = data_dir.join(DEFAULT_ROCKSDB_DIR);
+        let legacy = data_dir.join(LEGACY_SQLITE_FILE);
+        if legacy.is_file() && !rocks.join("CURRENT").exists() {
+            format!("sqlite://{}", legacy.display())
+        } else {
+            format!("rocksdb://{}", rocks.display())
+        }
+    }
+
+    /// A legacy SQLite database this node is running on, or one left beside its RocksDB store.
+    /// Either way the node does not convert it; the caller reports it.
+    #[must_use]
+    pub fn legacy_sqlite(&self) -> Option<LegacySqlite> {
+        match self {
+            Backend::Sqlite(path) => Some(LegacySqlite::InUse(path.clone())),
+            Backend::Rocksdb(directory) => {
+                let beside = directory.parent()?.join(LEGACY_SQLITE_FILE);
+                beside.is_file().then_some(LegacySqlite::Unused(beside))
+            }
+            Backend::Postgres(_) | Backend::Mmap(_) => None,
+        }
+    }
+}
+
+/// Directory name of the default RocksDB store inside a data directory.
+pub const DEFAULT_ROCKSDB_DIR: &str = "rocks";
+/// File name of the SQLite store that was the default before RocksDB.
+pub const LEGACY_SQLITE_FILE: &str = "chain.db";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LegacySqlite {
+    /// The node is running on this SQLite file.
+    InUse(PathBuf),
+    /// The node runs on RocksDB and this SQLite file beside it is not read.
+    Unused(PathBuf),
 }
 
 #[derive(Clone, Debug, Default)]
