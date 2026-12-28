@@ -155,6 +155,7 @@ pub async fn wp_fork_point<S: BlockStore + Sync>(
     let mut agree: Option<(usize, usize)> = None; // (summary index, position in `collected`)
     let mut mismatched = false;
     let mut steps = 0u32;
+    let mut reached_genesis = false;
     loop {
         let Some(rec) = store.get_block_record(&cursor).await? else {
             break; // the store's record floor (checkpoint-anchored history ends here)
@@ -183,6 +184,7 @@ pub async fn wp_fork_point<S: BlockStore + Sync>(
             }
         }
         if rec.height == 0 {
+            reached_genesis = true;
             break;
         }
         cursor = rec.prev_hash;
@@ -192,6 +194,12 @@ pub async fn wp_fork_point<S: BlockStore + Sync>(
         }
     }
     let Some((agree_idx, pos)) = agree else {
+        // A chain still inside its first sub-epoch carries no summary to compare. It was
+        // walked to genesis, so genesis is the fork point. Without this a node that has
+        // confirmed a few hundred blocks could never anchor and would stop syncing.
+        if reached_genesis && collected.is_empty() {
+            return Ok(WpForkPoint::NoForkDetected { conservative: 0 });
+        }
         return Ok(WpForkPoint::Unknown);
     };
     // An agreement index <= 2 clamps to 0; otherwise two summaries below the agreement. A light

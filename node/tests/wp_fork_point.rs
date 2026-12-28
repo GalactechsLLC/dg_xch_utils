@@ -209,3 +209,15 @@ async fn empty_store_or_trivial_summaries_are_unknown() {
         WpForkPoint::Unknown
     );
 }
+
+// A node that has confirmed only part of the first sub-epoch has no summary of its own. The
+// walk reaches genesis, so the fork point is genesis and the sync can proceed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chain_inside_its_first_sub_epoch_forks_at_genesis() {
+    let received = ses_chain(8, 0xaa);
+    let store = store_with_local_summaries(&[], 5).await;
+    let fork = wp_fork_point(store.as_ref(), &received, SUB_EPOCH_BLOCKS)
+        .await
+        .expect("fork point");
+    assert_eq!(fork, WpForkPoint::NoForkDetected { conservative: 0 });
+}
