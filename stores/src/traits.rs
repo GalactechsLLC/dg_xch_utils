@@ -24,6 +24,32 @@ pub trait CoinStore {
         false
     }
 
+    /// Whether this backend keeps chain-wide coin totals and can page every coin.
+    fn supports_coin_browse(&self) -> bool {
+        false
+    }
+
+    /// Chain-wide `(total, spent)` coin counts at the committed peak, kept with every write.
+    async fn coin_counts(&self) -> Result<(u64, u64), StoreError> {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Backend does not keep chain-wide coin counts",
+        )))
+    }
+
+    /// One page of every coin with the filtered total. Bounded work; no partial results.
+    #[cfg(feature = "coin-index")]
+    async fn coin_list(
+        &self,
+        _request: &dg_xch_core::protocols::explorer::CoinListRequest,
+        _height: u32,
+    ) -> Result<(u64, Vec<CoinRecord>), StoreError> {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Backend does not support chain-wide coin browsing",
+        )))
+    }
+
     /// Return a unique coin-ID-ordered page, including spent coins, at the pinned height.
     async fn wallet_coin_records(
         &self,
@@ -573,6 +599,16 @@ pub(crate) fn coin_state_from_record(cr: &CoinRecord) -> CoinState {
 /// confirmation-pointer flip. Point reads are lock-free during an open write batch (WAL snapshot).
 #[async_trait]
 pub trait BlockStore {
+    /// Main-chain blocks by VDF proof form, and the number of stored hints.
+    async fn block_count_metrics(
+        &self,
+    ) -> Result<dg_xch_core::protocols::full_node::BlockCountMetrics, StoreError> {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Backend does not keep block and hint counts",
+        )))
+    }
+
     /// Optional durable MMR peaks. A backend without checkpoints can rebuild from its archive.
     async fn get_mmr_checkpoint(&self, _hash: &Bytes32) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(None)

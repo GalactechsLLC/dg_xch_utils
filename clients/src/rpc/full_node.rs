@@ -112,6 +112,27 @@ impl FullnodeClient {
     {
         self.explorer_query("get_coin_summary", request).await
     }
+    /// Chain-wide coin totals at the requested node checkpoint.
+    pub async fn get_coin_counts(
+        &self,
+        request: &dg_xch_core::protocols::explorer::CoinCountsRequest,
+    ) -> Result<dg_xch_core::protocols::explorer::CoinCountsResponse, crate::rpc::ChiaRpcError>
+    {
+        self.explorer_query("get_coin_counts", request).await
+    }
+    /// One page of every coin, with the filtered total, at the requested node checkpoint.
+    pub async fn get_coin_list(
+        &self,
+        request: &dg_xch_core::protocols::explorer::CoinListRequest,
+    ) -> Result<dg_xch_core::protocols::explorer::CoinListResponse, crate::rpc::ChiaRpcError> {
+        request
+            .validate()
+            .map_err(|error| crate::rpc::ChiaRpcError {
+                success: false,
+                error: Some(error.into()),
+            })?;
+        self.explorer_query("get_coin_list", request).await
+    }
     async fn explorer_query<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,

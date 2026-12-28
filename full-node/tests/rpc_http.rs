@@ -512,8 +512,13 @@ async fn spawn_tls_server() -> (u16, ServerHandle, Arc<Mutex<Mempool>>, Arc<Node
 async fn spawn_tls_server_mode(
     mode: dg_full_node::RpcTlsMode,
 ) -> (u16, ServerHandle, Arc<Mutex<Mempool>>, Arc<Node>) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let (rpc, mempool) = seeded_rpc().await;
+    let (port, run) = serve(rpc.clone(), mode).await;
+    (port, run, mempool, rpc)
+}
+
+async fn serve(rpc: Arc<Node>, mode: dg_full_node::RpcTlsMode) -> (u16, ServerHandle) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let port = free_port();
     let tls = build_portfu_rpc_tls_context(&mode).expect("tls context");
     let server = ServerBuilder::new()
@@ -521,14 +526,173 @@ async fn spawn_tls_server_mode(
         .port(port)
         .tls(tls.tls_config)
         .shutdown_grace_period(Duration::from_millis(100))
-        .global_state::<dg_full_node::Node>(rpc.clone())
+        .global_state::<dg_full_node::Node>(rpc)
         .build();
     let run = server.handle();
     tokio::spawn(async move {
         let _ = server.run().await;
     });
     common::network::wait_for_listener(port).await;
-    (port, run, mempool, rpc)
+    (port, run)
+}
+
+// The chain-wide coin endpoints against the store that keeps the counts.
+#[cfg(all(feature = "rocksdb", feature = "coin-index"))]
+#[tokio::test]
+async fn coin_counts_list_and_block_metrics_answer_at_a_pinned_peak() {
+    use dg_xch_stores::CoinStore;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        dg_xch_stores::RocksDbStore::open(&dir.path().join("rocks"))
+            .await
+            .unwrap(),
+    );
+    let (record, block, additions) = common::seed_peak(&store).await;
+    let spent = additions[0].coin.name();
+    store
+        .apply_block(common::PEAK_HEIGHT, 0, &[], &[spent])
+        .await
+        .unwrap();
+    let node = Arc::new(Node::new(
+        store.clone(),
+        Arc::new(Mutex::new(Mempool::new(&MAINNET))),
+        MAINNET,
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(Mutex::new(Vec::new())),
+    ));
+    let (port, handle) = serve(node.clone(), dg_full_node::RpcTlsMode::Local).await;
+    let hash = record.header_hash;
+    let coins = additions.len() as u64;
+
+    let (_, capabilities) = call(port, "/get_rpc_capabilities", json!({})).await;
+    assert_eq!(capabilities["endpoints"]["/get_coin_counts"], 1);
+    assert_eq!(capabilities["endpoints"]["/get_coin_list"], 1);
+
+    let (_, counts) = call(port, "/get_coin_counts", json!({"peak_hash":hash})).await;
+    assert_eq!(
+        counts,
+        json!({"success":true,"peak_hash":hash,"height":common::PEAK_HEIGHT,
+               "total_count":coins,"spent_count":1,"unspent_count":coins - 1})
+    );
+
+    let (_, list) = call(
+        port,
+        "/get_coin_list",
+        json!({"peak_hash":hash,"offset":0,"limit":200,"spent":null,"search":null,
+               "sort_by":"amount","sort_dir":"desc"}),
+    )
+    .await;
+    assert_eq!(list["success"], true);
+    assert_eq!(list["peak_hash"], json!(hash));
+    assert_eq!(list["height"], common::PEAK_HEIGHT);
+    assert_eq!(list["total"], coins);
+    let rows = list["coin_records"].as_array().unwrap();
+    assert_eq!(rows.len() as u64, coins.min(200));
+    let amounts: Vec<u64> = rows
+        .iter()
+        .map(|row| row["coin"]["amount"].as_u64().unwrap())
+        .collect();
+    assert!(amounts.windows(2).all(|pair| pair[0] >= pair[1]));
+    assert!(rows[0]["confirmed_block_index"].is_u64() && rows[0]["spent"].is_boolean());
+
+    let id = format!("{spent}");
+    let id = id.trim_start_matches("0x");
+    let (_, found) = call(
+        port,
+        "/get_coin_list",
+        json!({"peak_hash":hash,"offset":0,"limit":10,"spent":true,"search":&id[..12]}),
+    )
+    .await;
+    assert_eq!(found["total"], 1);
+    assert_eq!(
+        found["coin_records"][0]["spent_block_index"],
+        common::PEAK_HEIGHT
+    );
+    let (_, unspent) = call(
+        port,
+        "/get_coin_list",
+        json!({"peak_hash":hash,"offset":0,"limit":1,"spent":false,"sort_by":"coin_id","sort_dir":"asc"}),
+    )
+    .await;
+    assert_eq!(unspent["total"], coins - 1);
+
+    for bad in [
+        json!({"peak_hash":hash,"offset":0,"limit":201}),
+        json!({"peak_hash":hash,"offset":20_001,"limit":1}),
+        json!({"peak_hash":hash,"offset":0,"limit":1,"search":"abc"}),
+        json!({"peak_hash":hash,"offset":0,"limit":1,"search":format!("0x{}", &id[..10])}),
+        json!({"peak_hash":hash,"offset":0,"limit":1,"sort_by":"puzzle_hash"}),
+        json!({"peak_hash":Bytes32::default(),"offset":0,"limit":1}),
+    ] {
+        let (_, refused) = call(port, "/get_coin_list", bad.clone()).await;
+        assert_eq!(refused["success"], false, "{bad}");
+        assert!(refused.get("coin_records").is_none(), "{bad}");
+    }
+    let (_, stale) = call(
+        port,
+        "/get_coin_counts",
+        json!({"peak_hash":Bytes32::default()}),
+    )
+    .await;
+    assert_eq!(stale["success"], false);
+    assert!(stale.get("total_count").is_none());
+
+    // The typed client reads the same answers.
+    let (typed_port, typed_handle) = serve(
+        node.clone(),
+        dg_full_node::RpcTlsMode::PrivateCa {
+            ssl_dir: ensure_test_private_ca(),
+        },
+    )
+    .await;
+    let client = FullnodeClient::new(
+        "127.0.0.1",
+        typed_port,
+        15,
+        Some(write_client_certs("browse")),
+        &None,
+    )
+    .expect("client");
+    let typed = client
+        .get_coin_counts(&dg_xch_core::protocols::explorer::CoinCountsRequest { peak_hash: hash })
+        .await
+        .unwrap();
+    assert_eq!(
+        (typed.total_count, typed.spent_count, typed.unspent_count),
+        (coins, 1, coins - 1)
+    );
+    let typed = client
+        .get_coin_list(&dg_xch_core::protocols::explorer::CoinListRequest {
+            peak_hash: hash,
+            offset: 0,
+            limit: 5,
+            spent: Some(true),
+            search: None,
+            sort_by: dg_xch_core::protocols::explorer::CoinListSort::SpentHeight,
+            sort_dir: dg_xch_core::protocols::explorer::SortDirection::Desc,
+        })
+        .await
+        .unwrap();
+    assert_eq!((typed.total, typed.coin_records.len()), (1, 1));
+    assert_eq!(typed.coin_records[0].coin.name(), spent);
+    let typed = client.get_block_count_metrics().await.unwrap();
+    assert_eq!(typed.compact_blocks + typed.uncompact_blocks, 1);
+    typed_handle.shutdown();
+
+    let (_, metrics) = call(port, "/get_block_count_metrics", json!({})).await;
+    let bulky = u64::from(!block.is_fully_compactified());
+    assert_eq!(
+        metrics,
+        json!({"success":true,"metrics":{"compact_blocks":1 - bulky,"uncompact_blocks":bulky,"hint_count":0}})
+    );
+
+    node.synced
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    for path in ["/get_coin_counts", "/get_coin_list"] {
+        let (_, syncing) = call(port, path, json!({"peak_hash":hash,"offset":0,"limit":1})).await;
+        assert_eq!(syncing["success"], false, "{path}");
+    }
+    handle.shutdown();
 }
 
 // End-to-end with the REAL Rust RPC client: client cert signed by our CA is
@@ -712,6 +876,11 @@ async fn wallet_rpc_capabilities_match_store_support_and_require_client_authenti
             .contains_key("/get_wallet_coin_records"),
         wallet_supported
     );
+    // This node runs on SQLite, which keeps no chain-wide counts: nothing is advertised and
+    // the endpoints say so.
+    for endpoint in ["/get_coin_counts", "/get_coin_list"] {
+        assert!(!capabilities.endpoints.contains_key(endpoint));
+    }
     for endpoint in ["/get_coin_records_page", "/get_coin_summary"] {
         assert_eq!(
             capabilities.endpoints.contains_key(endpoint),

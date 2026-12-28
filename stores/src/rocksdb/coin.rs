@@ -57,6 +57,8 @@ fn coin_indexes(id: &Bytes32, record: &CoinRecord) -> Vec<(Vec<u8>, Vec<u8>)> {
         value.extend_from_slice(&record.coin.amount.to_be_bytes());
         entries.push((index(PUZZLE, record.coin.puzzle_hash, id), value));
         entries.push((index(PARENT, record.coin.parent_coin_info, id), Vec::new()));
+        entries.push((counts::amount_key(id, record), Vec::new()));
+        entries.push((counts::state_key(id, record), Vec::new()));
     }
     entries
 }
@@ -94,9 +96,10 @@ fn write_coin(
     value: Option<CoinRecord>,
 ) -> Result<(), StoreError> {
     let old = coin(view, id)?;
+    let delta = counts::CoinGate::read(view)?.tally(id, old.as_ref(), value.as_ref());
     view.pending
         .extend(coin_writes(id, old.as_ref(), value.as_ref())?);
-    Ok(())
+    counts::adjust(view, COIN_COUNTS, delta)
 }
 
 fn prepare_changes(
@@ -188,24 +191,29 @@ fn apply_prepared(
             "coins prepared by another backend".into(),
         ));
     };
+    let gate = counts::CoinGate::read(view)?;
     // Every id occurs once. Read the current batch overlay here, never a pre-writer snapshot.
-    let writes: Result<Vec<Vec<_>>, StoreError> = workers.install(|| {
+    let writes: Result<Vec<(Vec<_>, [i64; 2])>, StoreError> = workers.install(|| {
         additions
             .par_chunks(512)
             .map(|chunk| {
                 dg_xch_core::compute::measure(dg_xch_core::compute::Phase::CoinPrepare, || {
                     let mut writes = Vec::new();
+                    let mut delta = [0i64; 2];
                     let keys: Vec<_> = chunk.iter().map(|(id, _)| key(COIN, id)).collect();
                     for ((id, value), bytes) in chunk.iter().zip(view.get_many(&keys)?) {
                         let old = bytes.as_deref().map(decode::<CoinRecord>).transpose()?;
+                        let change = gate.tally(id, old.as_ref(), Some(value));
+                        delta = [delta[0] + change[0], delta[1] + change[1]];
                         writes.extend(coin_writes(id, old.as_ref(), Some(value))?);
                     }
-                    Ok(writes)
+                    Ok((writes, delta))
                 })
             })
             .chain(removals.par_chunks(512).map(|chunk| {
                 dg_xch_core::compute::measure(dg_xch_core::compute::Phase::CoinPrepare, || {
                     let mut writes = Vec::new();
+                    let mut delta = [0i64; 2];
                     let keys: Vec<_> = chunk.iter().map(|(id, _)| key(COIN, id)).collect();
                     for ((id, height), bytes) in chunk.iter().zip(view.get_many(&keys)?) {
                         let Some(old) = bytes.as_deref().map(decode::<CoinRecord>).transpose()?
@@ -215,16 +223,22 @@ fn apply_prepared(
                         let mut value = old;
                         value.spent_block_index = *height;
                         value.spent = *height != 0;
+                        let change = gate.tally(id, Some(&old), Some(&value));
+                        delta = [delta[0] + change[0], delta[1] + change[1]];
                         writes.extend(coin_writes(id, Some(&old), Some(&value))?);
                     }
-                    Ok(writes)
+                    Ok((writes, delta))
                 })
             }))
             .collect()
     });
-    view.pending.extend(writes?.into_iter().flatten());
-    hints(view, &pairs);
-    Ok(())
+    let mut delta = [0i64; 2];
+    for (writes, change) in writes? {
+        view.pending.extend(writes);
+        delta = [delta[0] + change[0], delta[1] + change[1]];
+    }
+    counts::adjust(view, COIN_COUNTS, delta)?;
+    hints(view, &pairs)
 }
 
 fn apply(
@@ -249,20 +263,40 @@ fn apply(
             let mut value = old;
             value.spent_block_index = h;
             value.spent = h != 0;
+            let delta = counts::CoinGate::read(view)?.tally(id, Some(&old), Some(&value));
             view.pending
                 .extend(coin_writes(id, Some(&old), Some(&value))?);
+            counts::adjust(view, COIN_COUNTS, delta)?;
         }
     }
     Ok(())
 }
 
-fn hints(view: &mut View<'_>, pairs: &[(Bytes32, Bytes32)]) {
+// Only a hint that is not stored yet is written, so the hint count stays exact.
+fn hints(view: &mut View<'_>, pairs: &[(Bytes32, Bytes32)]) -> Result<(), StoreError> {
     #[cfg(feature = "hint")]
-    for (hint, id) in pairs {
-        view.put(index(HINT, hint, id), Vec::new());
+    {
+        let mut keys: Vec<_> = pairs
+            .iter()
+            .map(|(hint, id)| index(HINT, hint, id))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let mut added = 0i64;
+        for chunk in keys.chunks(512) {
+            let stored = view.get_many(chunk)?;
+            for (key, stored) in chunk.iter().zip(stored) {
+                if stored.is_none() {
+                    view.put(key.clone(), Vec::new());
+                    added += 1;
+                }
+            }
+        }
+        counts::adjust(view, HINT_COUNT, [added, 0])?;
     }
     #[cfg(not(feature = "hint"))]
     let _ = (view, pairs);
+    Ok(())
 }
 
 fn rollback_coins(view: &mut View<'_>, fork: u32) -> Result<u64, StoreError> {
@@ -337,7 +371,7 @@ fn puzzle_entries(
 }
 
 #[cfg(feature = "coin-index")]
-fn coins(view: &View<'_>, ids: &[Bytes32]) -> Result<Vec<CoinRecord>, StoreError> {
+pub(super) fn coins(view: &View<'_>, ids: &[Bytes32]) -> Result<Vec<CoinRecord>, StoreError> {
     let mut result = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(512) {
         let keys: Vec<_> = chunk.iter().map(|id| key(COIN, id)).collect();
@@ -350,6 +384,18 @@ fn coins(view: &View<'_>, ids: &[Bytes32]) -> Result<Vec<CoinRecord>, StoreError
     Ok(result)
 }
 
+// The counts and the amount index of an upgraded database are complete only once the
+// background pass has reached the last coin. Until then there is no partial answer.
+fn browse_ready(view: &View<'_>) -> Result<(), StoreError> {
+    if view.get(COIN_BUILD)?.is_some() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "Coin counts and the amount index are still being built for this database; retry later",
+        )));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl CoinStore for RocksDbStore {
     fn supports_explorer_queries(&self) -> bool {
@@ -358,6 +404,36 @@ impl CoinStore for RocksDbStore {
 
     fn supports_wallet_sync(&self) -> bool {
         cfg!(feature = "hint")
+    }
+
+    fn supports_coin_browse(&self) -> bool {
+        true
+    }
+
+    async fn coin_counts(&self) -> Result<(u64, u64), StoreError> {
+        self.read("coin_counts", |view| {
+            browse_ready(view)?;
+            let [total, spent] = counts::pair(view.get(COIN_COUNTS)?.as_deref())?;
+            Ok((total, spent))
+        })
+        .await
+    }
+
+    #[cfg(feature = "coin-index")]
+    async fn coin_list(
+        &self,
+        request: &dg_xch_core::protocols::explorer::CoinListRequest,
+        height: u32,
+    ) -> Result<(u64, Vec<CoinRecord>), StoreError> {
+        request
+            .validate()
+            .map_err(|e| StoreError::Corrupt(e.into()))?;
+        let request = request.clone();
+        self.read("coin_list", move |view| {
+            browse_ready(view)?;
+            browse::coin_list(view, &request, height)
+        })
+        .await
     }
 
     #[cfg(feature = "hint")]
@@ -505,13 +581,32 @@ impl CoinStore for RocksDbStore {
     ) -> Result<dg_xch_core::protocols::explorer::CoinSummary, StoreError> {
         let ph = *ph;
         self.read("coin_summary", move |view| {
+            // The index entry carries everything the totals need except the timestamp, and
+            // timestamps rise with the confirmation height. So the scan reads no coin record,
+            // and only the oldest and newest coins are fetched for their timestamps.
             let started = std::time::Instant::now();
             let mut total = crate::explorer::Summary::default();
-            indexed_coins(view, &key(PUZZLE, ph), |coin| {
+            let mut ends: Option<((u32, Bytes32), (u32, Bytes32))> = None;
+            puzzle_entries(view, &ph, None, |id, entry| {
                 crate::explorer::work_deadline(started)?;
-                total.add(&coin, height)?;
+                if entry.confirmed > height {
+                    return Ok(true);
+                }
+                total.add_entry(entry.confirmed, entry.spent, entry.amount, height)?;
+                let here = (entry.confirmed, id);
+                ends = Some(match ends {
+                    None => (here, here),
+                    Some((first, last)) => (
+                        if here.0 < first.0 { here } else { first },
+                        if here.0 > last.0 { here } else { last },
+                    ),
+                });
                 Ok(true)
             })?;
+            if let Some(((_, first), (_, last))) = ends {
+                let stamps = coins(view, &[first, last])?;
+                total.seen(stamps[0].timestamp, stamps[1].timestamp);
+            }
             Ok(total.finish())
         })
         .await
@@ -658,11 +753,8 @@ impl CoinStore for RocksDbStore {
         pairs: &[(Bytes32, Bytes32)],
     ) -> Result<(), StoreError> {
         let pairs = pairs.to_vec();
-        self.mutate(batch, "hints", move |view| {
-            hints(view, &pairs);
-            Ok(())
-        })
-        .await
+        self.mutate(batch, "hints", move |view| hints(view, &pairs))
+            .await
     }
     #[cfg(feature = "coin-index")]
     async fn get_unspent_by_puzzle_hash(

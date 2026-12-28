@@ -490,8 +490,8 @@ async fn coin_replacement_removes_old_height_indexes() {
     }
 }
 
-const FAMILIES: [&str; 8] = [
-    "default", "coin", "height", "puzzle", "parent", "hint", "block", "body",
+const FAMILIES: [&str; 9] = [
+    "default", "coin", "height", "puzzle", "parent", "hint", "block", "body", "amount",
 ];
 
 fn raw(path: &std::path::Path) -> rocksdb::DB {
@@ -503,7 +503,7 @@ async fn schema_and_feature_mismatches_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rocks");
     drop(RocksDbStore::open(&path).await.unwrap());
-    for other in [b"1".as_slice(), b"999"] {
+    for other in [b"1".as_slice(), b"3", b"5", b"999"] {
         raw(&path).put(b"!schema", other).unwrap();
         assert!(RocksDbStore::open(&path).await.is_err());
     }

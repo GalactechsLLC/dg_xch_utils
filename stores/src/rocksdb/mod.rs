@@ -3,7 +3,10 @@
 //! Nothing is deferred. A coin and all of its index entries land in one batch, so there is
 //! no index build after sync and no step that holds the writer for longer than a commit.
 mod block;
+#[cfg(feature = "coin-index")]
+mod browse;
 mod coin;
+mod counts;
 
 use crate::{BatchHandle, StoreError};
 use ::rocksdb::{
@@ -39,7 +42,10 @@ type Pending = HashMap<Vec<u8>, Option<Vec<u8>>>;
 //         n  height, header hash          -> empty (record without a body)
 //         e  header hash                  -> sub-epoch segments
 //         k  header hash                  -> MMR checkpoint
+//         u  height, header hash          -> empty (body with a VDF proof not yet compact)
 // body    b  header hash                  -> zstd FullBlock, stored in blob files
+// amount  v  spent flag, amount, coin id  -> empty
+//         w  spent flag, confirmed height, coin id -> empty
 // default !  metadata
 const COIN: u8 = b'c';
 const RECORD: u8 = b'r';
@@ -54,13 +60,28 @@ const PARENT: u8 = b'q';
 const HINT: u8 = b'h';
 const SEGMENTS: u8 = b'e';
 const CHECKPOINT: u8 = b'k';
+const UNCOMPACT: u8 = b'u';
+const AMOUNT: u8 = b'v';
+const STATE: u8 = b'w';
 const PEAK: &[u8] = b"!peak";
+// Coins in total and spent, as two big-endian u64.
+const COIN_COUNTS: &[u8] = b"!coins";
+// Main-chain blocks with a body: fully compact, and not.
+const BLOCK_COUNTS: &[u8] = b"!blocks";
+const HINT_COUNT: &[u8] = b"!hints";
+// Present while a database from schema 2 is brought up to date in the background.
+// `!coin-build` holds the last coin id folded into the counts and the amount index (empty
+// before the first), `!block-scan` the next height to classify. Absent means complete.
+const COIN_BUILD: &[u8] = b"!coin-build";
+const BLOCK_SCAN: &[u8] = b"!block-scan";
 const SCHEMA: &[u8] = b"!schema";
 const FEATURES: &[u8] = b"!features";
-const SCHEMA_VERSION: &[u8] = b"2";
+const SCHEMA_VERSION: &[u8] = b"4";
+// Upgraded in place: the counts and the amount index are built from the existing coins.
+const UPGRADABLE_SCHEMA: &[u8] = b"2";
 
-const FAMILIES: [&str; 8] = [
-    "default", "coin", "height", "puzzle", "parent", "hint", "block", "body",
+const FAMILIES: [&str; 9] = [
+    "default", "coin", "height", "puzzle", "parent", "hint", "block", "body", "amount",
 ];
 
 fn family(key: &[u8]) -> usize {
@@ -70,8 +91,9 @@ fn family(key: &[u8]) -> usize {
         Some(&PUZZLE) => 3,
         Some(&PARENT) => 4,
         Some(&HINT) => 5,
-        Some(&(RECORD | STATUS | MAIN | MISSING | SEGMENTS | CHECKPOINT)) => 6,
+        Some(&(RECORD | STATUS | MAIN | MISSING | SEGMENTS | CHECKPOINT | UNCOMPACT)) => 6,
         Some(&BODY) => 7,
+        Some(&(AMOUNT | STATE)) => 8,
         _ => 0,
     }
 }
@@ -145,7 +167,11 @@ fn refuse_other_layout(path: &Path) -> Result<(), StoreError> {
         return Ok(());
     }
     let db = DB::open_for_read_only(&Options::default(), path, false)?;
-    if db.get(SCHEMA)?.is_some() || db.iterator(IteratorMode::Start).next().transpose()?.is_some() {
+    let schema = db.get(SCHEMA)?;
+    if matches!(schema.as_deref(), Some(version) if version == SCHEMA_VERSION || version == UPGRADABLE_SCHEMA) {
+        return Ok(());
+    }
+    if schema.is_some() || db.iterator(IteratorMode::Start).next().transpose()?.is_some() {
         return Err(StoreError::Corrupt(
             "unsupported rocksdb schema version; the directory was left unchanged".into(),
         ));
@@ -162,7 +188,8 @@ fn family_options(name: &str, cache: &Cache) -> Options {
     let (buffer_mib, point_lookups) = match name {
         "coin" => (256, true),
         "puzzle" | "parent" => (128, false),
-        "block" | "body" => (64, true),
+        // A hint is looked up before it is written, so that the hint count stays exact.
+        "block" | "body" | "hint" => (64, true),
         _ => (64, false),
     };
     options.set_write_buffer_size(buffer_mib << 20);
@@ -190,6 +217,14 @@ pub struct RocksDbStore {
     near_tip: AtomicBool,
     coin_workers: Arc<rayon::ThreadPool>,
     telemetry: Arc<crate::telemetry::StoreTelemetry>,
+    // Ends the background builders of an upgraded database.
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for RocksDbStore {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 pub(crate) struct RocksBatch {
@@ -445,10 +480,11 @@ impl RocksDbStore {
             // either leave index entries out or leave stale ones behind.
             let features = [u8::from(cfg!(feature = "coin-index")), u8::from(cfg!(feature = "hint"))];
             match db.get(SCHEMA)? {
-                Some(version) if version != SCHEMA_VERSION => return Err(StoreError::Corrupt("unsupported rocksdb schema version".into())),
-                Some(_) => {
+                Some(version) if version != SCHEMA_VERSION && version != UPGRADABLE_SCHEMA => return Err(StoreError::Corrupt("unsupported rocksdb schema version".into())),
+                Some(version) => {
                     let stored = db.get(FEATURES)?.ok_or_else(|| StoreError::Corrupt("missing rocksdb feature metadata".into()))?;
                     if stored != features { return Err(StoreError::Batch("rocksdb feature tier differs from the database; use the original tier or a fresh directory".into())); }
+                    if version == UPGRADABLE_SCHEMA { counts::begin_upgrade(&db)?; }
                 }
                 None => {
                     if db.iterator(IteratorMode::Start).next().transpose()?.is_some() {
@@ -457,12 +493,13 @@ impl RocksDbStore {
                     let mut batch = WriteBatch::default();
                     batch.put(SCHEMA, SCHEMA_VERSION);
                     batch.put(FEATURES, features);
+                    for counter in [COIN_COUNTS, BLOCK_COUNTS, HINT_COUNT] { batch.put(counter, [0u8; 16]); }
                     let mut write = WriteOptions::default();
                     write.set_sync(true);
                     db.write_opt(batch, &write)?;
                 }
             }
-            log::info!("rocksdb open path={} schema=2 coin_index={} hint={} block_cache_mib={} background_jobs={jobs} max_open_files={} elapsed_ms={}", path.display(), features[0], features[1], config.block_cache_bytes >> 20, open_file_budget(), started.elapsed().as_millis());
+            log::info!("rocksdb open path={} schema=4 coin_index={} hint={} block_cache_mib={} background_jobs={jobs} max_open_files={} elapsed_ms={}", path.display(), features[0], features[1], config.block_cache_bytes >> 20, open_file_budget(), started.elapsed().as_millis());
             Ok((db, options))
         }).await.map_err(|e| StoreError::Batch(format!("rocksdb open worker: {e}")))??;
         let coin_workers = rayon::ThreadPoolBuilder::new()
@@ -475,13 +512,19 @@ impl RocksDbStore {
             .thread_name(|index| format!("dg-rocks-coin-{index}"))
             .build()
             .map_err(|e| StoreError::Batch(format!("rocksdb coin workers: {e}")))?;
+        let db = Arc::new(db);
+        let writer = Arc::new(tokio::sync::Mutex::new(()));
+        let coin_workers = Arc::new(coin_workers);
+        let stop = Arc::new(AtomicBool::new(false));
+        counts::spawn_builders(&db, &writer, &stop);
         Ok(Self {
-            db: Arc::new(db),
+            db,
             options: Arc::new(options),
-            writer: Arc::new(tokio::sync::Mutex::new(())),
+            writer,
+            stop,
             workers: Arc::new(Semaphore::new(8)),
             near_tip: AtomicBool::new(false),
-            coin_workers: Arc::new(coin_workers),
+            coin_workers,
             telemetry: crate::telemetry::StoreTelemetry::new(),
         })
     }
