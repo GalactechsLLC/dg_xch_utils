@@ -293,6 +293,14 @@ pub(crate) async fn sync_driver<S: BlockStore + CoinStore + Send + Sync + 'stati
             (Ok(target), Ok(peak)) => (target, peak),
             (Err(e), _) | (_, Err(e)) => {
                 warn!("sync driver could not read the chain peak; holding this tick error={e}");
+                // A peak without its record is what resume repair exists to mend, so it
+                // still runs. Only the decisions that need a trustworthy peak are held.
+                if !repaired {
+                    match node.resume_repair(&registry, false).await {
+                        Ok(done) => repaired = done,
+                        Err(e) => warn!("resume repair failed, retrying next tick error={}", e),
+                    }
+                }
                 continue;
             }
         };

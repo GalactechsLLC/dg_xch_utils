@@ -281,6 +281,14 @@ fn a_bare_path_selects_rocksdb_unless_it_names_a_sqlite_file() {
         Backend::parse("chain.SQLITE3"),
         Backend::Sqlite("chain.SQLITE3".into())
     );
+    // An existing file is a SQLite database whatever it is called.
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("chain");
+    std::fs::write(&file, b"sqlite").unwrap();
+    assert_eq!(
+        Backend::parse(file.to_str().unwrap()),
+        Backend::Sqlite(file.clone())
+    );
 }
 
 #[test]

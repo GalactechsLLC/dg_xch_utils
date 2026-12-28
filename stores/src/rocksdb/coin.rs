@@ -709,23 +709,16 @@ impl CoinStore for RocksDbStore {
     }
     #[cfg(feature = "coin-index")]
     async fn get_coins_removed_at_height(&self, h: u32) -> Result<Vec<CoinRecord>, StoreError> {
+        // A spent height of zero marks an unspent coin: nothing is removed at height zero.
+        if h == 0 {
+            return Ok(Vec::new());
+        }
         self.read("coins_removed", move |view| {
             let mut result = Vec::new();
-            // SQLite's spent_index=0 query returns unspent coins too.
-            if h == 0 {
-                view.scan(&[COIN], |_, bytes| {
-                    let value: CoinRecord = decode(bytes)?;
-                    if value.spent_block_index == 0 {
-                        result.push(value);
-                    }
-                    Ok(true)
-                })?;
-            } else {
-                indexed_coins(view, &key(SPENT, h.to_be_bytes()), |value| {
-                    result.push(value);
-                    Ok(true)
-                })?;
-            }
+            indexed_coins(view, &key(SPENT, h.to_be_bytes()), |value| {
+                result.push(value);
+                Ok(true)
+            })?;
             Ok(result)
         })
         .await

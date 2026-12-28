@@ -18,7 +18,8 @@ pub enum Backend {
 
 impl Backend {
     /// Parse a `--db` value: RocksDB/mmap directories, SQLite files, or PostgreSQL URLs.
-    /// A bare path selects RocksDB, unless it names a SQLite file (`.db`, `.sqlite`, `.sqlite3`).
+    /// A bare path selects RocksDB, unless it names a SQLite file: an existing regular file, or
+    /// a path ending in `.db`, `.sqlite` or `.sqlite3`.
     #[must_use]
     pub fn parse(db: &str) -> Self {
         if let Some(rest) = db
@@ -34,11 +35,13 @@ impl Backend {
             Backend::Sqlite(PathBuf::from(rest))
         } else if db.starts_with("postgres://") || db.starts_with("postgresql://") {
             Backend::Postgres(db.to_string())
-        } else if Path::new(db).extension().is_some_and(|extension| {
-            ["db", "sqlite", "sqlite3"]
-                .iter()
-                .any(|known| extension.eq_ignore_ascii_case(known))
-        }) {
+        } else if Path::new(db).is_file()
+            || Path::new(db).extension().is_some_and(|extension| {
+                ["db", "sqlite", "sqlite3"]
+                    .iter()
+                    .any(|known| extension.eq_ignore_ascii_case(known))
+            })
+        {
             Backend::Sqlite(PathBuf::from(db))
         } else {
             Backend::Rocksdb(PathBuf::from(db))

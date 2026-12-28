@@ -19,19 +19,27 @@ struct ActiveSchema(Arc<StoreTelemetry>);
 
 impl Drop for ActiveSchema {
     fn drop(&mut self) {
-        self.0.schema_active.store(0, Ordering::Release);
+        self.0.schema_active.fetch_sub(1, Ordering::Release);
     }
 }
 
+// The longest a step with no progress signal of its own is vouched for. The largest reset
+// seen took 13 minutes for a 31 GiB log.
+const TICKING_LIMIT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 // Runs a step SQLite reports no progress for (a checkpoint, a wait for the writer) and
-// keeps the maintenance progress clock moving while it does.
+// keeps the maintenance progress clock moving while it does. The clock stops at
+// `TICKING_LIMIT`, so a step that never returns is still reported as stalled.
 pub(super) async fn ticking<F: std::future::Future>(telemetry: &StoreTelemetry, step: F) -> F::Output {
     tokio::pin!(step);
+    let started = std::time::Instant::now();
     loop {
         tokio::select! {
             output = &mut step => return output,
             () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
-                telemetry.schema_progress_unix.store(now(), Ordering::Relaxed);
+                if started.elapsed() < TICKING_LIMIT {
+                    telemetry.schema_progress_unix.store(now(), Ordering::Relaxed);
+                }
             }
         }
     }
@@ -44,14 +52,14 @@ impl Maintenance {
     pub(super) fn begin(telemetry: Arc<StoreTelemetry>) -> Self {
         telemetry.schema_started_unix.store(now(), Ordering::Relaxed);
         telemetry.schema_progress_unix.store(now(), Ordering::Relaxed);
-        telemetry.schema_active.store(1, Ordering::Release);
+        telemetry.schema_active.fetch_add(1, Ordering::Release);
         Self(telemetry)
     }
 }
 
 impl Drop for Maintenance {
     fn drop(&mut self) {
-        self.0.schema_active.store(0, Ordering::Release);
+        self.0.schema_active.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -180,7 +188,7 @@ impl SqliteStore {
             });
             telemetry.schema_started_unix.store(now(), Ordering::Relaxed);
             telemetry.schema_progress_unix.store(now(), Ordering::Relaxed);
-            telemetry.schema_active.store(1, Ordering::Release);
+            telemetry.schema_active.fetch_add(1, Ordering::Release);
             let _active = ActiveSchema(telemetry.clone());
             let mut outcome = Ok(true);
             let mut executed = false;

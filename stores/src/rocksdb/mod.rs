@@ -133,6 +133,26 @@ fn table(cache: &Cache, point_lookups: bool) -> BlockBasedOptions {
     table
 }
 
+// A directory written before the column-family layout holds everything in the default
+// family. Opening it with the families below would add them to its manifest, after which the
+// build that wrote it could no longer open it either. Look first, without writing.
+fn refuse_other_layout(path: &Path) -> Result<(), StoreError> {
+    if !path.join("CURRENT").exists() {
+        return Ok(());
+    }
+    let present = DB::list_cf(&Options::default(), path)?;
+    if FAMILIES.iter().all(|name| present.iter().any(|have| have == name)) {
+        return Ok(());
+    }
+    let db = DB::open_for_read_only(&Options::default(), path, false)?;
+    if db.get(SCHEMA)?.is_some() || db.iterator(IteratorMode::Start).next().transpose()?.is_some() {
+        return Err(StoreError::Corrupt(
+            "unsupported rocksdb schema version; the directory was left unchanged".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn family_options(name: &str, cache: &Cache) -> Options {
     let mut options = Options::default();
     // Keys and values are hashes and already-compressed bodies. Compressing them again
@@ -395,8 +415,18 @@ impl RocksDbStore {
             std::fs::create_dir_all(&path)?;
             let cores = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
             let jobs = cores.div_ceil(2).clamp(2, 16);
-            let cache = Cache::new_lru_cache(config.block_cache_bytes.max(64 << 20));
+            refuse_other_layout(&path)?;
+            let cache_bytes = config.block_cache_bytes.max(64 << 20);
+            let cache = Cache::new_lru_cache(cache_bytes);
+            // Memtables are charged to the block cache, so the cache size bounds both. Without
+            // this the eight families could hold several GiB of write buffers on top of it.
+            let write_buffers = ::rocksdb::WriteBufferManager::new_write_buffer_manager_with_cache(
+                (cache_bytes / 2).clamp(32 << 20, 2 << 30),
+                false,
+                cache.clone(),
+            );
             let mut options = Options::default();
+            options.set_write_buffer_manager(&write_buffers);
             options.create_if_missing(true);
             options.create_missing_column_families(true);
             options.enable_statistics();
@@ -569,12 +599,20 @@ impl RocksDbStore {
             options.get_ticker_count(Ticker::BlockCacheMiss)
         );
         let get = |name| db.property_int_value(name).ok().flatten().unwrap_or(0);
+        // Per-family figures: the default family holds only metadata.
+        let sum = |name| -> u64 {
+            FAMILIES
+                .iter()
+                .filter_map(|family| db.cf_handle(family))
+                .map(|handle| db.property_int_value_cf(handle, name).ok().flatten().unwrap_or(0))
+                .sum()
+        };
         log::debug!(
             "rocksdb stats memtable_bytes={} block_cache_bytes={} pending_compaction_bytes={} live_sst_bytes={} running_compactions={} running_flushes={} write_stopped={} background_errors={}",
-            get("rocksdb.cur-size-all-mem-tables"),
+            sum("rocksdb.cur-size-all-mem-tables"),
             get("rocksdb.block-cache-usage"),
-            get("rocksdb.estimate-pending-compaction-bytes"),
-            get("rocksdb.live-sst-files-size"),
+            sum("rocksdb.estimate-pending-compaction-bytes"),
+            sum("rocksdb.live-sst-files-size"),
             get("rocksdb.num-running-compactions"),
             get("rocksdb.num-running-flushes"),
             get("rocksdb.is-write-stopped"),

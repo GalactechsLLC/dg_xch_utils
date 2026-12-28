@@ -481,6 +481,10 @@ impl CoinStore for PostgresStore {
         &self,
         height: u32,
     ) -> Result<Vec<CoinRecord>, StoreError> {
+        // A spent height of zero marks an unspent coin: nothing is removed at height zero.
+        if height == 0 {
+            return Ok(Vec::new());
+        }
         let rows = sqlx::query(
             "SELECT confirmed_index, spent_index, coinbase, puzzle_hash, coin_parent, amount, \
              timestamp FROM coin_record WHERE spent_index = $1",

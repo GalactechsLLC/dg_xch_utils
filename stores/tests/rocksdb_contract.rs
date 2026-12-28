@@ -102,6 +102,15 @@ async fn reorg_replay_and_indexes_match_sqlite_and_survive_reopen() {
             rocks.get_coins_removed_at_height(2).await.unwrap(),
             sql.get_coins_removed_at_height(2).await.unwrap()
         );
+        // Height zero is the "unspent" marker, never a removal height.
+        assert!(
+            rocks
+                .get_coins_removed_at_height(0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(sql.get_coins_removed_at_height(0).await.unwrap().is_empty());
     }
     drop(rocks);
     let reopened = RocksDbStore::open(&rock_path).await.unwrap();
@@ -689,4 +698,26 @@ async fn prepared_coin_changes_use_the_current_batch_after_rollback() {
             1
         );
     }
+}
+
+#[tokio::test]
+async fn a_directory_in_another_layout_is_refused_and_left_unchanged() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("old");
+    {
+        let mut options = rocksdb::Options::default();
+        options.create_if_missing(true);
+        let db = rocksdb::DB::open(&options, &path).unwrap();
+        db.put(b"!schema", b"1").unwrap();
+        db.put(b"c-some-coin", b"value").unwrap();
+    }
+    assert!(RocksDbStore::open(&path).await.is_err());
+    // The build that wrote it opens only the default family, which must still work.
+    let families = rocksdb::DB::list_cf(&rocksdb::Options::default(), &path).unwrap();
+    assert_eq!(families, vec!["default".to_owned()]);
+    let db = rocksdb::DB::open(&rocksdb::Options::default(), &path).unwrap();
+    assert_eq!(
+        db.get(b"c-some-coin").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
 }
