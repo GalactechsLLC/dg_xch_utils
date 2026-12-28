@@ -15,13 +15,21 @@ use std::sync::atomic::Ordering;
 const SELECT_COIN: &str = "SELECT confirmed_index, spent_index, coinbase, puzzle_hash, coin_parent, \
     amount, timestamp FROM coin_record WHERE coin_name = ?";
 
+// `spent_index > 0` is there only so the partial spent index qualifies. SQLite seeks an index
+// with the first lower bound it finds in the WHERE clause, so the height bound must come
+// first. With `spent_index > 0` first it seeks to the start of the index and walks every
+// spent coin up to the range, which on mainnet is a 48 GB read for a two block reorg.
+const UNSPEND_ABOVE: &str =
+    "UPDATE coin_record SET spent_index = 0 WHERE spent_index > ?1 AND spent_index > 0";
+
 // One table pass if the rollback indexes could not be built. SQLite can use both
 // range indexes for the OR when available. Each coin appears once, ordered by its
 // first change in the abandoned span, with additions before removals at a height.
+// The height bounds come before `spent_index > 0` for the reason given above.
 #[cfg(feature = "coin-index")]
 const ROLLED_BACK_COINS: &str = "SELECT confirmed_index, spent_index, coinbase, puzzle_hash, \
     coin_parent, amount, timestamp FROM coin_record \
-    WHERE confirmed_index BETWEEN ?1 AND ?2 OR (spent_index > 0 AND spent_index BETWEEN ?1 AND ?2) \
+    WHERE confirmed_index BETWEEN ?1 AND ?2 OR (spent_index >= ?1 AND spent_index <= ?2 AND spent_index > 0) \
     ORDER BY CASE WHEN confirmed_index BETWEEN ?1 AND ?2 THEN confirmed_index ELSE spent_index END, \
     (confirmed_index BETWEEN ?1 AND ?2) DESC, coin_name";
 
@@ -145,13 +153,11 @@ async fn rollback_to_on(
         .execute(&mut *conn)
         .await?
         .rows_affected();
-    let unspent = sqlx::query(
-        "UPDATE coin_record SET spent_index = 0 WHERE spent_index > 0 AND spent_index > ?",
-    )
-    .bind(i64::from(fork_height))
-    .execute(&mut *conn)
-    .await?
-    .rows_affected();
+    let unspent = sqlx::query(UNSPEND_ABOVE)
+        .bind(i64::from(fork_height))
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
     Ok(deleted + unspent)
 }
 

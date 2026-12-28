@@ -95,7 +95,9 @@ async fn basic_keeps_service_indexes_and_full_adds_only_paging_indexes() {
     let store = SqliteStore::open(&dir.path().join("tiers.db"))
         .await
         .unwrap();
-    let mut count = 0;
+    // The two rollback indexes exist from the first open.
+    let mut count = deferred(&store).await.len();
+    assert_eq!(count, 2);
     loop {
         let done = store.build_index_step(SqliteIndexes::Basic).await.unwrap();
         count += 1;
