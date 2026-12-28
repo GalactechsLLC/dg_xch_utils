@@ -161,12 +161,9 @@ async fn coin_window_throughput() {
             hints: Vec::new(),
         });
     }
-    for deferred in [false, true] {
+    {
         let dir = tempfile::tempdir().unwrap();
         let store = RocksDbStore::open(&dir.path().join("rocks")).await.unwrap();
-        if deferred {
-            store.shed_service_indexes().await.unwrap();
-        }
         let started = std::time::Instant::now();
         let prepared = store.prepare_coin_window(changes.clone()).await.unwrap();
         let preparation = started.elapsed();
@@ -186,7 +183,7 @@ async fn coin_window_throughput() {
             .collect();
         assert_eq!(store.get_coin_records(&names).await.unwrap().len(), 32_000);
         println!(
-            "deferred={deferred} preparation_ms={} staging_ms={} commit_ms={} total_ms={}",
+            "preparation_ms={} staging_ms={} commit_ms={} total_ms={}",
             preparation.as_millis(),
             staging.as_millis(),
             commit.as_millis(),
@@ -484,19 +481,26 @@ async fn coin_replacement_removes_old_height_indexes() {
     }
 }
 
+const FAMILIES: [&str; 8] = [
+    "default", "coin", "height", "puzzle", "parent", "hint", "block", "body",
+];
+
+fn raw(path: &std::path::Path) -> rocksdb::DB {
+    rocksdb::DB::open_cf(&rocksdb::Options::default(), path, FAMILIES).unwrap()
+}
+
 #[tokio::test]
 async fn schema_and_feature_mismatches_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rocks");
     drop(RocksDbStore::open(&path).await.unwrap());
-    {
-        let raw = rocksdb::DB::open_default(&path).unwrap();
-        raw.put(b"!schema", b"999").unwrap();
+    for other in [b"1".as_slice(), b"999"] {
+        raw(&path).put(b"!schema", other).unwrap();
+        assert!(RocksDbStore::open(&path).await.is_err());
     }
-    assert!(RocksDbStore::open(&path).await.is_err());
     {
-        let raw = rocksdb::DB::open_default(&path).unwrap();
-        raw.put(b"!schema", b"1").unwrap();
+        let raw = raw(&path);
+        raw.put(b"!schema", b"2").unwrap();
         raw.put(
             b"!features",
             [
@@ -509,9 +513,10 @@ async fn schema_and_feature_mismatches_fail_closed() {
     assert!(RocksDbStore::open(&path).await.is_err());
 }
 
+// Index maintenance is not a phase: these calls exist for other backends and change nothing.
 #[cfg(feature = "coin-index")]
 #[tokio::test]
-async fn deferred_wallet_indexes_preserve_reorgs_and_rebuild_after_reopen() {
+async fn wallet_indexes_follow_every_write_through_spend_rollback_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rocks");
     let store = RocksDbStore::open(&path).await.unwrap();
@@ -521,42 +526,93 @@ async fn deferred_wallet_indexes_preserve_reorgs_and_rebuild_after_reopen() {
     let id = coins[0].coin.name();
     store.apply_block(2, 20, &coins[..1], &[]).await.unwrap();
     store.shed_service_indexes().await.unwrap();
-    store.shed_service_indexes().await.unwrap();
-    assert!(store.get_unspent_by_puzzle_hash(&ph).await.is_err());
-    assert!(store.get_coins_by_parent(&parent).await.is_err());
+    store.build_indexes().await.unwrap();
+    let unspent = store.get_unspent_by_puzzle_hash(&ph).await.unwrap();
+    assert!(unspent.iter().any(|c| c.coin.name() == id));
+    assert!(!store.get_coins_by_parent(&parent).await.unwrap().is_empty());
+
     store.apply_block(3, 30, &coins[1..2], &[id]).await.unwrap();
-    assert_eq!(store.get_coins_added_at_height(2).await.unwrap().len(), 1);
+    let unspent = store.get_unspent_by_puzzle_hash(&ph).await.unwrap();
+    assert!(unspent.iter().all(|c| c.coin.name() != id));
     assert_eq!(store.get_coins_removed_at_height(3).await.unwrap().len(), 1);
-    #[cfg(feature = "hint")]
-    {
-        store.apply_hints(&[(ph, id)]).await.unwrap();
-        assert_eq!(store.get_coins_for_hint(&ph, 10).await.unwrap(), vec![id]);
-    }
+
     assert_eq!(store.rollback_to(2).await.unwrap(), 2);
     drop(store);
     let store = RocksDbStore::open(&path).await.unwrap();
-    assert!(store.get_unspent_by_puzzle_hash(&ph).await.is_err());
-    store.build_indexes().await.unwrap();
-    store.build_indexes().await.unwrap();
-    assert_eq!(
-        store.get_unspent_by_puzzle_hash(&ph).await.unwrap().len(),
-        1
-    );
-    assert_eq!(store.get_coins_by_parent(&parent).await.unwrap().len(), 1);
+    let unspent = store.get_unspent_by_puzzle_hash(&ph).await.unwrap();
+    assert!(unspent.iter().any(|c| c.coin.name() == id));
     assert!(!store.get_coin_record(&id).await.unwrap().unwrap().spent);
-    #[cfg(feature = "hint")]
-    assert_eq!(store.get_coins_for_hint(&ph, 10).await.unwrap(), vec![id]);
-    store.apply_block(4, 40, &[], &[id]).await.unwrap();
     assert!(
         store
-            .get_unspent_by_puzzle_hash(&ph)
+            .get_coins_removed_at_height(3)
             .await
             .unwrap()
             .is_empty()
     );
-    drop(store);
-    let store = RocksDbStore::open(&path).await.unwrap();
-    assert_eq!(store.get_coins_by_parent(&parent).await.unwrap().len(), 1);
+    let telemetry = store.telemetry().unwrap();
+    assert_eq!(
+        telemetry
+            .schema_active
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}
+
+#[cfg(feature = "hint")]
+#[tokio::test]
+async fn wallet_pages_walk_puzzle_hashes_and_hints_in_coin_id_order() {
+    use dg_xch_core::protocols::wallet_sync::WalletCoinRecordsRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let store = RocksDbStore::open(&dir.path().join("rocks")).await.unwrap();
+    assert!(store.supports_wallet_sync());
+    let (coins, _) = fixtures::load_adds_rems(5_000_000);
+    let coins = &coins[..coins.len().min(40)];
+    store.apply_block(2, 20, coins, &[]).await.unwrap();
+    let hint = Bytes32::from([7; 32]);
+    let hinted: Vec<_> = coins
+        .iter()
+        .take(5)
+        .map(|c| (hint, c.coin.name()))
+        .collect();
+    store.apply_hints(&hinted).await.unwrap();
+    let ph = coins[0].coin.puzzle_hash;
+    let mut expected: Vec<_> = coins
+        .iter()
+        .filter(|c| c.coin.puzzle_hash == ph)
+        .map(|c| c.coin.name())
+        .chain(hinted.iter().map(|(_, id)| *id))
+        .collect();
+    expected.sort_unstable_by_key(dg_xch_core::traits::SizedBytes::bytes);
+    expected.dedup();
+
+    let mut request = WalletCoinRecordsRequest {
+        puzzle_hashes: vec![ph],
+        hints: vec![hint],
+        peak_hash: Bytes32::default(),
+        cursor: None,
+        limit: 2,
+    };
+    let mut seen = Vec::new();
+    loop {
+        let page = store.wallet_coin_records(&request, 2).await.unwrap();
+        assert!(page.coin_records.len() <= 2);
+        seen.extend(page.coin_records.iter().map(|c| c.coin.name()));
+        match page.next_cursor {
+            Some(cursor) => request.cursor = Some(cursor),
+            None => break,
+        }
+    }
+    assert_eq!(seen, expected);
+    // Nothing confirmed above the pinned height is visible.
+    request.cursor = None;
+    assert!(
+        store
+            .wallet_coin_records(&request, 1)
+            .await
+            .unwrap()
+            .coin_records
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -633,59 +689,4 @@ async fn prepared_coin_changes_use_the_current_batch_after_rollback() {
             1
         );
     }
-}
-
-#[cfg(feature = "coin-index")]
-#[tokio::test]
-async fn failed_index_build_never_publishes_readiness_and_can_be_retried() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("rocks");
-    let store = RocksDbStore::open(&path).await.unwrap();
-    store.shed_service_indexes().await.unwrap();
-    drop(store);
-    let mut corrupt_key = vec![b'c'];
-    corrupt_key.extend_from_slice(&[1; 32]);
-    {
-        let raw = rocksdb::DB::open_default(&path).unwrap();
-        raw.put(&corrupt_key, b"invalid record").unwrap();
-    }
-    let store = RocksDbStore::open(&path).await.unwrap();
-    assert!(store.build_indexes().await.is_err());
-    assert!(
-        store
-            .get_unspent_by_puzzle_hash(&Bytes32::from([0; 32]))
-            .await
-            .is_err()
-    );
-    let telemetry = store.telemetry().unwrap();
-    assert_eq!(
-        telemetry
-            .schema_active
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0
-    );
-    assert_eq!(
-        telemetry
-            .schema_errors
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
-    drop(store);
-    {
-        let raw = rocksdb::DB::open_default(&path).unwrap();
-        assert_eq!(
-            raw.get(b"!service_indexes").unwrap().as_deref(),
-            Some(b"0".as_slice())
-        );
-        raw.delete(&corrupt_key).unwrap();
-    }
-    let store = RocksDbStore::open(&path).await.unwrap();
-    store.build_indexes().await.unwrap();
-    assert!(
-        store
-            .get_unspent_by_puzzle_hash(&Bytes32::from([0; 32]))
-            .await
-            .unwrap()
-            .is_empty()
-    );
 }

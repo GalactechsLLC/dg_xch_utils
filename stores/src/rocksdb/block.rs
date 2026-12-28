@@ -122,7 +122,7 @@ fn body(view: &View<'_>, id: &Bytes32) -> Result<Option<FullBlock>, StoreError> 
 #[async_trait]
 impl BlockStore for RocksDbStore {
     async fn get_mmr_checkpoint(&self, hash: &Bytes32) -> Result<Option<Vec<u8>>, StoreError> {
-        let k = key(b'M', hash);
+        let k = key(CHECKPOINT, hash);
         self.read("mmr_checkpoint", move |view| view.get(&k)).await
     }
     async fn put_mmr_checkpoint_in(
@@ -131,7 +131,7 @@ impl BlockStore for RocksDbStore {
         hash: &Bytes32,
         peaks: &[u8],
     ) -> Result<(), StoreError> {
-        let k = key(b'M', hash);
+        let k = key(CHECKPOINT, hash);
         let bytes = peaks.to_vec();
         self.mutate(batch, "mmr_checkpoint", move |view| {
             view.put(k, bytes);
@@ -283,11 +283,13 @@ impl BlockStore for RocksDbStore {
             let _handle = batch;
             let mut pending = state.state.lock().map_err(|_| StoreError::Batch("rocksdb batch mutex poisoned".into()))?;
             if pending.failed || state.in_flight.load(Ordering::SeqCst) != 0 { return Err(StoreError::Batch("cannot commit failed rocksdb batch".into())); }
+            let families = families(&state.db)?;
             let mut writes = WriteBatch::default();
             let mut ordered: Vec<_> = pending.pending.iter().collect();
             ordered.sort_unstable_by_key(|(k, _)| *k);
             for (k, value) in ordered {
-                match value { Some(value) => writes.put(k, value), None => writes.delete(k) }
+                let family = families[family(k)];
+                match value { Some(value) => writes.put_cf(family, k, value), None => writes.delete_cf(family, k) }
             }
             let bytes = writes.size_in_bytes();
             let started = Instant::now();
@@ -339,7 +341,7 @@ impl BlockStore for RocksDbStore {
         let hh = *hh;
         self.mutate(batch, "set_peak", move |view| {
             let touched = set_peak(view, &hh)?;
-            log::info!("rocksdb set_peak links={touched}");
+            log::debug!("rocksdb set_peak links={touched}");
             Ok(touched)
         })
         .await
@@ -444,14 +446,8 @@ impl BlockStore for RocksDbStore {
         .await?;
         self.commit(batch).await
     }
+    // Every index is written with its coin, so there is nothing to build or shed.
     async fn build_indexes(&self) -> Result<(), StoreError> {
-        #[cfg(feature = "coin-index")]
-        self.build_service_indexes().await?;
-        Ok(())
-    }
-    async fn shed_service_indexes(&self) -> Result<(), StoreError> {
-        #[cfg(feature = "coin-index")]
-        self.defer_service_indexes().await?;
         Ok(())
     }
 }

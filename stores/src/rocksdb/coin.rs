@@ -11,39 +11,54 @@ fn coin(view: &View<'_>, id: &Bytes32) -> Result<Option<CoinRecord>, StoreError>
         .transpose()
 }
 
-fn service_indexes(view: &View<'_>) -> Result<bool, StoreError> {
-    #[cfg(feature = "coin-index")]
-    return match view.get(SERVICE_INDEXES)?.as_deref() {
-        None | Some(b"1") => Ok(true),
-        Some(b"0") => Ok(false),
-        _ => Err(StoreError::Corrupt(
-            "invalid rocksdb service index state".into(),
-        )),
-    };
-    #[cfg(not(feature = "coin-index"))]
-    {
-        let _ = view;
-        Ok(false)
+// What a puzzle-hash entry carries, so history, balance and wallet pages are answered
+// from the index and only the coins actually returned are read.
+#[cfg(feature = "coin-index")]
+#[derive(Clone, Copy)]
+struct PuzzleEntry {
+    confirmed: u32,
+    spent: u32,
+    amount: u64,
+}
+
+#[cfg(feature = "coin-index")]
+impl PuzzleEntry {
+    fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
+        let bytes: [u8; 16] = bytes
+            .try_into()
+            .map_err(|_| StoreError::Corrupt("invalid rocksdb puzzle entry".into()))?;
+        Ok(Self {
+            confirmed: u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            spent: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            amount: u64::from_be_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]),
+        })
     }
 }
 
-fn coin_indexes(id: &Bytes32, record: &CoinRecord, services: bool) -> Vec<Vec<u8>> {
-    let mut keys = vec![index(
-        CONFIRMED,
-        record.confirmed_block_index.to_be_bytes(),
-        id,
+fn coin_indexes(id: &Bytes32, record: &CoinRecord) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut entries = vec![(
+        index(CONFIRMED, record.confirmed_block_index.to_be_bytes(), id),
+        Vec::new(),
     )];
     if record.spent_block_index > 0 {
-        keys.push(index(SPENT, record.spent_block_index.to_be_bytes(), id));
+        entries.push((
+            index(SPENT, record.spent_block_index.to_be_bytes(), id),
+            Vec::new(),
+        ));
     }
     #[cfg(feature = "coin-index")]
-    if services {
-        keys.push(index(PUZZLE, record.coin.puzzle_hash, id));
-        keys.push(index(PARENT, record.coin.parent_coin_info, id));
+    {
+        let mut value = Vec::with_capacity(16);
+        value.extend_from_slice(&record.confirmed_block_index.to_be_bytes());
+        value.extend_from_slice(&record.spent_block_index.to_be_bytes());
+        value.extend_from_slice(&record.coin.amount.to_be_bytes());
+        entries.push((index(PUZZLE, record.coin.puzzle_hash, id), value));
+        entries.push((index(PARENT, record.coin.parent_coin_info, id), Vec::new()));
     }
-    #[cfg(not(feature = "coin-index"))]
-    let _ = services;
-    keys
+    entries
 }
 
 type CoinWrites = Vec<(Vec<u8>, Option<Vec<u8>>)>;
@@ -52,23 +67,18 @@ fn coin_writes(
     id: &Bytes32,
     old: Option<&CoinRecord>,
     value: Option<&CoinRecord>,
-    services: bool,
 ) -> Result<CoinWrites, StoreError> {
-    let old_keys = old
-        .map(|r| coin_indexes(id, r, services))
-        .unwrap_or_default();
-    let new_keys = value
-        .map(|r| coin_indexes(id, r, services))
-        .unwrap_or_default();
-    let mut writes = Vec::with_capacity(old_keys.len() + new_keys.len() + 1);
-    for k in &old_keys {
-        if !new_keys.contains(k) {
+    let old_entries = old.map(|r| coin_indexes(id, r)).unwrap_or_default();
+    let new_entries = value.map(|r| coin_indexes(id, r)).unwrap_or_default();
+    let mut writes = Vec::with_capacity(old_entries.len() + new_entries.len() + 1);
+    for (k, _) in &old_entries {
+        if !new_entries.iter().any(|(new, _)| new == k) {
             writes.push((k.clone(), None));
         }
     }
-    for k in new_keys {
-        if !old_keys.contains(&k) {
-            writes.push((k, Some(Vec::new())));
+    for entry in new_entries {
+        if !old_entries.contains(&entry) {
+            writes.push((entry.0, Some(entry.1)));
         }
     }
     writes.push((
@@ -84,9 +94,8 @@ fn write_coin(
     value: Option<CoinRecord>,
 ) -> Result<(), StoreError> {
     let old = coin(view, id)?;
-    let services = service_indexes(view)?;
     view.pending
-        .extend(coin_writes(id, old.as_ref(), value.as_ref(), services)?);
+        .extend(coin_writes(id, old.as_ref(), value.as_ref())?);
     Ok(())
 }
 
@@ -179,7 +188,6 @@ fn apply_prepared(
             "coins prepared by another backend".into(),
         ));
     };
-    let services = service_indexes(view)?;
     // Every id occurs once. Read the current batch overlay here, never a pre-writer snapshot.
     let writes: Result<Vec<Vec<_>>, StoreError> = workers.install(|| {
         additions
@@ -190,7 +198,7 @@ fn apply_prepared(
                     let keys: Vec<_> = chunk.iter().map(|(id, _)| key(COIN, id)).collect();
                     for ((id, value), bytes) in chunk.iter().zip(view.get_many(&keys)?) {
                         let old = bytes.as_deref().map(decode::<CoinRecord>).transpose()?;
-                        writes.extend(coin_writes(id, old.as_ref(), Some(value), services)?);
+                        writes.extend(coin_writes(id, old.as_ref(), Some(value))?);
                     }
                     Ok(writes)
                 })
@@ -207,7 +215,7 @@ fn apply_prepared(
                         let mut value = old;
                         value.spent_block_index = *height;
                         value.spent = *height != 0;
-                        writes.extend(coin_writes(id, Some(&old), Some(&value), services)?);
+                        writes.extend(coin_writes(id, Some(&old), Some(&value))?);
                     }
                     Ok(writes)
                 })
@@ -241,9 +249,8 @@ fn apply(
             let mut value = old;
             value.spent_block_index = h;
             value.spent = h != 0;
-            let services = service_indexes(view)?;
             view.pending
-                .extend(coin_writes(id, Some(&old), Some(&value), services)?);
+                .extend(coin_writes(id, Some(&old), Some(&value))?);
         }
     }
     Ok(())
@@ -296,12 +303,6 @@ fn indexed_coins(
     prefix: &[u8],
     mut visit: impl FnMut(CoinRecord) -> Result<bool, StoreError>,
 ) -> Result<(), StoreError> {
-    #[cfg(feature = "coin-index")]
-    if matches!(prefix.first(), Some(&PUZZLE) | Some(&PARENT)) && !service_indexes(view)? {
-        return Err(StoreError::Batch(
-            "rocksdb wallet indexes are deferred during catch-up; retry after index build".into(),
-        ));
-    }
     view.scan(prefix, |k, _| {
         if k.len() != prefix.len() + 32 {
             return Err(StoreError::Corrupt("invalid rocksdb coin index".into()));
@@ -313,10 +314,103 @@ fn indexed_coins(
     })
 }
 
+// Visit a puzzle hash's entries in coin-id order, starting after `after` when given.
+#[cfg(feature = "coin-index")]
+fn puzzle_entries(
+    view: &View<'_>,
+    ph: &Bytes32,
+    after: Option<&Bytes32>,
+    mut visit: impl FnMut(Bytes32, PuzzleEntry) -> Result<bool, StoreError>,
+) -> Result<(), StoreError> {
+    let prefix = key(PUZZLE, ph);
+    let start = after.map_or_else(|| prefix.clone(), |id| index(PUZZLE, ph, id));
+    view.scan_from(&prefix, &start, |k, value| {
+        if k.len() != prefix.len() + 32 {
+            return Err(StoreError::Corrupt("invalid rocksdb puzzle index".into()));
+        }
+        let id = hash(&k[prefix.len()..])?;
+        if after == Some(&id) {
+            return Ok(true);
+        }
+        visit(id, PuzzleEntry::decode(value)?)
+    })
+}
+
+#[cfg(feature = "coin-index")]
+fn coins(view: &View<'_>, ids: &[Bytes32]) -> Result<Vec<CoinRecord>, StoreError> {
+    let mut result = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(512) {
+        let keys: Vec<_> = chunk.iter().map(|id| key(COIN, id)).collect();
+        for bytes in view.get_many(&keys)? {
+            let bytes =
+                bytes.ok_or_else(|| StoreError::Corrupt("dangling rocksdb coin index".into()))?;
+            result.push(decode::<CoinRecord>(&bytes)?);
+        }
+    }
+    Ok(result)
+}
+
 #[async_trait]
 impl CoinStore for RocksDbStore {
     fn supports_explorer_queries(&self) -> bool {
         cfg!(feature = "coin-index")
+    }
+
+    fn supports_wallet_sync(&self) -> bool {
+        cfg!(feature = "hint")
+    }
+
+    #[cfg(feature = "hint")]
+    async fn wallet_coin_records(
+        &self,
+        request: &dg_xch_core::protocols::wallet_sync::WalletCoinRecordsRequest,
+        height: u32,
+    ) -> Result<dg_xch_core::protocols::wallet_sync::WalletCoinRecordsResponse, StoreError> {
+        request.validate().map_err(StoreError::Corrupt)?;
+        let request = request.clone();
+        self.read("wallet_coin_records", move |view| {
+            // Each selector contributes its first limit + 1 ids after the cursor, so the
+            // first limit + 1 ids of the union are among them.
+            let take = request.limit as usize + 1;
+            let mut page = std::collections::BTreeSet::new();
+            let puzzle_hashes: std::collections::HashSet<_> =
+                request.puzzle_hashes.iter().copied().collect();
+            for ph in puzzle_hashes {
+                let mut taken = 0;
+                puzzle_entries(view, &ph, request.cursor.as_ref(), |id, entry| {
+                    if entry.confirmed <= height {
+                        page.insert(id.bytes());
+                        taken += 1;
+                    }
+                    Ok(taken < take)
+                })?;
+            }
+            let hints: std::collections::HashSet<_> = request.hints.iter().copied().collect();
+            for hint in hints {
+                let prefix = key(HINT, hint);
+                let start = request
+                    .cursor
+                    .as_ref()
+                    .map_or_else(|| prefix.clone(), |id| index(HINT, hint, id));
+                let mut taken = 0;
+                view.scan_from(&prefix, &start, |k, _| {
+                    let id = hash(&k[prefix.len()..])?;
+                    if request.cursor == Some(id) {
+                        return Ok(true);
+                    }
+                    // A hint can name a coin that was rolled back or never confirmed.
+                    if coin(view, &id)?.is_some_and(|c| c.confirmed_block_index <= height) {
+                        page.insert(id.bytes());
+                        taken += 1;
+                    }
+                    Ok(taken < take)
+                })?;
+            }
+            let ids: Vec<_> = page.into_iter().take(take).map(Bytes32::from).collect();
+            let records = coins(view, &ids)?;
+            Ok(crate::wallet_sync::response(&request, height, records))
+        })
+        .await
     }
 
     #[cfg(feature = "coin-index")]
@@ -339,34 +433,60 @@ impl CoinStore for RocksDbStore {
                 (PARENT, &request.parent_ids)
             };
             let hashes: std::collections::HashSet<_> = ids.iter().copied().collect();
-            for ph in hashes {
-                indexed_coins(view, &key(prefix, ph), |mut coin| {
-                    crate::explorer::work_deadline(started)?;
-                    if coin.confirmed_block_index > height {
-                        return Ok(true);
-                    }
-                    if coin.spent_block_index > height {
-                        coin.spent_block_index = 0;
-                        coin.spent = false;
-                    }
-                    if request
-                        .spent
-                        .is_some_and(|spent| spent != (coin.spent_block_index != 0))
-                    {
-                        return Ok(true);
-                    }
-                    page.insert(
-                        (
-                            coin.confirmed_block_index,
-                            Vec::<u8>::from(coin.coin.name()),
-                        ),
-                        coin,
-                    );
-                    if page.len() > capacity {
-                        page.pop_first();
-                    }
-                    Ok(true)
-                })?;
+            let mut keep = |mut coin: CoinRecord| {
+                if coin.spent_block_index > height {
+                    coin.spent_block_index = 0;
+                    coin.spent = false;
+                }
+                page.insert(
+                    (
+                        coin.confirmed_block_index,
+                        Vec::<u8>::from(coin.coin.name()),
+                    ),
+                    coin,
+                );
+                if page.len() > capacity {
+                    page.pop_first();
+                }
+            };
+            if prefix == PUZZLE {
+                // Rank on the index entries alone, then read only the page that survives.
+                let mut newest = std::collections::BTreeSet::new();
+                for ph in hashes {
+                    puzzle_entries(view, &ph, None, |id, entry| {
+                        crate::explorer::work_deadline(started)?;
+                        let spent = entry.spent != 0 && entry.spent <= height;
+                        if entry.confirmed <= height
+                            && request.spent.is_none_or(|wanted| wanted == spent)
+                        {
+                            newest.insert((entry.confirmed, id.bytes()));
+                            if newest.len() > capacity {
+                                newest.pop_first();
+                            }
+                        }
+                        Ok(true)
+                    })?;
+                }
+                let ids: Vec<_> = newest
+                    .into_iter()
+                    .map(|(_, id)| Bytes32::from(id))
+                    .collect();
+                for coin in coins(view, &ids)? {
+                    keep(coin);
+                }
+            } else {
+                for parent in hashes {
+                    indexed_coins(view, &key(prefix, parent), |coin| {
+                        crate::explorer::work_deadline(started)?;
+                        let spent = coin.spent_block_index != 0 && coin.spent_block_index <= height;
+                        if coin.confirmed_block_index <= height
+                            && request.spent.is_none_or(|wanted| wanted == spent)
+                        {
+                            keep(coin);
+                        }
+                        Ok(true)
+                    })?;
+                }
             }
             Ok(page
                 .into_values()
@@ -527,10 +647,6 @@ impl CoinStore for RocksDbStore {
         })
         .await
     }
-    async fn ensure_reorg_indexes(&self) -> Result<(), StoreError> {
-        log::info!("rocksdb ensure_reorg_indexes policy=always_live");
-        Ok(())
-    }
     async fn apply_hints(&self, pairs: &[(Bytes32, Bytes32)]) -> Result<(), StoreError> {
         let mut batch = self.begin().await?;
         self.apply_hints_in(&mut batch, pairs).await?;
@@ -553,16 +669,16 @@ impl CoinStore for RocksDbStore {
         &self,
         ph: &Bytes32,
     ) -> Result<Vec<CoinRecord>, StoreError> {
-        let prefix = key(PUZZLE, ph);
+        let ph = *ph;
         self.read("unspent_by_puzzle", move |view| {
-            let mut result = Vec::new();
-            indexed_coins(view, &prefix, |value| {
-                if value.spent_block_index == 0 {
-                    result.push(value);
+            let mut ids = Vec::new();
+            puzzle_entries(view, &ph, None, |id, entry| {
+                if entry.spent == 0 {
+                    ids.push(id);
                 }
                 Ok(true)
             })?;
-            Ok(result)
+            coins(view, &ids)
         })
         .await
     }
@@ -648,15 +764,21 @@ impl CoinStore for RocksDbStore {
                 if result.len() >= max_items {
                     break;
                 }
-                indexed_coins(view, &key(PUZZLE, ph), |value| {
-                    if (value.confirmed_block_index >= min_height
-                        || value.spent_block_index >= min_height)
-                        && (include_spent || value.spent_block_index == 0)
+                let mut ids = Vec::new();
+                let room = max_items - result.len();
+                puzzle_entries(view, &ph, None, |id, entry| {
+                    if (entry.confirmed >= min_height || entry.spent >= min_height)
+                        && (include_spent || entry.spent == 0)
                     {
-                        result.push(crate::traits::coin_state_from_record(&value));
+                        ids.push(id);
                     }
-                    Ok(result.len() < max_items)
+                    Ok(ids.len() < room)
                 })?;
+                result.extend(
+                    coins(view, &ids)?
+                        .iter()
+                        .map(crate::traits::coin_state_from_record),
+                );
             }
             Ok(result)
         })
@@ -676,47 +798,61 @@ impl CoinStore for RocksDbStore {
             if !filters.include_spent && !filters.include_unspent {
                 return Ok((Vec::new(), None));
             }
-            // V1 scans each matching prefix but retains only the smallest max_items+1 states.
-            // This bounds memory even for hot hashes; an activity-height index is a later optimization.
+            // Rank on index entries and keep the smallest max_items + 1, so a hot puzzle
+            // hash costs a scan of small entries and a bounded number of coin reads.
             let cap = max_items
                 .checked_add(1)
                 .ok_or_else(|| StoreError::Batch("coin-state limit overflow".into()))?;
-            let mut ordered = BTreeMap::new();
+            let mut ordered = std::collections::BTreeSet::new();
             let mut scanned = 0usize;
-            let mut visit = |value: CoinRecord| -> Result<bool, StoreError> {
+            let mut rank = |id: Bytes32, confirmed: u32, spent: u32, amount: u64| {
                 scanned += 1;
-                let activity = value.confirmed_block_index.max(value.spent_block_index);
-                let spent = value.spent_block_index != 0;
+                let activity = confirmed.max(spent);
                 if activity >= min_height
-                    && value.coin.amount >= filters.min_amount
-                    && ((spent && filters.include_spent) || (!spent && filters.include_unspent))
+                    && amount >= filters.min_amount
+                    && ((spent != 0 && filters.include_spent)
+                        || (spent == 0 && filters.include_unspent))
                 {
-                    ordered.insert(
-                        (activity, value.coin.name().bytes()),
-                        crate::traits::coin_state_from_record(&value),
-                    );
+                    ordered.insert((activity, id.bytes()));
                     if ordered.len() > cap {
                         ordered.pop_last();
                     }
                 }
-                Ok(true)
             };
             for ph in hashes {
-                indexed_coins(view, &key(PUZZLE, ph), &mut visit)?;
+                puzzle_entries(view, &ph, None, |id, entry| {
+                    rank(id, entry.confirmed, entry.spent, entry.amount);
+                    Ok(true)
+                })?;
                 #[cfg(feature = "hint")]
                 if filters.include_hinted {
                     let prefix = key(HINT, ph);
                     view.scan(&prefix, |k, _| {
-                        if let Some(value) = coin(view, &hash(&k[prefix.len()..])?)? {
-                            visit(value)?;
+                        let id = hash(&k[prefix.len()..])?;
+                        if let Some(value) = coin(view, &id)? {
+                            rank(
+                                id,
+                                value.confirmed_block_index,
+                                value.spent_block_index,
+                                value.coin.amount,
+                            );
                         }
                         Ok(true)
                     })?;
                 }
             }
-            let merged = ordered
-                .into_values()
-                .map(|cs| (cs.coin.name(), cs))
+            let ids: Vec<_> = ordered
+                .into_iter()
+                .map(|(_, id)| Bytes32::from(id))
+                .collect();
+            let merged = coins(view, &ids)?
+                .iter()
+                .map(|record| {
+                    (
+                        record.coin.name(),
+                        crate::traits::coin_state_from_record(record),
+                    )
+                })
                 .collect();
             let result = crate::traits::page_coin_states(merged, max_items);
             log::debug!(

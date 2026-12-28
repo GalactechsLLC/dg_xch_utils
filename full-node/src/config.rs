@@ -311,6 +311,7 @@ pub struct PerformanceConfig {
     pub confirm_transaction_coin_changes: Option<usize>,
     pub confirm_transaction_coin_mb: Option<u64>,
     pub sqlite_writer_cache_mb: Option<u64>,
+    pub rocksdb_cache_mb: Option<u64>,
     pub sqlite_indexes: SqliteIndexes,
     pub sqlite_shed_indexes: bool,
     pub coalesce_coin_writes: bool,
@@ -326,6 +327,7 @@ impl Default for PerformanceConfig {
             confirm_transaction_coin_changes: None,
             confirm_transaction_coin_mb: None,
             sqlite_writer_cache_mb: None,
+            rocksdb_cache_mb: None,
             sqlite_indexes: SqliteIndexes::Full,
             sqlite_shed_indexes: false,
             coalesce_coin_writes: true,
@@ -378,6 +380,12 @@ impl PerformanceConfig {
             .is_some_and(|size| !(1..=1048576).contains(&size))
         {
             return Err("--sqlite-writer-cache-mb must be between 1 and 1048576".into());
+        }
+        if self
+            .rocksdb_cache_mb
+            .is_some_and(|size| !(64..=1048576).contains(&size))
+        {
+            return Err("--rocksdb-cache-mb must be between 64 and 1048576".into());
         }
         Ok(())
     }

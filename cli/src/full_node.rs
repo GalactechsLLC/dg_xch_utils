@@ -111,6 +111,12 @@ pub struct FullNodeArgs {
         help = "SQLite bulk writer cache budget in MiB; default 256, near-tip remains 64"
     )]
     sqlite_writer_cache_mb: Option<u64>,
+    #[arg(
+        env = "DGX_FULL_NODE_ROCKSDB_CACHE_MB",
+        long,
+        help = "RocksDB block cache in MiB, shared by all column families; default 2048"
+    )]
+    rocksdb_cache_mb: Option<u64>,
     /// Automatic SQLite indexes at tip. Basic omits the three paging indexes.
     /// Reorg builds only rollback indexes. Off leaves rollback indexes to on-demand recovery.
     #[arg(env = "DGX_FULL_NODE_SQLITE_INDEXES", long, default_value = "full", value_parser = ["full", "basic", "reorg", "off"])]
@@ -343,6 +349,7 @@ impl FullNodeArgs {
         config.performance.confirm_transaction_coin_changes = self.confirm_transaction_coin_changes;
         config.performance.confirm_transaction_coin_mb = self.confirm_transaction_coin_mb;
         config.performance.sqlite_writer_cache_mb = self.sqlite_writer_cache_mb;
+        config.performance.rocksdb_cache_mb = self.rocksdb_cache_mb;
         config.performance.sqlite_indexes = self.sqlite_indexes.parse().map_err(Error::other)?;
         config.performance.sqlite_shed_indexes = self.sqlite_shed_indexes;
         if !matches!(config.backend, dg_full_node::Backend::Sqlite(_))

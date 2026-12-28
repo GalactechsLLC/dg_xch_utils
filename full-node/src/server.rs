@@ -306,11 +306,17 @@ pub async fn run(
         #[cfg(feature = "rocksdb")]
         Backend::Rocksdb(directory) => {
             let store = Arc::new(
-                dg_xch_stores::RocksDbStore::open(&directory)
-                    .await
-                    .map_err(|error| {
-                        std::io::Error::other(format!("open rocksdb store: {error}"))
-                    })?,
+                dg_xch_stores::RocksDbStore::open_with(
+                    &directory,
+                    config.performance.rocksdb_cache_mb.map_or_else(
+                        dg_xch_stores::rocksdb::RocksDbConfig::default,
+                        |mebibytes| dg_xch_stores::rocksdb::RocksDbConfig {
+                            block_cache_bytes: (mebibytes as usize) << 20,
+                        },
+                    ),
+                )
+                .await
+                .map_err(|error| std::io::Error::other(format!("open rocksdb store: {error}")))?,
             );
             activate!(Rocksdb, Arc::new(FullNode::boot_with_store(config, store)?))
         }
