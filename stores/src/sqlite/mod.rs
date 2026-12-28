@@ -208,7 +208,13 @@ impl SqliteStore {
         if kib == 0 || kib > i32::MAX as u64 {
             return Err(StoreError::Batch("writer cache KiB is out of range".into()));
         }
-        let mut guard = self.writer.lock().await;
+        // The writer can be held for many minutes (a WAL reset at open, an index build).
+        // Record the size and let the queued re-profile apply it, so startup does not wait.
+        let Ok(mut guard) = self.writer.try_lock() else {
+            self.bulk_cache_kib.store(kib, Ordering::Relaxed);
+            self.apply_writer_cache_profile();
+            return Ok(());
+        };
         self.bulk_cache_kib.store(kib, Ordering::Relaxed);
         if !self.near_tip.load(Ordering::Relaxed) {
             // Only the range-checked u64 above is formatted, never SQL text from a caller.
