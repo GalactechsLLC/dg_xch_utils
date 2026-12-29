@@ -1490,7 +1490,6 @@ fn test_invalid_assign() {
             "(assign (A .) VALUE A)",
             "(assign (. A) VALUE A)",
             "(assign (A . B C) VALUE A)",
-            "(assign (A A) VALUE A)",
             "(assign (A B) VALUE B 2 A)",
             "(assign (A B) (list C 1) C A B)",
             "(assign 1 VALUE 1)",

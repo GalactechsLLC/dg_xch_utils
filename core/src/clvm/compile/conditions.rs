@@ -256,7 +256,12 @@ pub fn parse_constant<'a>(
             ),
         ));
     }
-    Ok(Constant { name, value })
+    Ok(Constant {
+        name,
+        value,
+        evaluated: true,
+        tabled: false,
+    })
 }
 
 pub fn parse_include<'a>(
@@ -444,6 +449,34 @@ impl<'a> Compiler<'a> {
         }
         Ok(())
     }
+
+    /// Record a constant. In the modern dialects a name may be declared more than once: the
+    /// last declaration of a kind gives the value, a quoted constant is preferred to one kept
+    /// in the environment, and every environment declaration still takes a slot there.
+    fn add_constant(&self, constant: Constant<'a>) {
+        if constant.tabled {
+            self.declaration_order
+                .write()
+                .push(constant.name.bytes.clone());
+        }
+        let mut constants = self.constants.write();
+        if self.compiler_version.load(Ordering::Relaxed) >= 21
+            && let Some(existing) = constants.iter_mut().find(|existing| {
+                existing.name.bytes == constant.name.bytes && existing.tabled == constant.tabled
+            })
+        {
+            *existing = constant;
+        } else if constant.tabled {
+            constants.push(constant);
+        } else {
+            let position = constants
+                .iter()
+                .position(|existing| existing.name.bytes == constant.name.bytes)
+                .unwrap_or(constants.len());
+            constants.insert(position, constant);
+        }
+    }
+
     pub(super) fn parse_conditions(&'a self) -> Result<(), Error> {
         let mut conditions = vec![];
         while let Some(token) = self.reader.next_token() {
@@ -551,10 +584,27 @@ impl<'a> Compiler<'a> {
                         .to_owned(),
                 });
             }
+            b"defmac" => {
+                // Only the strict dialects run the preprocessor that knows this form.
+                if self.compiler_version.load(Ordering::Relaxed) < 23 {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "defmac requires *standard-cl-23* or later",
+                    ));
+                }
+                let definition = super::defmac::parse(&mut conditions_queue)?;
+                self.defmacs.write().push(definition);
+            }
             b"defconstant" => {
-                self.constants
-                    .write()
-                    .push(parse_constant(&mut conditions_queue)?);
+                let constant = parse_constant(&mut conditions_queue)?;
+                self.add_constant(constant);
+            }
+            b"defconst" => {
+                let mut constant = parse_constant(&mut conditions_queue)?;
+                constant.evaluated = false;
+                // From cl-23 a defconst is kept in the environment next to the functions.
+                constant.tabled = self.compiler_version.load(Ordering::Relaxed) >= 23;
+                self.add_constant(constant);
             }
             b"embed-file" | b"compile-file" => {
                 let compile_file = operator.bytes.as_ref() == b"compile-file";
