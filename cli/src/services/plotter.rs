@@ -392,13 +392,18 @@ fn prove_plot(
 }
 
 pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
-    // Set by Ctrl-C or a request to terminate, so partial files are removed.
-    let cancelled: &AtomicBool = dg_xch_plotter::interrupt::flag();
-    match Cli::parse_from(
+    let command = Cli::parse_from(
         std::iter::once(std::ffi::OsString::from("dgx plotter")).chain(arguments.iter().cloned()),
     )
-    .command
-    {
+    .command;
+    // Set by Ctrl-C or a request to terminate, so partial files are removed.
+    // The Gigahorse commands do not check it and keep the default handling.
+    static UNWATCHED: AtomicBool = AtomicBool::new(false);
+    let cancelled: &AtomicBool = match command {
+        Command::CreateC30 { .. } | Command::CheckC30 { .. } => &UNWATCHED,
+        _ => dg_xch_plotter::interrupt::flag(),
+    };
+    match command {
         Command::CpuWorker(worker) => return worker.run(),
         Command::CreateC30 {
             level,

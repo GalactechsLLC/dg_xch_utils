@@ -928,11 +928,35 @@ fn partial_file(parent: &Path) -> Result<tempfile::NamedTempFile, Error> {
     Ok(file)
 }
 
+/// Whether every process using `directory` sees the same file locks. The
+/// kernel keeps them for local filesystems. A network or user-space
+/// filesystem may keep them per machine, where a partial that looks
+/// abandoned can belong to a plotter on another host.
+#[cfg(target_os = "linux")]
+fn locks_are_shared(directory: &Path) -> bool {
+    // tmpfs, ramfs, ext, XFS, Btrfs, ZFS, F2FS, bcachefs, exFAT, FAT, NTFS.
+    const LOCAL: [u32; 11] = [
+        cpu::TMPFS_MAGIC,
+        0x8584_58f6,
+        0xef53,
+        0x5846_5342,
+        0x9123_683e,
+        0x2fc1_2fc1,
+        0xf2f5_2010,
+        0xca45_1a4e,
+        0x2011_bab0,
+        0x4d44,
+        0x7366_746e,
+    ];
+    rustix::fs::statfs(directory).is_ok_and(|stats| LOCAL.contains(&(stats.f_type as u32)))
+}
+
 /// Remove partial plots left in `directory` by a plotter that was killed.
 /// A partial is abandoned when no process holds its lock and nothing has
-/// written to it for a minute. Each directory is checked once per process.
+/// written to it for a minute. Each directory is checked once per process,
+/// and only on a Linux filesystem whose locks every process shares.
 fn sweep_partials(directory: &Path) {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         static SWEPT: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
         const QUIET: std::time::Duration = std::time::Duration::from_secs(60);
@@ -944,6 +968,9 @@ fn sweep_partials(directory: &Path) {
         }
         swept.push(directory.to_owned());
         drop(swept);
+        if !locks_are_shared(directory) {
+            return;
+        }
         let Ok(entries) = directory.read_dir() else {
             return;
         };
@@ -970,7 +997,7 @@ fn sweep_partials(directory: &Path) {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     let _ = directory;
 }
 
@@ -1064,10 +1091,14 @@ mod reservation_tests {
 
     /// A partial with no writer is removed by the next plotter to use the
     /// directory. A locked or recently written one is left alone.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn abandoned_partials_are_swept_once_and_live_ones_are_kept() -> Result<(), Error> {
         let dir = tempfile::tempdir()?;
+        if !locks_are_shared(dir.path()) {
+            // The temporary directory is on a filesystem that is never swept.
+            return Ok(());
+        }
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
         let aged = |name: &str| -> Result<File, Error> {
             let file = File::create(dir.path().join(name))?;

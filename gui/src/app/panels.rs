@@ -1134,7 +1134,8 @@ impl Desktop {
     /// Ask before closing while plots or the farmer are running: both stop with the window.
     pub(super) fn close_guard(&mut self, context: &egui::Context, state: &State) {
         let plotting = state.plot_active || state.plot_queued > 0;
-        let busy = self.tour.is_none() && (plotting || state.farmer_running);
+        // The tour shows sample data, but real work goes on behind it.
+        let busy = plotting || state.farmer_running;
         if context.input(|input| input.viewport().close_requested()) && busy && !self.quit_confirmed
         {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);

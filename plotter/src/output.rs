@@ -112,7 +112,7 @@ impl Mapping {
         // Stores beyond the end of a file fault, so size it before mapping.
         file.set_len(bytes).ok()?;
         // SAFETY: a new shared mapping of a file this process owns.
-        let base = unsafe {
+        let mapped = unsafe {
             mmap(
                 std::ptr::null_mut(),
                 length,
@@ -121,9 +121,14 @@ impl Mapping {
                 file,
                 0,
             )
-        }
-        .ok()?
-        .cast::<u8>();
+        };
+        let Ok(base) = mapped else {
+            // The plain writer must start from an empty file again. If the
+            // length cannot be reset, writing fails and reports it.
+            let _ = file.set_len(0);
+            return None;
+        };
+        let base = base.cast::<u8>();
         let ready = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = file.try_clone().ok().and_then(|file| {

@@ -578,8 +578,26 @@ async fn command_worker(
     update(&state, |state| {
         state.saved_jobs = restorable.len();
         state.pace = PaceBook::load(&pace_file);
-        state.volumes = crate::plotting::volumes();
     });
+    // Reading a slow or unreachable mount must hold up neither commands nor
+    // the window, so it runs off this task and outside the state lock. One
+    // read at a time: a mount that never answers costs a single thread.
+    let reading_volumes = Arc::new(AtomicBool::new(false));
+    let refresh_volumes = {
+        let state = state.clone();
+        move || {
+            if reading_volumes.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let (state, reading) = (state.clone(), reading_volumes.clone());
+            tokio::task::spawn_blocking(move || {
+                let volumes = crate::plotting::volumes();
+                update(&state, |state| state.volumes = volumes);
+                reading.store(false, Ordering::Release);
+            });
+        }
+    };
+    refresh_volumes();
     // A helper emits at most one intermediate completion per queued job.
     let (published, mut publications) = mpsc::unbounded_channel::<String>();
     let advance = |queue: &mut VecDeque<Command>, message| {
@@ -700,12 +718,7 @@ async fn command_worker(
                     });
                     ticks = ticks.wrapping_add(1);
                     if ticks.is_multiple_of(5) {
-                        // Reading a slow or unreachable mount must not hold up commands.
-                        let state = state.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let volumes = crate::plotting::volumes();
-                            update(&state, |state| state.volumes = volumes);
-                        });
+                        refresh_volumes();
                     }
                     if let Some(error) = farmer.as_mut().and_then(FarmerService::failure) {
                         if let Some(service) = farmer.take() { service.stop().await; }
@@ -1137,6 +1150,16 @@ async fn command_worker(
                     if drained {
                         run.finished = Some(Instant::now());
                     }
+                } else if idle
+                    && drained
+                    && let Some(run) = &mut state.plot_run
+                    && run.finished.is_none()
+                {
+                    // A queued job can fail its first checks after an earlier
+                    // one stopped the run. With nothing left to plot the run
+                    // is over, or the next batch would inherit its start time.
+                    run.finished = Some(Instant::now());
+                    run.waiting = None;
                 }
                 state.notice = error.to_string();
                 state.notice_error = true;

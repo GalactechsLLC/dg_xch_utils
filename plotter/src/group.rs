@@ -854,7 +854,8 @@ impl GroupMember {
     /// usual variation in fragment count.
     pub fn expected_bytes(k: u8) -> u64 {
         let shift = (u32::from(k) + 6).min(32);
-        (4u64 << k) + (4u64 << (2 * u32::from(k) - shift)) + (32 << 20)
+        let rows = 4u64 << k;
+        rows + (4u64 << (2 * u32::from(k) - shift)) + (rows / 8).min(32 << 20)
     }
 
     pub fn memory_bytes(&self) -> u64 {
