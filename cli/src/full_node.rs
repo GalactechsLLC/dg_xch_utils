@@ -204,6 +204,12 @@ pub struct FullNodeArgs {
         default_value_t = false
     )]
     debug_endpoints: bool,
+    /// The brand written into the blocks this node produces for its farmers: 1 to 16 printable
+    /// ASCII characters, placed in the block's extension data with a per-block marker. Defaults to
+    /// "Druid Garden/v1:". Set it to "none" to produce unbranded blocks. A brand is public and
+    /// reproducible, not proof of who farmed a block.
+    #[arg(env = "DGX_FULL_NODE_BLOCK_BRAND", long = "block-brand")]
+    block_brand: Option<String>,
 }
 
 impl FullNodeArgs {
@@ -357,6 +363,14 @@ impl FullNodeArgs {
         )
         .map_err(Error::other)?;
         config.debug_endpoints = self.debug_endpoints;
+        config.block_brand = match self.block_brand.as_deref() {
+            None => Some(dg_xch_core::consensus::block_brand::BlockBrand::standard()),
+            Some(label) if label.eq_ignore_ascii_case("none") => None,
+            Some(label) => Some(
+                dg_xch_core::consensus::block_brand::BlockBrand::new(label)
+                    .map_err(|error| Error::other(format!("bad --block-brand: {error}")))?,
+            ),
+        };
         config.performance.compute_workers = self.compute_workers;
         config.performance.validation_window_blocks = self.validation_window_blocks;
         config.performance.validation_window_mb = self.validation_window_mb;
@@ -519,6 +533,35 @@ mod network_tests {
             RootCommands::FullNode(args) => args.config(),
             _ => Err(Error::other("expected full-node command")),
         }
+    }
+
+    #[test]
+    fn the_block_brand_defaults_to_the_standard_one_and_can_be_changed_or_turned_off() {
+        for network in ["mainnet", "testnet11"] {
+            let standard = config(&["dgx", "full-node", "--network", network]).unwrap();
+            assert_eq!(standard.block_brand.unwrap().label(), "Druid Garden/v1:");
+        }
+        let other = config(&["dgx", "full-node", "--block-brand", "Acme"]).unwrap();
+        assert_eq!(other.block_brand.unwrap().label(), "Acme");
+        for off in ["none", "NONE"] {
+            assert_eq!(
+                config(&["dgx", "full-node", "--block-brand", off])
+                    .unwrap()
+                    .block_brand,
+                None
+            );
+        }
+        // a label that could not be read back from a block is refused at startup
+        for invalid in ["", "seventeen chars!!", "caf\u{e9}"] {
+            assert!(config(&["dgx", "full-node", "--block-brand", invalid]).is_err());
+        }
+        let cli = Cli::try_parse_from(["dgx", "full-node"]).unwrap();
+        let RootCommands::FullNode(mut args) = cli.action else {
+            panic!("wrong command")
+        };
+        args.apply_document(serde_json::json!({"block_brand":"Acme"}))
+            .unwrap();
+        assert_eq!(args.config().unwrap().block_brand.unwrap().label(), "Acme");
     }
 
     #[test]

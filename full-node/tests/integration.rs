@@ -45,6 +45,7 @@ fn config(listen: SocketAddr, rpc: SocketAddr) -> Config {
         trusted_cidrs: Vec::new(),
         rpc_tls: dg_full_node::RpcTlsMode::Local,
         debug_endpoints: false,
+        block_brand: None,
     }
 }
 

@@ -411,6 +411,7 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> StoreApi<S> {
             farmer_ph,
             timestamp,
             cc_challenge_hash,
+            self.block_brand.as_ref(),
         ) else {
             self.producer.candidate_dropped("assembly_hash_fail");
             warn!(
@@ -435,13 +436,14 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> StoreApi<S> {
             .insert(quality_string, height, candidate);
         self.producer.candidate_built();
         debug!(
-            "assembled candidate unfinished block; requesting farmer signatures event={} height={} sp_index={} qs={} partial={:?} tx_generator={}",
+            "assembled candidate unfinished block; requesting farmer signatures event={} height={} sp_index={} qs={} partial={:?} tx_generator={} brand={:?}",
             "producer.build.assembled",
             height,
             declare.signage_point_index,
             quality_string,
             partial,
-            transactions.is_some()
+            transactions.is_some(),
+            self.block_brand.as_ref().map(BlockBrand::label)
         );
         Some(request)
     }

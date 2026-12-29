@@ -205,6 +205,7 @@ async fn node_with_slice_records() -> (Arc<FullNode<SqliteStore>>, Vec<HeaderBlo
                 trusted_cidrs: Vec::new(),
                 rpc_tls: crate::config::RpcTlsMode::Local,
                 debug_endpoints: false,
+                block_brand: None,
             },
             store,
         )

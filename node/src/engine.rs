@@ -409,6 +409,11 @@ pub struct BlockDelta {
     // coin store in the SAME batch as the deltas (`CoinStore::apply_hints_in`). Empty for a
     // non-transaction / hintless block.
     pub hints: Vec<(Bytes32, Bytes32)>,
+    // What the farmer of this block signed: the unfinished reward block the foliage block data
+    // names, and the digest of that foliage block data. Infusion changes neither, so they tie a
+    // finished block back to the unfinished block it was made from.
+    pub unfinished_reward_hash: Bytes32,
+    pub foliage_block_data_hash: Bytes32,
 }
 
 // The fork view for coin-store body validation: the coin additions/removals of every UNAPPLIED
@@ -1883,6 +1888,11 @@ where
             additions,
             removals,
             hints,
+            unfinished_reward_hash: block
+                .foliage
+                .foliage_block_data
+                .unfinished_reward_block_hash,
+            foliage_block_data_hash: block.foliage.foliage_block_data.hash()?,
         })
     }
 

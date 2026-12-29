@@ -26,6 +26,10 @@ Every node exposes Prometheus text metrics at `/metrics` on the shared Portfu HT
 | `fullnode_net_messages_out_total{msg=...}` | counter | Messages sent, by protocol type |
 | `fullnode_net_bytes_in_total` / `_out_total` | counter | Peer-link payload bytes, both directions |
 | `fullnode_mempool_size` / `_cost` / `_max_total_cost` | gauge | Mempool residency (chia-exporter aligned) |
+| `fullnode_producer_full_blocks_total` | counter | Blocks confirmed on the main chain that this node's farmers signed |
+| `fullnode_producer_full_blocks_orphaned_total` | counter | Confirmations of those blocks that a reorg took back; farmed blocks standing = the two subtracted |
+| `fullnode_producer_candidates_dropped_total{reason=...}` | counter | Unfinished blocks lost in the production pipeline, by reason |
+| `fullnode_producer_timelord_delivery_total{origin=...,result=...}` | counter | Unfinished blocks handed to timelords connected to this node. `origin` is `local` (this node's farmer signed it) or `relayed`; `result` is `sent` or `no_timelord_peer`. Having no timelord peer loses nothing: the block still reaches the network's timelords through full-node peers |
 | `fullnode_current_signage_point` | gauge | Latest accepted SP index (0-63) — the within-slot heartbeat |
 | `fullnode_signage_points_total` | counter | Signage points accepted since startup |
 | `fullnode_last_reorg_depth` | gauge | Depth of the most recent reorg (0 = none observed) |

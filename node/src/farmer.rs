@@ -13,6 +13,7 @@ use dg_xch_core::blockchain::signage_point::SignagePoint;
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::blockchain::subslot_bundle::SubSlotBundle;
 use dg_xch_core::blockchain::unfinished_block::UnfinishedBlock;
+use dg_xch_core::consensus::block_brand::BlockBrand;
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::consensus::pot_iterations::{
     calculate_ip_iters, calculate_iterations_quality_for_proof_at_height, calculate_sp_iters,
@@ -631,6 +632,8 @@ pub fn assemble_candidate(
     timestamp: u64,
     // The candidate's `pos_ss_cc_challenge_hash`.
     cc_challenge_hash: Bytes32,
+    // The operator's brand for the blocks this node produces, None to leave them unbranded.
+    brand: Option<&BlockBrand>,
 ) -> Option<(UnfinishedBlock, RequestSignedValues)> {
     // Index 0 nulls the VDFs; index > 0 carries the real signage-point VDFs/proofs into the
     // reward block + unfinished block.
@@ -685,6 +688,10 @@ pub fn assemble_candidate(
         farmer_sigs,
     )
     .ok()?;
+    // The brand goes on before the farmer is asked to sign: the hash it signs below covers it.
+    if let Some(brand) = brand {
+        brand.apply(&mut block.foliage.foliage_block_data);
+    }
 
     block.authorization = declare.authorization.clone();
     if let Some(auth) = block.authorization.as_mut() {

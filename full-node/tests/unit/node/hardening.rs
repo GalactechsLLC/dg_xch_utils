@@ -28,6 +28,7 @@ pub(super) async fn node() -> (tempfile::TempDir, Arc<FullNode<SqliteStore>>) {
         trusted_cidrs: Vec::new(),
         rpc_tls: crate::config::RpcTlsMode::Local,
         debug_endpoints: false,
+        block_brand: None,
     })
     .await
     .unwrap();

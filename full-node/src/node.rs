@@ -1,4 +1,5 @@
 use crate::config::{Backend, Config};
+use farmed::{FarmedBlocks, FarmedKey};
 use crate::metrics::{HealthState, MetricsSources, ProducerMetrics};
 use crate::rpc::Node;
 use crate::trust::TrustPolicy;
@@ -18,6 +19,7 @@ use dg_xch_core::blockchain::tx_status::TXStatus;
 use dg_xch_core::blockchain::unfinished_block::UnfinishedBlock;
 use dg_xch_core::blockchain::unfinished_header_block::UnfinishedHeaderBlock;
 use dg_xch_core::blockchain::weight_proof::WeightProof;
+use dg_xch_core::consensus::block_brand::BlockBrand;
 use dg_xch_core::consensus::block_generator::GeneratorReference;
 use dg_xch_core::consensus::block_header_validation::{
     ValidationState, validate_unfinished_header_block,
@@ -114,6 +116,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, RwLock, mpsc, oneshot};
 
 mod candidate_builder;
+mod farmed;
 mod listeners;
 mod notifications;
 mod peer_api;
@@ -297,9 +300,9 @@ pub struct FullNode<S = SqliteStore> {
     // Block-producer pipeline counters — the
     // first-block funnel, shared with the read-loop StoreApi and rendered on /metrics.
     producer: Arc<ProducerMetrics>,
-    // Header hashes of unfinished blocks WE farmed, recorded at splice time so the follow driver can
-    // count our own block when it confirms (S8). Bounded FIFO shared with the read-loop StoreApi.
-    farmed_headers: Arc<Mutex<VecDeque<Bytes32>>>,
+    // The unfinished blocks our farmers signed, recorded at splice time so the follow driver can
+    // count our own block when it confirms (S8). Bounded; shared with the read-loop StoreApi.
+    farmed: Arc<Mutex<FarmedBlocks>>,
     // Signage-point telemetry: latest accepted SP index + running total.
     sp_current_index: Arc<AtomicU32>,
     signage_points_total: Arc<std::sync::atomic::AtomicU64>,

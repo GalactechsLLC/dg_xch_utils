@@ -55,6 +55,12 @@ pub struct ProducerMetrics {
     pub ub_assembled: AtomicU64,
     /// S8 — a full block confirmed whose header hash matches one of OUR farmed unfinished blocks.
     pub full_block_added: AtomicU64,
+    /// A confirmation of one of OUR farmed blocks that a reorg took back.
+    pub full_block_orphaned: AtomicU64,
+    // `timelord_delivery{origin,result}`: an unfinished block handed to the timelords connected to
+    // us directly. origin: local | relayed. result: sent | no_timelord_peer.
+    timelord_delivery:
+        std::sync::Mutex<std::collections::HashMap<(&'static str, &'static str), u64>>,
     // S1/S2 `declares_validated{result}`: accepted | unknown_signage_point | stale_signage_point |
     // unknown_sub_slot | pospace_verify_fail | not_synced.
     validated: std::sync::Mutex<std::collections::HashMap<&'static str, u64>>,
@@ -120,6 +126,40 @@ impl ProducerMetrics {
     }
     pub fn full_block(&self) {
         self.full_block_added.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn full_block_orphaned(&self) {
+        self.full_block_orphaned.fetch_add(1, Ordering::Relaxed);
+    }
+    /// An unfinished block reached the timelords connected to us directly, or there were none.
+    /// Having none is not a production failure: the network's timelords infuse the block.
+    pub fn timelord_delivery(&self, origin: &'static str, result: &'static str) {
+        *self
+            .timelord_delivery
+            .lock()
+            .expect("producer counter lock")
+            .entry((origin, result))
+            .or_insert(0) += 1;
+    }
+    /// Test/inspection accessor: deliveries recorded for `origin` and `result`.
+    #[must_use]
+    pub fn timelord_delivery_count(&self, origin: &str, result: &str) -> u64 {
+        self.timelord_delivery
+            .lock()
+            .expect("producer counter lock")
+            .iter()
+            .find(|((o, r), _)| *o == origin && *r == result)
+            .map_or(0, |(_, n)| *n)
+    }
+    fn timelord_delivery_counts(&self) -> Vec<(&'static str, &'static str, u64)> {
+        let mut counts: Vec<_> = self
+            .timelord_delivery
+            .lock()
+            .expect("producer counter lock")
+            .iter()
+            .map(|((origin, result), n)| (*origin, *result, *n))
+            .collect();
+        counts.sort_unstable();
+        counts
     }
     fn validated_counts(&self) -> Vec<(&'static str, u64)> {
         sorted_counts(&self.validated)
@@ -544,6 +584,8 @@ pub struct MetricsSnapshot {
     pub producer_signed_values_received: u64,
     pub producer_ub_assembled: u64,
     pub producer_full_blocks: u64,
+    pub producer_full_blocks_orphaned: u64,
+    pub producer_timelord_delivery: Vec<(&'static str, &'static str, u64)>,
     pub producer_validated: Vec<(&'static str, u64)>,
     pub producer_candidates_dropped: Vec<(&'static str, u64)>,
     pub producer_candidates_requeued: Vec<(&'static str, u64)>,
@@ -690,6 +732,11 @@ impl<S: BlockStore + Send + Sync> MetricsSources<S> {
                 .load(Ordering::Relaxed),
             producer_ub_assembled: self.producer.ub_assembled.load(Ordering::Relaxed),
             producer_full_blocks: self.producer.full_block_added.load(Ordering::Relaxed),
+            producer_full_blocks_orphaned: self
+                .producer
+                .full_block_orphaned
+                .load(Ordering::Relaxed),
+            producer_timelord_delivery: self.producer.timelord_delivery_counts(),
             producer_validated: self.producer.validated_counts(),
             producer_candidates_dropped: self.producer.dropped_counts(),
             producer_candidates_requeued: self.producer.requeued_counts(),

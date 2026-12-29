@@ -68,10 +68,11 @@ pub(super) struct StoreApi<S> {
     // Block-producer pipeline counters (the first-block funnel) — shared with FullNode + the
     // driver broadcasts + the /metrics scrape.
     pub(super) producer: Arc<ProducerMetrics>,
-    // Header hashes of unfinished blocks WE farmed (= FullBlock.header_hash = hash of the spliced
-    // foliage), recorded at signed_values splice time so the follow driver can recognise our own block
-    // when it confirms (S8). Bounded FIFO; a farmed block that never confirms just ages out.
-    pub(super) farmed_headers: Arc<Mutex<VecDeque<Bytes32>>>,
+    // The unfinished blocks our farmers signed, recorded at signed_values splice time so the follow
+    // driver can recognise our own block when it confirms (S8). See `farmed`.
+    pub(super) farmed: Arc<Mutex<FarmedBlocks>>,
+    // The operator's brand for the blocks this node produces. See `Config::block_brand`.
+    pub(super) block_brand: Option<BlockBrand>,
     // The wallet coin-state subscription registry (shared with the server's confirm path, which pushes
     // CoinStateUpdate deltas into it). RegisterForPh/CoinUpdates register here and get the delivery
     // receiver the dispatch layer bridges to the socket.
@@ -136,10 +137,6 @@ pub(super) const MAX_DUPLICATE_UNFINISHED_BLOCKS: usize = 3;
 // Transaction-inbox bounds (per-peer queues under an aggregate cap).
 pub(super) const TX_INBOX_CAP: usize = 256;
 pub(super) const TX_INBOX_PER_PEER: usize = 32;
-
-// How many of OUR farmed unfinished-block header hashes to remember for the S8 confirm match. A few
-// slots of candidates is ample; a farmed block that never confirms just ages out of this FIFO.
-pub(super) const FARMED_HEADER_CAP: usize = 256;
 
 // The wall-clock budget for assembling a block generator from the mempool on a winning declare —
 // `block_creation_timeout` config default (2.0s).

@@ -225,32 +225,27 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> StoreApi<S> {
             );
             return;
         }
-        // S5 success — a finished unfinished block. `partial` is the S6/S7 join key; `header` (the hash
-        // of the now-signed foliage) is the FullBlock header hash, recorded so the follow driver counts
-        // this block when it confirms (S8). The foliage is fixed from here — infusion never touches it.
+        // S5 success — a finished unfinished block. It is followed to confirmation by what infusion
+        // leaves alone: the unfinished reward block the signed foliage block data names, and the
+        // digest of that data. The header hash is not known yet, because infusion rewrites the foliage.
         self.producer.ub_assembled();
-        let partial = candidate
-            .reward_chain_block
-            .hash_for_constants(
-                &self
-                    .constants
-                    .proof_rules_for_block_version(candidate.version),
-            )
-            .ok();
-        if let Ok(bytes) = candidate
-            .foliage
-            .to_bytes(dg_xch_serialize::ChiaProtocolVersion::default())
-        {
-            let header = Bytes32::from(dg_xch_core::utils::hash_256(bytes));
-            let mut farmed = self.farmed_headers.lock().await;
-            farmed.push_back(header);
-            while farmed.len() > FARMED_HEADER_CAP {
-                farmed.pop_front();
-            }
-        }
-        debug!(
-            "farmed unfinished block: signatures spliced, propagating event={} height={} qs={} partial={:?}",
-            "producer.signed.spliced", height, signed.quality_string, partial
+        let key = FarmedKey {
+            unfinished_reward_hash: candidate
+                .foliage
+                .foliage_block_data
+                .unfinished_reward_block_hash,
+            foliage_block_data_hash: fbd_hash,
+        };
+        self.farmed.lock().await.signed(key);
+        info!(
+            "Signed our unfinished block: height={} unfinished_reward_hash={} foliage_block_data_hash={} sp_index={} brand={} event={}",
+            height,
+            key.unfinished_reward_hash,
+            key.foliage_block_data_hash,
+            candidate.reward_chain_block.signage_point_index,
+            BlockBrand::detect(&candidate.foliage.foliage_block_data)
+                .map_or_else(|| "none".to_string(), |brand| brand.to_string()),
+            "producer.signed.spliced"
         );
         let mut inbox = self.ub_inbox.lock().await;
         if inbox.len() < SP_INBOX_CAP {

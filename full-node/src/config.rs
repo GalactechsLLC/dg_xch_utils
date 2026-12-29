@@ -1,3 +1,4 @@
+use dg_xch_core::consensus::block_brand::BlockBrand;
 use dg_xch_core::consensus::chain_definition::{ChainDefinition, ChainSelection, ResolvedChain};
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_p2p::P2pSettings;
@@ -127,6 +128,10 @@ pub struct Config {
     pub rpc: SocketAddr,
     pub rpc_tls: RpcTlsMode,
     pub debug_endpoints: bool,
+    /// `--block-brand`: the brand written into the blocks this node produces for its farmers.
+    /// [`Config::build`] sets the standard brand; `None` leaves blocks unbranded. Blocks from other
+    /// nodes are never touched.
+    pub block_brand: Option<BlockBrand>,
     pub introducer: Option<(String, u16)>,
     pub manual_peers: Vec<(String, u16)>,
     pub advertise: Option<SocketAddr>,
@@ -346,6 +351,7 @@ impl Config {
             trusted_cidrs: trusted_cidrs.to_vec(),
             rpc_tls: RpcTlsMode::default(),
             debug_endpoints: false,
+            block_brand: Some(BlockBrand::standard()),
         };
         config.normalize_manual_peers()?;
         Ok(config)

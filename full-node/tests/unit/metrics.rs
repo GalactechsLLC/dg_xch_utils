@@ -452,7 +452,9 @@ fn render_exposes_all_series_with_values() {
         producer_ub_assembled: 22,
         producer_full_blocks: 11,
         producer_validated: vec![("accepted", 50), ("pospace_verify_fail", 4)],
-        producer_candidates_dropped: vec![("no_timelord_peer", 6), ("ub_prev_unknown", 2)],
+        producer_full_blocks_orphaned: 1,
+        producer_timelord_delivery: vec![("local", "no_timelord_peer", 6), ("relayed", "sent", 4)],
+        producer_candidates_dropped: vec![("ub_inbox_full", 6), ("ub_prev_unknown", 2)],
         producer_candidates_requeued: vec![("ub_prev_store_error", 3)],
         producer_ub_broadcast: vec![("timelord", 9)],
     };
@@ -508,6 +510,14 @@ fn render_exposes_all_series_with_values() {
     assert!(text.contains("fullnode_producer_signed_values_received_total 33"));
     assert!(text.contains("fullnode_producer_ub_assembled_total 22"));
     assert!(text.contains("fullnode_producer_full_blocks_total 11"));
+    assert!(text.contains("fullnode_producer_full_blocks_orphaned_total 1"));
+    assert!(text.contains(
+        "fullnode_producer_timelord_delivery_total{origin=\"local\",result=\"no_timelord_peer\"} 6"
+    ));
+    assert!(text.contains(
+        "fullnode_producer_timelord_delivery_total{origin=\"relayed\",result=\"sent\"} 4"
+    ));
+    assert!(!text.contains("reason=\"no_timelord_peer\""));
     assert!(text.contains("fullnode_producer_declares_validated_total{result=\"accepted\"} 50"));
     assert!(
         text.contains(
@@ -515,7 +525,7 @@ fn render_exposes_all_series_with_values() {
         )
     );
     assert!(
-        text.contains("fullnode_producer_candidates_dropped_total{reason=\"no_timelord_peer\"} 6")
+        text.contains("fullnode_producer_candidates_dropped_total{reason=\"ub_inbox_full\"} 6")
     );
     assert!(text.contains("fullnode_producer_ub_broadcast_total{peer_type=\"timelord\"} 9"));
     assert!(text.contains("fullnode_net_messages_in_total{msg=\"new_peak\"} 7"));
