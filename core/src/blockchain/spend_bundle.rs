@@ -1,8 +1,8 @@
 use crate::blockchain::coin::Coin;
 use crate::blockchain::coin_spend::CoinSpend;
-use crate::blockchain::condition_with_args::{
-    ConditionWithArgs, conditions_without_remark_arguments,
-};
+use crate::blockchain::condition_with_args::ConditionWithArgs;
+#[cfg(feature = "bls")]
+use crate::blockchain::condition_with_args::conditions_without_remark_arguments;
 #[cfg(feature = "bls")]
 use crate::blockchain::condition_with_args::{Message, MessageArgs};
 #[cfg(feature = "bls")]
