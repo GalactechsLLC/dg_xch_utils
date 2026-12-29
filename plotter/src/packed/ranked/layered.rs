@@ -51,6 +51,8 @@ pub(super) fn shape(
     // at least two blocks per worker to stay inside split's 4 bytes
     // per label for counts, wire and scratch. A single block needs
     // under 6 MiB of scratch and fits the fixed 16 MiB allowance.
+    // At k28 each worker gets eight blocks. The optional list search
+    // adds 10 MiB per worker, still within those 32 MiB.
     let blocks = counts.len() / rules.labels;
     let stride = blocks.div_ceil(32).max(2).min(blocks);
     counts
