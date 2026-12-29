@@ -251,9 +251,71 @@ pub(crate) fn inspect(input: &mut (impl Read + Seek), file_bytes: u64) -> Result
     })
 }
 
+/// Regions between two checkpoints of a group's size list.
+const STRIDE: usize = if cfg!(test) { 1 << 8 } else { 1 << 12 };
+/// Checkpoint sets kept for reopened files. One K28 set takes about 16 KiB.
+const CACHED_GROUPS: usize = 4096;
+
+/// The size list is Rice coded, so a region's offset is only known after
+/// every size before it. Checkpoints let a reader decode from the nearest
+/// multiple of [STRIDE] and read only that part of the list.
+struct Checkpoints {
+    // Payload offset of every STRIDE-th region, then the end of the payload.
+    payload: Vec<u64>,
+    // Bit position of that region's size within the list.
+    bits: Vec<u64>,
+}
+
+// Group ID, size, member count, file length and list offset.
+type GroupKey = ([u8; 32], u8, u16, u64, u64);
+
+#[derive(Default)]
+struct CheckpointCache {
+    groups: std::collections::HashMap<GroupKey, Arc<Checkpoints>>,
+    order: std::collections::VecDeque<GroupKey>,
+}
+
+static CHECKPOINTS: std::sync::LazyLock<std::sync::Mutex<CheckpointCache>> =
+    std::sync::LazyLock::new(Default::default);
+
 pub(crate) struct Directory {
-    offsets: Vec<u64>,
+    points: Arc<Checkpoints>,
+    index_offset: u64,
+    chunks: usize,
+    group_size: u16,
     table: Arc<DTable>,
+}
+
+/// Decode one region size and return the offset where the region ends.
+#[inline]
+fn next_offset(
+    bits: &mut Bits,
+    (expected, rice): (u64, u32),
+    offset: u64,
+    index_offset: u64,
+) -> Result<u64, Error> {
+    let (field, quotient) = bits.field_and_unary(rice + 1)?;
+    let magnitude = (quotient << rice) | (field >> 1);
+    let size = if field & 1 != 0 {
+        expected.checked_sub(magnitude)
+    } else {
+        expected.checked_add(magnitude)
+    }
+    .filter(|s| *s > 0)
+    .ok_or_else(|| invalid("invalid group chunk size"))?;
+    offset
+        .checked_add(size)
+        .filter(|o| *o <= index_offset)
+        .ok_or_else(|| invalid("group chunk outside payload"))
+}
+
+fn decoding_table() -> Result<Arc<DTable>, Error> {
+    static TABLE: std::sync::OnceLock<Arc<DTable>> = std::sync::OnceLock::new();
+    if let Some(table) = TABLE.get() {
+        return Ok(table.clone());
+    }
+    let table = Arc::new(build_dtable(&normalized_counts(), MAX_SYMBOL, LOG)?);
+    Ok(TABLE.get_or_init(|| table).clone())
 }
 
 /// Absolute fragment values, grouped by member in the order stored on disk.
@@ -280,6 +342,9 @@ impl GroupChunk {
 }
 
 impl Directory {
+    /// Open a group's size list. The first open of a file decodes the whole
+    /// list and checks that it covers the payload. Later opens of the same
+    /// group reuse its checkpoints and read nothing here.
     pub(crate) fn load(
         input: &mut (impl Read + Seek),
         info: &PlotInfo,
@@ -291,42 +356,135 @@ impl Directory {
             .file_bytes
             .checked_sub(index_offset)
             .ok_or_else(|| invalid("group index past end of file"))?;
-        let count = info.chunks + 1;
-        if index_bytes.saturating_add(count * 8) + 65536 > budget {
+        if index_bytes.saturating_add((info.chunks + 1) * 8) + 65536 > budget {
             return Err(invalid("plot group index exceeds memory budget"));
         }
+        let key = (
+            info.group_id
+                .ok_or_else(|| invalid("missing plot group ID"))?,
+            info.k,
+            info.group_size,
+            info.file_bytes,
+            index_offset,
+        );
+        let cached = CHECKPOINTS
+            .lock()
+            .ok()
+            .and_then(|cache| cache.groups.get(&key).cloned());
+        let points = match cached {
+            Some(points) => points,
+            None => {
+                let points = Arc::new(Self::scan(input, info, index_offset)?);
+                if let Ok(mut cache) = CHECKPOINTS.lock()
+                    && cache.groups.insert(key, points.clone()).is_none()
+                {
+                    cache.order.push_back(key);
+                    if cache.order.len() > CACHED_GROUPS
+                        && let Some(oldest) = cache.order.pop_front()
+                    {
+                        cache.groups.remove(&oldest);
+                    }
+                }
+                points
+            }
+        };
+        Ok(Self {
+            points,
+            index_offset,
+            chunks: usize::try_from(info.chunks).map_err(Error::other)?,
+            group_size: info.group_size,
+            table: decoding_table()?,
+        })
+    }
+
+    /// Decode every region size and check that they cover the payload exactly.
+    pub(crate) fn verify(input: &mut (impl Read + Seek), info: &PlotInfo) -> Result<(), Error> {
+        input.seek(SeekFrom::Start(42))?;
+        let index_offset = crate::read_u64(input)?;
+        Self::scan(input, info, index_offset).map(|_| ())
+    }
+
+    fn scan(
+        input: &mut (impl Read + Seek),
+        info: &PlotInfo,
+        index_offset: u64,
+    ) -> Result<Checkpoints, Error> {
+        let index_bytes = info
+            .file_bytes
+            .checked_sub(index_offset)
+            .ok_or_else(|| invalid("group index past end of file"))?;
         input.seek(SeekFrom::Start(index_offset))?;
         let len = usize::try_from(index_bytes).map_err(Error::other)?;
         let mut bytes = allocate(len)?;
         bytes.resize(len, 0);
         input.read_exact(&mut bytes)?;
         let mut bits = Bits::new(&bytes);
-        let (expected, rice) = index_params(info.group_size);
-        let mut offsets = allocate(count as usize)?;
+        let params = index_params(info.group_size);
+        let chunks = usize::try_from(info.chunks).map_err(Error::other)?;
+        let mut payload = allocate(chunks / STRIDE + 2)?;
+        let mut marks = allocate(chunks / STRIDE + 2)?;
         let mut offset = HEADER_BYTES + if info.portable { 112 } else { 128 };
-        offsets.push(offset);
-        for _ in 0..info.chunks {
-            let (field, quotient) = bits.field_and_unary(rice + 1)?;
-            let magnitude = (quotient << rice) | (field >> 1);
-            let size = if field & 1 != 0 {
-                expected.checked_sub(magnitude)
-            } else {
-                expected.checked_add(magnitude)
+        for chunk in 0..chunks {
+            if chunk % STRIDE == 0 {
+                payload.push(offset);
+                marks.push(bits.position as u64);
             }
-            .filter(|s| *s > 0)
-            .ok_or_else(|| invalid("invalid group chunk size"))?;
-            offset = offset
-                .checked_add(size)
-                .filter(|o| *o <= index_offset)
-                .ok_or_else(|| invalid("group chunk outside payload"))?;
-            offsets.push(offset);
+            offset = next_offset(&mut bits, params, offset, index_offset)?;
         }
+        payload.push(offset);
+        marks.push(bits.position as u64);
         bits.finish()?;
         if offset != index_offset {
             return Err(invalid("group chunk sizes do not cover the payload"));
         }
-        let table = Arc::new(build_dtable(&normalized_counts(), MAX_SYMBOL, LOG)?);
-        Ok(Self { offsets, table })
+        Ok(Checkpoints {
+            payload,
+            bits: marks,
+        })
+    }
+
+    /// The offsets bounding `count` regions from `first`: one more than `count`.
+    /// Reads only the part of the size list between two checkpoints.
+    fn offsets(
+        &self,
+        input: &mut (impl Read + Seek),
+        first: usize,
+        count: usize,
+    ) -> Result<Vec<u64>, Error> {
+        let end = first
+            .checked_add(count)
+            .filter(|end| *end <= self.chunks && count > 0)
+            .ok_or_else(|| invalid("group chunk out of range"))?;
+        let from = first / STRIDE;
+        let to = end.div_ceil(STRIDE).min(self.points.bits.len() - 1);
+        let start_bit = self.points.bits[from];
+        let bytes = start_bit / 8..self.points.bits[to].div_ceil(8);
+        let len = usize::try_from(bytes.end - bytes.start).map_err(Error::other)?;
+        let mut list = allocate(len)?;
+        list.resize(len, 0);
+        input.seek(SeekFrom::Start(self.index_offset + bytes.start))?;
+        input.read_exact(&mut list)?;
+        let mut bits = Bits::new(&list);
+        bits.position = (start_bit % 8) as usize;
+        let params = index_params(self.group_size);
+        let mut offset = self.points.payload[from];
+        for _ in from * STRIDE..first {
+            offset = next_offset(&mut bits, params, offset, self.index_offset)?;
+        }
+        let mut offsets = allocate(count + 1)?;
+        offsets.push(offset);
+        for _ in 0..count {
+            offset = next_offset(&mut bits, params, offset, self.index_offset)?;
+            offsets.push(offset);
+        }
+        // A file that differs from the one first scanned shows here.
+        if (end % STRIDE == 0 || end == self.chunks) && offset != self.points.payload[to] {
+            return Err(invalid("group chunk sizes do not cover the payload"));
+        }
+        if end == self.chunks {
+            bits.finish()?;
+        }
+        Ok(offsets)
     }
 
     /// Sequential conversion can decode many adjacent regions from one read.
@@ -340,20 +498,19 @@ impl Directory {
         cancelled: &AtomicBool,
     ) -> Result<Vec<GroupChunk>, Error> {
         check_cancelled(cancelled)?;
-        let offsets = self
-            .offsets
-            .get(first..)
-            .filter(|s| s.len() >= 2)
-            .ok_or_else(|| invalid("standard batch starts outside plot"))?;
-        let origin = offsets[0];
         let limit = 8192usize
             .div_ceil(info.group_size as usize)
-            .min(offsets.len() - 1);
+            .min(self.chunks.saturating_sub(first));
+        if limit == 0 {
+            return Err(invalid("standard batch starts outside plot"));
+        }
+        let offsets = self.offsets(input, first, limit)?;
+        let origin = offsets[0];
         let count = offsets[1..=limit]
             .partition_point(|&end| end - origin <= 4 << 20)
             .max(1);
         let size = offsets[count] - origin;
-        let scratch = budget.saturating_sub(65536 + self.offsets.len() as u64 * 8);
+        let scratch = budget.saturating_sub(65536 + (self.chunks as u64 + 1) * 8);
         let bounds = count as u64 * (u64::from(info.group_size) + 1) * size_of::<usize>() as u64;
         if size.saturating_mul(10).saturating_add(bounds) > scratch {
             return Err(invalid("standard input exceeds conversion memory"));
@@ -403,13 +560,9 @@ impl Directory {
         member: Option<u16>,
         budget: u64,
     ) -> Result<Option<GroupChunk>, Error> {
-        let pair = self
-            .offsets
-            .get(chunk..)
-            .and_then(|tail| tail.get(..2))
-            .ok_or_else(|| invalid("group chunk out of range"))?;
+        let pair = self.offsets(input, chunk, 1)?;
         let size = pair[1] - pair[0];
-        let scratch_budget = budget.saturating_sub(65536 + self.offsets.len() as u64 * 8);
+        let scratch_budget = budget.saturating_sub(65536 + (self.chunks as u64 + 1) * 8);
         // A decoded high byte requires at least k-7 suffix bits; the two
         // decoded vectors together use at most nine bytes per high byte.
         let bounds = if member.is_none() {
@@ -534,6 +687,7 @@ struct Encoder {
     ans: Vec<u8>,
     payload: Vec<u8>,
     sizes: Vec<u64>,
+    offset: u64,
 }
 
 impl Encoder {
@@ -573,27 +727,224 @@ impl Encoder {
                     .checked_sub(prev)
                     .ok_or_else(|| invalid("unsorted group fragments"))?;
                 prev = v;
-                let upper = delta >> low_bits;
-                self.high.push((upper % 178) as u8);
-                self.low.field_and_unary(delta, low_bits, upper / 178)?;
+                self.delta(delta, low_bits)?;
             }
-            self.low.finish();
-            compress_using_ctable_into(&self.high, table, &mut self.ans)?;
-            if self.ans.is_empty() {
-                return Err(invalid("group chunk has too few fragments for FSE"));
-            }
-            let start = self.payload.len();
-            let mut len = self.ans.len();
-            while len >= 128 {
-                self.payload.push((len as u8) | 128);
-                len >>= 7;
-            }
-            self.payload.push(len as u8);
-            self.payload.extend_from_slice(&self.ans);
-            self.payload.extend_from_slice(&self.low.bytes);
-            self.sizes.push((self.payload.len() - start) as u64);
+            self.finish_region(table)?;
         }
         Ok(())
+    }
+
+    #[inline]
+    fn delta(&mut self, delta: u64, low_bits: u32) -> Result<(), Error> {
+        let upper = delta >> low_bits;
+        self.high.push((upper % 178) as u8);
+        self.low.field_and_unary(delta, low_bits, upper / 178)
+    }
+
+    fn finish_region(&mut self, table: &CTable) -> Result<(), Error> {
+        self.low.finish();
+        compress_using_ctable_into(&self.high, table, &mut self.ans)?;
+        if self.ans.is_empty() {
+            return Err(invalid("group chunk has too few fragments for FSE"));
+        }
+        let start = self.payload.len();
+        let mut len = self.ans.len();
+        while len >= 128 {
+            self.payload.push((len as u8) | 128);
+            len >>= 7;
+        }
+        self.payload.push(len as u8);
+        self.payload.extend_from_slice(&self.ans);
+        self.payload.extend_from_slice(&self.low.bytes);
+        self.sizes.push((self.payload.len() - start) as u64);
+        Ok(())
+    }
+
+    /// Encode a run of regions directly from each member's packed fragments.
+    /// A member's values move up by its index times the region span, so only
+    /// the first delta of each member depends on the member before it.
+    fn encode_members(
+        &mut self,
+        members: &[GroupMember],
+        chunks: std::ops::Range<u64>,
+        k: u8,
+        table: &CTable,
+        cancelled: &AtomicBool,
+    ) -> Result<(), Error> {
+        self.payload.clear();
+        self.sizes.clear();
+        let low_bits = u32::from(k - 8);
+        let span = 1u64 << (k + 6);
+        let limit = max_chunk_fragments(k, members.len() as u16);
+        for chunk in chunks {
+            check_cancelled(cancelled)?;
+            self.high.clear();
+            self.low.bytes.clear();
+            // Distance from the previous member's last value to this member's origin.
+            let mut bias = 0u64;
+            for member in members {
+                let mut last = None;
+                for (bucket, lows) in member.region(chunk) {
+                    for &low in lows {
+                        let value = bucket | u64::from(low);
+                        match last {
+                            None => self.delta(value + bias, low_bits)?,
+                            Some(prev) if value == prev => continue,
+                            Some(prev) => self.delta(
+                                value
+                                    .checked_sub(prev)
+                                    .ok_or_else(|| invalid("unsorted group fragments"))?,
+                                low_bits,
+                            )?,
+                        }
+                        last = Some(value);
+                    }
+                }
+                let Some(last) = last else {
+                    return Err(invalid("plot group region missing member fragments"));
+                };
+                bias = span - last;
+                if self.high.len() > limit {
+                    return Err(invalid("group chunk has too many distinct fragments"));
+                }
+            }
+            self.finish_region(table)?;
+        }
+        Ok(())
+    }
+}
+
+/// Ask for huge pages under a large reservation that is about to be filled.
+/// Gigabytes of small pages are slow to fault in and to release.
+fn huge_pages(rows: &mut Vec<u32>) {
+    #[cfg(target_os = "linux")]
+    {
+        const HUGE: usize = 2 << 20;
+        let start = rows.as_mut_ptr().cast::<u8>();
+        let skip = start.align_offset(HUGE);
+        let bytes = rows.capacity() * size_of::<u32>();
+        if skip < bytes && (bytes - skip) / HUGE > 0 {
+            // SAFETY: whole pages inside this allocation. The hint is optional.
+            let _ = unsafe {
+                rustix::mm::madvise(
+                    start.add(skip).cast(),
+                    (bytes - skip) / HUGE * HUGE,
+                    rustix::mm::Advice::LinuxHugepage,
+                )
+            };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = rows;
+}
+
+/// One member's sorted fragments, held until the whole group is written.
+/// Each fragment keeps its low 32 bits. An index of bucket boundaries
+/// supplies the rest, which roughly halves the memory of 64-bit fragments.
+pub struct GroupMember {
+    params: ProofParams,
+    // Bits kept per fragment: the region offset, or its low 32 bits.
+    shift: u32,
+    starts: Vec<u32>,
+    lows: Vec<u32>,
+}
+
+impl GroupMember {
+    /// Memory retained by a member of this plot size, with room for the
+    /// usual variation in fragment count.
+    pub fn expected_bytes(k: u8) -> u64 {
+        let shift = (u32::from(k) + 6).min(32);
+        let rows = 4u64 << k;
+        rows + (4u64 << (2 * u32::from(k) - shift)) + (rows / 8).min(32 << 20)
+    }
+
+    pub fn memory_bytes(&self) -> u64 {
+        (self.starts.capacity() + self.lows.capacity()) as u64 * 4
+    }
+
+    pub fn params(&self) -> &ProofParams {
+        &self.params
+    }
+
+    pub fn from_plot(
+        plot: dg_xch_pos2::compact::CompactPlot,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, Error> {
+        Self::from_sorted(plot.params().clone(), plot.fragments(), cancelled)
+    }
+
+    /// Check that the fragments are sorted and in range, then pack them.
+    pub fn from_sorted(
+        params: ProofParams,
+        fragments: &[u64],
+        cancelled: &AtomicBool,
+    ) -> Result<Self, Error> {
+        const BUCKETS_PER_JOB: usize = 1 << 14;
+        const ROWS_PER_JOB: usize = 1 << 16;
+        check_cancelled(cancelled)?;
+        let k = u32::from(params.k());
+        let shift = (k + 6).min(32);
+        let maximum = u64::MAX >> (64 - 2 * k);
+        let stopped = || cancelled.load(std::sync::atomic::Ordering::Relaxed);
+        if fragments.len() > u32::MAX as usize
+            || fragments.last().is_some_and(|&last| last > maximum)
+            || fragments
+                .par_chunks(ROWS_PER_JOB)
+                .enumerate()
+                .any(|(job, rows)| {
+                    stopped()
+                        || (job > 0 && fragments[job * ROWS_PER_JOB - 1] > rows[0])
+                        || rows.windows(2).any(|pair| pair[0] > pair[1])
+                })
+        {
+            check_cancelled(cancelled)?;
+            return Err(invalid(
+                "group member fragments are unsorted or exceed the plot size",
+            ));
+        }
+        let buckets = 1usize << (2 * k - shift);
+        let mut starts: Vec<u32> = allocate(buckets + 1)?;
+        starts.resize(buckets + 1, fragments.len() as u32);
+        starts[..buckets]
+            .par_chunks_mut(BUCKETS_PER_JOB)
+            .enumerate()
+            .for_each(|(job, starts)| {
+                let first = (job * BUCKETS_PER_JOB) as u64;
+                let mut position = fragments.partition_point(|&v| v >> shift < first);
+                for (bucket, start) in (first..).zip(starts) {
+                    *start = position as u32;
+                    position += fragments[position..]
+                        .iter()
+                        .take_while(|&&v| v >> shift == bucket)
+                        .count();
+                }
+            });
+        check_cancelled(cancelled)?;
+        let mut lows: Vec<u32> = allocate(fragments.len())?;
+        huge_pages(&mut lows);
+        fragments
+            .par_iter()
+            .map(|&v| v as u32 & (u32::MAX >> (32 - shift)))
+            .collect_into_vec(&mut lows);
+        Ok(Self {
+            params,
+            shift,
+            starts,
+            lows,
+        })
+    }
+
+    /// The fragments of one region as offsets from its origin: each
+    /// bucket's high bits and the low bits of its fragments.
+    #[inline]
+    fn region(&self, chunk: u64) -> impl Iterator<Item = (u64, &[u32])> {
+        let per_region = u32::from(self.params.k()) + 6 - self.shift;
+        let first = (chunk << per_region) as usize;
+        (0..1usize << per_region).map(move |bucket| {
+            let rows =
+                self.starts[first + bucket] as usize..self.starts[first + bucket + 1] as usize;
+            ((bucket as u64) << self.shift, &self.lows[rows])
+        })
     }
 }
 
@@ -855,6 +1206,149 @@ pub(crate) fn write_sorted(
             emit(&current[..jobs.min(regions)])
         },
     )
+}
+
+/// Output that accepts writes at independent offsets from several threads.
+pub trait PositionedWrite: Sync {
+    fn write_all_at(&self, bytes: &[u8], offset: u64) -> Result<(), Error>;
+}
+
+impl PositionedWrite for std::fs::File {
+    fn write_all_at(&self, bytes: &[u8], offset: u64) -> Result<(), Error> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::FileExt::write_all_at(self, bytes, offset)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let (mut bytes, mut offset) = (bytes, offset);
+            while !bytes.is_empty() {
+                let n = self.seek_write(bytes, offset)?;
+                if n == 0 {
+                    return Err(Error::from(std::io::ErrorKind::WriteZero));
+                }
+                bytes = &bytes[n..];
+                offset += n as u64;
+            }
+            Ok(())
+        }
+    }
+}
+
+// About 2 MiB of payload per encoder, whatever the group size.
+const MEMBER_FRAGMENTS_PER_JOB: usize = 1 << 19;
+
+/// Write a group from every member's packed fragments and return the file
+/// length. Encoders work on
+/// contiguous runs of regions and write their own payload, while the caller
+/// assigns offsets and builds the directory in region order. One window of
+/// encoded payload is written while the next is being encoded.
+pub fn write_members(
+    output: &impl PositionedWrite,
+    params: &ProofParams,
+    meta_group: u8,
+    memo: &[u8],
+    members: &[GroupMember],
+    cancelled: &AtomicBool,
+) -> Result<u64, Error> {
+    check_cancelled(cancelled)?;
+    let group_size = u16::try_from(members.len())
+        .ok()
+        .filter(|size| *size > 0)
+        .ok_or_else(|| invalid("invalid plot group size"))?;
+    let k = params.k();
+    let chunks = 1u64 << (k - 6);
+    if members
+        .iter()
+        .any(|member| member.params.k() != k || member.lows.is_empty())
+    {
+        return Err(invalid("plot group member is empty or has another size"));
+    }
+    let header = |offset: u64| {
+        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(HEADER_BYTES as usize + 128));
+        write_header(
+            &mut *bytes,
+            MAGIC,
+            params,
+            meta_group,
+            group_size,
+            memo,
+            offset,
+        )?;
+        Ok::<_, Error>(bytes)
+    };
+    output.write_all_at(&header(0)?, 0)?;
+    let table = build_ctable(&normalized_counts(), MAX_SYMBOL, LOG)?;
+    let (expected, rice) = index_params(group_size);
+    let jobs = rayon::current_num_threads().clamp(1, MAX_SORTED_ENCODERS);
+    let regions = (MEMBER_FRAGMENTS_PER_JOB / 64 / members.len()).max(1) as u64;
+    let mut storage = allocate(2 * jobs)?;
+    storage.resize_with(2 * jobs, Encoder::default);
+    let (mut current, mut next) = storage.split_at_mut(jobs);
+    let encode = |start: u64, encoders: &mut [Encoder]| {
+        let stop = (start + regions * encoders.len() as u64).min(chunks);
+        let active = (stop - start).div_ceil(regions) as usize;
+        encoders[..active]
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(i, encoder)| {
+                let first = start + i as u64 * regions;
+                let run = first..(first + regions).min(stop);
+                encoder.encode_members(members, run, k, &table, cancelled)
+            })?;
+        Ok::<_, Error>(active)
+    };
+    let write = |encoders: &[Encoder]| {
+        encoders
+            .par_iter()
+            .try_for_each(|encoder| output.write_all_at(&encoder.payload, encoder.offset))
+    };
+    let mut offset = HEADER_BYTES + memo.len() as u64;
+    let mut index = Writer::default();
+    index
+        .bytes
+        .try_reserve(chunks as usize * 2)
+        .map_err(Error::other)?;
+    let mut place = |encoders: &mut [Encoder]| {
+        for encoder in encoders {
+            encoder.offset = offset;
+            offset = offset
+                .checked_add(encoder.payload.len() as u64)
+                .ok_or_else(|| invalid("group index offset overflow"))?;
+            for &size in &encoder.sizes {
+                index_size(&mut index, size, expected, rice)?;
+            }
+        }
+        Ok::<_, Error>(())
+    };
+    let profile = std::env::var_os("DGX_POS2_PROFILE").map(|_| std::time::Instant::now());
+    let mut active = encode(0, current)?;
+    let mut start = regions * active as u64;
+    loop {
+        place(&mut current[..active])?;
+        if start >= chunks {
+            write(&current[..active])?;
+            break;
+        }
+        let (written, encoded) = rayon::join(|| write(&current[..active]), || encode(start, next));
+        written?;
+        active = encoded?;
+        start += regions * active as u64;
+        std::mem::swap(&mut current, &mut next);
+    }
+    check_cancelled(cancelled)?;
+    index.finish();
+    output.write_all_at(&index.bytes, offset)?;
+    output.write_all_at(&header(offset)?, 0)?;
+    if let Some(started) = profile {
+        eprintln!(
+            "pos2_group_write members={group_size} encoders={jobs} regions_per_encoder={regions} bytes={} seconds={:.3}",
+            offset + index.bytes.len() as u64,
+            started.elapsed().as_secs_f64()
+        );
+    }
+    Ok(offset + index.bytes.len() as u64)
 }
 
 fn encode_sorted_batch(
@@ -1172,6 +1666,129 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct Positioned(std::sync::Mutex<Vec<u8>>);
+
+    impl PositionedWrite for Positioned {
+        fn write_all_at(&self, bytes: &[u8], offset: u64) -> Result<(), Error> {
+            let mut data = self.0.lock().unwrap();
+            let end = offset as usize + bytes.len();
+            if data.len() < end {
+                data.resize(end, 0);
+            }
+            data[offset as usize..end].copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn member_writer_matches_the_streaming_writer_for_every_group_size() {
+        let memo = memo();
+        let id =
+            crate::group_id_for_profile(&memo, 2, crate::SignatureProfile::Bls12381Aug).unwrap();
+        let params = ProofParams::for_group(id, 0, 0, 18, 2).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let span = 1u64 << 24;
+        // Members differ in density. Each region repeats its first fragment,
+        // and member zero of region zero starts exactly at the origin.
+        let region = |member: u64, chunk: u64| {
+            let count = 40 + (chunk * 7 + member * 13) % 90;
+            std::iter::once(member.min(1) * 5 + chunk % 3)
+                .chain((0..count).map(move |i| member.min(1) * 5 + chunk % 3 + i * (span / count)))
+                .map(move |v| v + chunk * span)
+        };
+        for size in [1u64, 2, 5] {
+            let members: Vec<Vec<u64>> = (0..size)
+                .map(|member| (0..4096).flat_map(|chunk| region(member, chunk)).collect())
+                .collect();
+            let mut expected = TestOutput::default();
+            write(
+                &mut expected,
+                &params,
+                0,
+                size as u16,
+                &memo,
+                &cancelled,
+                |chunk, values| {
+                    for member in 0..size {
+                        values.extend(
+                            region(member, chunk).map(|v| v - chunk * span + member * span),
+                        );
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let pack = |rows: &[u64]| GroupMember::from_sorted(params.clone(), rows, &cancelled);
+            let slices: Vec<GroupMember> = members.iter().map(|rows| pack(rows).unwrap()).collect();
+            for threads in [1, 3] {
+                let actual = Positioned::default();
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap()
+                    .install(|| write_members(&actual, &params, 0, &memo, &slices, &cancelled))
+                    .unwrap();
+                assert!(actual.0.into_inner().unwrap() == *expected.inner.get_ref());
+            }
+        }
+        // Every member needs a fragment in every region, in sorted order.
+        let pack = |rows: &[u64]| GroupMember::from_sorted(params.clone(), rows, &cancelled);
+        let full: Vec<u64> = (0..4096).flat_map(|chunk| region(0, chunk)).collect();
+        let sparse: Vec<u64> = full.iter().copied().filter(|v| v / span != 77).collect();
+        let mut unsorted = full.clone();
+        unsorted.swap(1000, 1001);
+        assert!(pack(&unsorted).is_err());
+        assert!(pack(&[1 << 36]).is_err());
+        for bad in [&sparse[..], &[][..]] {
+            let output = Positioned::default();
+            let members = [pack(&full).unwrap(), pack(bad).unwrap()];
+            assert!(write_members(&output, &params, 0, &memo, &members, &cancelled).is_err());
+        }
+        let members = [pack(&full).unwrap()];
+        assert!(members[0].memory_bytes() < full.len() as u64 * 5);
+        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        let output = Positioned::default();
+        assert!(write_members(&output, &params, 0, &memo, &members, &cancelled).is_err());
+        assert!(output.0.into_inner().unwrap().is_empty());
+        assert!(pack(&full).is_err());
+    }
+
+    /// K28 fragments are wider than a region's 32 kept bits, so each region
+    /// spans four buckets. Sparse buckets and bucket edges must round-trip.
+    #[test]
+    fn packed_members_keep_every_fragment_across_region_buckets() {
+        let id =
+            crate::group_id_for_profile(&memo(), 2, crate::SignatureProfile::Bls12381Aug).unwrap();
+        let params = ProofParams::for_group(id, 0, 0, 28, 2).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let span = 1u64 << 34;
+        let rows = vec![
+            0,
+            u64::from(u32::MAX),
+            1 << 32,
+            (3 << 32) + 7,
+            span - 1,
+            span,
+            5 * span + (2 << 32),
+            5 * span + (2 << 32),
+            (1 << 56) - 1,
+        ];
+        let member = GroupMember::from_sorted(params, &rows, &cancelled).unwrap();
+        let unpack = |chunk: u64| -> Vec<u64> {
+            member
+                .region(chunk)
+                .flat_map(|(bucket, lows)| lows.iter().map(move |&low| bucket | u64::from(low)))
+                .map(|offset| chunk * span + offset)
+                .collect()
+        };
+        assert_eq!(unpack(0), rows[..5]);
+        assert_eq!(unpack(1), rows[5..6]);
+        assert_eq!(unpack(5), rows[6..8]);
+        assert!(unpack(6).is_empty());
+        assert_eq!(unpack((1 << 22) - 1), rows[8..]);
+    }
+
     #[test]
     fn rejects_impossible_distinct_counts_before_encoding() {
         let mut encoder = Encoder::default();
@@ -1248,16 +1865,64 @@ mod tests {
         assert_eq!(dest.writes, 0);
     }
 
+    /// Regions read through checkpoints must match a decode of the whole
+    /// size list, on a first open and on a cached one. A file whose list
+    /// differs from the cached checkpoints is an error, never wrong data.
+    #[test]
+    fn checkpointed_offsets_match_the_whole_size_list() {
+        let (mut bytes, _) = fixture(3);
+        let info = inspect(&mut Cursor::new(&bytes), bytes.len() as u64).unwrap();
+        let chunks = info.chunks as usize;
+        assert!(chunks > 4 * STRIDE);
+        let mut input = Cursor::new(&bytes);
+        Directory::verify(&mut input, &info).unwrap();
+        let first = Directory::load(&mut input, &info, 1 << 20).unwrap();
+        let all = first.offsets(&mut input, 0, chunks).unwrap();
+        assert_eq!(all.len(), chunks + 1);
+        assert_eq!(*all.last().unwrap(), first.index_offset);
+        let cached = Directory::load(&mut input, &info, 1 << 20).unwrap();
+        assert!(Arc::ptr_eq(&first.points, &cached.points));
+        for (start, count) in [
+            (0, 1),
+            (STRIDE - 1, 1),
+            (STRIDE - 1, 2),
+            (STRIDE, STRIDE),
+            (3 * STRIDE + 17, 300),
+            (chunks - 1, 1),
+        ] {
+            assert_eq!(
+                cached.offsets(&mut input, start, count).unwrap(),
+                all[start..=start + count]
+            );
+        }
+        assert!(cached.offsets(&mut input, chunks, 1).is_err());
+        assert!(cached.offsets(&mut input, 0, 0).is_err());
+        // Swap two neighbouring sizes inside the list. Its length and the
+        // header stay the same, so the cached checkpoints are still found.
+        let list = first.index_offset as usize;
+        let before = bytes.clone();
+        let target = (list + 40..bytes.len() - 8)
+            .find(|&i| bytes[i] != bytes[i + 1])
+            .unwrap();
+        bytes.swap(target, target + 1);
+        assert_ne!(bytes, before);
+        let mut input = Cursor::new(&bytes);
+        assert!(Directory::verify(&mut input, &info).is_err());
+        let stale = Directory::load(&mut input, &info, 1 << 20).unwrap();
+        assert!(Arc::ptr_eq(&first.points, &stale.points));
+        assert!(stale.offsets(&mut input, 0, chunks).is_err());
+    }
+
     #[test]
     fn k18_preencoded_group_matches_canonical_file() {
         let (expected, _) = fixture(1);
         let mut input = Cursor::new(&expected);
         let info = inspect(&mut input, expected.len() as u64).unwrap();
         let directory = Directory::load(&mut input, &info, 1 << 20).unwrap();
-        let start = directory.offsets[0];
-        let end = *directory.offsets.last().unwrap();
-        let offsets: Vec<u32> = directory
-            .offsets
+        let all = directory.offsets(&mut input, 0, directory.chunks).unwrap();
+        let start = all[0];
+        let end = *all.last().unwrap();
+        let offsets: Vec<u32> = all
             .iter()
             .map(|offset| u32::try_from(*offset - start).unwrap())
             .collect();
@@ -1448,7 +2113,21 @@ mod tests {
         );
         let mut invalid_bytes = bytes.clone();
         *invalid_bytes.last_mut().unwrap() ^= 16;
-        assert!(PlotReader::from_reader(Cursor::new(invalid_bytes), false, 1 << 20).is_err());
+        // The size list was decoded once above. A reopened file is checked
+        // where it is read, so the damaged end shows with the last region.
+        assert!(
+            PlotReader::from_reader(Cursor::new(invalid_bytes), false, 1 << 20)
+                .and_then(|mut reader| {
+                    reader.fragments_in_range(
+                        Range {
+                            start: base,
+                            end: base + (1 << 24) - 1,
+                        },
+                        &AtomicBool::new(false),
+                    )
+                })
+                .is_err()
+        );
         let mut invalid_bytes = bytes;
         invalid_bytes[5] ^= 1;
         assert!(crate::inspect_reader(&mut Cursor::new(invalid_bytes)).is_err());
@@ -1560,9 +2239,10 @@ mod tests {
                 PlotReader::from_reader(Cursor::new(&bytes), false, 1 << 20).unwrap();
             for nonce in 0..4 {
                 let challenge = [nonce; 32].into();
-                left.set(4);
+                // Each region takes one read of the size list and one of the payload.
+                left.set(8);
                 reader.prepare_group_challenge(challenge, &running).unwrap();
-                assert_eq!(left.get(), if size == 1 { 4 } else { 0 });
+                assert_eq!(left.get(), if size == 1 { 8 } else { 0 });
                 for index in 0..size {
                     reader.select_group_member(index).unwrap();
                     reference.select_group_member(index).unwrap();
@@ -1587,7 +2267,7 @@ mod tests {
         let challenge = [7; 32].into();
         let prepare = |reader: &mut PlotReader<LimitedReads<'_>>| {
             reader.select_group_member(0).unwrap();
-            left.set(4);
+            left.set(8);
             reader.prepare_group_challenge(challenge, &running).unwrap();
             assert_eq!(left.get(), 0);
         };

@@ -30,7 +30,10 @@ const TICKING_LIMIT: std::time::Duration = std::time::Duration::from_secs(60 * 6
 // Runs a step SQLite reports no progress for (a checkpoint, a wait for the writer) and
 // keeps the maintenance progress clock moving while it does. The clock stops at
 // `TICKING_LIMIT`, so a step that never returns is still reported as stalled.
-pub(super) async fn ticking<F: std::future::Future>(telemetry: &StoreTelemetry, step: F) -> F::Output {
+pub(super) async fn ticking<F: std::future::Future>(
+    telemetry: &StoreTelemetry,
+    step: F,
+) -> F::Output {
     tokio::pin!(step);
     let started = std::time::Instant::now();
     loop {
@@ -50,8 +53,12 @@ pub(super) struct Maintenance(Arc<StoreTelemetry>);
 
 impl Maintenance {
     pub(super) fn begin(telemetry: Arc<StoreTelemetry>) -> Self {
-        telemetry.schema_started_unix.store(now(), Ordering::Relaxed);
-        telemetry.schema_progress_unix.store(now(), Ordering::Relaxed);
+        telemetry
+            .schema_started_unix
+            .store(now(), Ordering::Relaxed);
+        telemetry
+            .schema_progress_unix
+            .store(now(), Ordering::Relaxed);
         telemetry.schema_active.fetch_add(1, Ordering::Release);
         Self(telemetry)
     }

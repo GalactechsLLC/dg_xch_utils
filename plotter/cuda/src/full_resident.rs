@@ -939,6 +939,216 @@ impl Resident {
     }
 }
 
+struct HostPin {
+    context: Arc<CudaContext>,
+    base: *mut std::ffi::c_void,
+}
+
+// SAFETY: the pointer only names a registered range for unregistration.
+unsafe impl Send for HostPin {}
+
+impl Drop for HostPin {
+    fn drop(&mut self) {
+        // SAFETY: this is the base of the single range registered in `Landing::new`.
+        let result = self
+            .context
+            .bind_to_thread()
+            .and_then(|_| unsafe { cuda_core::sys::cuMemHostUnregister(self.base).result() });
+        self.context.record_err(result);
+    }
+}
+
+/// Host rows for one member's sorted fragments. Whole pages of the
+/// allocation are touched and registered with CUDA ahead of the download,
+/// away from the thread that drives the device.
+pub(super) struct Landing {
+    // Unregister before the rows can be released.
+    pin: Option<HostPin>,
+    pinned: std::ops::Range<usize>,
+    rows: Vec<u64>,
+}
+
+impl Landing {
+    pub(super) fn new(context: &Arc<CudaContext>, capacity: usize) -> Result<Self, Error> {
+        const PAGE: usize = 4096;
+        let mut rows: Vec<u64> = allocate(capacity)?;
+        let base = rows.as_mut_ptr();
+        let first = base.cast::<u8>().align_offset(PAGE) / size_of::<u64>();
+        let whole =
+            capacity.saturating_sub(first) / (PAGE / size_of::<u64>()) * (PAGE / size_of::<u64>());
+        let mut landing = Self {
+            pin: None,
+            pinned: 0..0,
+            rows,
+        };
+        if whole == 0 || std::env::var_os("DGX_CUDA_GROUP_PIN").is_some_and(|v| v == "0") {
+            return Ok(landing);
+        }
+        // SAFETY: `first + whole` rows lie within the reserved allocation.
+        let start = unsafe { base.add(first) }.cast::<u8>();
+        let bytes = whole * size_of::<u64>();
+        #[cfg(target_os = "linux")]
+        // SAFETY: an optional hint for whole pages owned by this allocation.
+        unsafe {
+            libc::madvise(start.cast(), bytes, libc::MADV_HUGEPAGE);
+        }
+        // First touch on a few threads. Registration then only pins.
+        let address = start as usize;
+        std::thread::scope(|scope| {
+            const WORKERS: usize = 8;
+            let pages = bytes / PAGE;
+            for worker in 0..WORKERS {
+                scope.spawn(move || {
+                    for page in (pages * worker / WORKERS)..(pages * (worker + 1) / WORKERS) {
+                        // SAFETY: each thread writes its own pages of the reservation.
+                        unsafe { ((address + page * PAGE) as *mut u8).write_volatile(0) };
+                    }
+                });
+            }
+        });
+        context.bind_to_thread().map_err(gpu_error)?;
+        // SAFETY: the allocation keeps its address until `pin` is dropped.
+        if unsafe { cuda_core::sys::cuMemHostRegister_v2(start.cast(), bytes, 0) }
+            .result()
+            .is_ok()
+        {
+            landing.pin = Some(HostPin {
+                context: context.clone(),
+                base: start.cast(),
+            });
+            landing.pinned = first..first + whole;
+        }
+        Ok(landing)
+    }
+
+    pub(super) fn from_rows(rows: Vec<u64>) -> Self {
+        Self {
+            pin: None,
+            pinned: 0..0,
+            rows,
+        }
+    }
+
+    pub(super) fn rows(&self) -> &[u64] {
+        &self.rows
+    }
+}
+
+impl Resident {
+    /// Copy the final sorted fragments to the host and keep every device
+    /// allocation for the next plot. Packed fragments are already contiguous.
+    /// Wider rows are narrowed through the idle scratch table.
+    fn download_fragments(
+        &mut self,
+        count: usize,
+        landing: &mut Landing,
+        cancelled: &AtomicBool,
+    ) -> Result<(), Error> {
+        check_cancelled(cancelled)?;
+        if count > self.input.len() || count > u32::MAX as usize {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "CUDA fragment count exceeds its device allocation",
+            ));
+        }
+        self.context.bind_to_thread().map_err(gpu_error)?;
+        self.context.check_err().map_err(gpu_error)?;
+        let started = Instant::now();
+        if landing.rows.capacity() < count {
+            *landing = Landing {
+                pin: None,
+                pinned: 0..0,
+                rows: allocate(count)?,
+            };
+        }
+        landing.rows.clear();
+        let pinned = landing.pinned.clone();
+        let output = &mut landing.rows;
+        let copy = |output: &mut Vec<u64>, source: u64, length: usize| {
+            // Keep each transfer entirely inside or outside the registered pages.
+            let mut done = 0;
+            while done < length {
+                let at = output.len();
+                let end = at + length - done;
+                let stop = [pinned.start, pinned.end]
+                    .into_iter()
+                    .find(|&edge| edge > at && edge < end)
+                    .unwrap_or(end);
+                // SAFETY: the caller reserved `count` rows and each tile ends
+                // within them. The device range was validated above.
+                unsafe {
+                    cuda_core::sys::cuMemcpyDtoH_v2(
+                        output.as_mut_ptr().add(at).cast(),
+                        source + (done * size_of::<u64>()) as u64,
+                        (stop - at) * size_of::<u64>(),
+                    )
+                }
+                .result()
+                .map_err(gpu_error)?;
+                // SAFETY: the driver initialized these rows.
+                unsafe { output.set_len(stop) };
+                done += stop - at;
+            }
+            Ok::<_, Error>(())
+        };
+        if self.packed_fragments {
+            wait(&self.context, &self.stream, cancelled)?;
+            copy(output, self.input.cu_deviceptr(), count)?;
+        } else if count > 0 {
+            let spare = self.scratch.num_bytes() / size_of::<u64>();
+            let owned = if spare < count.min(OUTPUT_ENTRIES) {
+                Some(
+                    DeviceBuffer::<u64>::zeroed(&self.stream, count.min(OUTPUT_ENTRIES))
+                        .map_err(gpu_error)?,
+                )
+            } else {
+                None
+            };
+            let (tile, rows) = match &owned {
+                Some(buffer) => (buffer.cu_deviceptr(), buffer.len()),
+                None => (self.scratch.cu_deviceptr(), spare.min(count)),
+            };
+            self.counters.zero_async(&self.stream).map_err(gpu_error)?;
+            for start in (0..count).step_by(rows) {
+                check_cancelled(cancelled)?;
+                let length = rows.min(count - start);
+                unsafe {
+                    self.module.resident_extract_fragments(
+                        &self.stream,
+                        LaunchConfig::for_num_elems(length as u32),
+                        &self.input,
+                        start as u32,
+                        length as u32,
+                        tile as *mut u64,
+                        self.counters.cu_deviceptr() as *mut u32,
+                    )
+                }
+                .map_err(gpu_error)?;
+                wait(&self.context, &self.stream, cancelled)?;
+                copy(output, tile, length)?;
+            }
+            let mut status = [0; 4];
+            self.counters
+                .copy_to_host(&self.stream, &mut status)
+                .map_err(gpu_error)?;
+            if status[2] != 0 {
+                return Err(Error::other("CUDA final fragment extraction rejected"));
+            }
+        }
+        self.context.check_err().map_err(gpu_error)?;
+        if std::env::var_os("DGX_POS2_PROFILE").is_some() {
+            eprintln!(
+                "pos2_cuda_resident download seconds={:.3} bytes={} packed={} pinned_rows={}",
+                started.elapsed().as_secs_f64(),
+                count as u64 * size_of::<u64>() as u64,
+                self.packed_fragments,
+                pinned.len(),
+            );
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct DevicePlot {
     pub context: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
@@ -1913,6 +2123,44 @@ impl Batch {
         cancelled: &AtomicBool,
     ) -> Result<Option<BatchPlot>, Error> {
         self.try_build_with_publisher(params, pack, cancelled, None, || Ok(None), |_| {})
+    }
+
+    /// Build one plot and copy its sorted fragments to `landing`. The
+    /// device workspace stays allocated, so the members of a group reuse
+    /// the same tables, indexes and sort buffers as a batch does.
+    pub(super) fn try_build_fragments(
+        &mut self,
+        params: &ProofParams,
+        pack: bool,
+        landing: &mut Landing,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<[usize; 4]>, Error> {
+        check_cancelled(cancelled)?;
+        let started = Instant::now();
+        let Some((mut gpu, counts)) = build_tables(
+            self.context.clone(),
+            params,
+            self.limits,
+            cancelled,
+            self.workspace.take(),
+            pack,
+            &self.match_threads,
+            |_| {},
+        )?
+        else {
+            return Ok(None);
+        };
+        let built = started.elapsed();
+        gpu.download_fragments(counts[3], landing, cancelled)?;
+        self.workspace = Some(gpu);
+        if std::env::var_os("DGX_POS2_PROFILE").is_some() {
+            eprintln!(
+                "pos2_cuda_group member tables_s={:.3} total_s={:.3}",
+                built.as_secs_f64(),
+                started.elapsed().as_secs_f64()
+            );
+        }
+        Ok(Some(counts))
     }
 
     pub(super) fn try_build_with_publisher(

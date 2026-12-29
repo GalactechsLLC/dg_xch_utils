@@ -21,6 +21,38 @@ pub fn parse_value(value: &[u8]) -> Result<SExp<'static>, ClvmError> {
     }
 }
 
+/// `assign` and the two spellings that say whether its bindings should become an inline
+/// helper (`assign-inline`) or a function of their own (`assign-lambda`).
+pub(super) fn is_assign(name: &[u8]) -> bool {
+    matches!(name, b"assign" | b"assign-inline" | b"assign-lambda")
+}
+
+/// The opcode an operator name compiles to. Besides the names the disassembler prints, the
+/// compiler accepts the operators Chia added with the BLS, modular arithmetic and keccak forks.
+pub(super) fn operator_atom(name: &[u8]) -> Option<SExp<'static>> {
+    if let Some(value) = crate::constants::B_KEYWORD_TO_SEXP.get(name) {
+        return Some(value.clone());
+    }
+    let opcode: u8 = match name {
+        b"g1_subtract" => 49,
+        b"g1_multiply" => 50,
+        b"g1_negate" => 51,
+        b"g2_add" => 52,
+        b"g2_subtract" => 53,
+        b"g2_multiply" => 54,
+        b"g2_negate" => 55,
+        b"g1_map" => 56,
+        b"g2_map" => 57,
+        b"bls_pairing_identity" => 58,
+        b"bls_verify" => 59,
+        b"modpow" => 60,
+        b"%" => 61,
+        b"keccak256" => 62,
+        _ => return None,
+    };
+    Some(SExp::from(opcode))
+}
+
 pub(super) fn eval_constant(entries: &[SExp<'_>]) -> Option<SExp<'static>> {
     if !entries.iter().skip(1).all(|value| {
         *value == NULL_SEXP

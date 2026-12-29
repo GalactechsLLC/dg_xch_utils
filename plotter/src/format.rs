@@ -1,4 +1,6 @@
+use dg_xch_pos2::compute::check_cancelled;
 use dg_xch_pos2::plotting::NativePlot;
+use rayon::prelude::*;
 use std::io::{Error, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -54,7 +56,7 @@ fn write_values(
     output: &mut (impl Write + Seek),
     params: &dg_xch_pos2::params::ProofParams,
     count: usize,
-    fragment: impl Fn(usize) -> u64,
+    fragment: impl Fn(usize) -> u64 + Sync,
     index: u16,
     meta_group: u8,
     memo: &[u8],
@@ -90,8 +92,64 @@ fn write_values(
     let span_bits = u32::from(params.k()) + 16;
     let chunks = (fragment(last) >> span_bits) + 1;
     let stub_bits = u32::from(params.k()) - 2;
-    let mut position = 0usize;
-    write_packed_chunks(
+    // Where each chunk starts in the sorted fragments.
+    let start_of = |chunk: u64| {
+        let (mut low, mut high) = (0, count);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if fragment(middle) >> span_bits < chunk {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    };
+    let encode = |chunk: u64| -> Result<Vec<u8>, Error> {
+        check_cancelled(cancelled)?;
+        let (start, end) = (start_of(chunk), start_of(chunk + 1));
+        let values = end - start;
+        let mut deltas = Vec::with_capacity(values);
+        let mut stubs = Vec::with_capacity((values * stub_bits as usize).div_ceil(8));
+        let mut previous = chunk << span_bits;
+        let mut buffer = 0u64;
+        let mut pending = 0u32;
+        for index in start..end {
+            let value = fragment(index);
+            let delta = value
+                .checked_sub(previous)
+                .filter(|_| value >> span_bits == chunk)
+                .ok_or_else(|| Error::other("unsorted plot fragments"))?;
+            previous = value;
+            deltas.push(
+                u8::try_from(delta >> stub_bits)
+                    .map_err(|_| Error::other("fragment delta exceeds PoS2 chunk format"))?,
+            );
+            buffer |= (delta & ((1u64 << stub_bits) - 1)) << pending;
+            pending += stub_bits;
+            while pending >= 8 {
+                stubs.push(buffer as u8);
+                buffer >>= 8;
+                pending -= 8;
+            }
+        }
+        if pending > 0 {
+            stubs.push(buffer as u8);
+        }
+        record(
+            PackedChunk {
+                count: u32::try_from(values)
+                    .map_err(|_| Error::other("plot chunk entry count overflow"))?,
+                deltas,
+                stubs,
+            },
+            stub_bits,
+        )
+    };
+    // Chunks are independent. Encode a window of them on every thread and
+    // write the window in order, so the file stays sequential.
+    let window = rayon::current_num_threads() as u64 * 4;
+    write_records(
         output,
         params,
         chunks,
@@ -100,43 +158,10 @@ fn write_values(
         memo,
         cancelled,
         |chunk| {
-            let start = position;
-            while position < count && fragment(position) >> span_bits == chunk {
-                position += 1;
-            }
-            let values = position - start;
-            let mut deltas = Vec::with_capacity(values);
-            let mut stubs = Vec::with_capacity((values * stub_bits as usize).div_ceil(8));
-            let mut previous = chunk << span_bits;
-            let mut buffer = 0u64;
-            let mut pending = 0u32;
-            for index in start..position {
-                let value = fragment(index);
-                let delta = value
-                    .checked_sub(previous)
-                    .ok_or_else(|| Error::other("unsorted plot fragments"))?;
-                previous = value;
-                deltas.push(
-                    u8::try_from(delta >> stub_bits)
-                        .map_err(|_| Error::other("fragment delta exceeds PoS2 chunk format"))?,
-                );
-                buffer |= (delta & ((1u64 << stub_bits) - 1)) << pending;
-                pending += stub_bits;
-                while pending >= 8 {
-                    stubs.push(buffer as u8);
-                    buffer >>= 8;
-                    pending -= 8;
-                }
-            }
-            if pending > 0 {
-                stubs.push(buffer as u8);
-            }
-            Ok(PackedChunk {
-                count: u32::try_from(values)
-                    .map_err(|_| Error::other("plot chunk entry count overflow"))?,
-                deltas,
-                stubs,
-            })
+            (chunk..(chunk + window).min(chunks))
+                .into_par_iter()
+                .map(encode)
+                .collect()
         },
     )
 }
@@ -198,6 +223,71 @@ pub fn write_packed_chunks(
             },
         );
     }
+    let stub_bits = u32::from(params.k()) - 2;
+    write_records(
+        output,
+        params,
+        chunks,
+        index,
+        meta_group,
+        memo,
+        cancelled,
+        |chunk| Ok(vec![record(next_chunk(chunk)?, stub_bits)?]),
+    )
+}
+
+/// One chunk as stored in a legacy plot: its length, three counts, the
+/// entropy-coded high bytes and the packed low bits.
+fn record(chunk: PackedChunk, stub_bits: u32) -> Result<Vec<u8>, Error> {
+    let PackedChunk {
+        count,
+        deltas,
+        stubs,
+    } = chunk;
+    let values = count as usize;
+    if values > 1_048_576
+        || deltas.len() != values
+        || stubs.len() != (values * stub_bits as usize).div_ceil(8)
+    {
+        return Err(Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid packed plot chunk layout",
+        ));
+    }
+    if values == 0 {
+        let mut bytes = 12u64.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&[0; 12]);
+        return Ok(bytes);
+    }
+    if values <= 2 {
+        return Err(Error::other(
+            "native FSE writer does not yet support one/two-entry chunks",
+        ));
+    }
+    let compressed = dg_xch_pos_common::finite_state_entropy::encode::compress(&deltas)?;
+    let mut bytes = Vec::with_capacity(20 + compressed.len() + stubs.len());
+    bytes.extend_from_slice(&(12 + compressed.len() as u64 + stubs.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&(values as u32).to_le_bytes());
+    bytes.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&(stubs.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&compressed);
+    bytes.extend_from_slice(&stubs);
+    Ok(bytes)
+}
+
+/// Write a legacy plot. `next` returns the records of one or more chunks
+/// in order, starting at the chunk it is given.
+#[allow(clippy::too_many_arguments)]
+fn write_records(
+    output: &mut (impl Write + Seek),
+    params: &dg_xch_pos2::params::ProofParams,
+    chunks: u64,
+    index: u16,
+    meta_group: u8,
+    memo: &[u8],
+    cancelled: &AtomicBool,
+    mut next: impl FnMut(u64) -> Result<Vec<Vec<u8>>, Error>,
+) -> Result<(), Error> {
     if !matches!(memo.len(), 112 | 128) {
         return Err(Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -210,7 +300,7 @@ pub fn write_packed_chunks(
             "invalid plot chunk count",
         ));
     }
-    dg_xch_pos2::compute::check_cancelled(cancelled)?;
+    check_cancelled(cancelled)?;
     // Keep the bounded directory in memory so payload writes stay sequential.
     // Even k32 needs only 512 KiB.
     let mut offsets = dg_xch_pos2::compute::allocate(chunks as usize * 8)?;
@@ -228,55 +318,28 @@ pub fn write_packed_chunks(
     let mut offset = directory
         .checked_add(offsets.len() as u64)
         .ok_or_else(|| Error::other("plot offset overflow"))?;
-    let stub_bits = u32::from(params.k()) - 2;
-    for chunk in 0..chunks {
+    let mut chunk = 0;
+    while chunk < chunks {
         if cancelled.load(Ordering::Relaxed) {
             return Err(Error::new(
                 std::io::ErrorKind::Interrupted,
                 "native plot writing cancelled",
             ));
         }
-        let entry = chunk as usize * 8;
-        offsets[entry..entry + 8].copy_from_slice(&offset.to_le_bytes());
-        let PackedChunk {
-            count,
-            deltas,
-            stubs,
-        } = next_chunk(chunk)?;
-        dg_xch_pos2::compute::check_cancelled(cancelled)?;
-        let values = count as usize;
-        if values > 1_048_576
-            || deltas.len() != values
-            || stubs.len() != (values * stub_bits as usize).div_ceil(8)
-        {
-            return Err(Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid packed plot chunk layout",
-            ));
+        let records = next(chunk)?;
+        check_cancelled(cancelled)?;
+        if records.is_empty() || records.len() as u64 > chunks - chunk {
+            return Err(Error::other("plot chunk records out of range"));
         }
-        if values == 0 {
-            output.write_all(&12u64.to_le_bytes())?;
-            output.write_all(&[0; 12])?;
+        for record in records {
+            let entry = chunk as usize * 8;
+            offsets[entry..entry + 8].copy_from_slice(&offset.to_le_bytes());
+            output.write_all(&record)?;
             offset = offset
-                .checked_add(20)
+                .checked_add(record.len() as u64)
                 .ok_or_else(|| Error::other("plot offset overflow"))?;
-            continue;
+            chunk += 1;
         }
-        if values <= 2 {
-            return Err(Error::other(
-                "native FSE writer does not yet support one/two-entry chunks",
-            ));
-        }
-        let compressed = dg_xch_pos_common::finite_state_entropy::encode::compress(&deltas)?;
-        output.write_all(&(12 + compressed.len() as u64 + stubs.len() as u64).to_le_bytes())?;
-        output.write_all(&(values as u32).to_le_bytes())?;
-        output.write_all(&(compressed.len() as u32).to_le_bytes())?;
-        output.write_all(&(stubs.len() as u32).to_le_bytes())?;
-        output.write_all(&compressed)?;
-        output.write_all(&stubs)?;
-        offset = offset
-            .checked_add(20 + compressed.len() as u64 + stubs.len() as u64)
-            .ok_or_else(|| Error::other("plot offset overflow"))?;
     }
     output.seek(SeekFrom::Start(directory))?;
     output.write_all(&offsets)?;
@@ -433,6 +496,105 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
         assert!(output.get_ref().is_empty());
+    }
+
+    /// The windowed writer must produce the bytes of the chunk-at-a-time
+    /// writer, including an empty chunk between two occupied ones.
+    #[test]
+    fn parallel_chunks_match_the_serial_writer_and_reject_unsorted_input() {
+        use super::PackedChunk;
+        use dg_xch_pos2::params::ProofParams;
+        use std::io::Cursor;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let params = ProofParams::new([7; 32].into(), 18, 2, false).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let memo = [9u8; 112];
+        let (span_bits, stub_bits) = (34u32, 16u32);
+        let mut value = 0u64;
+        let mut fragments: Vec<u64> = (0..9000u64)
+            .map(|i| {
+                value += 1 + (i * 2_654_435_761 % (1 << 21));
+                value
+            })
+            .collect();
+        // Leave chunk 1 empty and end in chunk 3.
+        fragments.retain(|v| v >> span_bits == 0);
+        let base = 2u64 << span_bits;
+        fragments.extend((1..5000u64).map(|i| base + i * i * 97));
+        let base = 3u64 << span_bits;
+        fragments.extend((1..3000u64).map(|i| base + i * i * 211));
+        assert!(fragments.is_sorted());
+        let write = |fragments: &[u64]| {
+            let mut output = Cursor::new(Vec::new());
+            super::write_values(
+                &mut output,
+                &params,
+                fragments.len(),
+                |i| fragments[i],
+                3,
+                1,
+                &memo,
+                &cancelled,
+            )
+            .map(|()| output.into_inner())
+        };
+        let mut expected = Cursor::new(Vec::new());
+        let mut position = 0;
+        super::write_packed_chunks(
+            &mut expected,
+            &params,
+            4,
+            3,
+            1,
+            &memo,
+            &cancelled,
+            |chunk| {
+                let start = position;
+                while position < fragments.len() && fragments[position] >> span_bits == chunk {
+                    position += 1;
+                }
+                let mut previous = chunk << span_bits;
+                let mut bits = Vec::new();
+                let deltas = fragments[start..position]
+                    .iter()
+                    .map(|&value| {
+                        let delta = value - previous;
+                        previous = value;
+                        bits.extend((0..stub_bits).map(|bit| delta >> bit & 1 != 0));
+                        (delta >> stub_bits) as u8
+                    })
+                    .collect();
+                let stubs = bits
+                    .chunks(8)
+                    .map(|byte| {
+                        byte.iter()
+                            .enumerate()
+                            .fold(0u8, |acc, (i, &bit)| acc | u8::from(bit) << i)
+                    })
+                    .collect();
+                Ok(PackedChunk {
+                    count: (position - start) as u32,
+                    deltas,
+                    stubs,
+                })
+            },
+        )
+        .unwrap();
+        for threads in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            assert_eq!(
+                pool.install(|| write(&fragments)).unwrap(),
+                *expected.get_ref()
+            );
+        }
+        fragments.swap(10, 11);
+        assert!(write(&fragments).is_err());
+        cancelled.store(true, Ordering::Relaxed);
+        fragments.swap(10, 11);
+        assert!(write(&fragments).is_err());
     }
 
     #[test]

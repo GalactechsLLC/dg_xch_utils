@@ -216,9 +216,17 @@ impl<'a> Compiler<'a> {
                 "Chia compiler sigils require COMPAT_CHIA",
             ));
         }
+        // 23.1 is the 23 language with the integer conversion fix that later dialects keep.
+        self.int_fix.store(
+            !matches!(
+                name.bytes.as_ref(),
+                b"*standard-cl-21*" | b"*standard-cl-23*"
+            ),
+            Ordering::Relaxed,
+        );
         let version = match name.bytes.as_ref() {
             b"*standard-cl-21*" => 21,
-            b"*standard-cl-23*" => 23,
+            b"*standard-cl-23*" | b"*standard-cl-23.1*" => 23,
             b"*standard-cl-25*" => 25,
             b"*standard-cl-26*" => 26,
             _ => {

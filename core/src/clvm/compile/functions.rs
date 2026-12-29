@@ -14,6 +14,7 @@ impl<'a> Compiler<'a> {
         &'a self,
         token: Token<'a>,
         mut args: Vec<SExp<'a>>,
+        rest_tail: Option<SExp<'a>>,
         env_depth: usize,
     ) -> Result<SExp<'a>, Error> {
         let (index, num_args, has_rest_arg) = self
@@ -31,6 +32,7 @@ impl<'a> Compiler<'a> {
             })
             .ok_or(Error::new(ErrorKind::InvalidData, "Function not found"))?;
         if self.compiler_version.load(Ordering::Relaxed) >= 23
+            && rest_tail.is_none()
             && (args.len() < num_args || (!has_rest_arg && args.len() != num_args))
         {
             return Err(Error::new(
@@ -56,7 +58,7 @@ impl<'a> Compiler<'a> {
             )
         };
         let func_pointer = get_function_pointer(index, 0, count, true)?;
-        let mut result = NULL_SEXP.clone();
+        let mut result = rest_tail.unwrap_or(NULL_SEXP);
         while let Some(arg) = args.pop() {
             result = self.create_pair_sexp(vec![CONS_SEXP.clone(), arg, result])?;
         }
@@ -88,8 +90,12 @@ impl<'a> Compiler<'a> {
                     .cloned()
                 {
                     entries.push(self.get_function_body(function)?);
-                } else if let Some(constant) =
-                    self.constants.read().iter().find(|v| v.name.bytes == name)
+                } else if let Some(constant) = self
+                    .constants
+                    .read()
+                    .iter()
+                    .find(|v| v.tabled && v.name.bytes == name)
+                    .or(self.constants.read().iter().find(|v| v.name.bytes == name))
                 {
                     entries
                         .push(self.process_quoted(&mut constant.value.clone().into_iter(), true)?);
@@ -255,6 +261,7 @@ impl<'a> Compiler<'a> {
         &'a self,
         token: Token<'a>,
         mut args: Vec<SExp<'a>>,
+        rest_tail: Option<SExp<'a>>,
         caller_names: &[Token<'a>],
         caller_args: &[SExp<'a>],
         env_depth: usize,
@@ -267,6 +274,18 @@ impl<'a> Compiler<'a> {
             .cloned()
             .ok_or(Error::new(ErrorKind::InvalidData, "Inline Func not found"))?;
         let num_args = func.argument_names.len() - usize::from(func.has_rest_arg);
+        if rest_tail.is_some()
+            && (!func.has_rest_arg || func.argument_pattern.len() > 1 || args.len() < num_args)
+        {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "&rest in a call to the inline function {} needs every named argument and \
+                     a plain rest parameter",
+                    String::from_utf8_lossy(&token.bytes)
+                ),
+            ));
+        }
         if args.len() < num_args || (!func.has_rest_arg && args.len() != num_args) {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -278,7 +297,7 @@ impl<'a> Compiler<'a> {
                 ),
             ));
         }
-        let mut scope = NULL_SEXP;
+        let mut scope = rest_tail.clone().unwrap_or(NULL_SEXP);
         for arg in args.iter().rev() {
             scope = self.create_pair_sexp(vec![
                 self.byte_atom(vec![crate::constants::CONS]),
@@ -357,7 +376,7 @@ impl<'a> Compiler<'a> {
                 .collect::<Result<Vec<_>, _>>()?;
         } else if func.has_rest_arg {
             let mut rest_args = args.split_off(num_args);
-            let mut result = NULL_SEXP.clone();
+            let mut result = rest_tail.unwrap_or(NULL_SEXP);
             while let Some(arg) = rest_args.pop() {
                 result = self.create_pair_sexp(vec![CONS_SEXP.clone(), arg, result])?;
             }
@@ -392,6 +411,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        let outermost = self.inline_stack.lock().is_empty();
         {
             let mut inline_stack = self.inline_stack.lock();
             if inline_stack.contains(&token.bytes) {
@@ -411,12 +431,19 @@ impl<'a> Compiler<'a> {
             t_type: TokenType::Expression,
         });
         args.push(env);
+        // The body of an inline function is not optimized where it is first expanded, only
+        // the `if` branches inside it are.
+        let reached = self.optimizer_reach.load(Ordering::Relaxed);
+        if outermost {
+            self.optimizer_reach.store(false, Ordering::Relaxed);
+        }
         let result = self.process_expression(
             &mut func.function_body.into_iter(),
             &names,
             &args,
             env_depth,
         );
+        self.optimizer_reach.store(reached, Ordering::Relaxed);
         self.inline_stack.lock().pop();
         if capture_scope {
             self.inline_scope.lock().clear();

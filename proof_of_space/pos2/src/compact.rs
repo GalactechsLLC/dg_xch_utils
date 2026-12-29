@@ -57,6 +57,9 @@ impl CompactPlot {
     pub fn fragments(&self) -> &[u64] {
         &self.fragments
     }
+    pub fn into_fragments(self) -> Vec<u64> {
+        self.fragments
+    }
 
     pub fn from_sorted_fragments(
         params: ProofParams,

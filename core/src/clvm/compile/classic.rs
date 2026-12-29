@@ -17,6 +17,17 @@ pub fn expand<'a>(
     compiler: &'a Compiler<'a>,
     tokens: Vec<Token<'a>>,
 ) -> Result<Vec<Token<'a>>, Error> {
+    // Expansion rebuilds the code from untyped values, which cannot tell a string from a
+    // symbol, so code that calls no macro is left exactly as it was written.
+    {
+        let macros = compiler.macros.read();
+        if !tokens.iter().any(|token| {
+            token.t_type == TokenType::Expression
+                && macros.iter().any(|m| m.name == token.bytes.as_ref())
+        }) {
+            return Ok(tokens);
+        }
+    }
     let value = compiler.process_quoted(
         &mut tokens
             .into_iter()

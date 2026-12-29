@@ -19,9 +19,13 @@ pub mod falcon;
 pub mod format;
 pub mod gh3;
 mod group;
+pub mod interrupt;
+mod output;
 pub mod packed;
 pub mod proving;
 pub mod reader;
+pub use group::GroupMember;
+pub use output::GroupOutput;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 
@@ -365,13 +369,13 @@ pub fn create_group(
     limits: PlotLimits,
     cancelled: &AtomicBool,
 ) -> Result<PlotInfo, Error> {
-    create_group_with_engine(
+    create_group_for_profile(
         request,
+        SignatureProfile::Bls12381Aug,
         destination,
         group_size,
         limits,
         cancelled,
-        dg_xch_pos2::compact::CompactPlot::build,
     )
 }
 
@@ -427,6 +431,7 @@ pub fn create_group_for_profile_with_engine(
     }
     let (first, memo) = identity_for_request(request, profile, true)?;
     publish_with_writer(first, &memo, destination, cancelled, |first, file, memo| {
+        let output = GroupOutput::begin(file, first.k(), group_size)?;
         let plots = build_group_plots(
             &first,
             request.meta_group,
@@ -435,34 +440,75 @@ pub fn create_group_for_profile_with_engine(
             cancelled,
             engine,
         )?;
-        let span = 1u64 << (request.k + 6);
-        let mut positions = vec![0; plots.len()];
-        group::write(
-            file,
-            &first,
-            request.meta_group,
-            group_size,
-            memo,
-            cancelled,
-            |chunk, values| {
-                let start = chunk * span;
-                for (member, (position, plot)) in positions.iter_mut().zip(&plots).enumerate() {
-                    let fragments = &plot.fragments()[*position..];
-                    let count = fragments.partition_point(|f| *f < start + span);
-                    if count == 0 {
-                        return Err(invalid("plot group region missing member fragments"));
-                    }
-                    values.extend(
-                        fragments[..count]
-                            .iter()
-                            .map(|&f| f - start + member as u64 * span),
-                    );
-                    *position += count;
-                }
-                Ok(())
-            },
-        )
+        write_group_members(output, &first, request.meta_group, memo, &plots, cancelled)
     })
+}
+
+/// Create a standard group with the native CPU builder. K28 strength-2
+/// members are built concurrently on separate sets of cores when the memory
+/// budget covers more than one set of tables beside the retained fragments.
+pub fn create_group_for_profile(
+    request: &PlotRequest,
+    profile: SignatureProfile,
+    destination: &Path,
+    group_size: u16,
+    limits: PlotLimits,
+    cancelled: &AtomicBool,
+) -> Result<PlotInfo, Error> {
+    let build = dg_xch_pos2::compact::CompactPlot::build;
+    if group_size == 0 || packed::destination(destination) {
+        return create_group_for_profile_with_engine(
+            request,
+            profile,
+            destination,
+            group_size,
+            limits,
+            cancelled,
+            build,
+        );
+    }
+    let (first, memo) = identity_for_request(request, profile, true)?;
+    publish_with_writer(first, &memo, destination, cancelled, |first, file, memo| {
+        let output = GroupOutput::begin(file, first.k(), group_size)?;
+        let plots =
+            match cpu::build_members(&first, request.meta_group, group_size, limits, cancelled)? {
+                Some(plots) => plots,
+                None => build_group_plots(
+                    &first,
+                    request.meta_group,
+                    group_size,
+                    limits,
+                    cancelled,
+                    build,
+                )?,
+            };
+        write_group_members(output, &first, request.meta_group, memo, &plots, cancelled)
+    })
+}
+
+/// Write a standard group from its members in index order. `first` is member
+/// zero. All members are encoded and written in parallel.
+pub fn write_group_members(
+    output: GroupOutput,
+    first: &ProofParams,
+    meta_group: u8,
+    memo: &[u8],
+    members: &[GroupMember],
+    cancelled: &AtomicBool,
+) -> Result<(), Error> {
+    let group = first
+        .group_id()
+        .ok_or_else(|| invalid("missing group ID"))?;
+    for (index, member) in members.iter().enumerate() {
+        let index = u16::try_from(index).map_err(|_| invalid("plot group too large"))?;
+        if member.params()
+            != &ProofParams::for_group(group, index, meta_group, first.k(), first.strength())?
+        {
+            return Err(invalid("plot group members are out of order"));
+        }
+    }
+    let bytes = group::write_members(&output, first, meta_group, memo, members, cancelled)?;
+    output.finish(bytes)
 }
 
 fn build_group_plots(
@@ -476,11 +522,11 @@ fn build_group_plots(
         PlotLimits,
         &AtomicBool,
     ) -> Result<dg_xch_pos2::compact::CompactPlot, Error>,
-) -> Result<Vec<dg_xch_pos2::compact::CompactPlot>, Error> {
+) -> Result<Vec<GroupMember>, Error> {
     let group = first
         .group_id()
         .ok_or_else(|| invalid("missing group ID"))?;
-    let mut plots = Vec::with_capacity(usize::from(group_size));
+    let mut members = Vec::with_capacity(usize::from(group_size));
     for index in 0..group_size {
         dg_xch_pos2::compute::check_cancelled(cancelled)?;
         let params = ProofParams::for_group(group, index, meta_group, first.k(), first.strength())?;
@@ -488,13 +534,15 @@ fn build_group_plots(
         if plot.params() != &params {
             return Err(invalid("plot engine returned different group parameters"));
         }
+        // Only the packed member stays. The table budget shrinks by its size.
+        let member = GroupMember::from_plot(plot, cancelled)?;
         remaining.memory_bytes = remaining
             .memory_bytes
-            .checked_sub(plot.fragments().len() as u64 * 8)
+            .checked_sub(member.memory_bytes())
             .ok_or_else(|| invalid("group plots exceed memory budget"))?;
-        plots.push(plot);
+        members.push(member);
     }
-    Ok(plots)
+    Ok(members)
 }
 
 pub fn create_with_engine(
@@ -728,6 +776,8 @@ pub struct PreparedGroup {
 pub struct GroupReservation {
     destination: std::path::PathBuf,
     temporary: tempfile::NamedTempFile,
+    // Bytes allocated ahead of the writer.
+    bytes: u64,
 }
 
 impl GroupReservation {
@@ -753,6 +803,7 @@ impl GroupReservation {
             Some(Self {
                 destination: destination.to_owned(),
                 temporary,
+                bytes,
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -861,11 +912,93 @@ fn publish_with_writer(
     publish_output(params, memo, destination, None, cancelled, writer)
 }
 
+const PARTIAL_PREFIX: &str = ".pos2-";
+const PARTIAL_SUFFIX: &str = ".partial";
+
 fn partial_file(parent: &Path) -> Result<tempfile::NamedTempFile, Error> {
-    tempfile::Builder::new()
-        .prefix(".pos2-")
-        .suffix(".partial")
-        .tempfile_in(parent)
+    sweep_partials(parent);
+    let file = tempfile::Builder::new()
+        .prefix(PARTIAL_PREFIX)
+        .suffix(PARTIAL_SUFFIX)
+        .tempfile_in(parent)?;
+    // Held until the file is published or removed. It tells a later
+    // plotter that this partial still has a writer.
+    #[cfg(unix)]
+    let _ = file.as_file().try_lock();
+    Ok(file)
+}
+
+/// Whether every process using `directory` sees the same file locks. The
+/// kernel keeps them for local filesystems. A network or user-space
+/// filesystem may keep them per machine, where a partial that looks
+/// abandoned can belong to a plotter on another host.
+#[cfg(target_os = "linux")]
+fn locks_are_shared(directory: &Path) -> bool {
+    // tmpfs, ramfs, ext, XFS, Btrfs, ZFS, F2FS, bcachefs, exFAT, FAT, NTFS.
+    const LOCAL: [u32; 11] = [
+        cpu::TMPFS_MAGIC,
+        0x8584_58f6,
+        0xef53,
+        0x5846_5342,
+        0x9123_683e,
+        0x2fc1_2fc1,
+        0xf2f5_2010,
+        0xca45_1a4e,
+        0x2011_bab0,
+        0x4d44,
+        0x7366_746e,
+    ];
+    rustix::fs::statfs(directory).is_ok_and(|stats| LOCAL.contains(&(stats.f_type as u32)))
+}
+
+/// Remove partial plots left in `directory` by a plotter that was killed.
+/// A partial is abandoned when no process holds its lock and nothing has
+/// written to it for a minute. Each directory is checked once per process,
+/// and only on a Linux filesystem whose locks every process shares.
+fn sweep_partials(directory: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        static SWEPT: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+        const QUIET: std::time::Duration = std::time::Duration::from_secs(60);
+        let Ok(mut swept) = SWEPT.lock() else {
+            return;
+        };
+        if swept.iter().any(|done| done == directory) {
+            return;
+        }
+        swept.push(directory.to_owned());
+        drop(swept);
+        if !locks_are_shared(directory) {
+            return;
+        }
+        let Ok(entries) = directory.read_dir() else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // Benchmark outputs take no lock.
+            if !name.starts_with(PARTIAL_PREFIX)
+                || !name.ends_with(PARTIAL_SUFFIX)
+                || name.starts_with(".pos2-benchmark-")
+            {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(file) = File::open(&path) else {
+                continue;
+            };
+            let quiet = file
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age >= QUIET));
+            if quiet && file.try_lock().is_ok() && std::fs::remove_file(&path).is_ok() {
+                eprintln!("Removed abandoned partial plot {}", path.display());
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = directory;
 }
 
 fn publish_output(
@@ -890,12 +1023,39 @@ fn publish_output(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut temporary = match reservation {
-        Some(output) if output.destination == destination => output.temporary,
-        _ => partial_file(parent)?,
+    let (mut temporary, reserved) = match reservation {
+        Some(output) if output.destination == destination => (output.temporary, output.bytes),
+        _ => (partial_file(parent)?, 0),
     };
+    let profile = std::env::var_os("DGX_POS2_PROFILE").map(|_| std::time::Instant::now());
     writer(params, temporary.as_file_mut(), memo)?;
+    if let Some(started) = profile {
+        eprintln!(
+            "pos2_publish writer_s={:.3}",
+            started.elapsed().as_secs_f64()
+        );
+    }
+    // A reservation larger than the file would keep its pages past the end.
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{FallocateFlags, fallocate};
+        let written = temporary.as_file().metadata()?.len();
+        if written < reserved {
+            fallocate(
+                temporary.as_file(),
+                FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
+                written,
+                reserved - written,
+            )?;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = reserved;
     let info = inspect(temporary.path())?;
+    // The header check above does not read a standard group's size list.
+    if info.group_id.is_some() && !info.is_packed() {
+        group::Directory::verify(temporary.as_file_mut(), &info)?;
+    }
     if info.is_packed() != packed::destination(destination) {
         return Err(invalid(
             "packed storage requires a matching .dgplot destination",
@@ -916,12 +1076,62 @@ fn publish_output(
         .map_err(|error| error.error)?;
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
+    if let Some(started) = profile {
+        eprintln!(
+            "pos2_publish total_s={:.3}",
+            started.elapsed().as_secs_f64()
+        );
+    }
     Ok(info)
 }
 
 #[cfg(test)]
 mod reservation_tests {
     use super::*;
+
+    /// A partial with no writer is removed by the next plotter to use the
+    /// directory. A locked or recently written one is left alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn abandoned_partials_are_swept_once_and_live_ones_are_kept() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        if !locks_are_shared(dir.path()) {
+            // The temporary directory is on a filesystem that is never swept.
+            return Ok(());
+        }
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        let aged = |name: &str| -> Result<File, Error> {
+            let file = File::create(dir.path().join(name))?;
+            file.set_modified(old)?;
+            Ok(file)
+        };
+        aged(".pos2-dead.partial")?;
+        let live = aged(".pos2-live.partial")?;
+        live.try_lock().map_err(|_| Error::other("lock"))?;
+        aged(".pos2-benchmark-x.partial")?;
+        aged("plot.gplot")?;
+        File::create(dir.path().join(".pos2-fresh.partial"))?;
+        let created = partial_file(dir.path())?;
+        let mut names: Vec<_> = dir
+            .path()
+            .read_dir()?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        names.retain(|name| *name != created.path().file_name().unwrap().to_string_lossy());
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                ".pos2-benchmark-x.partial",
+                ".pos2-fresh.partial",
+                ".pos2-live.partial",
+                "plot.gplot"
+            ]
+        );
+        // Another description of the new partial cannot take its lock.
+        assert!(File::open(created.path())?.try_lock().is_err());
+        Ok(())
+    }
 
     #[test]
     fn a_reserved_output_is_removed_on_cancellation_error_or_collision() -> Result<(), Error> {
@@ -931,6 +1141,7 @@ mod reservation_tests {
             let reserved = GroupReservation {
                 destination: destination.clone(),
                 temporary: partial_file(dir.path())?,
+                bytes: 0,
             };
             let job = PreparedGroup {
                 params: ProofParams::new([0; 32].into(), 28, 2, false)?,

@@ -56,7 +56,11 @@ For other k28 strength-2 formats, start with the single-file command and add `--
 
 For either grouped format, add `--group-size 3` to write three members in one file. Members start at index zero. Grouped plots use the same hashing rules across networks.
 
-For sizes other than k28, add `--experimental-size`. Grouped plots support even k18–k28 and legacy plots support even k18–k32. CPU table budgets are roughly 9.04 GiB for k28, 36.04 GiB for k30 and 144.04 GiB for k32, plus process overhead. The CLI sizes standard single-member k28 strength-2 BLS groups automatically on CPU and CUDA. Other sizes default to 512 MiB for small tests. Higher strengths increase work sharply.
+A standard `.gplot` with several k28 strength-2 members uses the same hardware selection as a single file. With the CUDA helper installed, one GPU builds the members in a table workspace it keeps for the whole group. Without it, the CPU builds several members at once on separate sets of cores. `--backend vulkan` or `--backend metal` keeps one device workspace in the same way. In each case the host holds about 1.1 GiB of packed fragments per member until the last one is built, because every region of the file mixes all members, then encodes and writes every region in parallel. The automatic memory budget includes those fragments. An explicit `--memory-mib` must cover them and the plot tables. On a Linux RAM filesystem the writer reserves the file's pages while the members are built.
+
+An unfinished plot is written beside `--output` as `.pos2-*.partial`. On Linux and macOS, Ctrl-C or a request to terminate stops plotting at the next checkpoint and removes it, and a second Ctrl-C ends the process at once. A plotter that is killed outright leaves its partial behind. On a local Linux filesystem the next plotter to write to that directory removes it once no process holds it and it has been untouched for a minute. On network shares and other systems, delete abandoned partials by hand.
+
+For sizes other than k28, add `--experimental-size`. Grouped plots support even k18–k28 and legacy plots support even k18–k32. CPU table budgets are roughly 9.04 GiB for k28, 36.04 GiB for k30 and 144.04 GiB for k32, plus process overhead. The CLI sizes standard k28 strength-2 groups automatically. Other sizes default to 512 MiB for small tests. Higher strengths increase work sharply.
 
 PoS2 creation sorts in RAM. Checkpoint/resume, disk sorting and format-2 Benes plots are unsupported. Full k32 PoS2 creation remains unvalidated.
 
@@ -94,7 +98,7 @@ For one member, add `--exhaustive` to compare every fragment. For multiple membe
 
 ## GPUs and proof checks
 
-**Metal and Vulkan** share the PoS2 WGSL kernels. The default CLI includes the `vulkan` Cargo feature, which selects native Metal on Apple platforms and Vulkan elsewhere. Run `dgx plotter devices`, then use `--backend metal --device 0` on macOS or `--backend vulkan --device 0` on other platforms. Replace `0` with the listed device ordinal. These backends require explicit selection. Software adapters are excluded.
+**Metal and Vulkan** share the PoS2 WGSL kernels. The default CLI includes the `vulkan` Cargo feature, which selects native Metal on Apple platforms and Vulkan elsewhere. Run `dgx plotter devices`, then use `--backend metal --device 0` on macOS or `--backend vulkan --device 0` on other platforms. Replace `0` with the listed device ordinal. These backends require explicit selection. For an output CUDA cannot make, such as a legacy `.plot` or another size, `--device N` alone selects this backend. Its ordinals are separate from the CUDA ones. Software adapters are excluded.
 
 **Apple Silicon k28 strength 2** uses the CPU to prepare the next batch of lookup targets while Metal matches the current batch. This requires 128 MiB of headroom within `--memory-mib`. With less headroom or `DGX_METAL_CPU_TARGETS=0`, Metal also computes the targets. Set `DGX_POS2_PROFILE=1` to check `cpu_targets` and the three matching times. Both paths keep the main tables on the GPU when full-resident plotting is available.
 
@@ -120,7 +124,7 @@ dg_xch_plotter_cuda --output gpu.gplot \
   --farmer-key "$FARMER_PUBLIC_KEY" --contract "$POOL_CONTRACT_HASH"
 ```
 
-For compact k28 strength-2 creation, the helper sizes tables using free VRAM and a default 12 GiB budget for managed host and device memory. The desktop app uses the same automatic sizing. Set `--max-entries` to override it.
+For compact k28 strength-2 creation, the helper sizes tables using free VRAM and a default 12 GiB budget for managed host and device memory. The desktop app uses the same automatic sizing. Set `--max-entries` to at most 269,484,032 to override it. A larger value, such as the CPU setting of 310,000,000, leaves the device sizing automatic.
 
 For a batch of independent standard BLS groups, set `--count` above one and pass an existing directory to `--output`. To try experimental DGXP v1 instead, use `--output group.dgplot` with the default `--count 1`. Add `--group-members 3` to store three members in that file.
 
@@ -233,7 +237,7 @@ Choose `--level` from 29 through 33. The default cache uses up to 38 GiB of RAM 
 
 ## Library use
 
-Use `create` or `create_group` with a `.gplot` destination for standard grouped PoS2. Choose `.dgplot` to opt into experimental DGXP v1. Use `packed::transcode` to convert or restore a group. The `vulkan` feature enables `vulkan::create` for one member and `vulkan::create_layered` for a DGXP v1 group. The shared writer consumes compact fragments from [dg_xch_pos2](../proof_of_space/pos2/README.md).
+Use `create` or `create_group` with a `.gplot` destination for standard grouped PoS2. Choose `.dgplot` to opt into experimental DGXP v1. Use `packed::transcode` to convert or restore a group. The `vulkan` feature enables `vulkan::create` for one member, `vulkan::create_group` for a standard group and `vulkan::create_layered` for a DGXP v1 group. A custom builder can pass its members to `write_group_members` after `GroupOutput::begin`. The shared writer consumes compact fragments from [dg_xch_pos2](../proof_of_space/pos2/README.md).
 
 `create_in_memory` and `create_in_memory_with_engine` return bounded legacy plot bytes. `reader::PlotReader::from_reader` accepts a cursor or other seekable reader. Set explicit memory, entry, work and cancellation limits. Managed budgets exclude driver allocations and total process RSS.
 

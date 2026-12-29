@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod batch;
 mod dgxp;
 mod full_resident;
+mod gplot;
 mod group_kernels;
 mod group_packing;
 mod layered;
@@ -618,7 +619,7 @@ struct Arguments {
     count: u32,
     #[command(flatten)]
     parallel: utilization::Options,
-    /// Members in one DGXP v1 file. Multiple members require --count 1 and .dgplot output.
+    /// Members in one group file. Multiple members require --count 1 and .gplot or .dgplot output.
     #[arg(
         long,
         value_name = "N",
@@ -664,7 +665,9 @@ struct Arguments {
     /// Managed memory budget in MiB. Defaults to 12288 for compact k28 strength-2 creation, 512 otherwise.
     #[arg(env = "DGX_PLOTTER_MEMORY_MIB", long)]
     memory_mib: Option<u64>,
-    /// Override the automatic table limit for compact k28 strength-2 creation. Otherwise defaults to 4194304.
+    /// Table row limit. For compact k28 strength-2 creation the default fits the tables to each device, and a
+    /// limit above what a device can use leaves that fit in place. CPU workers use the limit as given.
+    /// Otherwise defaults to 4194304.
     #[arg(env = "DGX_PLOTTER_MAX_ENTRIES", long)]
     max_entries: Option<usize>,
     /// Work budget. Defaults to 10000000000 for compact k28 strength-2 creation, 1000000000 otherwise.
@@ -706,13 +709,23 @@ impl Arguments {
         })
     }
 
+    /// Whether the device tables are fitted to free device memory. Rows
+    /// beyond the preferred count are never used, so a larger limit, such
+    /// as one sized for CPU tables, does not bind and leaves the fit on.
+    fn fits_tables_to_device(&self) -> bool {
+        self.compact_k28()
+            && self
+                .max_entries
+                .is_none_or(|rows| rows > full_resident::PREFERRED_ENTRIES)
+    }
+
     fn device_limits(
         &self,
         context: &CudaContext,
         mut limits: PlotLimits,
         pack: bool,
     ) -> Result<PlotLimits, Error> {
-        if self.compact_k28() && self.max_entries.is_none() {
+        if self.fits_tables_to_device() {
             limits.max_entries = full_resident::automatic_entries(context, limits, pack)?;
         }
         Ok(limits)
@@ -725,10 +738,18 @@ impl Arguments {
                 .output
                 .as_deref()
                 .is_some_and(dg_xch_plotter::packed::destination);
-            if self.group_members > 1 && !packed_name {
+            let group_name = self
+                .output
+                .as_deref()
+                .and_then(std::path::Path::extension)
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gplot"));
+            if self.group_members > 1
+                && !packed_name
+                && (!group_name || self.full_gpu_tables || self.index != 0)
+            {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
-                    "multiple members require a .dgplot path",
+                    "multiple members require a .gplot or .dgplot path, member index zero and compact tables",
                 ));
             }
             if packed_name && (self.full_gpu_tables || self.index != 0) {
@@ -774,6 +795,7 @@ fn decode<const SIZE: usize>(value: &str) -> Result<[u8; SIZE], Error> {
 }
 
 fn main() -> Result<(), Error> {
+    dg_xch_plotter::interrupt::follow_parent();
     if std::env::args_os()
         .skip(1)
         .take(2)
@@ -904,10 +926,11 @@ fn main() -> Result<(), Error> {
         .output
         .as_deref()
         .ok_or_else(|| Error::other("output required"))?;
-    let cancelled = AtomicBool::new(false);
+    // Set by Ctrl-C or a request to terminate, so partial files are removed.
+    let cancelled: &AtomicBool = dg_xch_plotter::interrupt::flag();
     match mode {
         utilization::Mode::Cpu => {
-            return utilization::cpu_plots(&args, &request, output, limits, &cancelled);
+            return utilization::cpu_plots(&args, &request, output, limits, cancelled);
         }
         utilization::Mode::Shared(devices) => {
             return utilization::create(&args, &request, output, limits, devices);
@@ -915,10 +938,13 @@ fn main() -> Result<(), Error> {
         utilization::Mode::Direct => {}
     }
     if args.count > 1 {
-        return batch::create(&args, &request, output, limits, &cancelled);
+        return batch::create(&args, &request, output, limits, cancelled);
     }
     if dg_xch_plotter::packed::destination(output) {
-        return dgxp::create(&args, &request, output, limits, &cancelled);
+        return dgxp::create(&args, &request, output, limits, cancelled);
+    }
+    if args.group_members > 1 {
+        return gplot::create(&args, &request, output, limits, cancelled);
     }
     let profile = if args.falcon {
         dg_xch_plotter::SignatureProfile::FnDsa512V2
@@ -929,17 +955,17 @@ fn main() -> Result<(), Error> {
         &request,
         profile,
         output,
-        &cancelled,
+        cancelled,
         |params, output, memo| {
             if args.full_gpu_tables {
-                let plot = build(params, limits, &cancelled, args.device())?;
+                let plot = build(params, limits, cancelled, args.device())?;
                 return dg_xch_plotter::format::write_plot(
                     output,
                     &plot,
                     request.index,
                     request.meta_group,
                     memo,
-                    &cancelled,
+                    cancelled,
                 );
             }
             let mut engine = CudaHasher::new(&params, args.device())?;
@@ -950,7 +976,7 @@ fn main() -> Result<(), Error> {
                 // Single files can reuse the same sort and index buffers as a batch.
                 let mut batch =
                     full_resident::Batch::new(engine.context.clone(), limits, args.match_threads());
-                match batch.try_build(&params, true, &cancelled)? {
+                match batch.try_build(&params, true, cancelled)? {
                     Some(full_resident::BatchPlot::Packed(encoded)) => {
                         drop(batch);
                         return encoded.write(
@@ -959,7 +985,7 @@ fn main() -> Result<(), Error> {
                             &params,
                             request.meta_group,
                             memo,
-                            &cancelled,
+                            cancelled,
                         );
                     }
                     Some(full_resident::BatchPlot::Fragments(plot)) => {
@@ -969,25 +995,25 @@ fn main() -> Result<(), Error> {
                             request.meta_group,
                             memo,
                             limits.memory_bytes,
-                            &cancelled,
+                            cancelled,
                         );
                     }
                     None => None,
                 }
             } else {
-                full_resident::build_device(engine.context.clone(), &params, limits, &cancelled)?
+                full_resident::build_device(engine.context.clone(), &params, limits, cancelled)?
             };
             let plot = match device {
                 // The device packer only accepts strength 2. Keep the GPU-built
                 // tables at higher strengths and use the shared compact writer.
                 Some(plot) if params.strength() != 2 => {
-                    PlotOutput::Host(plot.download(limits.memory_bytes, &cancelled)?)
+                    PlotOutput::Host(plot.download(limits.memory_bytes, cancelled)?)
                 }
                 Some(plot) => PlotOutput::Device(plot),
                 None => PlotOutput::Host(dg_xch_pos2::compact::CompactPlot::build_with_engine(
                     params,
                     limits,
-                    &cancelled,
+                    cancelled,
                     &mut engine,
                 )?),
             };
@@ -997,7 +1023,7 @@ fn main() -> Result<(), Error> {
                 request.meta_group,
                 memo,
                 limits.memory_bytes,
-                &cancelled,
+                cancelled,
             )
         },
     )?;
@@ -1362,6 +1388,12 @@ mod tests {
             "123",
         ]);
         let limits = args.limits().unwrap();
+        // A limit above what the device uses, like the CPU default, keeps
+        // the automatic fit. A smaller one is the caller's choice.
+        assert!(parse(&[]).fits_tables_to_device());
+        assert!(parse(&["--max-entries", "310000000"]).fits_tables_to_device());
+        assert!(!parse(&["--max-entries", "268500000"]).fits_tables_to_device());
+        assert!(!parse(&["--k", "18", "--max-entries", "310000000"]).fits_tables_to_device());
         assert_eq!(limits.max_entries, 280_000_000);
         assert_eq!(limits.memory_bytes, 8 << 30);
         assert_eq!(limits.max_work, 123);
@@ -1389,7 +1421,13 @@ mod tests {
         let mut group = parse(&["--group-members", "3"]).unwrap();
         assert_eq!(group.group_members, 3);
         group.validate_batch().unwrap();
+        // Standard groups share the option, with the same member-zero rule.
         group.output = Some("fixture.gplot".into());
+        group.validate_batch().unwrap();
+        group.index = 1;
+        assert!(group.validate_batch().is_err());
+        group.index = 0;
+        group.output = Some("fixture.plot".into());
         assert!(group.validate_batch().is_err());
         for invalid in [
             &["--count", "2"][..],

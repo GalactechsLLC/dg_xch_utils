@@ -295,6 +295,183 @@ fn plot_one(
     Ok((path, info))
 }
 
+// Packed fragments kept for each finished member until the group is written.
+pub(crate) fn retained_bytes(k: u8, group_size: u16) -> u64 {
+    u64::from(group_size) * crate::GroupMember::expected_bytes(k)
+}
+
+/// Defaults for one K28/S2 group built on the CPU. The memory budget covers
+/// every member's retained fragments and as many concurrent builds as fit
+/// beside them and, on a RAM filesystem, beside the output file.
+pub fn group_limits(group_size: u16, destination: &Path) -> PlotLimits {
+    let retained = retained_bytes(28, group_size);
+    let directory = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let reserved = retained + ram_output_reserve(directory, u32::from(group_size));
+    let mut limits = batch_limits(u32::from(group_size));
+    limits.memory_bytes = match memory::available_bytes() {
+        Some(bytes) => {
+            retained + memory::budget(bytes.saturating_sub(reserved), u32::from(group_size))
+        }
+        None => retained + WORKER_BYTES,
+    };
+    limits
+}
+
+/// Build the members of a K28/S2 group concurrently, each on its own cores.
+/// Returns `None` when a single builder should run instead: other plot
+/// sizes, unknown topology, or a budget with room for only one set of tables.
+pub(crate) fn build_members(
+    first: &dg_xch_pos2::params::ProofParams,
+    meta_group: u8,
+    group_size: u16,
+    limits: PlotLimits,
+    cancelled: &AtomicBool,
+) -> io::Result<Option<Vec<crate::GroupMember>>> {
+    use dg_xch_pos2::params::ProofParams;
+    use std::sync::{Mutex, atomic::Ordering};
+    check_cancelled(cancelled)?;
+    let (k, strength) = (first.k(), first.strength());
+    let Some(group) = first.group_id() else {
+        return Ok(None);
+    };
+    if (k, strength) != (28, 2) || group_size < 2 {
+        return Ok(None);
+    }
+    let required = CompactPlot::memory_required(k, limits.max_entries)?;
+    let Some(budget) = limits
+        .memory_bytes
+        .checked_sub(retained_bytes(k, group_size))
+        .filter(|budget| *budget >= required)
+    else {
+        return Ok(None);
+    };
+    let slots = (budget / WORKER_BYTES.max(required)).min(u64::from(group_size)) as usize;
+    if slots < 2 {
+        return Ok(None);
+    }
+    let available = available_threads();
+    let topology = topology::detect();
+    if plan(topology.nodes.clone(), available, slots, None).len() < 2 {
+        return Ok(None);
+    }
+    // Workers stop on the caller's flag or on the first failure.
+    let stop = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    let plots = Mutex::new(Vec::with_capacity(usize::from(group_size)));
+    let failure = Mutex::new(None);
+    let build = |index: u16, placement: &Placement, limits: PlotLimits| -> io::Result<()> {
+        // Rayon threads inherit the creating thread's mask.
+        let pool = |cpus: &[usize]| {
+            topology::pin(cpus)?;
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(cpus.len())
+                .build()
+                .map_err(Error::other)
+        };
+        let matching = placement.matching.as_deref().map(pool).transpose()?;
+        let pool = pool(&placement.cpus)?;
+        let params = ProofParams::for_group(group, index, meta_group, k, strength)?;
+        let plot = pool.install(|| match &matching {
+            Some(matching) => {
+                CompactPlot::build_with_matching_pool(params.clone(), limits, &stop, matching)
+            }
+            None => CompactPlot::build(params.clone(), limits, &stop),
+        })?;
+        if plot.params() != &params {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "plot engine returned different group parameters",
+            ));
+        }
+        // Pack on this worker's cores and release the 64-bit fragments.
+        let member = pool.install(|| crate::GroupMember::from_plot(plot, &stop))?;
+        plots
+            .lock()
+            .map_err(|_| Error::other("group worker panicked"))?
+            .push((index, member));
+        Ok(())
+    };
+    let fail = |error: Error| {
+        stop.store(true, Ordering::Release);
+        if let Ok(mut first) = failure.lock() {
+            first.get_or_insert(error);
+        }
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::Acquire) {
+                if cancelled.load(Ordering::Relaxed) {
+                    stop.store(true, Ordering::Release);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        // Plan each round for the members that remain, so a short final
+        // round spreads over all the cores instead of leaving some idle.
+        let mut next = 0;
+        while next < group_size && !stop.load(Ordering::Acquire) {
+            let wanted = slots.min(usize::from(group_size - next));
+            let masks = plan(topology.nodes.clone(), available, wanted, None);
+            if masks.is_empty() {
+                fail(Error::other("CPU topology changed during group plotting"));
+                break;
+            }
+            let limits = PlotLimits {
+                memory_bytes: (budget / masks.len() as u64).min(WORKER_BYTES.max(required)),
+                ..limits
+            };
+            let placements = placements(masks, &topology.siblings, available, None);
+            if std::env::var_os("DGX_POS2_PROFILE").is_some() {
+                eprintln!(
+                    "CPU group members={next}..{} cores={:?} memory_mib_per_worker={}",
+                    usize::from(next) + placements.len(),
+                    placements.iter().map(|p| p.cpus.len()).collect::<Vec<_>>(),
+                    limits.memory_bytes >> 20
+                );
+            }
+            std::thread::scope(|round| {
+                let workers: Vec<_> = placements
+                    .iter()
+                    .zip(next..)
+                    .map(|(placement, index)| {
+                        let (build, fail) = (&build, &fail);
+                        round.spawn(move || {
+                            if let Err(error) = build(index, placement, limits) {
+                                fail(error);
+                            }
+                        })
+                    })
+                    .collect();
+                for worker in workers {
+                    if worker.join().is_err() {
+                        fail(Error::other("group worker panicked"));
+                    }
+                }
+            });
+            next += placements.len() as u16;
+        }
+        finished.store(true, Ordering::Release);
+    });
+    check_cancelled(cancelled)?;
+    if let Some(error) = failure
+        .into_inner()
+        .map_err(|_| Error::other("group worker panicked"))?
+    {
+        return Err(error);
+    }
+    let mut plots = plots
+        .into_inner()
+        .map_err(|_| Error::other("group worker panicked"))?;
+    plots.sort_unstable_by_key(|(index, _)| *index);
+    if plots.len() != usize::from(group_size) {
+        return Err(Error::other("group members missing after CPU build"));
+    }
+    Ok(Some(plots.into_iter().map(|(_, plot)| plot).collect()))
+}
+
 /// Create independent standard K28/S2 groups from the DGX CLI or desktop.
 /// Memory is a batch budget. Entry and work limits apply to each plot.
 /// The callback may move the file immediately after publication.

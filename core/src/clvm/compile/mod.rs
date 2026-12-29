@@ -1,6 +1,8 @@
 mod classic;
 mod compat;
 pub mod conditions;
+mod defmac;
+mod fold;
 mod functions;
 mod lowering;
 mod optimize;
@@ -11,7 +13,7 @@ use crate::clvm::compile::conditions::parse_assign_pattern;
 use crate::clvm::compile::tokenizer::{Token, TokenType, Tokenizer};
 use crate::clvm::compile::utils::{
     concat_args, eval_constant, get_arg_pointer, get_const_pointer, get_function_pointer,
-    parse_value,
+    is_assign, operator_atom, parse_value,
 };
 use crate::clvm::program::Program;
 use crate::clvm::sexp::SExp;
@@ -54,6 +56,12 @@ impl Debug for Function<'_> {
 pub struct Constant<'a> {
     name: Token<'a>,
     value: Vec<Token<'a>>,
+    /// Whether `value` is the constant's data. A `defconst` starts as an expression and becomes
+    /// data once it has been evaluated.
+    evaluated: bool,
+    /// Whether the constant lives in the program's environment and is read by path, as the
+    /// strict dialects do for `defconst`, instead of being quoted where it is used.
+    tabled: bool,
 }
 impl Debug for Constant<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -66,6 +74,7 @@ pub struct Compiler<'a> {
     pub argument_names: RwLock<Vec<Token<'a>>>,
     argument_pattern: RwLock<Vec<Token<'a>>>,
     macros: RwLock<Vec<classic::Macro>>,
+    defmacs: RwLock<Vec<defmac::Defmac<'a>>>,
     reference_names: Mutex<optimize::ReferenceNames>,
     pub functions: RwLock<Vec<Function<'a>>>,
     pub inline_functions: RwLock<Vec<Function<'a>>>,
@@ -82,7 +91,21 @@ pub struct Compiler<'a> {
     pub opt_level: u8,
     pub in_nested: AtomicBool,
     pub compiler_version: AtomicU8,
+    /// Whether the dialect has Chia's integer conversion fix (`*standard-cl-23.1*` and later).
+    pub int_fix: AtomicBool,
     pub inline_stack: Mutex<Vec<Cow<'a, [u8]>>>,
+    /// Generated helpers that start out inline because they come from `assign-inline`.
+    inline_assigns: Mutex<HashSet<Cow<'a, [u8]>>>,
+    /// Whether the expression being compiled is one the cl-23 optimizer reaches after inline
+    /// functions were expanded: inside an inline function, each `if` branch is optimized as a
+    /// program of its own, with the calls to other inline functions already replaced.
+    optimizer_reach: AtomicBool,
+    /// Set on the compiler that builds the functions constant calls are run with, so that it
+    /// does not look for constant calls itself.
+    keep_constant_calls: AtomicBool,
+    /// The names each constant's definition mentions, by constant.
+    #[allow(clippy::type_complexity)]
+    constant_sources: Mutex<Vec<(Cow<'a, [u8]>, Vec<Cow<'a, [u8]>>)>>,
     inline_scope: Mutex<Vec<(Token<'static>, SExp<'static>)>>,
     compile_depth: usize,
 }
@@ -162,6 +185,86 @@ impl<'a> Compiler<'a> {
                     })?;
             }
         }
+        if !self.defmacs.read().is_empty() {
+            let body = defmac::expand(self, take(&mut *self.body.lock()))?;
+            *self.body.lock() = body;
+            // A macro may call the program's functions, so no function lock is held while it runs.
+            for inline in [false, true] {
+                let list = if inline {
+                    &self.inline_functions
+                } else {
+                    &self.functions
+                };
+                let count = list.read().len();
+                for index in 0..count {
+                    let (name, tokens) = {
+                        let functions = list.read();
+                        (
+                            functions[index].name.bytes.clone(),
+                            functions[index].function_body.clone(),
+                        )
+                    };
+                    let expanded = defmac::expand(self, tokens).map_err(|error| {
+                        Error::new(
+                            error.kind(),
+                            format!(
+                                "Macro expansion in {}: {error}",
+                                String::from_utf8_lossy(&name)
+                            ),
+                        )
+                    })?;
+                    list.write()[index].function_body = expanded;
+                }
+            }
+        }
+        // A defconst is an expression that runs at compile time. No constant lock is held while
+        // it runs, because it may read other constants.
+        // What each constant was written as: a function or constant its definition names stays
+        // in the program even when evaluating the definition leaves no reference to it.
+        #[allow(clippy::type_complexity)]
+        let constant_sources: Vec<(Cow<'a, [u8]>, Vec<Cow<'a, [u8]>>)> =
+            if self.compiler_version.load(Ordering::Relaxed) >= 23 {
+                self.constants
+                    .read()
+                    .iter()
+                    .map(|constant| {
+                        (
+                            constant.name.bytes.clone(),
+                            constant
+                                .value
+                                .iter()
+                                .filter(|token| token.t_type == TokenType::Expression)
+                                .map(|token| token.bytes.clone())
+                                .collect(),
+                        )
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
+        *self.constant_sources.lock() = constant_sources;
+        let pending = self.constants.read().len();
+        for index in 0..pending {
+            let value = {
+                let constants = self.constants.read();
+                if constants[index].evaluated {
+                    continue;
+                }
+                constants[index].value.clone()
+            };
+            let value = defmac::evaluate(self, value).map_err(|error| {
+                Error::new(
+                    error.kind(),
+                    format!(
+                        "Constant {}: {error}",
+                        String::from_utf8_lossy(&self.constants.read()[index].name.bytes)
+                    ),
+                )
+            })?;
+            let mut constants = self.constants.write();
+            constants[index].value = value;
+            constants[index].evaluated = true;
+        }
         if self.compiler_version.load(Ordering::Relaxed) >= 21 {
             let mut functions = self.functions.read().clone();
             functions.extend(self.inline_functions.read().clone());
@@ -192,42 +295,7 @@ impl<'a> Compiler<'a> {
             self.inline_functions.write().extend(inline);
         }
         {
-            let mut used: HashSet<_> = self
-                .body
-                .lock()
-                .iter()
-                .map(|token| token.bytes.clone())
-                .collect();
-            loop {
-                let count = used.len();
-                for function in self
-                    .functions
-                    .read()
-                    .iter()
-                    .chain(self.inline_functions.read().iter())
-                {
-                    if used.contains(&function.name.bytes) {
-                        used.extend(
-                            function
-                                .function_body
-                                .iter()
-                                .map(|token| token.bytes.clone()),
-                        );
-                    }
-                }
-                if used.len() == count {
-                    break;
-                }
-            }
-            self.functions
-                .write()
-                .retain(|function| used.contains(&function.name.bytes));
-            self.inline_functions
-                .write()
-                .retain(|function| used.contains(&function.name.bytes));
-            self.embedded_files
-                .write()
-                .retain(|(name, _)| used.contains(&name.bytes));
+            let used = self.prune_unused();
             if self.compiler_version.load(Ordering::Relaxed) == 0 {
                 self.constants
                     .write()
@@ -243,6 +311,55 @@ impl<'a> Compiler<'a> {
             self.prepare_assigns()?;
         }
         Ok(())
+    }
+    /// Drop the functions nothing reaches from the program body, and take the constants
+    /// nothing names out of the environment. Returns the names that are in use.
+    fn prune_unused(&self) -> HashSet<Cow<'a, [u8]>> {
+        let mut used: HashSet<_> = self
+            .body
+            .lock()
+            .iter()
+            .map(|token| token.bytes.clone())
+            .collect();
+        loop {
+            let count = used.len();
+            for function in self
+                .functions
+                .read()
+                .iter()
+                .chain(self.inline_functions.read().iter())
+            {
+                if used.contains(&function.name.bytes) {
+                    used.extend(
+                        function
+                            .function_body
+                            .iter()
+                            .map(|token| token.bytes.clone()),
+                    );
+                }
+            }
+            for (name, source) in self.constant_sources.lock().iter() {
+                if used.contains(name) {
+                    used.extend(source.iter().cloned());
+                }
+            }
+            if used.len() == count {
+                break;
+            }
+        }
+        self.functions
+            .write()
+            .retain(|function| used.contains(&function.name.bytes));
+        self.inline_functions
+            .write()
+            .retain(|function| used.contains(&function.name.bytes));
+        self.embedded_files
+            .write()
+            .retain(|(name, _)| used.contains(&name.bytes));
+        for constant in self.constants.write().iter_mut() {
+            constant.tabled &= used.contains(&constant.name.bytes);
+        }
+        used
     }
     fn post_process(&'a self, program: Program<'a>) -> Result<Program<'static>, Error> {
         Ok(program.to_owned())
@@ -503,6 +620,30 @@ impl<'a> Compiler<'a> {
                 NULL_SEXP.clone()
             });
         }
+        if self.compiler_version.load(Ordering::Relaxed) >= 21
+            && ((operator.t_type == TokenType::StartCons
+                && token_stream
+                    .as_slice()
+                    .first()
+                    .is_some_and(|token| token.t_type == TokenType::EndCons))
+                || (operator.t_type == TokenType::Expression
+                    && crate::clvm::assemble::handle_int(&operator.bytes)
+                        .is_some_and(|value| value.sign() == num_bigint::Sign::NoSign)))
+        {
+            // A form that starts with nil is data: `(() a b)` is the list it spells.
+            let mut tokens = vec![
+                Token {
+                    bytes: Cow::Borrowed(b"("),
+                    t_type: TokenType::StartCons,
+                    ..operator.clone()
+                },
+                operator,
+            ];
+            tokens.extend(take(token_stream));
+            *token_stream = tokens.into_iter();
+            let value = self.process_quoted(token_stream, false)?;
+            return Ok(QUOTE_SEXP.clone().cons(value));
+        }
         if operator.t_type != TokenType::Expression {
             return Err(Error::new(ErrorKind::InvalidData, "Expected Operator"));
         }
@@ -613,7 +754,7 @@ impl<'a> Compiler<'a> {
                 QUOTE_SEXP.clone().cons(value)
             });
         }
-        if operator.bytes.as_ref() == b"assign" {
+        if is_assign(operator.bytes.as_ref()) {
             return self.process_assign(token_stream, function_args, mapped_args, env_depth);
         }
         let is_scope = operator.bytes.as_ref() == b"r"
@@ -622,6 +763,20 @@ impl<'a> Compiler<'a> {
                 .first()
                 .is_some_and(|token| token.bytes.as_ref() == b"@*env*");
         let mut args = vec![];
+        // `(f a b &rest tail)` passes `tail` as the rest of the argument list.
+        let mut rest_tail = None;
+        let reached = self.optimizer_reach.load(Ordering::Relaxed);
+        let is_if = operator.bytes.as_ref() == b"if";
+        if reached
+            && self
+                .functions
+                .read()
+                .iter()
+                .any(|function| function.name.bytes == operator.bytes)
+        {
+            // The optimizer does not look into the arguments of a function call.
+            self.optimizer_reach.store(false, Ordering::Relaxed);
+        }
 
         loop {
             match token_stream.as_slice().first() {
@@ -632,6 +787,29 @@ impl<'a> Compiler<'a> {
                     token_stream.next();
                     break;
                 }
+                Some(token)
+                    if token.t_type == TokenType::Expression
+                        && token.bytes.as_ref() == b"&rest"
+                        && self.compiler_version.load(Ordering::Relaxed) >= 21 =>
+                {
+                    token_stream.next();
+                    rest_tail = Some(self.process_expression(
+                        token_stream,
+                        function_args,
+                        mapped_args,
+                        env_depth,
+                    )?);
+                    if token_stream
+                        .find(|token| token.t_type != TokenType::Comment)
+                        .is_none_or(|token| token.t_type != TokenType::EndCons)
+                    {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "&rest specified with bad tail",
+                        ));
+                    }
+                    break;
+                }
                 None => {
                     return Err(Error::new(
                         ErrorKind::UnexpectedEof,
@@ -639,15 +817,24 @@ impl<'a> Compiler<'a> {
                     ));
                 }
                 _ => {
-                    args.push(self.process_expression(
+                    if is_if && !args.is_empty() {
+                        self.optimizer_reach
+                            .store(!self.inline_stack.lock().is_empty(), Ordering::Relaxed);
+                    }
+                    let arg = self.process_expression(
                         token_stream,
                         function_args,
                         mapped_args,
                         env_depth,
-                    )?);
+                    );
+                    if arg.is_err() {
+                        self.optimizer_reach.store(reached, Ordering::Relaxed);
+                    }
+                    args.push(arg?);
                 }
             }
         }
+        self.optimizer_reach.store(reached, Ordering::Relaxed);
         if is_scope
             && args.len() == 1
             && ((self.functions.read().is_empty() && self.table_names.read().is_empty())
@@ -671,6 +858,8 @@ impl<'a> Compiler<'a> {
         }
         if self.compiler_version.load(Ordering::Relaxed) == 23
             && matches!(operator.bytes.as_ref(), b"c" | b"sha256")
+            && self.functions.read().is_empty()
+            && self.table_names.read().is_empty()
         {
             let mut entries = vec![B_KEYWORD_TO_SEXP[operator.bytes.as_ref()].clone()];
             entries.extend(args.clone());
@@ -721,7 +910,13 @@ impl<'a> Compiler<'a> {
                 if self.compiler_version.load(Ordering::Relaxed) >= 23
                     && self.flags & NESTED_ASSIGN == 0
                 {
-                    while let SExp::Pair(condition) = &args[0] {
+                    // The reference build of cl-23 inverts conditions while folding constants.
+                    let folded = self.compiler_version.load(Ordering::Relaxed) == 23
+                        && self.opt_level == OPT_REFERENCE
+                        && self.flags & COMPAT_CHIA != 0;
+                    while (!folded || reached)
+                        && let SExp::Pair(condition) = &args[0]
+                    {
                         if condition.first() != &SExp::from(crate::constants::NOT) {
                             break;
                         }
@@ -769,7 +964,7 @@ impl<'a> Compiler<'a> {
                 .iter()
                 .any(|v| v.name.bytes == operator.bytes) =>
             {
-                self.get_function(operator, args, env_depth)
+                self.get_function(operator, args, rest_tail, env_depth)
             }
             _ if self
                 .inline_functions
@@ -777,7 +972,14 @@ impl<'a> Compiler<'a> {
                 .iter()
                 .any(|v| v.name.bytes == operator.bytes) =>
             {
-                self.get_inline_function(operator, args, function_args, mapped_args, env_depth)
+                self.get_inline_function(
+                    operator,
+                    args,
+                    rest_tail,
+                    function_args,
+                    mapped_args,
+                    env_depth,
+                )
             }
             _ => {
                 if matches!(operator.bytes.as_ref(), b"f" | b"r")
@@ -818,6 +1020,25 @@ impl<'a> Compiler<'a> {
                     args.insert(0, SExp::from(crate::clvm::falcon_ops::FALCON_VERIFY_OPCODE));
                     return self.create_pair_sexp(args);
                 }
+                if self.flags & COMPAT_CHIA != 0
+                    && operator.bytes.as_ref() == b"/"
+                    && args.len() == 2
+                {
+                    // Chia retired the division operator: `/` is the quotient of `divmod`.
+                    let mut entries = vec![SExp::from(crate::constants::DIVMOD)];
+                    entries.append(&mut args);
+                    if self.compiler_version.load(Ordering::Relaxed) == 0
+                        && let Some(SExp::Pair(result)) = eval_constant(&entries)
+                    {
+                        return Ok(if result.first() == &NULL_SEXP {
+                            NULL_SEXP
+                        } else {
+                            QUOTE_SEXP.clone().cons(result.first().to_owned())
+                        });
+                    }
+                    let divmod = self.create_pair_sexp(entries)?;
+                    return self.select_path(divmod, num_bigint::BigInt::from(2u8));
+                }
                 if self.flags & COMPAT_CHIA != 0 {
                     let opcode = match operator.bytes.as_ref() {
                         b"secp256k1_verify" => Some(0x13d61f00u32),
@@ -847,8 +1068,8 @@ impl<'a> Compiler<'a> {
                     ])?;
                     return self.create_pair_sexp(vec![APPLY_SEXP.clone(), program, environment]);
                 }
-                let operator = match B_KEYWORD_TO_SEXP.get(operator.bytes.as_ref()) {
-                    Some(value) => value.clone(),
+                let operator = match operator_atom(operator.bytes.as_ref()) {
+                    Some(value) => value,
                     None if self.compiler_version.load(Ordering::Relaxed) == 0
                         && (crate::clvm::assemble::handle_int(&operator.bytes).is_some()
                             || operator.bytes.starts_with(b"0x")
@@ -1129,13 +1350,20 @@ impl<'a> Compiler<'a> {
                 .ok_or(Error::new(ErrorKind::InvalidData, "Constant not found"))?;
             return Ok(self.get_path(&get_function_pointer(index, 0, names.len(), true)?));
         }
-        let (index, _) = self
+        let (index, tabled) = self
             .constants
             .read()
             .iter()
             .enumerate()
             .find(|v| v.1.name.bytes == token.bytes)
+            .map(|(index, constant)| (index, constant.tabled))
             .ok_or(Error::new(ErrorKind::InvalidData, "Argument not found"))?;
+        if tabled {
+            let names = self.table_names.read();
+            if let Some(index) = names.iter().position(|name| name == &token.bytes) {
+                return Ok(self.get_path(&get_function_pointer(index, 0, names.len(), true)?));
+            }
+        }
         if self.flags & INLINE_CONSTS == INLINE_CONSTS
             || self.compiler_version.load(Ordering::Relaxed) >= 21
         {
