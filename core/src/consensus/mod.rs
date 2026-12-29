@@ -1,3 +1,4 @@
+pub mod block_brand;
 pub mod block_filter;
 mod challenge_tree;
 // Block validation and production verify BLS signatures on their main paths; they are only

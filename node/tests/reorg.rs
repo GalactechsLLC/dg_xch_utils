@@ -71,6 +71,8 @@ fn delta(
         additions,
         removals,
         hints: Vec::new(),
+        unfinished_reward_hash: Bytes32::default(),
+        foliage_block_data_hash: Bytes32::default(),
     }
 }
 

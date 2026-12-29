@@ -174,7 +174,7 @@ where
             proof_candidates: Arc::new(Mutex::new(ProofCandidateStore::default())),
             candidates: Arc::new(Mutex::new(CandidateBlockStore::default())),
             producer: Arc::new(ProducerMetrics::default()),
-            farmed_headers: Arc::new(Mutex::new(VecDeque::new())),
+            farmed: Arc::new(Mutex::new(FarmedBlocks::default())),
             sp_current_index: Arc::new(AtomicU32::new(0)),
             signage_points_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             follow_inflight_since: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -204,6 +204,9 @@ where
             prefetch.max_inflight,
             self.config.performance.validation_window_mb,
         );
+        if let Some(brand) = &self.config.block_brand {
+            info!("Blocks produced by this node are branded \"{brand}\"");
+        }
         let peak = self.store.get_peak().await.map_err(Error::other)?;
         let (mode, next_height) = match peak {
             Some((_, height)) => ("resume", height.saturating_add(1)),

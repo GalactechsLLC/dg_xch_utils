@@ -218,6 +218,7 @@ fn assemble_index_zero_candidate_nulls_the_sp_vdfs() {
         MAINNET.genesis_pre_farm_farmer_puzzle_hash,
         1_700_000_000,
         MAINNET.genesis_challenge,
+        None,
     )
     .expect("index-0 genesis candidate assembles");
     assert_eq!(block.reward_chain_block.signage_point_index, 0);
@@ -368,6 +369,7 @@ fn assemble_genesis_candidate_is_a_transaction_block() {
         MAINNET.genesis_pre_farm_farmer_puzzle_hash,
         1_700_000_000,
         MAINNET.genesis_challenge,
+        None,
     )
     .expect("genesis candidate assembles");
 
@@ -434,6 +436,7 @@ fn assemble_non_transaction_candidate_has_zeroed_ftb_hash() {
         Bytes32::from([2; 32]),
         1_700_000_000,
         Bytes32::from([9; 32]),
+        None,
     )
     .expect("non-tx candidate assembles");
     assert!(block.foliage_transaction_block.is_none());
@@ -469,4 +472,77 @@ fn normal_signage_point_carries_vdf_source_data() {
     )
     .unwrap();
     assert_eq!(back, out);
+}
+
+// A brand is written into the candidate before the farmer is asked to sign, so the hash the farmer
+// signs covers it. It changes the extension data and nothing else, and no brand changes nothing.
+#[test]
+fn a_brand_goes_on_the_candidate_before_the_farmer_signs() {
+    use dg_xch_core::consensus::block_brand::BlockBrand;
+    let declare = declare(2, 5, MAINNET.genesis_challenge);
+    let sp = sp(5);
+    let prev = CandidatePrev {
+        is_transaction_block: true,
+        prev_block_hash: MAINNET.genesis_challenge,
+        prev_transaction_block_hash: MAINNET.genesis_challenge,
+        prev_transaction_block_height: 0,
+        reward_claims: Vec::new(),
+    };
+    let assemble = |brand: Option<&BlockBrand>| {
+        assemble_candidate(
+            &MAINNET,
+            &declare,
+            Bytes32::from([42; 32]),
+            Some(&sp),
+            Vec::new(),
+            &iters(),
+            0,
+            &prev,
+            None,
+            PoolTarget {
+                puzzle_hash: MAINNET.genesis_pre_farm_pool_puzzle_hash,
+                max_height: 0,
+            },
+            MAINNET.genesis_pre_farm_farmer_puzzle_hash,
+            1_700_000_000,
+            MAINNET.genesis_challenge,
+            brand,
+        )
+        .expect("candidate assembles")
+    };
+    let brand = BlockBrand::new("Druid Garden/v1:").unwrap();
+    let (plain, plain_request) = assemble(None);
+    let (branded, request) = assemble(Some(&brand));
+
+    // Unbranded is what the node has always written: sha256 of an empty seed.
+    assert_eq!(
+        plain.foliage.foliage_block_data.extension_data,
+        Bytes32::from(dg_xch_core::utils::hash_256(b""))
+    );
+    assert_eq!(BlockBrand::detect(&plain.foliage.foliage_block_data), None);
+
+    let data = branded.foliage.foliage_block_data;
+    assert_eq!(
+        data.extension_data,
+        brand.extension_data(branded.reward_chain_block.hash().unwrap())
+    );
+    assert_eq!(BlockBrand::detect(&data), Some(brand));
+    // The farmer is asked to sign the branded data, and is shown it when it asks for the source.
+    assert_eq!(request.foliage_block_data_hash, data.hash().unwrap());
+    assert_ne!(
+        request.foliage_block_data_hash,
+        plain_request.foliage_block_data_hash
+    );
+    assert_eq!(
+        request.foliage_block_data,
+        plain_request.foliage_block_data.map(|_| data)
+    );
+    assert_eq!(
+        request.foliage_transaction_block_hash,
+        plain_request.foliage_transaction_block_hash
+    );
+    // Nothing but the extension data differs: rewards, targets and transactions are untouched.
+    let mut expected = plain.clone();
+    expected.foliage.foliage_block_data.extension_data = data.extension_data;
+    assert_eq!(branded, expected);
 }

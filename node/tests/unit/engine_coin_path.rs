@@ -253,6 +253,8 @@ async fn incremental_view_matches_reconstruction_including_ancestor_precedence()
                 vec![]
             },
             hints: vec![],
+            unfinished_reward_hash: Bytes32::default(),
+            foliage_block_data_hash: Bytes32::default(),
         };
         engine.finish_stage(&block, delta);
         parent = header_hash;

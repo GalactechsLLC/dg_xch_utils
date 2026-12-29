@@ -146,6 +146,26 @@ the WAL can grow beyond 1 GiB. Monitor available space throughout a build.
 - `--genesis-sync` validates the chain from height zero.
 - `--sync-from <height>` selects an explicit validated starting height.
 
+## Block Branding
+
+Every block this node produces for its farmers carries a brand. It is `Druid Garden/v1:` unless
+`--block-brand <label>` (or `DGX_FULL_NODE_BLOCK_BRAND`, or `block_brand` in the configuration
+file) names another, and `--block-brand none` produces unbranded blocks. Blocks received from
+other nodes are never changed.
+
+The brand goes in the 32-byte `extension_data` of the block's foliage block data, which the
+producer of a block chooses freely and no node interprets:
+
+- bytes 0 to 15: the label, 1 to 16 printable ASCII characters, padded on the right with spaces;
+- bytes 16 to 31: the first 16 bytes of `sha256(bytes 0 to 15 || unfinished_reward_block_hash)`.
+
+The node applies the brand before it asks the farmer to sign, so farmers and harvesters need no
+configuration. Rewards, pool targets and transaction selection are unaffected.
+
+`dg_xch_core::consensus::block_brand::BlockBrand::detect` reads the brand of any block, and
+`BlockBrand::is_on` checks for a particular one. Anyone can compute a brand for any label, so it
+shows what a block's producer chose to write and is not proof of who farmed the block.
+
 Recovery of historical generator references checks their hash commitments and binds them to
 local chain records. References below the stored history require matching responses from two
 distinct peers; recovery waits if only one peer is available. Corroboration does not protect

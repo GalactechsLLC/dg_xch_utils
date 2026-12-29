@@ -57,6 +57,8 @@ fn extending_delta(
         additions,
         removals: Vec::new(),
         hints: Vec::new(),
+        unfinished_reward_hash: Bytes32::default(),
+        foliage_block_data_hash: Bytes32::default(),
     }
 }
 

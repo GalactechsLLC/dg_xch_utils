@@ -254,6 +254,7 @@ fn assemble(
         Bytes32::from([3; 32]),
         PEAK_TIMESTAMP + 20,
         MAINNET.genesis_challenge,
+        None,
     )
     .expect("candidate assembles");
     candidate

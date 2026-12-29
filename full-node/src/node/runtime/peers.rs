@@ -37,7 +37,8 @@ where
         let proof_candidates = self.proof_candidates.clone();
         let candidates = self.candidates.clone();
         let producer = self.producer.clone();
-        let farmed_headers = self.farmed_headers.clone();
+        let farmed = self.farmed.clone();
+        let block_brand = self.config.block_brand;
         let wallet = self.wallet.clone();
         let trust = self.trust.clone();
         let wallet_sync_sem = self.wallet_sync_sem.clone();
@@ -82,7 +83,8 @@ where
                 proof_candidates: proof_candidates.clone(),
                 candidates: candidates.clone(),
                 producer: producer.clone(),
-                farmed_headers: farmed_headers.clone(),
+                farmed: farmed.clone(),
+                block_brand,
                 wallet: wallet.clone(),
                 trust: trust.clone(),
                 wallet_sync_sem: wallet_sync_sem.clone(),

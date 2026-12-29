@@ -236,16 +236,66 @@ async fn infuse(
         node.store.get_peak().await.unwrap(),
         Some((expected.header_hash().unwrap(), expected.height()))
     );
+    // The finished block carries the brand the node is configured with, or none: infusion leaves
+    // the signed foliage block data alone. `follow_step_blocks` validated the block in full.
+    let data = &expected.foliage.foliage_block_data;
+    assert_eq!(BlockBrand::detect(data), node.config.block_brand);
+    assert_eq!(*data, unfinished.foliage.foliage_block_data);
+    if node.config.block_brand.is_none() {
+        assert_eq!(
+            data.extension_data,
+            Bytes32::from(dg_xch_core::utils::hash_256(b""))
+        );
+    }
+    // Infusion rewrote the foliage, so the finished block's header is not the hash of the foliage
+    // the farmer signed. The block is still counted as ours, and exactly once.
+    assert_ne!(
+        expected.header_hash().unwrap(),
+        Bytes32::from(dg_xch_core::utils::hash_256(
+            unfinished
+                .foliage
+                .to_bytes(ChiaProtocolVersion::default())
+                .unwrap()
+        ))
+    );
+    assert_eq!(
+        node.producer.full_block_added.load(Ordering::Relaxed),
+        u64::from(expected.height()) + 1
+    );
+    assert!(
+        node.follow_step_blocks(std::slice::from_ref(&expected))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        node.producer.full_block_added.load(Ordering::Relaxed),
+        u64::from(expected.height()) + 1
+    );
     expected
 }
 
 #[tokio::test]
 #[ignore = "builds a CPU k18 plot and validates real bootstrap/signage/infusion proofs"]
 async fn native_pos2_genesis_and_successor_through_farmer_timelord_handlers() {
-    let _ = dg_logger::DruidGardenLoggerBuilder::new()
-        .current_level(log::Level::Warn)
-        .build()
-        .init();
+    farm_genesis_and_successor(None).await;
+}
+
+// The same real farming, signing, infusion and validation with the operator's brand configured.
+#[tokio::test]
+#[ignore = "builds a CPU k18 plot and validates real bootstrap/signage/infusion proofs"]
+async fn native_pos2_branded_blocks_are_signed_infused_and_validated() {
+    farm_genesis_and_successor(Some(BlockBrand::new("Druid Garden/v1:").unwrap())).await;
+}
+
+async fn farm_genesis_and_successor(brand: Option<BlockBrand>) {
+    // Two tests share this body and the logger installs once per process.
+    static LOGGER: std::sync::Once = std::sync::Once::new();
+    LOGGER.call_once(|| {
+        let _ = dg_logger::DruidGardenLoggerBuilder::new()
+            .current_level(log::Level::Warn)
+            .build()
+            .init();
+    });
     let plot_key = SecretKey::key_gen_v3(&[0x21; 32], &[]).unwrap();
     let pool_key = SecretKey::key_gen_v3(&[0x22; 32], &[]).unwrap();
     let template = ProofOfSpace::v2(
@@ -310,6 +360,7 @@ async fn native_pos2_genesis_and_successor_through_farmer_timelord_handlers() {
                 trusted_cidrs: Vec::new(),
                 rpc_tls: crate::config::RpcTlsMode::Local,
                 debug_endpoints: false,
+                block_brand: brand,
             },
             store,
             constants,

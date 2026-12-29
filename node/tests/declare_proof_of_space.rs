@@ -227,6 +227,7 @@ fn drive(v: &BlockView) -> Outcome {
         declare.farmer_puzzle_hash,
         v.timestamp.max(1),
         v.rcb.pos_ss_cc_challenge_hash,
+        None,
     ) else {
         return Outcome::Fail(format!(
             "height {height}: assemble_candidate returned None — no RequestSignedValues emitted for an \

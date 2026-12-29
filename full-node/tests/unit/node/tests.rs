@@ -90,6 +90,7 @@ async fn reorg_rollback_states_reach_subscribed_wallets() {
         trusted_cidrs: Vec::new(),
         rpc_tls: crate::config::RpcTlsMode::Local,
         debug_endpoints: false,
+        block_brand: None,
     })
     .await
     .expect("boot");
@@ -150,6 +151,8 @@ async fn reorg_rollback_states_reach_subscribed_wallets() {
         additions: Vec::new(),
         removals: Vec::new(),
         hints: Vec::new(),
+        unfinished_reward_hash: Bytes32::default(),
+        foliage_block_data_hash: Bytes32::default(),
     };
     let cd = ConfirmedDelta {
         delta,
@@ -483,7 +486,8 @@ async fn peak_test_api(
         proof_candidates: Arc::new(Mutex::new(ProofCandidateStore::default())),
         candidates: Arc::new(Mutex::new(CandidateBlockStore::default())),
         producer: Arc::new(ProducerMetrics::default()),
-        farmed_headers: Arc::new(Mutex::new(VecDeque::new())),
+        farmed: Arc::new(Mutex::new(FarmedBlocks::default())),
+        block_brand: None,
         wallet: Arc::new(WalletNotifier::new()),
         trust: Arc::new(TrustPolicy::default()),
         wallet_sync_sem: Arc::new(LimitedSemaphore::new(
@@ -913,6 +917,7 @@ async fn sync_target_weight_gates_against_the_local_peak() {
         trusted_cidrs: Vec::new(),
         rpc_tls: crate::config::RpcTlsMode::Local,
         debug_endpoints: false,
+        block_brand: None,
     };
     let node = FullNode::boot(config).await.expect("boot");
 
@@ -1017,6 +1022,7 @@ async fn follow_fill_clamps_the_frontier_to_the_servable_outbound_tip() {
         trusted_cidrs: Vec::new(),
         rpc_tls: crate::config::RpcTlsMode::Local,
         debug_endpoints: false,
+        block_brand: None,
     };
     let node = Arc::new(FullNode::boot(config).await.expect("boot"));
 
@@ -1183,6 +1189,7 @@ async fn follow_fill_opens_the_sync_from_band_once_anchored() {
         trusted_cidrs: Vec::new(),
         rpc_tls: crate::config::RpcTlsMode::Local,
         debug_endpoints: false,
+        block_brand: None,
     };
     let node = Arc::new(FullNode::boot(config).await.expect("boot"));
 
@@ -1354,7 +1361,8 @@ async fn signed_values_splices_farmer_sigs_and_queues_for_broadcast() {
         proof_candidates: Arc::new(Mutex::new(ProofCandidateStore::default())),
         candidates,
         producer: Arc::new(ProducerMetrics::default()),
-        farmed_headers: Arc::new(Mutex::new(VecDeque::new())),
+        farmed: Arc::new(Mutex::new(FarmedBlocks::default())),
+        block_brand: None,
         wallet: Arc::new(WalletNotifier::new()),
         trust: Arc::new(TrustPolicy::default()),
         wallet_sync_sem: Arc::new(LimitedSemaphore::new(
@@ -1553,7 +1561,7 @@ async fn candidate_store_walks_match_chia() {
 // Build a genesis-style unfinished block (prev_block_hash == pos sub-slot cc challenge ==
 // GENESIS_CHALLENGE, signage-point index 0) via the same producer path the live emit uses. This is the
 // block a timelord's index-0 infusion point finishes into the genesis FullBlock.
-fn genesis_unfinished_block() -> UnfinishedBlock {
+pub(super) fn genesis_unfinished_block() -> UnfinishedBlock {
     use dg_xch_core::blockchain::class_group_element::ClassgroupElement;
     use dg_xch_core::blockchain::proof_of_space::{ProofBytes, ProofOfSpace};
     use dg_xch_core::blockchain::sized_bytes::Bytes48;
@@ -1710,7 +1718,8 @@ async fn infusion_return_handlers_queue_only_when_synced() {
         proof_candidates: Arc::new(Mutex::new(ProofCandidateStore::default())),
         candidates: Arc::new(Mutex::new(CandidateBlockStore::default())),
         producer: Arc::new(ProducerMetrics::default()),
-        farmed_headers: Arc::new(Mutex::new(VecDeque::new())),
+        farmed: Arc::new(Mutex::new(FarmedBlocks::default())),
+        block_brand: None,
         wallet: Arc::new(WalletNotifier::new()),
         trust: Arc::new(TrustPolicy::default()),
         wallet_sync_sem: Arc::new(LimitedSemaphore::new(
@@ -1846,6 +1855,7 @@ async fn infusion_point_finishes_cached_genesis_unfinished_block() {
             trusted_cidrs: Vec::new(),
             rpc_tls: crate::config::RpcTlsMode::Local,
             debug_endpoints: false,
+            block_brand: None,
         })
         .await
         .expect("boot node"),
@@ -2279,6 +2289,7 @@ async fn ub_store_error_requeues_candidate_never_counts_it_as_prev_unknown() {
                 trusted_cidrs: Vec::new(),
                 rpc_tls: crate::config::RpcTlsMode::Local,
                 debug_endpoints: false,
+                block_brand: None,
             },
             store,
         )
@@ -2400,6 +2411,7 @@ async fn index_test_node() -> (tempfile::TempDir, FullNode<FaultStore>) {
             trusted_cidrs: Vec::new(),
             rpc_tls: crate::config::RpcTlsMode::Local,
             debug_endpoints: false,
+            block_brand: None,
         },
         store,
     )

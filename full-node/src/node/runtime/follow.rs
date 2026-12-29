@@ -170,6 +170,42 @@ where
         }
     }
 
+    // S8 — a confirmed block made from an unfinished block OUR farmer signed. It is matched on what
+    // the farmer signed, which infusion leaves alone, never on the header hash. A reorg takes back
+    // the confirmations above its fork first, so a block that is orphaned and later returns to the
+    // main chain is counted, taken back and counted again.
+    async fn count_farmed(&self, cd: &ConfirmedDelta) {
+        let mut farmed = self.farmed.lock().await;
+        if farmed.is_empty() {
+            return;
+        }
+        let d = &cd.delta;
+        if let Some(reorg) = &cd.reorg {
+            for orphaned in farmed.rolled_back(reorg.fork_height) {
+                self.producer.full_block_orphaned();
+                warn!(
+                    "Our farmed block was orphaned by a reorg: height={} header={} unfinished_reward_hash={} fork_height={} event={}",
+                    orphaned.height,
+                    orphaned.header_hash,
+                    orphaned.key.unfinished_reward_hash,
+                    reorg.fork_height,
+                    "producer.full_block.orphaned"
+                );
+            }
+        }
+        let key = FarmedKey {
+            unfinished_reward_hash: d.unfinished_reward_hash,
+            foliage_block_data_hash: d.foliage_block_data_hash,
+        };
+        if farmed.confirmed(&key, d.header_hash, d.height) {
+            self.producer.full_block();
+            info!(
+                "Our farmed block was confirmed: height={} header={} unfinished_reward_hash={} event={}",
+                d.height, d.header_hash, key.unfinished_reward_hash, "producer.full_block.added"
+            );
+        }
+    }
+
     // Shared tail of every follow-shaped step: per-peak side effects + the synced flag.
     pub(in crate::node) async fn finish_follow_step(
         &self,
@@ -181,21 +217,7 @@ where
         let at_tip = self.synced.load(Ordering::Relaxed);
         for cd in deltas {
             let d = &cd.delta;
-            // S8 — terminal PASS: a confirmed block whose header hash matches one WE farmed. The farmed
-            // foliage hash recorded at splice time (S5) IS the FullBlock header hash, so a match means
-            // our unfinished block was infused and completed. Take it out of the FIFO so we count once.
-            {
-                let mut farmed = self.farmed_headers.lock().await;
-                if let Some(pos) = farmed.iter().position(|h| *h == d.header_hash) {
-                    farmed.remove(pos);
-                    drop(farmed);
-                    self.producer.full_block();
-                    info!(
-                        "full block confirmed from OUR farmed unfinished block event={} height={} header={}",
-                        "producer.full_block.added", d.height, d.header_hash
-                    );
-                }
-            }
+            self.count_farmed(cd).await;
             self.notify_new_peak(d, cd.reorg.as_ref())
                 .await
                 .map_err(SyncError::Io)?;

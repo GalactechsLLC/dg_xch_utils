@@ -32,6 +32,7 @@ async fn shutdown_cancels_node_and_protocol_services() {
         trusted_cidrs: Vec::new(),
         rpc_tls: RpcTlsMode::Local,
         debug_endpoints: false,
+        block_brand: None,
     };
     let node = Arc::new(FullNode::boot(config).await.expect("boot node"));
     let services = node.start_services().await.expect("build services");
