@@ -1,6 +1,8 @@
 //! Successive cancellation chooses a guide close to the empirical label
 //! distribution. Only the resulting bits are normative. Decoders never
 //! estimate label counts or run this search.
+mod search;
+
 use super::plan::{CORRECTION, LANES, Plane, butterfly};
 use dg_xch_pos2::compute::allocate;
 use std::io::Result;
@@ -135,7 +137,31 @@ fn adjusted_scores_are_limited_to_k28_strengths_three_and_four() {
     }
 }
 
-fn choose(plane: &Plane, index: usize, score: &[i16], scratch: &mut [i16], out: &mut [u8]) {
+fn parity_scores(a: &[i16], b: &[i16], next: &mut [i16]) {
+    for i in 0..next.len() {
+        let (x, y) = (a[i], b[i]);
+        let min = x.abs().min(y.abs());
+        let mag = if (x ^ y) < 0 { -min } else { min };
+        next[i] = mag + CORRECTION[(x + y).unsigned_abs() as usize]
+            - CORRECTION[(x - y).unsigned_abs() as usize];
+    }
+}
+
+fn conditional_scores(a: &[i16], b: &[i16], parity: &[u8], next: &mut [i16]) {
+    for i in 0..next.len() {
+        let x = if parity[i] == 0 { a[i] } else { -a[i] };
+        next[i] = (b[i] + x).clamp(-640, 640);
+    }
+}
+
+fn choose(
+    plane: &Plane,
+    index: usize,
+    score: &[i16],
+    scratch: &mut [i16],
+    out: &mut [u8],
+    search: &mut Option<search::Search>,
+) {
     if score.len() == 1 {
         let word = plane.words[index / LANES];
         let bit = 1u64 << (index % LANES);
@@ -153,21 +179,17 @@ fn choose(plane: &Plane, index: usize, score: &[i16], scratch: &mut [i16], out: 
     // The two branches first choose the parity, then the right value
     // conditioned on that parity. The correction terms keep weak evidence
     // from being exaggerated over many levels of the tree.
-    for i in 0..n {
-        let (x, y) = (a[i], b[i]);
-        let min = x.abs().min(y.abs());
-        let mag = if (x ^ y) < 0 { -min } else { min };
-        next[i] = mag + CORRECTION[(x + y).unsigned_abs() as usize]
-            - CORRECTION[(x - y).unsigned_abs() as usize];
-    }
-    choose(plane, index, next, rest, left);
-    for i in 0..n {
-        let x = if left[i] == 0 { a[i] } else { -a[i] };
-        next[i] = (b[i] + x).clamp(-640, 640);
-    }
-    choose(plane, index + n, next, rest, right);
+    parity_scores(a, b, next);
+    choose(plane, index, next, rest, left, search);
+    conditional_scores(a, b, left, next);
+    choose(plane, index + n, next, rest, right, search);
     for (x, y) in left.iter_mut().zip(right) {
         *x ^= *y;
+    }
+    if score.len() == search::SIZE
+        && let Some(list) = search
+    {
+        list.improve(plane, index, score, out);
     }
 }
 
@@ -274,10 +296,22 @@ fn dispatched_plane_write_matches_portable_for_all_masks() {
 
 pub(super) struct Scratch {
     odds: &'static Odds,
+    search: Option<search::Search>,
     scores: Vec<i16>,
     work: Vec<i16>,
     decisions: Vec<u8>,
     words: Vec<u64>,
+}
+
+#[test]
+fn list_search_is_opt_in_and_specific_to_k28_strength_two() {
+    for (k, strength) in [(18, 2), (26, 2), (28, 1), (28, 2), (28, 3), (28, 4)] {
+        let scratch = Scratch::new(search::SIZE, k, strength).unwrap();
+        assert_eq!(
+            scratch.search.is_some(),
+            cfg!(feature = "dgxp-search") && (k, strength) == (28, 2)
+        );
+    }
 }
 
 impl Scratch {
@@ -292,6 +326,11 @@ impl Scratch {
         words.resize(labels / LANES, 0);
         Ok(Self {
             odds: odds(k, strength),
+            search: if cfg!(feature = "dgxp-search") && (k, strength) == (28, 2) {
+                Some(search::Search::new()?)
+            } else {
+                None
+            },
             scores,
             work,
             decisions,
@@ -302,7 +341,14 @@ impl Scratch {
         for (s, &value) in self.scores.iter_mut().zip(state.iter()) {
             *s = score(self.odds, layer, value);
         }
-        choose(plane, 0, &self.scores, &mut self.work, &mut self.decisions);
+        choose(
+            plane,
+            0,
+            &self.scores,
+            &mut self.work,
+            &mut self.decisions,
+            &mut self.search,
+        );
         compact(plane, &self.decisions, &mut self.words, wire);
         if layer < 2 {
             for (v, &bit) in state.iter_mut().zip(&self.decisions) {
