@@ -1,4 +1,7 @@
 use crate::config::{AppPaths, GpuBackend, Settings};
+use crate::plotting::{
+    Gpu, Hardware, PaceBook, PlotRun, PlotStage, SavedJob, Volume, load_saved_jobs, save_saved_jobs,
+};
 use dg_xch_clients::rpc::full_node::FullnodeAPI;
 use dg_xch_core::blockchain::blockchain_state::BlockchainState;
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
@@ -52,6 +55,17 @@ pub struct State {
     pub plot_active: bool,
     pub plot_queued: usize,
     pub plot_history: Vec<String>,
+    /// The current or last run of the plot queue.
+    pub plot_run: Option<PlotRun>,
+    /// Measured plot paces and sizes, kept between sessions.
+    pub pace: PaceBook,
+    /// Mounted filesystems a plot could go to, refreshed in the background.
+    pub volumes: Vec<Volume>,
+    pub hardware: Option<Hardware>,
+    /// Available RAM in bytes, sampled every two seconds, oldest first.
+    pub memory_history: Vec<u64>,
+    /// Plots that were queued or running when the app last closed and can be resumed.
+    pub saved_jobs: usize,
     pub payout_address: Option<(String, u32, String)>,
     pub inventory: Vec<(PathBuf, String)>,
     pub notice: String,
@@ -143,6 +157,9 @@ pub enum Command {
         max_work: u64,
     },
     CancelPlot,
+    DetectHardware,
+    ResumeSavedPlots,
+    DiscardSavedPlots,
 }
 
 enum WalletCommand {
@@ -331,7 +348,14 @@ fn update(state: &Arc<Mutex<State>>, action: impl FnOnce(&mut State)) {
     action(&mut state.lock().unwrap_or_else(|error| error.into_inner()));
 }
 
+const MEMORY_SAMPLES: usize = 150;
+
 fn record_plot(state: &mut State, message: String) {
+    if let Some(run) = &mut state.plot_run
+        && run.finished.is_none()
+    {
+        run.record(&message, &mut state.pace, Instant::now());
+    }
     state.plot_history.push(message);
     if state.plot_history.len() > 100 {
         state.plot_history.remove(0);
@@ -543,6 +567,19 @@ async fn command_worker(
     let mut farming_keys = HashMap::new();
     let mut payout_keys: HashMap<String, PayoutKey> = HashMap::new();
     let mut plot_queue = VecDeque::new();
+    let queue_file = paths.data.join("plot_queue.json");
+    let pace_file = paths.data.join("plot_pace.json");
+    // Jobs left over from the last session wait here until the user resumes or discards them.
+    let mut restorable = load_saved_jobs(&queue_file);
+    let mut active_job: Option<SavedJob> = None;
+    let mut persisted = (restorable.len(), false, 0usize);
+    let mut paced = 0u32;
+    let mut ticks = 0u32;
+    update(&state, |state| {
+        state.saved_jobs = restorable.len();
+        state.pace = PaceBook::load(&pace_file);
+        state.volumes = crate::plotting::volumes();
+    });
     // A helper emits at most one intermediate completion per queued job.
     let (published, mut publications) = mpsc::unbounded_channel::<String>();
     let advance = |queue: &mut VecDeque<Command>, message| {
@@ -562,6 +599,43 @@ async fn command_worker(
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        if plot.is_none() {
+            active_job = None;
+        }
+        // Keep the unfinished work on disk, so closing the app loses no queued plot.
+        let live = (restorable.len(), active_job.is_some(), plot_queue.len());
+        if live != persisted {
+            persisted = live;
+            let jobs: Vec<SavedJob> = restorable
+                .iter()
+                .cloned()
+                .chain(active_job.clone())
+                .chain(plot_queue.iter().filter_map(saved_job))
+                .collect();
+            if let Err(error) = save_saved_jobs(&queue_file, &jobs) {
+                update(&state, |state| {
+                    state.notice =
+                        format!("The plot queue could not be saved for the next session: {error}");
+                    state.notice_error = true;
+                });
+            }
+        }
+        let made = state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .plot_run
+            .as_ref()
+            .map_or(0, |run| run.completed);
+        if made != paced {
+            paced = made;
+            let book = state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pace
+                .clone();
+            // A pace that cannot be saved only costs the next run its first estimate.
+            let _ = book.save(&pace_file);
+        }
         let command = if plot.is_none() && !plot_queue.is_empty() {
             // Process pending commands before starting another plot.
             match commands.try_recv() {
@@ -600,11 +674,39 @@ async fn command_worker(
                         if let Some(message) = state.plot_job.clone() {
                             record_plot(state, message);
                         }
+                        if plot_queue.is_empty()
+                            && let Some(run) = &mut state.plot_run
+                            && run.finished.is_none()
+                        {
+                            run.finished = Some(Instant::now());
+                            run.waiting = None;
+                        }
                     });
                     continue;
                 }
                 command = commands.recv() => match command { Some(command) => command, None => break },
                 _ = tick.tick() => {
+                    let (_, available) = crate::plotting::memory();
+                    update(&state, |state| {
+                        if let Some(available) = available {
+                            if state.memory_history.len() >= MEMORY_SAMPLES {
+                                state.memory_history.remove(0);
+                            }
+                            state.memory_history.push(available);
+                            if let Some(hardware) = &mut state.hardware {
+                                hardware.ram_available = Some(available);
+                            }
+                        }
+                    });
+                    ticks = ticks.wrapping_add(1);
+                    if ticks.is_multiple_of(5) {
+                        // Reading a slow or unreachable mount must not hold up commands.
+                        let state = state.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let volumes = crate::plotting::volumes();
+                            update(&state, |state| state.volumes = volumes);
+                        });
+                    }
                     if let Some(error) = farmer.as_mut().and_then(FarmerService::failure) {
                         if let Some(service) = farmer.take() { service.stop().await; }
                         update(&state, |state| {
@@ -812,6 +914,20 @@ async fn command_worker(
                         update(&state, |state| { state.plot_queued = plot_queue.len(); state.notice = format!("Plot queued. {} waiting.", plot_queue.len()); });
                         return Ok(());
                     }
+                    active_job = saved_job(&Command::Plot { request: PlotRequest { pool: request.pool.clone(), ..request }, output: output.clone(), limits, gpu });
+                    let key = PaceBook::key(request.k, request.strength, gpu);
+                    update(&state, |state| {
+                        match &mut state.plot_run {
+                            Some(run) if run.finished.is_none() => {
+                                run.key = key;
+                                run.stage = PlotStage::Preparing;
+                            }
+                            run => *run = Some(PlotRun::new(key, Instant::now())),
+                        }
+                        if let Some(run) = &mut state.plot_run {
+                            run.waiting = Some("choosing the compute device".into());
+                        }
+                    });
                     let started = time::OffsetDateTime::now_utc();
                     let staging = tempfile::Builder::new().prefix(".dgx-plot-").tempdir_in(&output)?;
                     let grouped = settings.constants()?.uses_chia_hf2();
@@ -822,7 +938,10 @@ async fn command_worker(
                     let state = state.clone();
                     update(&state, |state| state.plot_job = Some("Selecting plotting backend".into()));
                     let (selection, job_label) = resolve_execution(&settings, gpu, &cancelled).await?;
-                    update(&state, |state| state.plot_active = true);
+                    update(&state, |state| {
+                        state.plot_active = true;
+                        set_stage(state, PlotStage::Plotting);
+                    });
                     let count = if grouped && profile.is_bls() {
                         plot_batch_size(&plot_queue, &directory, &request, limits, gpu)
                     } else {
@@ -865,6 +984,9 @@ async fn command_worker(
                             }
                             args.extend(["--output".into(), output.clone().into_os_string()]);
                             let result = run_cuda(&settings, args, &cancelled, Duration::from_secs(3600)).await;
+                            if result.is_ok() {
+                                update(&state, |state| set_stage(state, PlotStage::Publishing));
+                            }
                             let result = result.and_then(|_| {
                                 let info = dg_xch_plotter::inspect(&output)?;
                                 publish_plot(staging, &info, started).map(|path| format!("complete: {} ({} bytes)", path.display(), info.file_bytes))
@@ -880,6 +1002,9 @@ async fn command_worker(
                         } else {
                             dg_xch_plotter::create_for_profile(&request, profile, &output, limits, &cancelled)
                         };
+                        if result.is_ok() {
+                            update(&state, |state| set_stage(state, PlotStage::Publishing));
+                        }
                         update(&state, |state| state.plot_job = Some(match result {
                             Ok(info) => match publish_plot(staging, &info, started) {
                                 Ok(path) => format!("{job_label}: complete: {} ({} bytes)", path.display(), info.file_bytes),
@@ -889,7 +1014,51 @@ async fn command_worker(
                         }));
                     }));
                 },
-                Command::CancelPlot => { plot_queue.clear(); update(&state, |state| state.plot_queued = 0); cancelled.store(true, Ordering::Release); update(&state, |state| state.notice = "Queue cleared. The active job will stop at its next cancellation checkpoint.".into()); },
+                Command::DetectHardware => {
+                    let (ram_total, ram_available) = crate::plotting::memory();
+                    let mut hardware = Hardware {
+                        cpu_threads: std::thread::available_parallelism().map_or(0, std::num::NonZero::get),
+                        ram_total,
+                        ram_available,
+                        ..Hardware::default()
+                    };
+                    if plot.is_some() {
+                        hardware.notes.push("CUDA was not probed because a plot job is running. Detect again when it has finished.".into());
+                    } else {
+                        let probing = AtomicBool::new(false);
+                        match run_cuda(&settings, vec!["--probe-device".into()], &probing, Duration::from_secs(5)).await.and_then(|output| parse_cuda_probe(&output, settings.cuda_device)) {
+                            Ok(device) => hardware.gpus.push(Gpu { backend: "CUDA", ordinal: device.ordinal, name: device.name, vendor: device.vendor }),
+                            Err(error) => hardware.notes.push(format!("CUDA is not available: {}", error.to_string().chars().take(200).collect::<String>())),
+                        }
+                    }
+                    let adapters = tokio::task::spawn_blocking(dg_xch_pos2::vulkan::adapters).await.map_err(Error::other)?;
+                    if adapters.is_empty() {
+                        hardware.notes.push("No Vulkan device was found.".into());
+                    }
+                    hardware.gpus.extend(adapters.into_iter().map(|device| Gpu { backend: "Vulkan", ordinal: device.ordinal, name: device.name, vendor: device.vendor }));
+                    update(&state, |state| { state.hardware = Some(hardware); state.notice = "Hardware detected.".into(); });
+                },
+                Command::ResumeSavedPlots => {
+                    let jobs: Vec<Command> = restorable.iter().filter_map(plot_command).collect();
+                    let skipped = restorable.len() - jobs.len();
+                    if plot_queue.len() + jobs.len() > 100 { return Err(Error::other("The saved plots do not fit in the 100-plot queue. Wait for the current queue to shrink.")); }
+                    if let Some(missing) = jobs.iter().find_map(|job| match job { Command::Plot { output, .. } if !output.is_dir() => Some(output.clone()), _ => None }) {
+                        return Err(Error::other(format!("The destination folder {} is missing. Reconnect the drive and resume, or discard the saved plots.", missing.display())));
+                    }
+                    restorable.clear();
+                    let resumed = jobs.len();
+                    plot_queue.extend(jobs);
+                    update(&state, |state| {
+                        state.saved_jobs = 0;
+                        state.plot_queued = plot_queue.len();
+                        state.notice = if skipped == 0 { format!("{resumed} saved plots queued again.") } else { format!("{resumed} saved plots queued again; {skipped} could not be read and were dropped.") };
+                    });
+                },
+                Command::DiscardSavedPlots => {
+                    restorable.clear();
+                    update(&state, |state| { state.saved_jobs = 0; state.notice = "Saved plots discarded. No plot file was removed.".into(); });
+                },
+                Command::CancelPlot => { plot_queue.clear(); update(&state, |state| { state.plot_queued = 0; if let Some(run) = &mut state.plot_run && run.finished.is_none() { run.cancelled = true; run.waiting = Some("the running plot is stopping at its next safe checkpoint".into()); } }); cancelled.store(true, Ordering::Release); update(&state, |state| state.notice = "Queue cleared. The active job will stop at its next cancellation checkpoint.".into()); },
                 Command::ProvePlot { path, challenge, testnet, gpu, memory_bytes, max_work } => {
                     if plot.is_some() { return Err(Error::other("a plot job is already running")); }
                     let info = dg_xch_plotter::inspect(&path)?;
@@ -952,7 +1121,23 @@ async fn command_worker(
             Ok(())
         }.await;
         if let Err(error) = result {
+            let idle = plot.is_none();
+            let drained = plot_queue.is_empty();
             update(&state, |state| {
+                // A job that failed before it could start still counts against its run.
+                if idle
+                    && let Some(run) = &mut state.plot_run
+                    && run.finished.is_none()
+                    && run.stage == PlotStage::Preparing
+                {
+                    run.failed += 1;
+                    run.stage = PlotStage::Stopped;
+                    run.waiting = None;
+                    run.last_error = Some(error.to_string());
+                    if drained {
+                        run.finished = Some(Instant::now());
+                    }
+                }
                 state.notice = error.to_string();
                 state.notice_error = true;
                 if importing {
@@ -1165,6 +1350,77 @@ async fn resolve_execution(
         selection.device.ordinal, selection.device.name, selection.device.vendor,
     );
     Ok((Some(selection), label))
+}
+
+fn set_stage(state: &mut State, stage: PlotStage) {
+    if let Some(run) = &mut state.plot_run
+        && run.finished.is_none()
+    {
+        run.stage = stage;
+        run.waiting = None;
+    }
+}
+
+fn saved_job(command: &Command) -> Option<SavedJob> {
+    let Command::Plot {
+        request,
+        output,
+        limits,
+        gpu,
+    } = command
+    else {
+        return None;
+    };
+    let (pool_contract, pool_public_key) = match &request.pool {
+        dg_xch_plotter::PoolBinding::Contract(hash) => (Some(hex::encode(hash)), None),
+        dg_xch_plotter::PoolBinding::PublicKey(key) => (None, Some(hex::encode(key))),
+    };
+    Some(SavedJob {
+        farmer_public_key: hex::encode(request.farmer_public_key),
+        pool_contract,
+        pool_public_key,
+        k: request.k,
+        strength: request.strength,
+        index: request.index,
+        meta_group: request.meta_group,
+        testnet: request.testnet,
+        output: output.clone(),
+        memory_bytes: limits.memory_bytes,
+        max_entries: limits.max_entries as u64,
+        max_work: limits.max_work,
+        gpu: *gpu,
+    })
+}
+
+fn plot_command(job: &SavedJob) -> Option<Command> {
+    fn bytes<const SIZE: usize>(text: &str) -> Option<[u8; SIZE]> {
+        let mut out = [0; SIZE];
+        hex::decode_to_slice(text, &mut out).ok()?;
+        Some(out)
+    }
+    let pool = match (&job.pool_contract, &job.pool_public_key) {
+        (Some(hash), None) => dg_xch_plotter::PoolBinding::Contract(bytes(hash)?),
+        (None, Some(key)) => dg_xch_plotter::PoolBinding::PublicKey(bytes(key)?),
+        _ => return None,
+    };
+    Some(Command::Plot {
+        request: PlotRequest {
+            farmer_public_key: bytes(&job.farmer_public_key)?,
+            pool,
+            k: job.k,
+            strength: job.strength,
+            index: job.index,
+            meta_group: job.meta_group,
+            testnet: job.testnet,
+        },
+        output: job.output.clone(),
+        limits: PlotLimits {
+            memory_bytes: job.memory_bytes,
+            max_entries: usize::try_from(job.max_entries).ok()?,
+            max_work: job.max_work,
+        },
+        gpu: job.gpu,
+    })
 }
 
 fn pool_bytes(pool: &dg_xch_plotter::PoolBinding) -> &[u8] {
@@ -1598,6 +1854,58 @@ fn publish_staged(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_queued_plot_survives_being_saved_and_restored() {
+        for pool in [
+            dg_xch_plotter::PoolBinding::Contract([7; 32]),
+            dg_xch_plotter::PoolBinding::PublicKey([9; 48]),
+        ] {
+            let command = Command::Plot {
+                request: PlotRequest {
+                    farmer_public_key: [3; 48],
+                    pool,
+                    k: 28,
+                    strength: 2,
+                    index: 41,
+                    meta_group: 1,
+                    testnet: true,
+                },
+                output: PathBuf::from("/plots/a"),
+                limits: PlotLimits {
+                    memory_bytes: 12 << 30,
+                    max_entries: 302_055_424,
+                    max_work: 10_000_000_000,
+                },
+                gpu: true,
+            };
+            let saved = saved_job(&command).unwrap();
+            // the saved form is what goes to disk
+            let saved: SavedJob =
+                serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+            let restored = plot_command(&saved).unwrap();
+            assert_eq!(saved_job(&restored).unwrap(), saved);
+            let Command::Plot {
+                request, limits, ..
+            } = restored
+            else {
+                panic!("a saved plot restores as a plot");
+            };
+            assert_eq!((request.index, request.testnet), (41, true));
+            assert_eq!(limits.max_entries, 302_055_424);
+
+            // a damaged entry is dropped, not turned into a plot with the wrong keys
+            let mut damaged = saved.clone();
+            damaged.farmer_public_key.truncate(10);
+            assert!(plot_command(&damaged).is_none());
+            let mut both = saved;
+            both.pool_contract = Some("07".repeat(32));
+            both.pool_public_key = Some("09".repeat(48));
+            assert!(plot_command(&both).is_none());
+        }
+        // only plots are saved
+        assert!(saved_job(&Command::ScanPlots).is_none());
+    }
+
+    #[test]
     fn plot_summary_distinguishes_live_counts_from_cumulative_results() {
         let mut gh = GigahorseStatus {
             backend: GigahorseBackend::Cuda,
@@ -1813,17 +2121,19 @@ mod tests {
             "{}.gplot",
             hex::encode(job.params().plot_id().const_bytes())
         ));
-        // Only the metadata and directory length are needed for desktop inspection.
+        // Publishing checks the metadata and the region sizes, so the file is
+        // a header over holes: every region has the expected 235 bytes, which
+        // the size list stores as six zero bits.
         let info = job
             .publish(&path, &AtomicBool::new(false), |params, file, memo| {
                 file.write_all(b"PoS2\x02")?;
                 file.write_all(params.group_id().unwrap().as_ref())?;
                 file.write_all(&[28, 2, 1, 0, 3])?;
-                let index = 52 + memo.len() as u64;
+                let index = 51 + memo.len() as u64 + (235 << 22);
                 file.write_all(&index.to_le_bytes())?;
                 file.write_all(&[memo.len() as u8])?;
                 file.write_all(memo)?;
-                file.set_len(index + (4 << 20))
+                file.set_len(index + (3 << 20))
             })
             .unwrap();
         directory.join(format!(

@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::{Zeroize, Zeroizing};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+mod panels;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Page {
     #[default]
     Overview,
@@ -20,6 +22,7 @@ enum Page {
     Plots,
     Tools,
     Settings,
+    Hardware,
 }
 
 struct Transfer {
@@ -113,6 +116,15 @@ pub struct Desktop {
     message: String,
     message_error: bool,
     plot_output: String,
+    /// The review open before queueing, as the destination looked when it opened.
+    plot_review: Option<crate::plotting::Review>,
+    review_note: String,
+    /// The tour step showing, when the app is displaying example data.
+    tour: Option<usize>,
+    tour_state: Option<(usize, Arc<State>)>,
+    hardware_requested: bool,
+    close_prompt: bool,
+    quit_confirmed: bool,
     proof_file: String,
     farmer_key: String,
     pool_binding: String,
@@ -160,6 +172,13 @@ fn plot_indices(first: u16, count: u16, grouped: bool, bls: bool) -> Result<Vec<
         .ok_or_else(|| "Batch exceeds the plot index limit. Choose a lower starting index.".into())
 }
 
+/// Send a command to the backend, unless the tour is showing example data.
+fn send(backend: &Backend, tour: Option<usize>, command: Command) {
+    if tour.is_none() {
+        backend.command(command);
+    }
+}
+
 impl Desktop {
     pub fn new(
         context: &eframe::CreationContext<'_>,
@@ -204,6 +223,13 @@ impl Desktop {
             message: String::new(),
             message_error: false,
             plot_output,
+            plot_review: None,
+            review_note: String::new(),
+            tour: None,
+            tour_state: None,
+            hardware_requested: false,
+            close_prompt: false,
+            quit_confirmed: false,
             proof_file: String::new(),
             farmer_key: String::new(),
             pool_binding: String::new(),
@@ -323,10 +349,19 @@ impl Desktop {
         }
         if state.accounts.is_empty() {
             ui.label("No wallets yet. Create one or import an existing recovery phrase.");
-            if primary_button(ui, "Add your first wallet").clicked() {
-                self.page = Page::Wallets;
-                self.show_wallet_form = true;
-            }
+            ui.horizontal_wrapped(|ui| {
+                if primary_button(ui, "Add your first wallet").clicked() {
+                    self.page = Page::Wallets;
+                    self.show_wallet_form = true;
+                }
+                if ui
+                    .button("Take the tour first")
+                    .on_hover_text("Shows the app with an example farm. No wallet or keys needed.")
+                    .clicked()
+                {
+                    self.start_tour();
+                }
+            });
         }
         ui.add_space(24.0);
         ui.heading("Connection");
@@ -574,10 +609,14 @@ impl Desktop {
                         password_field(ui, &mut self.password)
                     });
                     if primary_button(ui, "Unlock and track balance").clicked() {
-                        self.backend.command(Command::Unlock {
-                            id: account.account.id.clone(),
-                            password: Zeroizing::new(std::mem::take(&mut self.password)),
-                        });
+                        send(
+                            &self.backend,
+                            self.tour,
+                            Command::Unlock {
+                                id: account.account.id.clone(),
+                                password: Zeroizing::new(std::mem::take(&mut self.password)),
+                            },
+                        );
                     }
                 });
             }
@@ -639,7 +678,7 @@ impl Desktop {
                             Ok(()) => {
                                 self.import_error.clear();
                                 self.import_pending = true;
-                                self.backend.command(Command::Import {
+                                self.send(Command::Import {
                                     name: self.account_name.trim().to_owned(),
                                     mnemonic: Zeroizing::new(self.mnemonic.clone()),
                                     password: Zeroizing::new(self.create_password.clone()),
@@ -868,6 +907,8 @@ impl Desktop {
             );
         });
         ui.add_space(16.0);
+        self.farm_map(ui, state);
+        ui.add_space(16.0);
         ui.weak("The farmer runs while this desktop is open. Closing it stops farming.");
         section(ui, "Account farmer", |ui| {
             if state.accounts.is_empty() {
@@ -908,10 +949,14 @@ impl Desktop {
                 .clicked()
                 && let Some(id) = &self.selected_account
             {
-                self.backend.command(Command::StartAccountFarmer {
-                    id: id.clone(),
-                    password: Zeroizing::new(std::mem::take(&mut self.farmer_password)),
-                });
+                send(
+                    &self.backend,
+                    self.tour,
+                    Command::StartAccountFarmer {
+                        id: id.clone(),
+                        password: Zeroizing::new(std::mem::take(&mut self.farmer_password)),
+                    },
+                );
             }
         });
         ui.horizontal(|ui| {
@@ -925,13 +970,13 @@ impl Desktop {
                 )
                 .clicked()
             {
-                self.backend.command(Command::StartFarmer);
+                self.send(Command::StartFarmer);
             }
             if ui
                 .add_enabled(state.farmer_running, egui::Button::new("Stop farmer"))
                 .clicked()
             {
-                self.backend.command(Command::StopFarmer);
+                self.send(Command::StopFarmer);
             }
         });
         ui.monospace(&state.farmer_stats);
@@ -943,7 +988,7 @@ impl Desktop {
         ui.separator();
         ui.heading("Plot inventory");
         if ui.button("Refresh plot directories").clicked() {
-            self.backend.command(Command::ScanPlots);
+            self.send(Command::ScanPlots);
         }
         if state.inventory.is_empty() {
             ui.weak("No plots discovered yet. Create a plot or add existing plot directories in Settings.");
@@ -975,7 +1020,7 @@ impl Desktop {
             {
                 self.pool_draft = None;
                 self.pool_confirm = false;
-                self.backend.command(Command::LoadPools);
+                self.send(Command::LoadPools);
             }
             for pool in &state.pool_settings {
                 ui.label(format!("{} · {}", pool.info.name, pool.config.launcher_id));
@@ -1036,11 +1081,15 @@ impl Desktop {
                     if primary_button(ui, "Confirm pool changes").clicked() {
                         match difficulty.trim().parse::<u64>() {
                             Ok(difficulty) => {
-                                self.backend.command(Command::UpdatePool {
-                                    expected: Box::new(expected.clone()),
-                                    payout: payout.clone(),
-                                    difficulty,
-                                });
+                                send(
+                                    &self.backend,
+                                    self.tour,
+                                    Command::UpdatePool {
+                                        expected: Box::new(expected.clone()),
+                                        payout: payout.clone(),
+                                        difficulty,
+                                    },
+                                );
                                 self.pool_confirm = false;
                             }
                             Err(_) => error = Some("Enter a whole-number difficulty."),
@@ -1106,7 +1155,7 @@ impl Desktop {
                     if ui.button("Watch CAT asset").clicked() {
                         match dg_xch_wallet::assets::parse_asset_hash(&self.asset_form.watched_cat)
                         {
-                            Ok(asset_id) => self.backend.command(Command::WatchCat {
+                            Ok(asset_id) => self.send(Command::WatchCat {
                                 id: id.into(),
                                 asset_id,
                             }),
@@ -1629,86 +1678,71 @@ impl Desktop {
     fn plots(&mut self, ui: &mut Ui, state: &State) {
         let grouped = self.settings.constants().is_ok_and(|c| c.uses_chia_hf2());
         heading(ui, "Plots", "Create and queue plots.");
+        self.saved_plots_banner(ui, state);
+        // A run is what the user came to see, so it goes above the form.
+        if state.plot_run.is_some() {
+            self.plot_jobs(ui, state);
+        }
         ui.weak("Leave memory for other applications. PoS2 farming requires network activation; small plots are for testing.");
         if ui.available_width() >= 850.0 {
             ui.columns(2, |columns| {
                 self.plotting_account(&mut columns[0], state);
                 self.plot_performance(&mut columns[0]);
-                self.plot_file(&mut columns[1]);
+                self.plot_file(&mut columns[1], state);
                 self.plot_advanced(&mut columns[1], grouped);
             });
         } else {
             self.plotting_account(ui, state);
-            self.plot_file(ui);
+            self.plot_file(ui, state);
             self.plot_performance(ui);
             self.plot_advanced(ui, grouped);
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Number of plots");
             ui.add(egui::DragValue::new(&mut self.plot_count).range(1..=100));
-            if primary_button(ui, "Queue plots").on_hover_text("Create a new plot using the file, keys, and resource limits above. Existing files are never overwritten.").clicked() {
-                match self.plot_requests(grouped) {
-                    Ok(requests) if PathBuf::from(self.plot_output.trim()).is_dir() => {
-                        if state.plot_queued + usize::from(self.plot_count) > 100 {
-                            self.feedback("The queue holds up to 100 waiting plots. Choose a smaller batch.", true);
-                            return;
-                        }
-                        let memory_bytes = if self.cpu_batch() && self.auto_cpu_batch_memory {
-                            dg_xch_plotter::cpu::batch_limits(u32::from(self.plot_count)).memory_bytes
-                        } else {
-                            self.plot_memory_mib * 1024 * 1024
-                        };
-                        let jobs = requests.into_iter().map(|request| Command::Plot {
-                            request,
-                            output: PathBuf::from(self.plot_output.trim()),
-                            limits: PlotLimits {
-                                memory_bytes,
-                                max_entries: usize::try_from(
-                                    (1u64 << self.plot_k) + (1u64 << self.plot_k) / 8 + 65_536,
-                                )
-                                .unwrap_or(usize::MAX),
-                                max_work: self.plot_max_work,
-                            },
-                            gpu: self.plot_gpu,
-                        }).collect();
-                        self.backend.command(Command::BatchPlots(jobs));
-                        if !grouped && let Some(next) = self.plot_index.checked_add(self.plot_count) {
-                            self.plot_index = next;
-                        }
-                    }
-                    Ok(_) => self.feedback("Choose an existing output directory", true),
-                    Err(error) => self.feedback(error, true),
-                }
-            }
-            if ui.add_enabled(state.plot_active || state.plot_queued > 0, egui::Button::new("Cancel queue")).clicked() {
-                self.backend.command(Command::CancelPlot);
+            if primary_button(ui, "Review & queue").on_hover_text("Shows what the plots need before anything is written. Existing files are never overwritten.").clicked() {
+                self.open_review(state, grouped);
             }
         });
         if self.cpu_batch() {
             ui.weak("Compatible CPU plots share the memory budget. Allow about 12 GiB per concurrent plot.");
         }
-        section(ui, "Plot jobs", |ui| {
-            ui.horizontal(|ui| {
-                if state.plot_active {
-                    ui.spinner();
-                    ui.strong("Running");
-                } else if state
-                    .plot_job
-                    .as_ref()
-                    .is_some_and(|job| job.contains("complete:"))
+        if state.plot_run.is_none() {
+            self.plot_jobs(ui, state);
+        }
+        egui::CollapsingHeader::new("Verify an existing plot").show(ui, |ui| {
+            ui.label("Choose an existing plot. Uses the resource budgets above; unread chunks are not verified and proofs are not submitted to the network.");
+            field(ui, "Existing plot file", &mut self.proof_file);
+            field(ui, "Challenge (32-byte hex)", &mut self.proof_challenge);
+            if ui.button("Run proof check").clicked() {
+                use std::str::FromStr;
+                match dg_xch_core::blockchain::sized_bytes::Bytes32::from_str(&self.proof_challenge)
                 {
-                    ui.colored_label(crate::theme::GREEN, "Last job completed");
-                } else if state
-                    .plot_job
-                    .as_ref()
-                    .is_some_and(|job| job.contains("stopped:"))
-                {
-                    ui.colored_label(ui.visuals().error_fg_color, "Last job stopped");
-                } else {
-                    ui.strong("Ready");
+                    Ok(challenge) => self.send(Command::ProvePlot {
+                        path: PathBuf::from(self.proof_file.trim()),
+                        challenge,
+                        testnet: self.plot_testnet,
+                        gpu: self.plot_gpu,
+                        memory_bytes: self.plot_memory_mib * 1024 * 1024,
+                        max_work: self.plot_max_work,
+                    }),
+                    Err(error) => self.feedback(error.to_string(), true),
                 }
-                ui.label(format!("{} queued", state.plot_queued));
-            });
+            }
+        });
+    }
+
+    fn plot_jobs(&mut self, ui: &mut Ui, state: &State) {
+        section(ui, "Plot jobs", |ui| {
+            self.plot_progress(ui, state);
+            if (state.plot_active || state.plot_queued > 0)
+                && ui
+                    .button("Cancel queue")
+                    .on_hover_text("Drops the waiting plots and stops the running one at its next safe checkpoint. Finished plots are kept.")
+                    .clicked()
+            {
+                self.send(Command::CancelPlot);
+            }
             if let Some(job) = &state.plot_job {
                 egui::CollapsingHeader::new("Job details").show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -1731,26 +1765,6 @@ impl Desktop {
                             }
                         });
                 });
-        });
-        egui::CollapsingHeader::new("Verify an existing plot").show(ui, |ui| {
-            ui.label("Choose an existing plot. Uses the resource budgets above; unread chunks are not verified and proofs are not submitted to the network.");
-            field(ui, "Existing plot file", &mut self.proof_file);
-            field(ui, "Challenge (32-byte hex)", &mut self.proof_challenge);
-            if ui.button("Run proof check").clicked() {
-                use std::str::FromStr;
-                match dg_xch_core::blockchain::sized_bytes::Bytes32::from_str(&self.proof_challenge)
-                {
-                    Ok(challenge) => self.backend.command(Command::ProvePlot {
-                        path: PathBuf::from(self.proof_file.trim()),
-                        challenge,
-                        testnet: self.plot_testnet,
-                        gpu: self.plot_gpu,
-                        memory_bytes: self.plot_memory_mib * 1024 * 1024,
-                        max_work: self.plot_max_work,
-                    }),
-                    Err(error) => self.feedback(error.to_string(), true),
-                }
-            }
         });
     }
 
@@ -1879,7 +1893,7 @@ impl Desktop {
                 .clicked()
                 && let Some(id) = &self.selected_account
             {
-                self.backend.command(Command::PlottingKeys {
+                send(&self.backend, self.tour, Command::PlottingKeys {
                     id: id.clone(),
                     password: Zeroizing::new(std::mem::take(&mut self.plotting_password)),
                 });
@@ -1901,9 +1915,10 @@ impl Desktop {
         });
     }
 
-    fn plot_file(&mut self, ui: &mut Ui) {
+    fn plot_file(&mut self, ui: &mut Ui, state: &State) {
         section(ui, "Plot file & ownership", |ui| {
             field(ui, "Output directory", &mut self.plot_output);
+            self.destination_picker(ui, state);
             ui.weak("Filenames are generated automatically.");
             let falcon = self
                 .settings
@@ -2203,7 +2218,7 @@ impl Desktop {
                 && let Some(id) = &self.payout_wallet
             {
                 self.payout_pending = true;
-                self.backend.command(Command::PayoutAddress {
+                self.send(Command::PayoutAddress {
                     id: id.clone(),
                     index: self.payout_index,
                 });
@@ -2306,22 +2321,32 @@ impl eframe::App for Desktop {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let context = ui.ctx().clone();
         if let Some((frame, completed)) = &mut self.smoke_test {
-            if *frame >= 20 {
+            // After every page in both themes, the tour's steps are drawn from the example farm.
+            if usize::from(*frame) >= 22 + panels::TOUR.len() {
                 completed.store(true, Ordering::Release);
                 context.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
-            self.page = match *frame % 10 {
+            if *frame == 22 {
+                self.plot_output = "/mnt/garden-1".into();
+                self.plot_count = 100;
+                self.plot_gpu = true;
+            }
+            if *frame >= 22 {
+                self.tour = Some(usize::from(*frame) - 22);
+            }
+            self.page = match *frame % 11 {
                 0 => Page::Overview,
                 1 => Page::Wallets,
                 2 => Page::Node,
                 3 => Page::Farm,
                 4 => Page::Plots,
                 5..=8 => Page::Tools,
-                _ => Page::Settings,
+                9 => Page::Settings,
+                _ => Page::Hardware,
             };
-            self.tool_tab = (*frame % 10).saturating_sub(5).min(3);
-            self.settings.theme = if *frame < 10 {
+            self.tool_tab = (*frame % 11).saturating_sub(5).min(3);
+            self.settings.theme = if *frame < 11 {
                 Theme::Midnight
             } else {
                 Theme::Daylight
@@ -2329,8 +2354,26 @@ impl eframe::App for Desktop {
             *frame += 1;
             context.request_repaint();
         }
-        let (state, refresh_after) = self.backend.ui_snapshot();
+        let (live, refresh_after) = self.backend.ui_snapshot();
         context.request_repaint_after(refresh_after);
+        self.close_guard(&context, &live);
+        // The tour draws the real pages from an example farm instead of this machine's state.
+        let state = match self.tour {
+            Some(step) => match &self.tour_state {
+                Some((shown, example)) if *shown == step => example.clone(),
+                _ => {
+                    let example = Arc::new(panels::demo_state(&self.settings, step));
+                    self.tour_state = Some((step, example.clone()));
+                    example
+                }
+            },
+            None => live,
+        };
+        if self.smoke_test.is_some()
+            && let Some(step) = self.tour
+        {
+            self.tour_go(step, &state);
+        }
         if self.payout_pending
             && let Some((id, index, address)) = &state.payout_address
             && self.payout_wallet.as_ref() == Some(id)
@@ -2430,6 +2473,7 @@ impl eframe::App for Desktop {
                     (Page::Node, "Node"),
                     (Page::Farm, "Farm"),
                     (Page::Plots, "Plots"),
+                    (Page::Hardware, "Hardware"),
                     (Page::Tools, "Tools"),
                     (Page::Settings, "Settings"),
                 ] {
@@ -2453,6 +2497,14 @@ impl eframe::App for Desktop {
                         ui.weak(profile);
                     }
                     ui.separator();
+                    if self.tour.is_none()
+                        && ui
+                            .button("Take the tour")
+                            .on_hover_text("A look around with an example farm. Nothing is sent.")
+                            .clicked()
+                    {
+                        self.start_tour();
+                    }
                 });
             });
         egui::Panel::bottom("status")
@@ -2481,6 +2533,7 @@ impl eframe::App for Desktop {
                     .inner_margin(28),
             )
             .show(ui, |ui| {
+                self.tour_banner(ui, &state);
                 if !self.message.is_empty() {
                     alert_frame(ui, self.message_error, |ui| {
                         ui.colored_label(
@@ -2520,6 +2573,9 @@ impl eframe::App for Desktop {
                             },
                         );
                         ui.label(&state.notice);
+                        if state.notice_error {
+                            panels::notice_advice(ui, &state.notice);
+                        }
                         if ui.small_button("Dismiss").clicked() {
                             self.dismissed_notice.clone_from(&state.notice);
                             self.dismissed_revision = state.notice_revision;
@@ -2540,10 +2596,12 @@ impl eframe::App for Desktop {
                             Page::Plots => self.plots(ui, &state),
                             Page::Tools => self.tools(ui, &state),
                             Page::Settings => self.settings(ui),
+                            Page::Hardware => self.hardware(ui, &state),
                         }
                         ui.add_space(24.0);
                     });
             });
+        self.review_modal(&context, &state);
         if let Some(confirmation) = &self.offer_confirmation {
             let mut submit = false;
             let mut cancel = false;
@@ -2560,7 +2618,7 @@ impl eframe::App for Desktop {
             });
             if submit {
                 if let Some(confirmation) = self.offer_confirmation.take() {
-                    self.backend.command(Command::Offer {
+                    self.send(Command::Offer {
                         id: confirmation.id,
                         genesis: confirmation.genesis,
                         action: confirmation.action,
@@ -2592,7 +2650,7 @@ impl eframe::App for Desktop {
             });
             if submit {
                 if let Some(confirmation) = self.asset_confirmation.take() {
-                    self.backend.command(Command::Asset {
+                    self.send(Command::Asset {
                         id: confirmation.id,
                         genesis: confirmation.genesis,
                         action: confirmation.action,
@@ -2630,7 +2688,7 @@ impl eframe::App for Desktop {
                 });
             if submit {
                 if let Some(transfer) = self.transfer.take() {
-                    self.backend.command(Command::Send {
+                    self.send(Command::Send {
                         id: transfer.id,
                         address: transfer.address,
                         amount: transfer.amount,

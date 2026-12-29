@@ -1596,6 +1596,7 @@ dependencies = [
  "dg_xch_wallet",
  "eframe",
  "hex",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tempfile",
