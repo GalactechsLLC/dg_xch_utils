@@ -260,6 +260,62 @@ pub fn create_batch(
     })
 }
 
+/// Create a standard group. The device keeps one table workspace for every
+/// member, and the host retains each member's sorted fragments until all of
+/// them are encoded and written together.
+pub fn create_group(
+    request: &PlotRequest,
+    profile: crate::SignatureProfile,
+    destination: &Path,
+    group_size: u16,
+    limits: PlotLimits,
+    cancelled: &AtomicBool,
+    ordinal: usize,
+) -> Result<PlotInfo, Error> {
+    if group_size == 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "plot group cannot be empty",
+        ));
+    }
+    let job = PreparedGroup::new(request, profile)?;
+    job.publish(destination, cancelled, |first, file, memo| {
+        let group = first
+            .group_id()
+            .ok_or_else(|| Error::other("missing group ID"))?;
+        let output = crate::GroupOutput::begin(file, first.k(), group_size)?;
+        // The budget also covers the members already held on the host.
+        let tables = PlotLimits {
+            memory_bytes: limits
+                .memory_bytes
+                .saturating_sub(crate::cpu::retained_bytes(first.k(), group_size)),
+            ..limits
+        };
+        let mut batch = GroupBatch::new(ordinal, tables);
+        let mut plots = Vec::with_capacity(usize::from(group_size));
+        for index in 0..group_size {
+            check_cancelled(cancelled)?;
+            let params = ProofParams::for_group(
+                group,
+                index,
+                request.meta_group,
+                first.k(),
+                first.strength(),
+            )?;
+            let plot = match batch.build_fragments(&params, cancelled)? {
+                Some(plot) => plot,
+                None => match Plot::build(params, ordinal, tables, cancelled)? {
+                    Plot::Device(plot) => plot.download(cancelled)?,
+                    Plot::Host(plot) => plot,
+                },
+            };
+            plots.push(crate::GroupMember::from_plot(plot, cancelled)?);
+        }
+        drop(batch);
+        crate::write_group_members(output, &first, request.meta_group, memo, &plots, cancelled)
+    })
+}
+
 /// Create a DGXP v1 group one member at a time. The resident pipeline
 /// downloads only sorted fragments and frees the GPU tables before the
 /// shared host encoder builds the guide and residuals.

@@ -826,6 +826,7 @@ dependencies = [
  "dg_xch_pos2",
  "dg_xch_pos_common",
  "hex",
+ "libc",
  "rand 0.10.3",
  "rayon",
  "rustix 1.1.6",

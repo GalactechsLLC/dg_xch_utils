@@ -172,6 +172,44 @@ impl Context {
         result
     }
 
+    /// Copy device rows straight into host memory through a staging buffer
+    /// the caller reuses for every tile of a large download.
+    pub(crate) fn read_into(
+        &self,
+        buffer: &wgpu::Buffer,
+        offset: u64,
+        staging: &wgpu::Buffer,
+        output: &mut [u8],
+        cancelled: &AtomicBool,
+    ) -> Result<(), Error> {
+        check_cancelled(cancelled)?;
+        self.check()?;
+        let size = output.len() as u64;
+        if !offset.is_multiple_of(4)
+            || !size.is_multiple_of(4)
+            || size > staging.size()
+            || offset
+                .checked_add(size)
+                .is_none_or(|end| end > buffer.size())
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Vulkan readback exceeds its bounded allocation",
+            ));
+        }
+        if size == 0 {
+            return Ok(());
+        }
+        let result = (|| {
+            let mapped = self.map_copy(buffer, offset, staging, size, cancelled)?;
+            output.copy_from_slice(&mapped);
+            self.check()?;
+            check_cancelled(cancelled)
+        })();
+        staging.unmap();
+        result
+    }
+
     fn map_copy(
         &self,
         buffer: &wgpu::Buffer,
@@ -692,6 +730,10 @@ impl DevicePlot {
     }
 
     pub fn download(self, cancelled: &AtomicBool) -> Result<CompactPlot, Error> {
+        self.fragments(cancelled)
+    }
+
+    fn fragments(&self, cancelled: &AtomicBool) -> Result<CompactPlot, Error> {
         check_cancelled(cancelled)?;
         if self.count > self.capacity || self.entries.len() != SHARDS {
             return Err(Error::new(
@@ -707,8 +749,9 @@ impl DevicePlot {
             table_counts,
             ..
         } = self;
-        let layout = layout(&gpu);
-        let extraction = pipelines(&gpu, &layout, &["extract_fragments"], false)?
+        let (count, table_counts, params) = (*count, *table_counts, params.clone());
+        let layout = layout(gpu);
+        let extraction = pipelines(gpu, &layout, &["extract_fragments"], false)?
             .pop()
             .ok_or_else(|| Error::other("Vulkan fragment extraction pipeline unavailable"))?;
         let configuration = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -742,13 +785,21 @@ impl DevicePlot {
             })
             .collect();
         let buffers: Vec<_> = std::iter::once(&configuration)
-            .chain(&entries)
+            .chain(entries)
             .chain(std::iter::once(&output))
             .chain(dummies[..4].iter())
             .chain([&dummies[4], &counters, &dummies[5]])
             .collect();
-        let bindings = binding(&gpu, &layout, &buffers);
-        let mut output_values = allocate(count)?;
+        let bindings = binding(gpu, &layout, &buffers);
+        let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("PoS2 fragment readback"),
+            size: TRANSFER_BYTES.min((count.max(1) as u64 * 8).next_multiple_of(8)),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut output_values: Vec<u64> = allocate(count)?;
+        // Little-endian rows land in place. build_tables requires that order.
+        output_values.resize(count, 0);
         let mut words = parameters(&params);
         words[28] = count as u32;
         let started = Instant::now();
@@ -760,16 +811,15 @@ impl DevicePlot {
             gpu.queue
                 .write_buffer(&configuration, 0, bytemuck::cast_slice(&words));
             gpu.queue.write_buffer(&counters, 0, &[0; 16]);
-            dispatch(&gpu, &extraction, &bindings, length.div_ceil(2))?;
-            read_status(&gpu, &counters, cancelled)?;
-            let bytes = gpu.read(&output, 0, length as u64 * 8, cancelled)?;
-            output_values.extend(
-                bytes
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|bytes| u64::from_le_bytes(*bytes)),
-            );
+            dispatch(gpu, &extraction, &bindings, length.div_ceil(2))?;
+            read_status(gpu, &counters, cancelled)?;
+            gpu.read_into(
+                &output,
+                0,
+                &staging,
+                bytemuck::cast_slice_mut(&mut output_values[start..start + length]),
+                cancelled,
+            )?;
         }
         if std::env::var_os("DGX_POS2_PROFILE").is_some() {
             eprintln!(
@@ -856,6 +906,43 @@ impl GroupBatch {
         }
         self.ready = Some((plot, budget));
         Ok(true)
+    }
+
+    /// Build one plot and return its sorted fragments, keeping the device
+    /// workspace for the next member of a multi-member group.
+    pub fn build_fragments(
+        &mut self,
+        params: &ProofParams,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<CompactPlot>, Error> {
+        check_cancelled(cancelled)?;
+        if self.ready.is_some() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "a Vulkan group is still awaiting encoding",
+            ));
+        }
+        let Some((resident, plan, table_counts)) = build_tables(
+            params,
+            self.ordinal,
+            self.limits,
+            cancelled,
+            self.workspace.take(),
+        )?
+        else {
+            return Ok(None);
+        };
+        let plot = DevicePlot {
+            gpu: resident.gpu.clone(),
+            entries: resident.inputs.clone(),
+            count: table_counts[3],
+            capacity: plan.capacity,
+            params: params.clone(),
+            table_counts,
+        }
+        .fragments(cancelled)?;
+        self.workspace = Some(resident);
+        Ok(Some(plot))
     }
 
     /// Call after joining the previous publisher. A streaming fallback takes

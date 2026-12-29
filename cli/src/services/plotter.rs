@@ -392,7 +392,8 @@ fn prove_plot(
 }
 
 pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
-    let cancelled = AtomicBool::new(false);
+    // Set by Ctrl-C or a request to terminate, so partial files are removed.
+    let cancelled: &AtomicBool = dg_xch_plotter::interrupt::flag();
     match Cli::parse_from(
         std::iter::once(std::ffi::OsString::from("dgx plotter")).chain(arguments.iter().cloned()),
     )
@@ -455,7 +456,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                     &source,
                     &destination,
                     bytes,
-                    &cancelled,
+                    cancelled,
                 )?
             } else {
                 if dg_xch_plotter::packed::destination(&destination) {
@@ -464,7 +465,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                         "For multi-member groups allow temporary space beside the output roughly equal to the input size, in addition to the output."
                     );
                 }
-                dg_xch_plotter::packed::transcode(&source, &destination, &cancelled)?
+                dg_xch_plotter::packed::transcode(&source, &destination, cancelled)?
             };
             println!("{info:?}");
         }
@@ -510,10 +511,10 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             if matches!(engine.backend, Backend::Gpu) {
                 let mut gpu =
                     dg_xch_pos2::vulkan::Hasher::for_params(plot.params(), engine.device)?;
-                return prove_plot(&mut plot, challenge, limits, &cancelled, &mut gpu);
+                return prove_plot(&mut plot, challenge, limits, cancelled, &mut gpu);
             }
             let mut hasher = engine.hasher(plot.params())?;
-            prove_plot(&mut plot, challenge, limits, &cancelled, &mut hasher)?;
+            prove_plot(&mut plot, challenge, limits, cancelled, &mut hasher)?;
         }
         Command::Create {
             count,
@@ -559,8 +560,13 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                 ));
             }
             let standard = falcon_key_file.is_none()
-                && (k, strength, index, group_size) == (28, 2, 0, 1)
+                && (k, strength, index) == (28, 2, 0)
                 && (count > 1 || gplot);
+            if testnet && (gplot || packed_group || count > 1) {
+                eprintln!(
+                    "Warning: --testnet has no effect on group files. Their plot IDs do not depend on the network."
+                );
+            }
             let selection = hardware.select(count, cpu_threads_per_worker.is_some(), standard)?;
             let bls_request = || -> Result<PlotRequest, Error> {
                 let pool = match (pool_key.as_deref(), contract.as_deref()) {
@@ -590,7 +596,14 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             let engine = match selection {
                 create::Selection::Native(engine) => engine,
                 create::Selection::Cuda(helper) => {
-                    return hardware.run_cuda(&helper, &bls_request()?, &output, count, &resources);
+                    return hardware.run_cuda(
+                        &helper,
+                        &bls_request()?,
+                        &output,
+                        count,
+                        group_size,
+                        &resources,
+                    );
                 }
             };
             let build_group = |request: &PlotRequest, profile| {
@@ -604,18 +617,41 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                             &output,
                             group_size,
                             resources.limits()?,
-                            &cancelled,
+                            cancelled,
                             engine.device,
                         );
                     }
+                }
+                // K28 strength-2 groups get automatic budgets like single plots.
+                let limits = if (k, strength) == (28, 2) && !packed_group {
+                    hardware.group_limits(&resources, group_size, &output)?
+                } else {
+                    resources.limits()?
+                };
+                #[cfg(feature = "vulkan")]
+                if matches!(engine.backend, Backend::Gpu) && !packed_group {
+                    return dg_xch_plotter::vulkan::create_group(
+                        request,
+                        profile,
+                        &output,
+                        group_size,
+                        limits,
+                        cancelled,
+                        engine.device,
+                    );
+                }
+                if matches!(engine.backend, Backend::Cpu) && engine.device == 0 {
+                    return dg_xch_plotter::create_group_for_profile(
+                        request, profile, &output, group_size, limits, cancelled,
+                    );
                 }
                 dg_xch_plotter::create_group_for_profile_with_engine(
                     request,
                     profile,
                     &output,
                     group_size,
-                    resources.limits()?,
-                    &cancelled,
+                    limits,
+                    cancelled,
                     |params, limits, cancelled| engine.compact(params, limits, cancelled),
                 )
             };
@@ -665,7 +701,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                             &request,
                             &output,
                             resources.limits()?,
-                            &cancelled,
+                            cancelled,
                             |params, limits, cancelled| engine.compact(params, limits, cancelled),
                         )?
                     };
@@ -696,7 +732,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                         &output,
                         count,
                         hardware.cpu_limits(&resources, count)?,
-                        &cancelled,
+                        cancelled,
                         cpu_threads_per_worker.map(std::num::NonZeroUsize::get),
                         |number, path, info| {
                             report(number, path, info);
@@ -711,7 +747,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                         &output,
                         count,
                         resources.limits()?,
-                        &cancelled,
+                        cancelled,
                         engine.device,
                         report,
                     );
@@ -727,7 +763,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                 } else {
                     resources.limits()?
                 };
-                engine.create(&request, &output, limits, &cancelled)?
+                engine.create(&request, &output, limits, cancelled)?
             };
             println!("{info:?}");
         }
@@ -751,7 +787,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
             let plot = engine.build(
                 ProofParams::new(bytes::<32>(&plot_id)?.into(), k, strength, testnet)?,
                 resources.limits()?,
-                &cancelled,
+                cancelled,
             )?;
             let challenge = bytes::<32>(&challenge)?.into();
             let chains = plot.qualities(
@@ -760,7 +796,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Error> {
                     max_hashes: resources.limits()?.max_work,
                     max_results: 1024,
                 },
-                &cancelled,
+                cancelled,
             )?;
             println!("tables={:?} qualities={}", plot.table_counts, chains.len());
             for chain in chains {

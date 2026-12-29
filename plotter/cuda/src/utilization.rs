@@ -76,11 +76,29 @@ impl Arguments {
 
     fn select_mode(&self, visible: impl FnOnce() -> io::Result<usize>) -> io::Result<Mode> {
         let opts = &self.parallel;
+        // A standard group with several members is one job for one device.
+        let group = self.group_members > 1
+            && !self
+                .output
+                .as_deref()
+                .is_some_and(dg_xch_plotter::packed::destination);
         if opts.cpu_only {
-            if self.group_members != 1 {
-                return Err(Error::other("--cpu-only requires a single member per file"));
+            if self.group_members != 1 && (!group || self.falcon) {
+                return Err(Error::other(
+                    "--cpu-only requires a standard group or a single member per file",
+                ));
             }
             return Ok(Mode::Cpu);
+        }
+        let can_fallback = !opts.gpu_only && opts.cpu_workers != Some(0) && opts.helpers.is_empty();
+        if group && self.device.is_none() && !opts.batch_worker && !self.falcon && can_fallback {
+            return match visible() {
+                Ok(0) | Err(_) => {
+                    eprintln!("No CUDA device available. Using CPU plotting.");
+                    Ok(Mode::Cpu)
+                }
+                Ok(_) => Ok(Mode::Direct),
+            };
         }
         // Device-pinned clients expect the original batch publisher and diagnostics.
         // Children must never recursively start another controller.
@@ -93,7 +111,6 @@ impl Arguments {
         {
             return Ok(Mode::Direct);
         }
-        let can_fallback = !opts.gpu_only && opts.cpu_workers != Some(0) && opts.helpers.is_empty();
         match visible() {
             Ok(0) if !can_fallback => Err(Error::other("no visible CUDA devices")),
             Err(err) if !can_fallback => Err(err),
@@ -122,6 +139,17 @@ pub(super) fn cpu_plots(
     mut limits: PlotLimits,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
+    if args.group_members > 1 {
+        let defaults = cpu::group_limits(args.group_members, output);
+        if args.memory_mib.is_none() {
+            limits.memory_bytes = defaults.memory_bytes;
+        }
+        limits.max_entries = args.max_entries.unwrap_or(defaults.max_entries);
+        let info =
+            dg_xch_plotter::create_group(request, output, args.group_members, limits, cancelled)?;
+        println!("{info:?}");
+        return Ok(());
+    }
     if args.count == 1 {
         let info = dg_xch_plotter::create(request, output, limits, cancelled)?;
         println!("{info:?}");
@@ -476,7 +504,18 @@ pub(super) fn create(
         let mut completed = 0;
         let mut total = 0u64;
         let mut ids = HashSet::new();
-        for (i, event) in rx {
+        let cancelled = dg_xch_plotter::interrupt::flag();
+        loop {
+            // Dropping the workers on a request to stop closes their pipes.
+            // CPU jobs cancel and each GPU stops after its current plot.
+            let (i, event) = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(message) => message,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    dg_xch_pos2::compute::check_cancelled(cancelled)?;
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let name = &names[i];
             let Some(line) = event else {
                 let status = workers[i].0.wait()?;
@@ -612,6 +651,18 @@ mod tests {
         }
         let cpu = parse(&["--count", "100", "--cpu-only"]).unwrap();
         assert_eq!(cpu.select_mode(|| unreachable!()).unwrap(), Mode::Cpu);
+        // A standard group is one job for one device, or for the CPU without one.
+        let mut group = parse(&["--group-members", "10"]).unwrap();
+        group.output = Some(dir.path().join("group.gplot"));
+        group.validate_batch().unwrap();
+        assert_eq!(group.select_mode(|| Ok(2)).unwrap(), Mode::Direct);
+        assert_eq!(group.select_mode(|| Ok(0)).unwrap(), Mode::Cpu);
+        group.parallel.cpu_only = true;
+        assert_eq!(group.select_mode(|| unreachable!()).unwrap(), Mode::Cpu);
+        group.output = Some(dir.path().join("group.dgplot"));
+        assert!(group.select_mode(|| unreachable!()).is_err());
+        group.parallel.cpu_only = false;
+        assert_eq!(group.select_mode(|| unreachable!()).unwrap(), Mode::Direct);
         let gpu = parse(&["--count", "100", "--gpu-only"]).unwrap();
         assert_eq!(gpu.select_mode(|| Ok(2)).unwrap(), Mode::Shared(2));
         assert!(gpu.select_mode(|| Ok(0)).is_err());

@@ -6,7 +6,6 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -148,8 +147,9 @@ impl Worker {
         };
         // One byte grants one job. EOF cancels even a running job if the
         // parent exits or the desktop clears its queue.
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let stop = cancelled.clone();
+        // Ctrl-C reaches every process of the terminal, this one included.
+        let cancelled = crate::interrupt::flag();
+        let stop = cancelled;
         let (start, jobs) = mpsc::sync_channel(1);
         thread::Builder::new().spawn(move || {
             let mut input = io::stdin().lock();
@@ -162,7 +162,7 @@ impl Worker {
                 &request,
                 &self.directory,
                 limits,
-                &cancelled,
+                cancelled,
                 matching.as_ref(),
             )?;
             let mut output = io::stdout().lock();

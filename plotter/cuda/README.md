@@ -52,6 +52,10 @@ DGX_CUDA_TEST_DEVICE=0 cargo oxide test --arch sm_89 -- --locked --release cub_ 
 
 Use BLS keys for Chia. For one standard grouped PoS2 file, pass `--output group.gplot` and leave `--count` at one. For a single plot on a chain using earlier PoS2 rules, use `--output single.plot`.
 
+For several members in one standard file, add `--group-size N`. One GPU builds each member with the batch matcher and sort, keeps its tables between members and downloads the sorted fragments into pinned memory. The host encodes and writes the group once the last member arrives, so allow about 1.1 GiB of RAM per member, 4.5 GiB for the pinned download buffers, and the file itself on a RAM filesystem. The default memory budget grows with the group. An explicit `--memory-mib` must cover the retained members and the tables. Use `--device N` to choose the GPU. Without a visible CUDA device the members are built on the CPU, several at a time.
+
+On Linux, Ctrl-C or a request to terminate stops the helper at its next checkpoint and removes the unfinished file. A second Ctrl-C ends it at once. Started by `dgx`, the helper also stops when `dgx` exits.
+
 **CUDA batches always write standard `.gplot` files.** Use `--count` above one with an existing output directory, BLS keys, k28, strength 2 and index zero. Each file gets a fresh identity. This example reads the farmer public key and pool contract hash as hex strings.
 
 ```sh
@@ -152,7 +156,7 @@ CUDA group compression interleaves temporary words from 32 neighboring regions s
 
 **Automatic sizing** applies to compact k28 strength-2 creation, including single files, batches and DGXP v1. The helper checks free VRAM on the selected GPU and the managed memory budget before allocating tables. It normally allows 269,484,032 entries, leaving 1,048,576 rows above 2²⁸. With less space it can reduce that margin to 524,288 rows to keep a faster layout. A batch sizes its reusable buffers once.
 
-The default managed budget is 12 GiB across host and device buffers, and the work limit is 10 billion. Use `DGX_POS2_PROFILE=1` to see the entry limit and layout. An explicit `--max-entries` or `DGX_PLOTTER_MAX_ENTRIES` replaces automatic sizing. If a table exceeds the limit, increase it and start a new plot. You can also override `--memory-mib` and `--max-work` independently.
+The default managed budget is 12 GiB across host and device buffers, and the work limit is 10 billion. Use `DGX_POS2_PROFILE=1` to see the entry limit and layout. An explicit `--max-entries` or `DGX_PLOTTER_MAX_ENTRIES` of at most 269,484,032 rows replaces automatic sizing. The device tables never use more rows than that, so a larger value, such as the 310,000,000 used for CPU tables, leaves automatic sizing on. CPU workers in a shared batch use the value as given. You can also override `--memory-mib` and `--max-work` independently.
 
 ## Experimental DGXP v1 compression
 

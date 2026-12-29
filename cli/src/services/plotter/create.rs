@@ -132,14 +132,37 @@ impl Hardware {
                 ));
             }
         } else if required {
-            return Err(invalid(
-                "CUDA creation requires a standard BLS k28 strength-2 .gplot or batch with index zero and group size one",
-            ));
+            // CUDA cannot make this output, so a bare --device names a
+            // device of the other GPU backend.
+            if self.device.is_some()
+                && !gpu_requested
+                && self.cpu_workers.is_none()
+                && cfg!(feature = "vulkan")
+            {
+                return Ok(Selection::Native(Engine {
+                    backend: super::Backend::Gpu,
+                    device,
+                }));
+            }
+            return Err(invalid(format!(
+                "CUDA creation requires a standard BLS k28 strength-2 .gplot or batch with index zero. For other plots use --backend {GPU_BACKEND} --device N"
+            )));
         }
         Ok(Selection::Native(Engine {
             backend: super::Backend::Cpu,
             device: 0,
         }))
+    }
+
+    /// Budgets for one K28 strength-2 group: its retained members plus as
+    /// many concurrent table builds as the host has memory for.
+    pub(super) fn group_limits(
+        &self,
+        resources: &Resources,
+        group_size: u16,
+        output: &Path,
+    ) -> io::Result<PlotLimits> {
+        resources.with_defaults(dg_xch_plotter::cpu::group_limits(group_size, output))
     }
 
     pub(super) fn cpu_limits(&self, resources: &Resources, count: u32) -> io::Result<PlotLimits> {
@@ -159,6 +182,7 @@ impl Hardware {
         request: &PlotRequest,
         output: &Path,
         count: u32,
+        group_size: u16,
         resources: &Resources,
     ) -> Command {
         let mut cmd = Command::new(helper);
@@ -189,6 +213,9 @@ impl Hardware {
         if request.testnet {
             cmd.arg("--testnet");
         }
+        if group_size != 1 {
+            cmd.arg("--group-members").arg(group_size.to_string());
+        }
         if self.gpu_only || self.backend == Backend::Cuda {
             cmd.arg("--gpu-only");
         }
@@ -218,6 +245,7 @@ impl Hardware {
         request: &PlotRequest,
         output: &Path,
         count: u32,
+        group_size: u16,
         resources: &Resources,
     ) -> io::Result<()> {
         if count > 1 && !output.is_dir() {
@@ -226,15 +254,34 @@ impl Hardware {
             ));
         }
         // A failed helper may already have published plots. Never restart the batch.
-        let status = self
-            .command(helper, request, output, count, resources)
-            .status()
+        let mut child = self
+            .command(helper, request, output, count, group_size, resources)
+            // The helper stops if this process exits, however it exits.
+            .env(
+                dg_xch_plotter::interrupt::PARENT_PID,
+                std::process::id().to_string(),
+            )
+            .spawn()
             .map_err(|e| {
                 Error::new(
                     e.kind(),
                     format!("cannot run CUDA helper {} ({e})", helper.display()),
                 )
             })?;
+        // Pass a request to stop on to the helper, then wait for it to
+        // remove its partial files.
+        let cancelled = dg_xch_plotter::interrupt::flag();
+        let mut asked = false;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if !asked && cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                dg_xch_plotter::interrupt::stop_child(&mut child);
+                asked = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         if !status.success() {
             return Err(Error::other(format!("CUDA plotter exited with {status}")));
         }
@@ -291,6 +338,27 @@ mod tests {
                 .select(1, false, false)
                 .is_err()
         );
+        // CUDA cannot make a non-standard plot. A bare device ordinal then
+        // selects the other GPU backend where the build has one.
+        let device = parse(&["--device", "1"]).unwrap().select(1, false, false);
+        if cfg!(feature = "vulkan") {
+            assert!(matches!(
+                device,
+                Ok(Selection::Native(Engine {
+                    backend: super::super::Backend::Gpu,
+                    device: 1
+                }))
+            ));
+        } else {
+            assert!(device.is_err_and(|error| error.to_string().contains("--backend")));
+        }
+        for flags in [
+            &["--device", "1", "--gpu-only"][..],
+            &["--device", "1", "--backend", "cuda"],
+            &["--cpu-workers", "0"],
+        ] {
+            assert!(parse(flags).unwrap().select(1, false, false).is_err());
+        }
     }
 
     #[test]
@@ -346,7 +414,7 @@ mod tests {
             max_entries: None,
         };
         let args = |mode: &Hardware| {
-            mode.command(&path, &request, Path::new("plot folder"), 10, &limits)
+            mode.command(&path, &request, Path::new("plot folder"), 10, 1, &limits)
                 .get_args()
                 .map(|s| s.to_str().unwrap().to_owned())
                 .collect::<Vec<_>>()
@@ -371,5 +439,17 @@ mod tests {
         let gpu = args(&parse(&["--backend", "cuda", "--device", "0"]).unwrap());
         assert!(gpu.iter().any(|s| s == "--gpu-only"));
         assert!(gpu.windows(2).any(|s| s == ["--device", "0"]));
+        assert!(!gpu.iter().any(|s| s == "--group-members"));
+        let group =
+            parse(&[])
+                .unwrap()
+                .command(&path, &request, Path::new("group.gplot"), 1, 10, &limits);
+        assert!(
+            group
+                .get_args()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|s| s == ["--group-members", "10"])
+        );
     }
 }
