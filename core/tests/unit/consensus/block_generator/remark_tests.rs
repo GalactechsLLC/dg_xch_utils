@@ -1,5 +1,5 @@
 use crate::blockchain::condition_with_args::{
-    ConditionWithArgs, MAX_REMARK_PAIR_BYTES, conditions_without_remark_arguments,
+    ConditionWithArgs, MAX_PAIR_ARGUMENT_BYTES, conditions_without_remark_arguments,
 };
 use crate::blockchain::sized_bytes::Bytes32;
 use crate::clvm::sexp::SExp;
@@ -75,10 +75,7 @@ fn validation_never_serializes_a_remark_argument() {
 #[test]
 fn a_remark_pair_argument_past_the_limit_is_refused_and_one_within_it_is_kept() {
     let error = Vec::<ConditionWithArgs>::try_from(&remark_with(doubled(30))).unwrap_err();
-    assert!(
-        format!("{error:?}").contains("REMARK pair argument"),
-        "{error:?}"
-    );
+    assert!(format!("{error:?}").contains("pair argument"), "{error:?}");
 
     // 2^10 one-byte leaves and 2^10 - 1 pair markers
     let kept = Vec::<ConditionWithArgs>::try_from(&remark_with(doubled(10))).unwrap();
@@ -87,5 +84,71 @@ fn a_remark_pair_argument_past_the_limit_is_refused_and_one_within_it_is_kept() 
     };
     assert_eq!(arguments.len(), 1);
     assert_eq!(arguments[0].len(), 2047);
-    assert!(arguments[0].len() < MAX_REMARK_PAIR_BYTES);
+    assert!(arguments[0].len() < MAX_PAIR_ARGUMENT_BYTES);
+}
+
+fn leak(sexp: SExp<'static>) -> &'static SExp<'static> {
+    Box::leak(Box::new(sexp))
+}
+
+fn atom(bytes: Vec<u8>) -> &'static SExp<'static> {
+    leak(SExp::Atom(AtomBuf::new(bytes)))
+}
+
+fn list(items: &[&'static SExp<'static>]) -> &'static SExp<'static> {
+    items.iter().rev().fold(atom(vec![]), |rest, item| {
+        leak(SExp::Pair(PairBuf::Borrowed((item, rest))))
+    })
+}
+
+// `((51 puzzle_hash 100 memos))`
+fn create_coin_with(memos: &'static SExp<'static>) -> &'static SExp<'static> {
+    list(&[list(&[
+        atom(vec![51]),
+        atom(vec![9; 32]),
+        atom(vec![100]),
+        memos,
+    ])])
+}
+
+// The memos of a coin are not consensus: a memo list too large to write out must not fail the
+// spend or be written out, and the hint is still read the way the reference node reads it.
+#[test]
+fn validation_keeps_only_the_hint_of_a_coin_with_oversized_memos() {
+    let puzzle_hash = Bytes32::from([9u8; 32]);
+    let huge = doubled(30);
+    for (memos, hint) in [
+        // a 32-byte first memo is the hint, whatever follows it
+        (list(&[atom(vec![5; 32]), huge]), vec![vec![5u8; 32]]),
+        // a first memo that is a pair, or longer than 32 bytes, is no hint
+        (list(&[huge, atom(vec![5; 32])]), vec![]),
+        (list(&[atom(vec![5; 33]), huge]), vec![]),
+    ] {
+        assert_eq!(
+            conditions_without_remark_arguments(create_coin_with(memos)).unwrap(),
+            vec![ConditionWithArgs::CreateCoin(puzzle_hash, 100, hint)]
+        );
+    }
+    // memos that fit are decoded exactly as the plain decoder decodes them
+    let small = create_coin_with(list(&[atom(vec![5; 32]), atom(vec![6; 40])]));
+    assert_eq!(
+        conditions_without_remark_arguments(small).unwrap(),
+        Vec::<ConditionWithArgs>::try_from(small).unwrap()
+    );
+    assert_eq!(
+        conditions_without_remark_arguments(small).unwrap(),
+        vec![ConditionWithArgs::CreateCoin(
+            puzzle_hash,
+            100,
+            vec![vec![5; 32], vec![6; 40]]
+        )]
+    );
+}
+
+// The decoder that returns every memo stops at the limit instead of writing the tree out.
+#[test]
+fn a_memo_list_past_the_limit_is_refused_by_the_decoder_that_keeps_memos() {
+    let coin = create_coin_with(list(&[atom(vec![5; 32]), doubled(30)]));
+    let error = Vec::<ConditionWithArgs>::try_from(coin).unwrap_err();
+    assert!(format!("{error:?}").contains("pair argument"), "{error:?}");
 }

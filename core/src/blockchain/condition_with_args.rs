@@ -1483,31 +1483,75 @@ impl TryFrom<&SExp<'_>> for Vec<ConditionWithArgs> {
     }
 }
 
-/// The most bytes one pair argument of a REMARK may serialize to. A pair is written out without
-/// back-references, so a tree that shares its subtrees can be cheap to build and enormous to
-/// write: thirty doublings of one node are a billion leaves. Atoms are not limited.
-pub const MAX_REMARK_PAIR_BYTES: usize = 1 << 20;
+/// The most bytes one pair argument may serialize to: an argument of a REMARK, or the memo list of
+/// a CREATE_COIN. A pair is written out without back-references, so a tree that shares its
+/// subtrees can be cheap to build and enormous to write: thirty doublings of one node are a
+/// billion leaves. Atoms are not limited.
+pub const MAX_PAIR_ARGUMENT_BYTES: usize = 1 << 20;
 
-/// Decode the conditions a puzzle returned for validation. Nothing in validation reads a REMARK's
-/// arguments, so they are never decoded: the condition is recognized by its opcode and returned
-/// with none. Every other condition is decoded as usual, and the order is kept.
+fn pair_argument_bytes(opcode: ConditionOpcode, argument: &SExp) -> Result<Vec<u8>, Error> {
+    let bytes = sexp_to_bytes_limited(argument, MAX_PAIR_ARGUMENT_BYTES).map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "{opcode} pair argument serializes to more than {MAX_PAIR_ARGUMENT_BYTES} bytes"
+            ),
+        )
+    })?;
+    Ok(bytes.as_ref().to_vec())
+}
+
+/// Decode the conditions a puzzle returned for validation, which reads neither a REMARK's
+/// arguments nor more of a CREATE_COIN's memos than the hint.
+///
+/// A REMARK is recognized by its opcode and returned with no arguments, so they are never
+/// decoded. A CREATE_COIN whose memo list is too large to write out keeps only its hint: the first
+/// memo, when that is an atom of at most 32 bytes. Neither can fail a spend here. Every other
+/// condition is decoded as usual, and the order is kept.
 pub fn conditions_without_remark_arguments(
     output: &SExp,
 ) -> Result<Vec<ConditionWithArgs>, ClvmError> {
     let mut conditions = Vec::new();
     for condition in output.iter() {
-        let is_remark = matches!(
-            condition.iter().next(),
-            Some(SExp::Atom(op)) if op.as_ref().len() == 1
-                && ConditionOpcode::from(op.as_ref()[0]) == ConditionOpcode::Remark
-        );
-        conditions.push(if is_remark {
-            ConditionWithArgs::Remark(Vec::new())
-        } else {
-            ConditionWithArgs::try_from(condition)?
+        let opcode = match condition.iter().next() {
+            Some(SExp::Atom(op)) if op.as_ref().len() == 1 => ConditionOpcode::from(op.as_ref()[0]),
+            _ => ConditionOpcode::Unknown,
+        };
+        conditions.push(match opcode {
+            ConditionOpcode::Remark => ConditionWithArgs::Remark(Vec::new()),
+            ConditionOpcode::CreateCoin => match oversized_memos(condition) {
+                Some(memos) => create_coin_with_hint_only(condition, memos)?,
+                None => ConditionWithArgs::try_from(condition)?,
+            },
+            _ => ConditionWithArgs::try_from(condition)?,
         });
     }
     Ok(conditions)
+}
+
+// The memo list of a CREATE_COIN, when it is a pair too large to write out.
+fn oversized_memos<'a>(condition: &'a SExp<'a>) -> Option<&'a SExp<'a>> {
+    let memos = condition.iter().nth(3)?;
+    (matches!(memos, SExp::Pair(_))
+        && sexp_to_bytes_limited(memos, MAX_PAIR_ARGUMENT_BYTES).is_err())
+    .then_some(memos)
+}
+
+// The coin as the usual decoder reads it without memos, plus the hint, read the way the reference
+// node reads it: the first memo, only when it is an atom of at most 32 bytes.
+fn create_coin_with_hint_only(
+    condition: &SExp,
+    memos: &SExp,
+) -> Result<ConditionWithArgs, ClvmError> {
+    let coin = SExp::from(condition.iter().take(3).cloned().collect::<Vec<_>>());
+    let mut decoded = ConditionWithArgs::try_from(&coin)?;
+    if let ConditionWithArgs::CreateCoin(_, _, kept) = &mut decoded
+        && let Some(SExp::Atom(hint)) = memos.iter().next()
+        && hint.as_ref().len() <= 32
+    {
+        kept.push(hint.as_ref().to_vec());
+    }
+    Ok(decoded)
 }
 
 pub fn op_code_with_args_from_sexp(sexp: &SExp) -> Result<(ConditionOpcode, Vec<Vec<u8>>), Error> {
@@ -1531,18 +1575,10 @@ pub fn op_code_with_args_from_sexp(sexp: &SExp) -> Result<(ConditionOpcode, Vec<
                 }
             }
             SExp::Pair(_pairbuf) => {
-                if opcode == ConditionOpcode::Remark {
-                    let bytes = sexp_to_bytes_limited(arg, MAX_REMARK_PAIR_BYTES).map_err(|_| {
-                        Error::new(
-                            ErrorKind::InvalidData,
-                            format!(
-                                "REMARK pair argument serializes to more than {MAX_REMARK_PAIR_BYTES} bytes"
-                            ),
-                        )
-                    })?;
-                    vars.push(bytes.as_ref().to_vec());
-                } else if index == 3 && opcode == ConditionOpcode::CreateCoin {
-                    vars.push(sexp_to_bytes(arg)?.as_ref().to_vec());
+                if opcode == ConditionOpcode::Remark
+                    || (index == 3 && opcode == ConditionOpcode::CreateCoin)
+                {
+                    vars.push(pair_argument_bytes(opcode, arg)?);
                 } else {
                     warn!("Got pair in opcode({opcode}) args: {arg:?}");
                     break;
