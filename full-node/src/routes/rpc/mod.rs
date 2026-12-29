@@ -77,19 +77,19 @@ mod get_all_mempool_items;
 mod get_all_mempool_tx_ids;
 mod get_auto_farming;
 mod get_block;
+mod get_block_count_metrics;
 mod get_block_record;
 mod get_block_record_by_height;
 mod get_block_records;
 mod get_block_spends;
-mod get_block_count_metrics;
 mod get_block_spends_with_conditions;
 mod get_blockchain_state;
 mod get_blocks;
-#[cfg(feature = "coin-index")]
-mod get_coin_page;
 mod get_coin_counts;
 #[cfg(feature = "coin-index")]
 mod get_coin_list;
+#[cfg(feature = "coin-index")]
+mod get_coin_page;
 mod get_coin_record_by_name;
 #[cfg(feature = "coin-index")]
 mod get_coin_summary;

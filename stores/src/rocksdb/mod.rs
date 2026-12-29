@@ -163,15 +163,25 @@ fn refuse_other_layout(path: &Path) -> Result<(), StoreError> {
         return Ok(());
     }
     let present = DB::list_cf(&Options::default(), path)?;
-    if FAMILIES.iter().all(|name| present.iter().any(|have| have == name)) {
+    if FAMILIES
+        .iter()
+        .all(|name| present.iter().any(|have| have == name))
+    {
         return Ok(());
     }
     let db = DB::open_for_read_only(&Options::default(), path, false)?;
     let schema = db.get(SCHEMA)?;
-    if matches!(schema.as_deref(), Some(version) if version == SCHEMA_VERSION || version == UPGRADABLE_SCHEMA) {
+    if matches!(schema.as_deref(), Some(version) if version == SCHEMA_VERSION || version == UPGRADABLE_SCHEMA)
+    {
         return Ok(());
     }
-    if schema.is_some() || db.iterator(IteratorMode::Start).next().transpose()?.is_some() {
+    if schema.is_some()
+        || db
+            .iterator(IteratorMode::Start)
+            .next()
+            .transpose()?
+            .is_some()
+    {
         return Err(StoreError::Corrupt(
             "unsupported rocksdb schema version; the directory was left unchanged".into(),
         ));
@@ -647,7 +657,12 @@ impl RocksDbStore {
             FAMILIES
                 .iter()
                 .filter_map(|family| db.cf_handle(family))
-                .map(|handle| db.property_int_value_cf(handle, name).ok().flatten().unwrap_or(0))
+                .map(|handle| {
+                    db.property_int_value_cf(handle, name)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0)
+                })
                 .sum()
         };
         log::debug!(

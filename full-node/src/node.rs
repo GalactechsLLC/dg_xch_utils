@@ -1,5 +1,4 @@
 use crate::config::{Backend, Config};
-use farmed::{FarmedBlocks, FarmedKey};
 use crate::metrics::{HealthState, MetricsSources, ProducerMetrics};
 use crate::rpc::Node;
 use crate::trust::TrustPolicy;
@@ -56,6 +55,7 @@ use dg_xch_core::protocols::wallet::{
     RespondCoinState, RespondHeaderBlocks, RespondToCoinUpdates, RespondToPhUpdates,
     SendTransaction, TransactionAck,
 };
+use farmed::{FarmedBlocks, FarmedKey};
 // The additions/removals/children served surface reads the coin-index secondary indexes; without the
 // feature those store queries do not exist and the trait defaults (reject/empty) stand in.
 use crate::peak_book::{ClaimGuard, PeakBook, PeakClaim};
