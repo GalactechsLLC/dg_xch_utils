@@ -5,16 +5,10 @@ use dg_xch_core::blockchain::{
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_node::{engine::Engine, primitives::NativePrimitives};
 use dg_xch_stores::{BlockStore, CoinStore, SqliteStore};
-use serde::{Deserialize, Serialize};
 use std::io::Error;
 use std::path::Path;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SyncMode {
-    #[default]
-    Trusted,
-    Untrusted,
-}
+pub use dg_xch_core::blockchain::wallet_sync::SyncMode;
 
 // This store belongs exclusively to the wallet. Every block is validated from genesis;
 // it is never seeded from another node's database or an assume-valid checkpoint.

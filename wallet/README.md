@@ -37,9 +37,9 @@ Sessions persist coins, derivation progress, signed transactions, and input rese
 
 `watch_cat(asset_id)` adds discovery for older unhinted CAT coins. CAT amounts are integer base units (1 CAT = 1,000 units); XCH fees are mojos. NFTs and DIDs are indivisible. NFT metadata is untrusted text and is not downloaded.
 
-`create_offer`, `take_offer`, and `cancel_offer` support XCH/CAT2 offers. `offers::review` inspects terms, not current spendability. Signed offers and reservations survive restarts. Cancellation is only effective after its self-spend confirms; CAT-only cancellation currently needs zero fee unless the original inputs include enough XCH.
+`create_offer`, `take_offer`, and `cancel_offer` support XCH/CAT2 offers and single-NFT1 sales/bids for XCH or CAT2, including standard royalties. NFT amounts must be 1; creating a bid currently requires the NFT metadata in the wallet asset history. `offers::review` inspects terms, not current spendability. Signed offers and reservations survive restarts. Cancellation is only effective after its self-spend confirms; CAT-only cancellation currently needs zero fee unless the original inputs include enough XCH.
 
-NFT offers, restricted CATs, NFT0, DID social recovery, hardware signing, and automatic ambiguous-transaction recovery are not supported. Use test funds while interoperability and recovery testing continues.
+NFT-for-NFT offers, restricted CATs, NFT0, DID social recovery, hardware signing, and automatic ambiguous-transaction recovery are not supported. Use test funds while interoperability and recovery testing continues.
 
 ## Storage and backups
 

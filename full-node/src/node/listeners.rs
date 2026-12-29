@@ -30,6 +30,7 @@ where
             claim_guard: None,
             new_peak_signal: self.new_peak_signal.clone(),
             known_peers: self.known_peers.clone(),
+            peer_addresses: self.peer_addresses.clone(),
             tx_requested: self.tx_requested.clone(),
             slot_state: self.slot_state.clone(),
             sp_inbox: self.sp_inbox.clone(),
@@ -46,7 +47,8 @@ where
             proof_candidates: self.proof_candidates.clone(),
             candidates: self.candidates.clone(),
             producer: self.producer.clone(),
-            farmed_headers: self.farmed_headers.clone(),
+            farmed: self.farmed.clone(),
+            block_brand: self.config.block_brand,
             wallet: self.wallet.clone(),
             trust: self.trust.clone(),
             wallet_sync_sem: self.wallet_sync_sem.clone(),
@@ -83,6 +85,7 @@ where
         // Police inbound peers against the composed rate limits: a compliant peer
         // stays within budget, a flooding/oversize peer is closed and evicted at the read loop.
         server.rate_limited = true;
+        server.signature_profile = self.constants.signature_profile;
         server.inbound_limit = Arc::new(tokio::sync::Semaphore::new(
             self.config
                 .p2p

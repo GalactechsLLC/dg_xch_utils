@@ -170,6 +170,42 @@ where
         }
     }
 
+    // S8 — a confirmed block made from an unfinished block OUR farmer signed. It is matched on what
+    // the farmer signed, which infusion leaves alone, never on the header hash. A reorg takes back
+    // the confirmations above its fork first, so a block that is orphaned and later returns to the
+    // main chain is counted, taken back and counted again.
+    async fn count_farmed(&self, cd: &ConfirmedDelta) {
+        let mut farmed = self.farmed.lock().await;
+        if farmed.is_empty() {
+            return;
+        }
+        let d = &cd.delta;
+        if let Some(reorg) = &cd.reorg {
+            for orphaned in farmed.rolled_back(reorg.fork_height) {
+                self.producer.full_block_orphaned();
+                warn!(
+                    "Our farmed block was orphaned by a reorg: height={} header={} unfinished_reward_hash={} fork_height={} event={}",
+                    orphaned.height,
+                    orphaned.header_hash,
+                    orphaned.key.unfinished_reward_hash,
+                    reorg.fork_height,
+                    "producer.full_block.orphaned"
+                );
+            }
+        }
+        let key = FarmedKey {
+            unfinished_reward_hash: d.unfinished_reward_hash,
+            foliage_block_data_hash: d.foliage_block_data_hash,
+        };
+        if farmed.confirmed(&key, d.header_hash, d.height) {
+            self.producer.full_block();
+            info!(
+                "Our farmed block was confirmed: height={} header={} unfinished_reward_hash={} event={}",
+                d.height, d.header_hash, key.unfinished_reward_hash, "producer.full_block.added"
+            );
+        }
+    }
+
     // Shared tail of every follow-shaped step: per-peak side effects + the synced flag.
     pub(in crate::node) async fn finish_follow_step(
         &self,
@@ -177,26 +213,17 @@ where
         deltas: &[ConfirmedDelta],
     ) -> Result<Option<(Bytes32, u32)>, SyncError> {
         let started = std::time::Instant::now();
+        // Bulk catch-up confirms hundreds of blocks a second and has its own progress line.
+        let at_tip = self.synced.load(Ordering::Relaxed);
         for cd in deltas {
             let d = &cd.delta;
-            // S8 — terminal PASS: a confirmed block whose header hash matches one WE farmed. The farmed
-            // foliage hash recorded at splice time (S5) IS the FullBlock header hash, so a match means
-            // our unfinished block was infused and completed. Take it out of the FIFO so we count once.
-            {
-                let mut farmed = self.farmed_headers.lock().await;
-                if let Some(pos) = farmed.iter().position(|h| *h == d.header_hash) {
-                    farmed.remove(pos);
-                    drop(farmed);
-                    self.producer.full_block();
-                    info!(
-                        "full block confirmed from OUR farmed unfinished block event={} height={} header={}",
-                        "producer.full_block.added", d.height, d.header_hash
-                    );
-                }
-            }
+            self.count_farmed(cd).await;
             self.notify_new_peak(d, cd.reorg.as_ref())
                 .await
                 .map_err(SyncError::Io)?;
+            if at_tip {
+                self.log_block_added(d, cd.reorg.is_some()).await;
+            }
         }
         if peak.is_some() {
             self.update_synced().await;
@@ -208,35 +235,68 @@ where
     }
 
     pub async fn update_synced(&self) {
-        let peak = self.store.get_peak().await.ok().flatten();
+        // On a failed read keep the last known state: reporting "not synced" would close the
+        // gossip gates and could start index maintenance decisions from a peak of zero.
+        let peak = match self.store.get_peak().await {
+            Ok(peak) => peak,
+            Err(e) => {
+                warn!("could not read the chain peak; keeping the synced state error={e}");
+                return;
+            }
+        };
         let synced = match peak {
             Some((hash, _)) => self.chain_is_current(&hash).await,
             None => false,
         };
-        self.synced.store(synced, Ordering::Relaxed);
+        let was_synced = self.synced.swap(synced, Ordering::Relaxed);
         let local = peak.map_or(0, |(_, height)| height);
+        if synced != was_synced {
+            if synced {
+                info!("node synced height={local}");
+            } else {
+                info!("node resuming sync height={local}");
+            }
+        }
         let tip_lag = self
             .claimed_peak
             .load(Ordering::Relaxed)
             .saturating_sub(local);
-        let at_tip = synced && tip_lag <= SHORT_SYNC_BLOCKS_BEHIND_THRESHOLD;
-        let deep_behind = !synced && local > 0 && tip_lag > SHED_TIP_LAG_BLOCKS;
+        let sqlite = matches!(self.config.backend, Backend::Sqlite(_));
+        let indexes = self.config.performance.sqlite_indexes;
+        // Give block intake priority between SQLite statements. A single statement
+        // must still own the writer until it commits or rolls back.
+        let at_tip = synced
+            && if sqlite {
+                indexes != crate::config::SqliteIndexes::Off && tip_lag == 0
+            } else {
+                tip_lag <= SHORT_SYNC_BLOCKS_BEHIND_THRESHOLD
+            };
+        let deep_behind = !synced
+            && local > 0
+            && tip_lag > SHED_TIP_LAG_BLOCKS
+            && (!sqlite || self.config.performance.sqlite_shed_indexes);
         if let Some(job) = self.index_maintenance.schedule(at_tip, deep_behind) {
             let store = self.store.clone();
             let mut tasks = self.maintenance_tasks.lock().await;
+            // Shutdown clears run before draining this same task set. An update
+            // already in flight may have been waiting for the lock during the drain.
+            if !self.run.load(Ordering::Relaxed) {
+                return;
+            }
             while tasks.try_join_next().is_some() {}
             tasks.spawn(async move {
                 let started = std::time::Instant::now();
                 let action = job.action;
                 info!("index maintenance started action={action:?} tip_lag={tip_lag}");
                 let result = match action {
-                    super::maintenance::IndexAction::Build => store.build_indexes().await,
-                    super::maintenance::IndexAction::Shed => store.shed_service_indexes().await,
+                    super::maintenance::IndexAction::Build => store.build_index_step(indexes).await,
+                    super::maintenance::IndexAction::Shed => store.shed_service_indexes().await.map(|_| true),
                 };
-                job.finish(result.is_ok());
+                let delay = job.finish(&result);
                 match result {
-                    Ok(()) => info!("index maintenance completed action={action:?} elapsed_ms={}", started.elapsed().as_millis()),
-                    Err(error) => warn!("index maintenance failed action={action:?} retry_after_secs=30 error={error}"),
+                    Ok(true) => info!("index maintenance completed action={action:?} elapsed_ms={}", started.elapsed().as_millis()),
+                    Ok(false) => info!("SQLite index built, deferring remaining indexes until caught up"),
+                    Err(error) => warn!("index maintenance failed action={action:?} retry_after_secs={} error={error}", delay.as_secs()),
                 }
             });
         }
@@ -266,6 +326,6 @@ where
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         curr.and_then(|r| r.timestamp)
-            .is_some_and(|ts| ts >= now.saturating_sub(60 * 7))
+            .is_some_and(|ts| ts >= now.saturating_sub(crate::metrics::CHAIN_FRESHNESS_SECS))
     }
 }

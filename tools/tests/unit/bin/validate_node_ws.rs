@@ -1,4 +1,4 @@
-use super::{NO_TIMELORD_SERIES, metric_value};
+use super::no_timelord_value;
 use dg_xch_core::protocols::ProtocolMessageTypes;
 
 // Code-discrimination unit: the harness must report the timelord frame ABSENT when a captured
@@ -24,10 +24,18 @@ fn reports_absent_when_peak_timelord_frame_removed() {
 }
 
 #[test]
-fn metric_value_reads_labeled_no_timelord_series() {
-    let body = format!(
-        "# TYPE fullnode_producer_candidates_dropped_total counter\n{NO_TIMELORD_SERIES} 7\nother 3\n"
+fn no_timelord_deliveries_are_summed_over_every_origin() {
+    let body = "# TYPE fullnode_producer_timelord_delivery_total counter\n\
+        fullnode_producer_timelord_delivery_total{origin=\"local\",result=\"no_timelord_peer\"} 2\n\
+        fullnode_producer_timelord_delivery_total{origin=\"relayed\",result=\"no_timelord_peer\"} 5\n\
+        fullnode_producer_timelord_delivery_total{origin=\"relayed\",result=\"sent\"} 9\n\
+        other 3\n";
+    assert_eq!(no_timelord_value(body), Some(7.0));
+    // the family is exported and nothing was counted yet
+    assert_eq!(
+        no_timelord_value("# TYPE fullnode_producer_timelord_delivery_total counter\n"),
+        Some(0.0)
     );
-    assert_eq!(metric_value(&body, NO_TIMELORD_SERIES), Some(7.0));
-    assert_eq!(metric_value("nothing here\n", NO_TIMELORD_SERIES), None);
+    // a node that does not export the family
+    assert_eq!(no_timelord_value("nothing here\n"), None);
 }

@@ -1,5 +1,5 @@
 use crate::error::StoreError;
-use crate::sqlite::SqliteStore;
+use crate::sqlite::{SqliteIndexes, SqliteStore};
 use crate::traits::BlockStore;
 use crate::types::{BatchHandle, BlockStatus, Savepoint};
 use async_trait::async_trait;
@@ -8,11 +8,33 @@ use dg_xch_core::blockchain::full_block::FullBlock;
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::clvm::program::SerializedProgram;
 use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
-use sqlx::{Connection, Row, TransactionManager};
+use sqlx::{Connection, Row};
+use sqlx_core::transaction::TransactionManager;
 use std::io::Cursor;
 use std::sync::atomic::Ordering;
 
 const VERSION: ChiaProtocolVersion = ChiaProtocolVersion::Chia0_0_37;
+
+const RECORD_LOOKUP_BATCH: usize = 256;
+
+fn record_lookup_query(hashes: &[Bytes32]) -> sqlx::QueryBuilder<sqlx::Sqlite> {
+    let mut query = sqlx::QueryBuilder::new("WITH requested(ordinal, header_hash) AS (");
+    query.push_values(
+        hashes.iter().enumerate(),
+        |mut bindings, (ordinal, hash)| {
+            bindings.push_bind(ordinal as i64).push_bind(*hash);
+        },
+    );
+    query.push(
+        ") SELECT records.record FROM requested CROSS JOIN block_record AS records \
+         WHERE records.header_hash = requested.header_hash ORDER BY requested.ordinal",
+    );
+    query
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/sqlite/block_lookup_tests.rs"]
+mod block_lookup_tests;
 
 const UPSERT_RECORD: &str = "INSERT INTO block_record \
     (header_hash, prev_hash, height, weight, total_iters, is_transaction_block, sub_epoch_summary, record) \
@@ -231,6 +253,24 @@ async fn extend_peak_on(
 
 #[async_trait]
 impl BlockStore for SqliteStore {
+    async fn get_mmr_checkpoint(&self, hash: &Bytes32) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(
+            sqlx::query_scalar("SELECT peaks FROM header_mmr_checkpoint WHERE header_hash = $1")
+                .bind(*hash)
+                .fetch_optional(&self.read)
+                .await?,
+        )
+    }
+    async fn put_mmr_checkpoint_in(
+        &self,
+        batch: &mut BatchHandle,
+        hash: &Bytes32,
+        peaks: &[u8],
+    ) -> Result<(), StoreError> {
+        sqlx::query("INSERT INTO header_mmr_checkpoint (header_hash, peaks) VALUES ($1, $2) ON CONFLICT(header_hash) DO NOTHING")
+           .bind(*hash).bind(peaks.to_vec()).execute(batch.sqlite_conn()?).await?;
+        Ok(())
+    }
     async fn prepare_archive(
         &self,
         records: Vec<(BlockRecord, BlockStatus)>,
@@ -375,21 +415,28 @@ impl BlockStore for SqliteStore {
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
+        if hashes.len() == 1 {
+            return Ok(self
+                .get_block_record(&hashes[0])
+                .await?
+                .into_iter()
+                .collect());
+        }
         self.telemetry
             .record_reads
             .fetch_add(hashes.len() as u64, Ordering::Relaxed);
-        // Point-get each hash over the primary key on ONE acquired read connection — the
-        // `get_coin_records` shape (see that method's planner note: a dynamic `IN (...)` list
-        // collapses to a full table scan past SQLite's search-vs-scan crossover; a `= ?` PK
-        // lookup can never regress). One pool acquire and one read snapshot for the whole batch.
+        // The ordered VALUES table preserves input order and duplicate requests.
+        // CROSS JOIN fixes the requested hashes as the outer loop, so SQLite
+        // probes the primary key instead of scanning the archive for a large IN list.
         let mut conn = self.read.acquire().await?;
         let mut out = Vec::with_capacity(hashes.len());
-        for hh in hashes {
-            if let Some(row) = sqlx::query("SELECT record FROM block_record WHERE header_hash = ?")
-                .bind(*hh)
-                .fetch_optional(&mut *conn)
-                .await?
-            {
+        for chunk in hashes.chunks(RECORD_LOOKUP_BATCH) {
+            let rows = record_lookup_query(chunk)
+                .build()
+                .persistent(chunk.len() == RECORD_LOOKUP_BATCH)
+                .fetch_all(&mut *conn)
+                .await?;
+            for row in rows {
                 out.push(decode_record(&row.try_get::<Vec<u8>, _>("record")?)?);
             }
         }
@@ -470,7 +517,9 @@ impl BlockStore for SqliteStore {
                 let body: Vec<u8> = r.try_get("body")?;
                 let raw = zstd::decode_all(&body[..])?;
                 let block = FullBlock::from_bytes(&mut Cursor::new(&raw[..]), VERSION)?;
-                Ok(block.transactions_generator)
+                Ok(block
+                    .transactions_generator
+                    .or(block.transactions_generator_buffer))
             }
             None => Ok(None),
         }
@@ -804,30 +853,31 @@ impl BlockStore for SqliteStore {
     }
 
     async fn build_indexes(&self) -> Result<(), StoreError> {
-        // Strip comments before run_schema splits statements: comments can contain semicolons.
-        let sql = crate::strip_sql_comments(include_str!(
-            "../../migrations/sqlite/0006_reorg_indexes.sql"
-        ));
-        #[cfg(feature = "coin-index")]
-        let sql = sql
-            + &crate::strip_sql_comments(include_str!(
-                "../../migrations/sqlite/0003_service_indexes.sql"
-            ));
-        // Defer hint indexing too, so a restart mid-catch-up does not undo index shedding.
-        #[cfg(feature = "hint")]
-        let sql = sql + "CREATE INDEX IF NOT EXISTS coin_hint_coin_name ON coin_hint (coin_name);";
-        self.run_schema(sql).await
+        self.run_schema(super::maintenance::index_sql(SqliteIndexes::Full))
+            .await
+    }
+
+    async fn build_index_step(&self, indexes: SqliteIndexes) -> Result<bool, StoreError> {
+        if indexes == SqliteIndexes::Off {
+            return Ok(true);
+        }
+        self.run_schema_steps(
+            super::maintenance::index_sql(indexes),
+            super::maintenance::SchemaMode::SingleIndex,
+        )
+        .await
     }
 
     async fn shed_service_indexes(&self) -> Result<(), StoreError> {
-        // SQLite has no BRIN: shed both reorg btrees to avoid bulk write amplification.
-        // ensure_reorg_indexes restores them before rollback queries if needed.
+        // Only the service tier is shed. The rollback indexes stay: they add a few percent to
+        // bulk writes, and without them the next reorg would rebuild both over the whole table.
         let statements = [
             "DROP INDEX IF EXISTS coin_record_puzzle_hash",
+            "DROP INDEX IF EXISTS coin_record_history_page",
+            "DROP INDEX IF EXISTS coin_record_parent_page",
+            "DROP INDEX IF EXISTS coin_record_summary_cursor",
             "DROP INDEX IF EXISTS coin_record_coin_parent",
             "DROP INDEX IF EXISTS coin_record_unspent_by_ph",
-            "DROP INDEX IF EXISTS coin_record_spent_index",
-            "DROP INDEX IF EXISTS coin_record_confirmed_index",
             #[cfg(feature = "hint")]
             "DROP INDEX IF EXISTS coin_hint_coin_name",
         ];

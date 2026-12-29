@@ -47,6 +47,22 @@ fn reconstructed_plot_rejects_payload_corruption_and_cancellation() {
 }
 
 #[test]
+fn reconstructed_group_reads_every_dgxp_run() {
+    use dg_xch_plotter::{create_group, packed, proving::ReconstructedPlot};
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("original.gplot");
+    let limits = PlotLimits::default();
+    let cancelled = AtomicBool::new(false);
+    let mut request = request(true, false);
+    request.index = 0;
+    create_group(&request, &source, 1, limits, &cancelled).unwrap();
+    let path = directory.path().join("v1.dgplot");
+    let info = packed::transcode(&source, &path, &cancelled).unwrap();
+    let plot = ReconstructedPlot::open(&path, false, limits, &cancelled).unwrap();
+    assert_eq!(plot.info, info);
+}
+
+#[test]
 fn malformed_headers_fail_without_panics() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("bad.plot");

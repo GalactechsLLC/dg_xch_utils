@@ -10,7 +10,6 @@ use dg_xch_core::protocols::{
     ProtocolMessageTypes,
 };
 use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
-use rustls::crypto::ring::default_provider;
 use std::collections::HashMap;
 use std::io::{Cursor, Error};
 use std::sync::Arc;
@@ -159,7 +158,6 @@ async fn try_peer(
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    let _ = default_provider().install_default();
     // mainnet is the only network this fixture targets; the id is only needed for the handshake.
     let network = "mainnet";
     // Standard dg_xch env vars (see cli/src/lib.rs); default to the druid.garden full node.

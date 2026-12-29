@@ -1,5 +1,6 @@
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
-use sqlx::{SqliteConnection, TransactionManager};
+use sqlx::SqliteConnection;
+use sqlx_core::transaction::TransactionManager;
 use std::ops::{Deref, DerefMut};
 use tokio::sync::OwnedMutexGuard;
 
@@ -34,6 +35,12 @@ impl OwnedCoinChanges {
 
 pub enum PreparedCoinWindow {
     Native(Vec<OwnedCoinChanges>),
+    #[cfg(feature = "rocksdb")]
+    Rocksdb {
+        additions: Vec<(Bytes32, dg_xch_core::blockchain::coin_record::CoinRecord)>,
+        removals: Vec<(Bytes32, u32)>,
+        hints: Vec<(Bytes32, Bytes32)>,
+    },
     Sqlite {
         additions: Vec<(Bytes32, dg_xch_core::blockchain::coin_record::CoinRecord)>,
         removals: Vec<(Bytes32, u32)>,
@@ -171,10 +178,12 @@ pub struct MmapBatch {
     // sweep's in-place reverts.
     pub(crate) pending_coins: Vec<(Bytes32, [u8; 16])>,
     pub(crate) pending_index: std::collections::HashMap<Bytes32, usize>,
+    // A header uniquely identifies its MMR. Fork checkpoints remain valid after rollback.
+    pub(crate) mmr_checkpoints: std::collections::HashMap<Bytes32, Vec<u8>>,
     // The reorg's fork revert, staged by `rollback_to_in`: computed against the pre-branch table
     // (nothing staged is published yet, so scanning at stage time and at publish time see the
     // same state), applied at the batch's durability point BEFORE the staged images.
-    pub(crate) sweep: Option<StagedSweep>,
+    pub(crate) sweep: Option<Box<StagedSweep>>,
 }
 
 #[cfg(feature = "mmap")]
@@ -216,6 +225,8 @@ impl Drop for SqliteBatch {
 }
 
 pub(crate) enum BatchInner {
+    #[cfg(feature = "rocksdb")]
+    Rocksdb(std::sync::Arc<crate::rocksdb::RocksBatch>),
     Sqlite(SqliteBatch),
     #[cfg(feature = "postgres")]
     Postgres(sqlx::Transaction<'static, sqlx::Postgres>),

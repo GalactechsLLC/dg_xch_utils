@@ -1,60 +1,25 @@
-// Message-type completeness against the 2.7.1 protocol, including the `error` message.
-//
-// Completeness is load-bearing: the read loop disconnects a peer that sends an undefined message
-// type, which is only safe if our recognized-code set EQUALS the protocol's. A defined code we
-// map to `Unknown` would make us ban conforming peers over an inbound `error` frame or a
-// `configure_window_sizes` handshake follow-up.
+// The read loop disconnects peers on unknown message types. Check all 256 codes
+// against Chia 3.0.0-b2 and the local genesis-work extension.
 
 use dg_xch_core::protocols::ProtocolMessageTypes;
 use dg_xch_core::protocols::shared::ErrorMessage;
 use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
 use std::io::Cursor;
 
-/// Every message-type code the 2.7.1 protocol defines (all 99 members).
-const CHIA_2_7_1_CODES: [u8; 99] = [
-    1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
-    28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
-    52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75,
-    76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
-    100, 101,
-];
-/// The tail defined above 101: mempool updates (104-107), solution_response (108),
-/// solve (109), partial_proofs (110), configure_window_sizes (111), error (255).
-const CHIA_2_7_1_CODES_TAIL: [u8; 10] = [102, 103, 104, 105, 106, 107, 108, 109, 110, 111];
-const CHIA_ERROR_CODE: u8 = 255;
-
-// Every code the 2.7.1 protocol recognizes must round-trip through our enum, never collapsing
-// to the `Unknown` sentinel.
 #[test]
-fn every_chia_2_7_1_code_is_recognized() {
-    for code in CHIA_2_7_1_CODES
-        .iter()
-        .chain(CHIA_2_7_1_CODES_TAIL.iter())
-        .chain([CHIA_ERROR_CODE].iter())
-    {
-        let t = ProtocolMessageTypes::from(*code);
-        assert_ne!(
-            t,
-            ProtocolMessageTypes::Unknown,
-            "code {code} must be recognized (the unknown-type disconnect depends on the sets matching)"
-        );
-        assert_eq!(
-            t as u8, *code,
-            "code {code} must round-trip through the enum"
-        );
-    }
-}
-
-// Undefined codes must still collapse to `Unknown` — the disconnect set must not shrink
-// either. (0 and 2 are unassigned; 4 was retired for 66; 112..255-exclusive are unassigned.)
-#[test]
-fn codes_chia_does_not_define_stay_unknown() {
-    for code in [0u8, 2, 4, 112, 150, 200, 254] {
-        assert_eq!(
-            ProtocolMessageTypes::from(code),
-            ProtocolMessageTypes::Unknown,
-            "code {code} is not a defined message type and must map to Unknown"
-        );
+fn recognized_codes_match_chia_and_the_genesis_extension() {
+    for code in 0..=u8::MAX {
+        let message = ProtocolMessageTypes::from(code);
+        match code {
+            // 4 was replaced by 66. The intermediate 0.0.38 plot IDs 112 and 113 were retired.
+            1 | 3 | 5..=111 | 114 | 115 | 255 => assert_eq!(message as u8, code),
+            240 => assert_eq!(message, ProtocolMessageTypes::NewGenesisTimelord),
+            _ => assert_eq!(
+                message,
+                ProtocolMessageTypes::Unknown,
+                "unexpected code {code}"
+            ),
+        }
     }
 }
 

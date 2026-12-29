@@ -20,6 +20,8 @@ Optional `postgres` and `mmap` features enable those stores. `leak_probe` requir
 
 `dg_xch_stack_init`, `dg_xch_stack_plot`, `dg_xch_stack_pool`, and `dg_xch_stack_check` support the isolated [Compose stack](../docker/README.md). They provision test identities, prepare plots, register pool accounts, and check actual chain/payout progress. They are not mainnet setup or key-management tools.
 
+`dg_xch_stack_plot` prepares single-member DGX PoS2 `.plot` fixtures using the stack's configured signature profile. Use the [standalone plotter](../plotter/README.md#choose-a-format) for standard Chia `.gplot` groups or to opt into experimental DGXP v1 `.dgplot` compression.
+
 Pool preparation preserves original configurations and uses new portable plots. The checker distinguishes accepted partials from confirmed payouts; running containers alone are not a passing integration test.
 
 [CLI installation](../cli/README.md) · [Stores](../stores/README.md) · [Weight proofs](../weight-proof/README.md)

@@ -160,3 +160,82 @@ fn capability_probe_reads_state_one_only() {
     assert!(!peer_supports_v3(&vec![(3u16, "1".to_string())]));
     assert!(!peer_supports_v3(&Vec::new()));
 }
+
+#[tokio::test]
+async fn occupied_receive_window_reports_its_reason_and_exempts_loopback() {
+    use dg_xch_core::blockchain::sized_bytes::Bytes32;
+    use dg_xch_core::protocols::{
+        ChiaMessage, DisconnectReason, NodeType, PeerMap, SocketPeer, WebsocketConnection,
+        WebsocketMsgStream,
+    };
+    use futures_util::SinkExt;
+    use std::net::IpAddr;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let msg_type = P::RequestBlockHeaders;
+    for host in [IpAddr::from([192, 0, 2, 1]), IpAddr::from([127, 0, 0, 1])] {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            // Both endpoints are in memory; host is the peer metadata consulted for the exemption.
+            let (a, b) = tokio::io::duplex(4096);
+            let socket = WebSocketStream::from_raw_socket(a, Role::Server, None).await;
+            let mut peer = WebSocketStream::from_raw_socket(b, Role::Client, None).await;
+            let peers = PeerMap::default();
+            let peer_id = Bytes32::default();
+            let (connection, mut reader) = WebsocketConnection::new(
+                WebsocketMsgStream::Boxed(Box::new(socket)),
+                Default::default(),
+                Arc::new(peer_id),
+                peers.clone(),
+                None,
+                Arc::from("receive window test"),
+            );
+            let v3 = connection.v3();
+            v3.activate(Default::default());
+            assert_eq!(v3.recv_acquire(msg_type), Ok(true));
+            assert_eq!(v3.recv_acquire(msg_type), Ok(true));
+            let (id, response) = connection.register_request().unwrap();
+            peers.write().await.insert(
+                peer_id,
+                Arc::new(SocketPeer {
+                    peer_peak: Default::default(),
+                    node_type: Arc::new(NodeType::FullNode.into()),
+                    protocol_version: Default::default(),
+                    capabilities: Default::default(),
+                    websocket: Arc::new(connection.into()),
+                    host: Some(host),
+                    bans: None,
+                    outbound_limiter: None,
+                    v3,
+                }),
+            );
+            let reason = reader.disconnect_reason_handle();
+            let reading =
+                tokio::spawn(async move { reader.run(Arc::new(AtomicBool::new(true))).await });
+            peer.send(
+                ChiaMessage::new(msg_type, Default::default(), &0u32, Some(id))
+                    .unwrap()
+                    .into(),
+            )
+            .await
+            .unwrap();
+            if host.is_loopback() {
+                assert_eq!(response.await.unwrap().id, Some(id));
+                assert_eq!(reason.get(), None);
+                peer.close(None).await.unwrap();
+            } else {
+                assert!(response.await.is_err());
+                assert_eq!(
+                    reason.get(),
+                    Some(&DisconnectReason::InboundWindow { msg_type })
+                );
+            }
+            reading.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}

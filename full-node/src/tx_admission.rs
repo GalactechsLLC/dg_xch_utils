@@ -11,23 +11,24 @@
 
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::blockchain::spend_bundle::SpendBundle;
+use dg_xch_core::blockchain::spend_bundle_conditions::SpendBundleConditions;
 use dg_xch_core::blockchain::tx_status::TXStatus;
 use dg_xch_core::consensus::block_generator::{
-    conditions_from_spend_bundle, validate_block_aggregate_signature,
+    conditions_from_spend_bundle, mempool_execution_height, validate_block_authorization,
+    validate_spend_bundle_conditions,
 };
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::errors::ChiaError;
 use dg_xch_core::protocols::full_node::NewTransaction;
+use dg_xch_core::signatures::AuthorizationWitness;
 use dg_xch_node::{Mempool, MempoolError};
 use dg_xch_stores::{BlockStore, CoinStore, StoreError};
 use std::fmt;
 use tokio::sync::Mutex;
 
-// Why a submitted bundle was not admitted, keeping the source error so each ingress surface can
-// shape its own reply: `push_tx` maps to `RpcError` (HTTP 400/500 + human string), the p2p arm
-// maps to the `TransactionAck` `(status, error name)`.
+/// Why a submitted bundle was refused or parked by mempool admission.
 #[derive(Debug)]
-pub(crate) enum TxAdmissionError {
+pub enum TxAdmissionError {
     // The CLVM conditions run or the aggregate-signature check rejected the bundle.
     Validation(ChiaError),
     // `Mempool::admit` rejected it (double-spend, conflict, timelock, fee, ...).
@@ -49,39 +50,53 @@ impl fmt::Display for TxAdmissionError {
     }
 }
 
+impl std::error::Error for TxAdmissionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Validation(e) => Some(e),
+            Self::Mempool(e) => Some(e),
+            Self::Store(e) => Some(e),
+            Self::Corrupt(_) => None,
+        }
+    }
+}
+
 impl TxAdmissionError {
     /// The `(status, error name)` for this reject — what goes in the `TransactionAck`.
     /// Validation rejects are always FAILED; mempool rejects follow [`MempoolError::ack`]'s
     /// pend-vs-fail split; infrastructure failures ack FAILED UNKNOWN.
-    pub(crate) fn ack(&self) -> (TXStatus, &'static str) {
+    pub fn ack(&self) -> (TXStatus, String) {
         match self {
             TxAdmissionError::Validation(e) => (TXStatus::FAILED, chia_validation_err_name(e)),
-            TxAdmissionError::Mempool(e) => e.ack(),
+            TxAdmissionError::Mempool(e) => {
+                let (status, name) = e.ack();
+                (status, name.to_owned())
+            }
             TxAdmissionError::Store(_) | TxAdmissionError::Corrupt(_) => {
-                (TXStatus::FAILED, "UNKNOWN")
+                (TXStatus::FAILED, "UNKNOWN".to_owned())
             }
         }
     }
 }
 
-// The wire error name for a validation-stage reject. Anything the mempool path cannot produce a
-// precise name for falls back to INVALID_SPEND_BUNDLE, the soft-failure catch-all.
-fn chia_validation_err_name(e: &ChiaError) -> &'static str {
-    match e {
-        ChiaError::BadAggregateSignature => "BAD_AGGREGATE_SIGNATURE",
-        ChiaError::WrongPuzzleHash => "WRONG_PUZZLE_HASH",
-        ChiaError::DoubleSpend => "DOUBLE_SPEND",
-        ChiaError::DuplicateOutput => "DUPLICATE_OUTPUT",
-        ChiaError::BlockCostExceedsMax => "BLOCK_COST_EXCEEDS_MAX",
-        ChiaError::InvalidCondition => "INVALID_CONDITION",
-        ChiaError::CoinAmountExceedsMaximum => "COIN_AMOUNT_EXCEEDS_MAXIMUM",
-        ChiaError::MintingCoin => "MINTING_COIN",
-        ChiaError::ReserveFeeConditionFailed => "RESERVE_FEE_CONDITION_FAILED",
-        _ => "INVALID_SPEND_BUNDLE",
+// Chia uses SCREAMING_SNAKE_CASE. Code 148 has a different Rust variant name.
+fn chia_validation_err_name(e: &ChiaError) -> String {
+    if *e == ChiaError::ComplexGeneratorReceived {
+        return "INVALID_TRANSACTIONS_GENERATOR_ENCODING".to_owned();
     }
+    let mut name = String::new();
+    let mut previous_lower = false;
+    for c in format!("{e:?}").chars() {
+        if previous_lower && c.is_ascii_uppercase() {
+            name.push('_');
+        }
+        name.push(c.to_ascii_uppercase());
+        previous_lower = c.is_ascii_lowercase();
+    }
+    name
 }
 
-/// Validate `bundle` at next-block height and admit it to the mempool, queueing the
+/// Validate `bundle` using the chain's mempool rules and admit it, queueing the
 /// `NewTransaction` announce iff it became NEWLY resident. Returns the bundle name (the txid the
 /// caller acks/serves). Idempotent: an already-resident bundle is success with no re-validation
 /// and no duplicate announce.
@@ -89,7 +104,7 @@ fn chia_validation_err_name(e: &ChiaError) -> &'static str {
 /// # Errors
 /// [`TxAdmissionError`] with the validation, mempool, or store reason — see its `ack()` for the
 /// wire mapping.
-pub(crate) async fn admit_spend_bundle<S>(
+pub async fn admit_spend_bundle<S>(
     store: &S,
     mempool: &Mutex<Mempool>,
     constants: &ConsensusConstants,
@@ -120,28 +135,92 @@ where
     }
     let height = match store.get_peak().await.map_err(TxAdmissionError::Store)? {
         Some((hh, _)) => {
-            store
+            let peak = store
                 .get_block_record(&hh)
                 .await
                 .map_err(TxAdmissionError::Store)?
-                .ok_or_else(|| TxAdmissionError::Corrupt(format!("peak record {hh} missing")))?
-                .height
-                + 1
+                .ok_or_else(|| TxAdmissionError::Corrupt(format!("peak record {hh} missing")))?;
+            mempool_execution_height(
+                constants,
+                peak.height.saturating_add(1),
+                peak.latest_transaction_height(),
+            )
         }
         None => 0,
     };
+    let parsed = conditions_from_spend_bundle(&bundle, height, constants);
+    admit_parsed_bundle(store, mempool, constants, tx_announce, bundle, name, parsed).await
+}
+
+async fn admit_parsed_bundle<S: CoinStore + Sync + ?Sized>(
+    store: &S,
+    mempool: &Mutex<Mempool>,
+    constants: &ConsensusConstants,
+    tx_announce: &Mutex<Vec<NewTransaction>>,
+    bundle: SpendBundle,
+    name: Bytes32,
+    parsed: Result<SpendBundleConditions, ChiaError>,
+) -> Result<Bytes32, TxAdmissionError> {
     // A validation-class reject stays in the seen cache: known-invalid bundles are not
     // re-validated.
-    let conds = match conditions_from_spend_bundle(&bundle, height, constants) {
+    let validation = parsed.and_then(|conds| {
+        validate_spend_bundle_conditions(&conds)?;
+        Ok(conds)
+    });
+    let conds = match validation {
         Ok(conds) => conds,
         Err(e) => {
             mempool.lock().await.add_seen(name);
             return Err(TxAdmissionError::Validation(e));
         }
     };
-    if let Err(e) =
-        validate_block_aggregate_signature(&conds, &bundle.aggregated_signature, constants)
-    {
+    let authorization = if constants.signature_profile.is_bls() {
+        if bundle.authorization.is_none() {
+            validate_block_authorization(
+                &conds,
+                &AuthorizationWitness::BlsAggregate(&bundle.aggregated_signature),
+                constants,
+            )
+        } else {
+            Err(ChiaError::BadAggregateSignature)
+        }
+    } else if let Some(auth) = bundle.authorization.as_ref() {
+        if auth.genesis != constants.genesis_challenge
+            || !auth.header.is_empty()
+            || (auth.labrador.is_some()
+                && constants.falcon_aggregation
+                    != Some(dg_xch_core::signatures::labrador::LabradorProfile::Packed11ZkV2))
+            || bundle.aggregated_signature
+                != dg_xch_core::signatures::falcon_condition::transaction_reference(
+                    constants.genesis_challenge,
+                    &conds.falcon_signatures,
+                )
+        {
+            Err(ChiaError::BadAggregateSignature)
+        } else {
+            if auth.labrador.is_some() {
+                // Native proof verification must not occupy an async executor thread.
+                let conds = conds.clone();
+                let auth = auth.clone();
+                let constants = *constants;
+                tokio::task::spawn_blocking(move || {
+                    let witness = auth
+                        .transaction_witness()
+                        .map_err(|_| ChiaError::BadAggregateSignature)?;
+                    validate_block_authorization(&conds, &witness, &constants)
+                })
+                .await
+                .unwrap_or(Err(ChiaError::BadAggregateSignature))
+            } else {
+                auth.transaction_witness()
+                    .map_err(|_| ChiaError::BadAggregateSignature)
+                    .and_then(|witness| validate_block_authorization(&conds, &witness, constants))
+            }
+        }
+    } else {
+        Err(ChiaError::BadAggregateSignature)
+    };
+    if let Err(e) = authorization {
         mempool.lock().await.add_seen(name);
         return Err(TxAdmissionError::Validation(e));
     }
@@ -167,3 +246,7 @@ where
     });
     Ok(name)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/tx_admission.rs"]
+mod tests;

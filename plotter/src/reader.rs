@@ -1,4 +1,5 @@
-use crate::{PlotInfo, inspect_reader, invalid, read_u64};
+pub use crate::packed::ranked::ChallengeBuffers;
+use crate::{PlotInfo, group::GroupChunk, inspect_reader, invalid, read_u64};
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_pos_common::finite_state_entropy::{
     decompress::{build_dtable, decompress_using_dtable},
@@ -8,6 +9,7 @@ use dg_xch_pos2::{
     ProofCore,
     chainer::{Chain, Chainer, SearchLimits},
     compute::{HashEngine, allocate, check_cancelled},
+    constants::{CHAIN_SET_BITS, NUM_CHALLENGE_SETS},
     params::{ProofParams, Range},
     plotting::PlotLimits,
     solver,
@@ -17,26 +19,144 @@ use std::io::{Error, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, atomic::AtomicBool};
 
+pub(crate) enum GroupDirectory {
+    Standard(crate::group::Directory),
+    Dgxp(crate::packed::ranked::Directory),
+}
+
+struct GroupChallenge {
+    challenge: Bytes32,
+    next_member: u16,
+    chunks: [GroupChunk; NUM_CHALLENGE_SETS],
+}
+
 pub struct PlotReader<R = File> {
     pub info: PlotInfo,
     input: R,
     offsets: Vec<u64>,
+    group: Option<GroupDirectory>,
+    prepared: Option<Box<GroupChallenge>>,
     params: ProofParams,
     memory_bytes: u64,
 }
 
 impl PlotReader<File> {
     pub fn open(path: &Path, testnet: bool, memory_bytes: u64) -> Result<Self, Error> {
-        Self::from_reader(File::open(path)?, testnet, memory_bytes)
+        Self::open_file(path, testnet, memory_bytes, None)
+    }
+
+    /// Open a short-lived farming reader. DGXP reads only the member
+    /// index up front and loads each member's guide and rectangles on demand.
+    /// Use [Self::open] to amortize setup over many challenges.
+    pub fn open_for_challenge(
+        path: &Path,
+        testnet: bool,
+        memory_bytes: u64,
+    ) -> Result<Self, Error> {
+        Self::open_for_challenge_with_buffers(
+            path,
+            testnet,
+            memory_bytes,
+            ChallengeBuffers::default(),
+        )
+    }
+
+    /// As [Self::open_for_challenge], with the previous reader's allocations
+    /// available for reuse. No file, directory entries or decoded results carry over.
+    pub fn open_for_challenge_with_buffers(
+        path: &Path,
+        testnet: bool,
+        memory_bytes: u64,
+        buffers: ChallengeBuffers,
+    ) -> Result<Self, Error> {
+        Self::open_file(path, testnet, memory_bytes, Some(buffers))
+    }
+
+    fn open_file(
+        path: &Path,
+        testnet: bool,
+        memory_bytes: u64,
+        buffers: Option<ChallengeBuffers>,
+    ) -> Result<Self, Error> {
+        let reader = Self::open_reader(File::open(path)?, testnet, memory_bytes, buffers)?;
+        #[cfg(unix)]
+        let reader = {
+            let mut reader = reader;
+            if let Some(GroupDirectory::Dgxp(dir)) = &mut reader.group {
+                dir.use_file(&reader.input);
+            }
+            reader
+        };
+        Ok(reader)
     }
 }
 
 impl<R: Read + Seek> PlotReader<R> {
-    pub fn from_reader(mut input: R, testnet: bool, memory_bytes: u64) -> Result<Self, Error> {
+    /// One-shot reader over an existing source, e.g. a metered file. Only
+    /// scratch allocations can be reused between independent plot groups.
+    pub fn from_reader_for_challenge(
+        input: R,
+        testnet: bool,
+        memory_bytes: u64,
+        buffers: ChallengeBuffers,
+    ) -> Result<Self, Error> {
+        Self::open_reader(input, testnet, memory_bytes, Some(buffers))
+    }
+
+    /// Close this reader and retain at most one DGXP member's scratch space.
+    pub fn into_challenge_buffers(self) -> ChallengeBuffers {
+        match self.group {
+            Some(GroupDirectory::Dgxp(dir)) => dir.into_challenge_buffers(),
+            _ => ChallengeBuffers::default(),
+        }
+    }
+
+    pub fn from_reader(input: R, testnet: bool, memory_bytes: u64) -> Result<Self, Error> {
+        Self::open_reader(input, testnet, memory_bytes, None)
+    }
+
+    fn open_reader(
+        mut input: R,
+        testnet: bool,
+        memory_bytes: u64,
+        buffers: Option<ChallengeBuffers>,
+    ) -> Result<Self, Error> {
         if memory_bytes < 1024 * 1024 {
             return Err(invalid("plot reader needs at least 1 MiB"));
         }
         let info = inspect_reader(&mut input)?;
+        let single_challenge = buffers.is_some();
+        if let Some(id) = info.group_id {
+            let params =
+                ProofParams::for_group(id.into(), 0, info.meta_group, info.k, info.strength)?;
+            let group = if info.is_packed() {
+                let mut dir = crate::packed::ranked::Directory::load(
+                    &mut input,
+                    &info,
+                    memory_bytes,
+                    single_challenge,
+                )?;
+                if let Some(spare) = buffers {
+                    dir.reuse(spare);
+                }
+                GroupDirectory::Dgxp(dir)
+            } else {
+                GroupDirectory::Standard(crate::group::Directory::load(
+                    &mut input,
+                    &info,
+                    memory_bytes,
+                )?)
+            };
+            return Ok(Self {
+                info,
+                input,
+                group: Some(group),
+                prepared: None,
+                offsets: Vec::new(),
+                params,
+                memory_bytes,
+            });
+        }
         let params = ProofParams::new(info.plot_id.into(), info.k, info.strength, testnet)?;
         input.seek(SeekFrom::Start(
             43 + if info.portable { 112 } else { 128 } + 8,
@@ -49,17 +169,105 @@ impl<R: Read + Seek> PlotReader<R> {
             info,
             input,
             offsets,
+            group: None,
+            prepared: None,
             params,
             memory_bytes,
         })
+    }
+
+    pub fn select_group_member(&mut self, index: u16) -> Result<(), Error> {
+        let prepared = self.prepared.take();
+        if let Some(id) = self.info.group_id {
+            if index >= self.info.group_size {
+                return Err(invalid("plot group index out of range"));
+            }
+            self.params = ProofParams::for_group(
+                id.into(),
+                index,
+                self.info.meta_group,
+                self.info.k,
+                self.info.strength,
+            )?;
+            self.info.plot_id = self.params.plot_id().const_bytes();
+            self.info.index = index;
+        } else if index != self.info.index {
+            return Err(invalid("plot index mismatch"));
+        }
+        self.prepared = prepared.filter(|snapshot| snapshot.next_member == index);
+        Ok(())
+    }
+
+    fn span_bits(&self) -> u32 {
+        u32::from(self.info.k)
+            + match self.group {
+                Some(GroupDirectory::Dgxp(_)) => u32::from(crate::packed::RANKED_BITS),
+                Some(GroupDirectory::Standard(_)) => 6,
+                None => 16,
+            }
+    }
+
+    /// Number of logical reads consumed by `chunk`. One physical directory
+    /// entry can describe several independently readable lists.
+    pub(crate) fn region_count(&self) -> u64 {
+        match self.group {
+            Some(GroupDirectory::Dgxp(_)) => self.info.ranked_regions(),
+            _ => self.info.chunks,
+        }
+    }
+
+    pub fn is_packed(&self) -> bool {
+        matches!(self.group, Some(GroupDirectory::Dgxp(_)))
     }
 
     pub fn params(&self) -> &ProofParams {
         &self.params
     }
 
-    fn chunk(&mut self, index: usize, cancelled: &AtomicBool) -> Result<Vec<u64>, Error> {
+    pub(crate) fn into_group(self) -> Result<(R, GroupDirectory), Error> {
+        Ok((
+            self.input,
+            self.group
+                .ok_or_else(|| invalid("expected a grouped plot"))?,
+        ))
+    }
+
+    pub(crate) fn group_chunk(
+        &mut self,
+        index: usize,
+        remaining_bytes: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<GroupChunk>, Error> {
+        self.prepared = None;
         check_cancelled(cancelled)?;
+        let budget = remaining_bytes.min(self.memory_bytes);
+        let chunk = match &mut self.group {
+            Some(GroupDirectory::Standard(dir)) => {
+                dir.read_chunk(&mut self.input, &self.info, index, None, budget)?
+            }
+            _ => return Err(invalid("expected a standard plot group")),
+        };
+        check_cancelled(cancelled)?;
+        Ok(chunk)
+    }
+
+    pub(crate) fn chunk(
+        &mut self,
+        index: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<u64>, Error> {
+        self.prepared = None;
+        check_cancelled(cancelled)?;
+        if let Some(group) = &mut self.group {
+            return match group {
+                GroupDirectory::Standard(dir) => {
+                    dir.read(&mut self.input, &self.info, index, self.memory_bytes)
+                }
+                GroupDirectory::Dgxp(dir) => {
+                    dir.read(&mut self.input, &self.info, index, cancelled)
+                }
+            };
+        }
         let Some(offset) = self.offsets.get(index).copied() else {
             return Ok(Vec::new());
         };
@@ -139,7 +347,7 @@ impl<R: Read + Seek> PlotReader<R> {
         stubs.resize(stub_size, 0u8);
         self.input.read_exact(&mut stubs)?;
         let mut fragments = allocate(count)?;
-        let span_bits = u32::from(self.info.k) + 16;
+        let span_bits = self.span_bits();
         let mut previous = (index as u64) << span_bits;
         let mut buffer = 0u64;
         let mut pending = 0usize;
@@ -176,12 +384,14 @@ impl<R: Read + Seek> PlotReader<R> {
         range: Range,
         cancelled: &AtomicBool,
     ) -> Result<Vec<u64>, Error> {
+        self.prepared = None;
         if range.start > range.end {
             return Err(invalid("invalid fragment range"));
         }
-        let span_bits = u32::from(self.info.k) + 16;
+        let span_bits = self.span_bits();
         let first = range.start >> span_bits;
-        let last = (range.end >> span_bits).min(self.info.chunks.saturating_sub(1));
+        let regions = self.region_count();
+        let last = (range.end >> span_bits).min(regions.saturating_sub(1));
         let mut selected = Vec::new();
         for index in first..=last {
             let chunk = self.chunk(index as usize, cancelled)?;
@@ -199,25 +409,93 @@ impl<R: Read + Seek> PlotReader<R> {
         Ok(selected)
     }
 
+    /// Snapshot the four shared regions for one sequential scan of members
+    /// starting at zero. Call again for a new scan, including after a source change.
+    /// Other reads, failed lookups or out-of-order selections discard the snapshot.
+    /// Single-member groups and tight memory budgets use the existing read path.
+    pub fn prepare_group_challenge(
+        &mut self,
+        challenge: Bytes32,
+        cancelled: &AtomicBool,
+    ) -> Result<(), Error> {
+        self.prepared = None;
+        check_cancelled(cancelled)?;
+        if self.info.group_size <= 1 || !matches!(self.group, Some(GroupDirectory::Standard(_))) {
+            return Ok(());
+        }
+        // One Chia group chunk spans exactly one challenge set. The group ID
+        // selects the sets, while each member still has its own chaining keys.
+        const { assert!(CHAIN_SET_BITS == 6) };
+        let core = ProofCore::new(self.params.clone())?;
+        let indexes = core.select_challenge_sets(challenge).indexes;
+        let mut chunks = std::array::from_fn(|_| GroupChunk::default());
+        let mut remaining = self.memory_bytes;
+        for (chunk, index) in chunks.iter_mut().zip(indexes) {
+            let Some(decoded) = self.group_chunk(index as usize, remaining, cancelled)? else {
+                return Ok(());
+            };
+            remaining = remaining.saturating_sub(decoded.memory_bytes());
+            *chunk = decoded;
+        }
+        self.prepared = Some(Box::new(GroupChallenge {
+            challenge,
+            next_member: 0,
+            chunks,
+        }));
+        Ok(())
+    }
+
     pub fn qualities(
         &mut self,
         challenge: Bytes32,
         limits: SearchLimits,
         cancelled: &AtomicBool,
     ) -> Result<Vec<Chain>, Error> {
+        let member = self.info.index;
+        let prepared = self
+            .prepared
+            .take()
+            .filter(|snapshot| snapshot.challenge == challenge && snapshot.next_member == member);
+        check_cancelled(cancelled)?;
         let core = ProofCore::new(self.params.clone())?;
-        let ranges = core.select_challenge_sets(challenge).ranges;
-        let mut sets = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let search = |sets: [&[u64]; NUM_CHALLENGE_SETS]| {
+            Chainer::new(&core, challenge)
+                .search(sets, limits, cancelled)
+                .map_err(|error| Error::other(format!("quality search failed: {error:?}")))
+        };
+        if let Some(mut snapshot) = prepared {
+            let mut sets: [&[u64]; NUM_CHALLENGE_SETS] = [&[]; NUM_CHALLENGE_SETS];
+            for (set, chunk) in sets.iter_mut().zip(&snapshot.chunks) {
+                *set = chunk.member(member)?;
+            }
+            let chains = search(sets)?;
+            snapshot.next_member += 1;
+            if snapshot.next_member < self.info.group_size {
+                self.prepared = Some(snapshot);
+            }
+            return Ok(chains);
+        }
+        let selected = core.select_challenge_sets(challenge);
+        if let Some(GroupDirectory::Dgxp(dir)) = &mut self.group {
+            let sets =
+                dir.challenge_sets(&mut self.input, &self.info, selected.indexes, cancelled)?;
+            return search(sets.each_ref().map(Vec::as_slice));
+        }
+        let ranges = selected.ranges;
+        let mut sets = std::array::from_fn(|_| Vec::new());
         for (set, range) in sets.iter_mut().zip(ranges) {
             *set = self.fragments_in_range(range, cancelled)?;
         }
-        Chainer::new(&core, challenge)
-            .search(
-                std::array::from_fn(|index| sets[index].as_slice()),
-                limits,
-                cancelled,
-            )
-            .map_err(|error| Error::other(format!("quality search failed: {error:?}")))
+        search(sets.each_ref().map(Vec::as_slice))
+    }
+
+    /// Release member-local DGXP data in a short-lived challenge reader
+    /// before an external solver uses the memory budget. The next read
+    /// reloads the member. Long-lived readers retain their configured cache.
+    pub fn release_challenge_buffers(&mut self) {
+        if let Some(GroupDirectory::Dgxp(dir)) = &mut self.group {
+            dir.release_challenge_buffers();
+        }
     }
 
     pub fn prove(
@@ -239,21 +517,30 @@ impl<R: Read + Seek> PlotReader<R> {
         cancelled: &AtomicBool,
         engine: &mut impl HashEngine,
     ) -> Result<Vec<u8>, Error> {
-        for fragment in chain.fragments {
-            if self
-                .fragments_in_range(
-                    Range {
-                        start: fragment,
-                        end: fragment,
-                    },
-                    cancelled,
-                )?
-                .binary_search(&fragment)
-                .is_err()
-            {
-                return Err(invalid("proof fragment absent from plot"));
+        self.prepared = None;
+        // Chain links often share a chunk. Validate them in chunk order so a
+        // proof reads and decompresses each required chunk only once.
+        let mut fragments = chain.fragments;
+        fragments.sort_unstable();
+        let mut remaining = fragments.as_slice();
+        let span_bits = self.span_bits();
+        while let Some(fragment) = remaining.first().copied() {
+            check_cancelled(cancelled)?;
+            let index = fragment >> span_bits;
+            let end = remaining.partition_point(|fragment| *fragment >> span_bits == index);
+            let chunk = self.chunk(
+                usize::try_from(index)
+                    .map_err(|_| invalid("fragment chunk exceeds address space"))?,
+                cancelled,
+            )?;
+            for fragment in &remaining[..end] {
+                if chunk.binary_search(fragment).is_err() {
+                    return Err(invalid("proof fragment absent from plot"));
+                }
             }
+            remaining = &remaining[end..];
         }
+        self.release_challenge_buffers();
         solver::solve_with_engine(&self.params, chain, challenge, limits, cancelled, engine)
     }
 }

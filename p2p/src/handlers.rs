@@ -6,7 +6,9 @@ use dg_xch_core::blockchain::spend_bundle::SpendBundle;
 use dg_xch_core::blockchain::tx_status::TXStatus;
 use dg_xch_core::blockchain::unfinished_block::UnfinishedBlock;
 use dg_xch_core::protocols::ban::BanCause;
-use dg_xch_core::protocols::farmer::{DeclareProofOfSpace, RequestSignedValues, SignedValues};
+use dg_xch_core::protocols::farmer::{
+    DeclareProofOfSpace, NewSignagePoint, RequestSignedValues, SignedValues,
+};
 use dg_xch_core::protocols::full_node::{
     NewCompactVDF, NewPeak, NewSignagePointOrEndOfSubSlot, NewTransaction, NewUnfinishedBlock,
     NewUnfinishedBlock2, RejectBlock, RejectBlocks, RequestBlock, RequestBlocks, RequestCompactVDF,
@@ -77,6 +79,10 @@ pub trait FullNodeApi: Send + Sync {
     // overrides this with its network constants.
     fn max_block_count_per_requests(&self) -> u32 {
         32
+    }
+    /// Require the HF2 capability once the local Chia peak reaches activation.
+    async fn requires_hard_fork_2(&self) -> bool {
+        false
     }
     // The per-peer combined subscription cap. The store-blind default is the UNTRUSTED
     // config default (200,000); the server overrides it with the trusted-tier policy (200,000
@@ -437,6 +443,9 @@ pub trait FullNodeApi: Send + Sync {
     async fn timelord_peak(&self) -> Option<Box<NewPeakTimelord>> {
         None
     }
+    async fn farmer_signage_point(&self) -> Option<NewSignagePoint> {
+        None
+    }
     async fn timelord_genesis(&self) -> Option<NewGenesisTimelord> {
         None
     }
@@ -700,7 +709,8 @@ impl NetCounters {
 }
 
 async fn peer_version(peers: &PeerMap, peer_id: &Bytes32) -> ChiaProtocolVersion {
-    if let Some(peer) = peers.read().await.get(peer_id).cloned() {
+    let peer = peers.read().await.get(peer_id).cloned();
+    if let Some(peer) = peer {
         *peer.protocol_version.read().await
     } else {
         ChiaProtocolVersion::default()
@@ -716,7 +726,8 @@ async fn peer_host(peers: &PeerMap, peer_id: &Bytes32) -> Option<IpAddr> {
 // The peer's handshake-recorded node type. `Unknown`
 // when the peer is gone from the map or never completed a handshake.
 async fn peer_node_type(peers: &PeerMap, peer_id: &Bytes32) -> NodeType {
-    if let Some(peer) = peers.read().await.get(peer_id) {
+    let peer = peers.read().await.get(peer_id).cloned();
+    if let Some(peer) = peer {
         *peer.node_type.read().await
     } else {
         NodeType::Unknown
@@ -753,7 +764,10 @@ async fn send<T: ChiaSerialize>(
     id: Option<u16>,
     version: ChiaProtocolVersion,
 ) -> Result<(), Error> {
-    if let Some(peer) = peers.read().await.get(peer_id).cloned() {
+    // Drop the shared peer-map guard before serialization and a potentially
+    // blocked socket write; one slow peer must not stall registry updates.
+    let peer = peers.read().await.get(peer_id).cloned();
+    if let Some(peer) = peer {
         let bytes = ChiaMessage::new(msg_type, version, body, id)?.to_bytes(version)?;
         counters.count_out(msg_type, bytes.len());
         peer.websocket
@@ -819,7 +833,14 @@ impl FullNodeHandler {
                 let hs = decode::<Handshake>(msg, version)?;
                 let peer_type = NodeType::from(hs.node_type);
                 if hs.network_id != self.network_id
+                    || peer_type == NodeType::Unknown
                     || (!self.respond_handshake && peer_type != NodeType::FullNode)
+                    || (self.respond_handshake
+                        && !hs
+                            .capabilities
+                            .iter()
+                            .any(|(id, state)| *id == Capability::HardFork2 as u16 && state == "1")
+                        && self.api.requires_hard_fork_2().await)
                     || (peer_type == NodeType::Timelord
                         && !self
                             .api
@@ -829,7 +850,8 @@ impl FullNodeHandler {
                 }
                 let negotiated = ChiaProtocolVersion::from_str(&hs.protocol_version)
                     .unwrap_or_else(|never| match never {});
-                if let Some(peer) = peers.read().await.get(peer_id).cloned() {
+                let peer = peers.read().await.get(peer_id).cloned();
+                if let Some(peer) = peer {
                     *peer.node_type.write().await = peer_type;
                     *peer.protocol_version.write().await = negotiated;
                     // Record the peer's advertised capabilities so the read loop's inbound rate
@@ -935,6 +957,20 @@ impl FullNodeHandler {
                             .await?;
                         }
                     }
+                    NodeType::Farmer => {
+                        if let Some(sp) = self.api.farmer_signage_point().await {
+                            send(
+                                &self.counters,
+                                peers,
+                                peer_id,
+                                ProtocolMessageTypes::NewSignagePoint,
+                                &sp,
+                                None,
+                                negotiated,
+                            )
+                            .await?;
+                        }
+                    }
                     // A fresh timelord starts infusing on top of our peak immediately.
                     NodeType::Timelord => {
                         if let Some(peak) = self.api.timelord_peak().await {
@@ -982,6 +1018,7 @@ impl FullNodeHandler {
                         // transactions_generator_ref_list are served untouched.
                         if !req.include_transaction_block {
                             block.transactions_generator = None;
+                            block.transactions_generator_buffer = None;
                         }
                         let resp = RespondBlock { block: *block };
                         send(
@@ -1042,6 +1079,7 @@ impl FullNodeHandler {
                         // exactly like the single-block arm.
                         if !req.include_transaction_block {
                             b.transactions_generator = None;
+                            b.transactions_generator_buffer = None;
                         }
                         blocks.push(*b);
                     } else {
@@ -1960,6 +1998,10 @@ impl FullNodeHandler {
 
 #[async_trait]
 impl MessageHandler for FullNodeHandler {
+    fn ordered_handshake(&self) -> bool {
+        self.respond_handshake
+    }
+
     async fn handle(
         &self,
         msg: Arc<ChiaMessage>,
@@ -1968,6 +2010,12 @@ impl MessageHandler for FullNodeHandler {
     ) -> Result<(), Error> {
         let size = msg.data.as_slice().len();
         self.counters.count_in(msg.msg_type, size);
+        if self.respond_handshake
+            && msg.msg_type != ProtocolMessageTypes::Handshake
+            && peer_node_type(&peers, &peer_id).await == NodeType::Unknown
+        {
+            return close_peer(&peers, &peer_id, None).await;
+        }
         let version = peer_version(&peers, &peer_id).await;
         self.dispatch(&msg, &peer_id, &peers, version).await
     }

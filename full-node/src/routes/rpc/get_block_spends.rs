@@ -23,7 +23,7 @@ pub async fn route(
                 .ok_or_else(|| {
                     RpcError::BadRequest(format!("Block {} not found", plain_hex(&req.header_hash)))
                 })?;
-            let spends = if block.transactions_generator.is_none() {
+            let spends = if block.generator_program().is_none() {
                 Vec::new()
             } else {
                 let input =

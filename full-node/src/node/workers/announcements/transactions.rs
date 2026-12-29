@@ -19,9 +19,10 @@ pub(in crate::node) async fn record_tx_origin(
     origin: TxOrigin,
 ) {
     let mut o = origins.lock().await;
-    o.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(60));
+    let now = Instant::now();
+    o.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(60));
     if o.len() < 4096 {
-        o.insert(txid, (origin, Instant::now()));
+        o.insert(txid, (origin, now));
     }
 }
 
@@ -47,10 +48,8 @@ pub(in crate::node) fn is_tx_rebroadcast_origin(
 }
 
 // A tx's origin peer is excluded from the NewTransaction re-broadcast. Inbound origins are
-// excluded by their exact cert-hash id; the residual is the OUTBOUND origin — every outbound
-// dial shares our own client-cert hash as its dispatch id, so it cannot be identified that way.
-// The exclusion records the origin's
-// remote HOST too and excludes an outbound peer whose dialed host matches.
+// excluded by their exact certificate hash; outbound registry entries are currently matched
+// by the dialed remote host.
 #[cfg(test)]
 #[path = "../../../../tests/unit/node/workers/announcements.rs"]
 mod tx_origin_exclusion_tests;
@@ -97,9 +96,7 @@ pub(in crate::node) async fn broadcast_transactions<
             continue;
         };
         for peer in &outbound {
-            // Exclude the origin outbound peer by its dialed remote host — an outbound dial's
-            // dispatch id is our own shared cert hash, so host is its only distinct identity
-            // (the origin exclusion).
+            // Match the outbound registry endpoint to the captured remote host.
             if is_tx_rebroadcast_origin(origin, None, peer.endpoint.0.parse::<IpAddr>().ok()) {
                 continue;
             }
@@ -143,16 +140,15 @@ pub(in crate::node) async fn broadcast_new_peak<
         return;
     };
     let version = ChiaProtocolVersion::default();
-    let unfinished = block.reward_chain_block.get_unfinished();
-    let Ok(unfinished_bytes) = unfinished.to_bytes(version) else {
-        return;
-    };
     let peak = NewPeak {
         header_hash,
         height,
         weight: block.reward_chain_block.weight,
         fork_point_with_previous_peak: height.saturating_sub(1),
-        unfinished_reward_block_hash: dg_xch_core::utils::hash_256(&unfinished_bytes).into(),
+        unfinished_reward_block_hash: block
+            .foliage
+            .foliage_block_data
+            .unfinished_reward_block_hash,
     };
     let Ok(msg) = dg_xch_core::protocols::ChiaMessage::new(
         dg_xch_core::protocols::ProtocolMessageTypes::NewPeak,

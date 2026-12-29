@@ -1,6 +1,6 @@
 use dg_xch_core::clvm::utils::{
-    CANONICAL_INTS, COST_CONDITIONS, DISABLE_OP, ENABLE_KECCAK_OPS_OUTSIDE_FORK, LIMITS,
-    NEW_COST_MODEL, RELAXED_BLS,
+    CANONICAL_INTS, CHIA_HF2_OPS, COST_CONDITIONS, DISABLE_OP, ENABLE_KECCAK_OPS_OUTSIDE_FORK,
+    LIMITS, NEW_COST_MODEL, RELAXED_BLS,
 };
 use dg_xch_core::consensus::block_generator::BlockGeneratorFlags;
 use dg_xch_core::consensus::constants::{ConsensusConstants, MAINNET};
@@ -19,6 +19,17 @@ fn expected(constants: &ConsensusConstants, height: u32) -> (u32, bool) {
         if height < constants.hard_fork2_height {
             flags |= LIMITS;
         }
+    }
+    if constants.filter_window_size > 0
+        && !constants.simulated
+        && height
+            >= constants
+                .chia_hf2_activation_height
+                .unwrap_or(constants.hard_fork2_height)
+    {
+        // The beta activates tree hashing, short SEC operations and revised
+        // arithmetic costs alongside interned spend lists.
+        flags |= CHIA_HF2_OPS;
     }
     (flags, height >= constants.hard_fork_height)
 }
@@ -200,4 +211,19 @@ fn a_flag_is_never_enabled_before_its_fork() {
         );
     }
     eprintln!("  the hard-fork-1 to soft-fork-8 window is flag-free, as chia has it");
+}
+
+#[test]
+fn falcon_operator_activation_does_not_change_bls_consensus_flags() {
+    use dg_xch_core::{clvm::falcon_ops::ENABLE_FALCON_OPS, signatures::SignatureProfile};
+    let mut falcon = MAINNET;
+    falcon.signature_profile = SignatureProfile::FnDsa512V2;
+    for height in boundary_heights(&MAINNET) {
+        let bls = BlockGeneratorFlags::for_height(&MAINNET, height).clvm_flags;
+        assert_eq!(bls & ENABLE_FALCON_OPS, 0);
+        assert_eq!(
+            BlockGeneratorFlags::for_height(&falcon, height).clvm_flags,
+            bls | ENABLE_FALCON_OPS
+        );
+    }
 }

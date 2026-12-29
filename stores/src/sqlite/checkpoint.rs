@@ -11,7 +11,20 @@ const BULK_INTERVAL: Duration = Duration::from_secs(2);
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const STALL_INTERVAL: Duration = Duration::from_secs(30);
 const ESCALATION_INTERVAL: Duration = Duration::from_secs(60);
+const STARTUP_RESET_BYTES: u64 = 1024 * 1024 * 1024;
 const IDLE_WAL_RECLAIM_BYTES: u64 = 128 * 1024 * 1024;
+const IDLE_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+// At 1 GiB of allocated WAL, take a turn between writes even during bulk sync.
+// An open transaction or pinned reader can still keep the file above this threshold.
+const WAL_PRESSURE_BYTES: u64 = 1024 * 1024 * 1024;
+// A busy reader may persist across many commits. Space out attempts to pause the writer.
+const PRESSURE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Truncate {
+    Opportunistic,
+    Queued,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct CheckpointOutcome {
@@ -61,6 +74,7 @@ impl Schedule {
         frame_bytes: u64,
         budget: u64,
         near_tip: bool,
+        allocated: u64,
     ) -> Option<&'static str> {
         let elapsed = now.duration_since(self.last_pass);
         if elapsed < MIN_PASS_INTERVAL {
@@ -75,6 +89,21 @@ impl Schedule {
         }
         if self.retry && elapsed >= RETRY_INTERVAL {
             return Some("backlog");
+        }
+        // Schema statements and external writes can grow the allocation without
+        // changing the writer's sampled page count. Check it before the idle backoff.
+        if self.allocation_reclaim(now, near_tip, allocated).is_some() {
+            return Some("interval");
+        }
+        // A drained, unchanged WAL needs no per-second fsync/probe. Keep a
+        // periodic fallback for writes from maintenance or external connections.
+        if writes == self.writes_at_pass
+            && self
+                .previous
+                .is_some_and(CheckpointOutcome::fully_checkpointed)
+            && elapsed < IDLE_PROBE_INTERVAL
+        {
+            return None;
         }
         let interval = if near_tip {
             RETRY_INTERVAL
@@ -118,15 +147,53 @@ impl Schedule {
             .map_or(0, |since| now.duration_since(since).as_secs())
     }
 
-    fn may_reclaim_allocation(&self, now: Instant, near_tip: bool, allocated: u64) -> bool {
-        near_tip
+    fn allocation_reclaim(&self, now: Instant, near_tip: bool, allocated: u64) -> Option<Truncate> {
+        if allocated >= WAL_PRESSURE_BYTES
+            && self
+                .last_escalation
+                .is_none_or(|last| now.duration_since(last) >= PRESSURE_RETRY_INTERVAL)
+        {
+            return Some(Truncate::Queued);
+        }
+        (near_tip
             && allocated >= IDLE_WAL_RECLAIM_BYTES
             && self
                 .previous
                 .is_some_and(CheckpointOutcome::fully_checkpointed)
             && self
                 .last_escalation
-                .is_none_or(|last| now.duration_since(last) >= ESCALATION_INTERVAL)
+                .is_none_or(|last| now.duration_since(last) >= ESCALATION_INTERVAL))
+        .then_some(Truncate::Opportunistic)
+    }
+
+    async fn truncate(
+        &mut self,
+        mode: Truncate,
+        conn: &mut SqliteConnection,
+        telemetry: &StoreTelemetry,
+        prev_checkpointed: &mut i64,
+        writer: &Mutex<SqliteConnection>,
+    ) {
+        // Keep the FIFO slot even behind a long batch or CREATE INDEX. Maintenance
+        // releases this mutex between statements. Aborting the worker cancels the wait.
+        let _guard = match mode {
+            Truncate::Queued => writer.lock().await,
+            Truncate::Opportunistic => {
+                let Ok(guard) = writer.try_lock() else {
+                    telemetry
+                        .checkpoint_escalation_deferred
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                guard
+            }
+        };
+        // The dedicated connection has zero busy timeout. A pinned reader can
+        // return SQLITE_BUSY immediately. Copying frames and syncing still take I/O time.
+        let outcome = checkpoint_pass(conn, telemetry, prev_checkpointed, "TRUNCATE").await;
+        let now = Instant::now();
+        self.last_escalation = Some(now);
+        self.observe(now, outcome);
     }
 }
 
@@ -142,7 +209,30 @@ pub(super) fn spawn_checkpointer(
     page_size: u64,
     wal_path: std::path::PathBuf,
 ) -> tokio::task::JoinHandle<()> {
+    // A WAL this large at open was left by a process that stopped before its checkpoint
+    // finished. Hold the writer until it is copied back: a write that starts first pins
+    // the WAL and then reads every page through its index, which is orders slower.
+    let startup = (std::fs::metadata(&wal_path).map_or(0, |metadata| metadata.len())
+        >= STARTUP_RESET_BYTES)
+        .then(|| writer.clone().try_lock_owned().ok())
+        .flatten();
     tokio::spawn(async move {
+        if let Some(_writer_guard) = startup {
+            let started = Instant::now();
+            let _maintenance = super::maintenance::Maintenance::begin(telemetry.clone());
+            log::info!("SQLite WAL reset at open started, writes wait until it completes");
+            let mut checkpointed = 0;
+            let outcome = super::maintenance::ticking(
+                &telemetry,
+                checkpoint_pass(&mut conn, &telemetry, &mut checkpointed, "TRUNCATE"),
+            )
+            .await;
+            log::info!(
+                "SQLite WAL reset at open finished elapsed_ms={} complete={}",
+                started.elapsed().as_millis(),
+                outcome.is_some_and(CheckpointOutcome::fully_checkpointed)
+            );
+        }
         let mut tick = tokio::time::interval(MIN_PASS_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut schedule = Schedule::new(Instant::now());
@@ -170,6 +260,7 @@ pub(super) fn spawn_checkpointer(
                 frame_bytes,
                 budget,
                 near_tip.load(Ordering::Relaxed),
+                std::fs::metadata(&wal_path).map_or(0, |metadata| metadata.len()),
             ) else {
                 continue;
             };
@@ -186,25 +277,20 @@ pub(super) fn spawn_checkpointer(
             schedule.writes_at_pass = writes;
             schedule.observe(now, passive);
             let allocated = std::fs::metadata(&wal_path).map_or(0, |metadata| metadata.len());
+            // PASSIVE copies what it can before we pause the writer. Recheck the
+            // allocation because a bulk commit may have landed during the pass.
             if passive.is_some()
-                && (schedule.may_escalate(now, frame_bytes, budget)
-                    || schedule.may_reclaim_allocation(
-                        now,
-                        near_tip.load(Ordering::Relaxed),
-                        allocated,
-                    ))
+                && let Some(mode) = schedule
+                    .allocation_reclaim(now, near_tip.load(Ordering::Relaxed), allocated)
+                    .or_else(|| {
+                        schedule
+                            .may_escalate(now, frame_bytes, budget)
+                            .then_some(Truncate::Opportunistic)
+                    })
             {
-                if let Ok(_writer_guard) = writer.try_lock() {
-                    schedule.last_escalation = Some(now);
-                    let outcome =
-                        checkpoint_pass(&mut conn, &telemetry, &mut prev_checkpointed, "TRUNCATE")
-                            .await;
-                    schedule.observe(Instant::now(), outcome);
-                } else {
-                    telemetry
-                        .checkpoint_escalation_deferred
-                        .fetch_add(1, Ordering::Relaxed);
-                }
+                schedule
+                    .truncate(mode, &mut conn, &telemetry, &mut prev_checkpointed, &writer)
+                    .await;
             }
             telemetry
                 .checkpoint_no_progress_seconds
@@ -225,9 +311,12 @@ async fn checkpoint_pass(
     } else {
         telemetry.checkpoint_truncate.start()
     };
-    let result = sqlx::query(&format!("PRAGMA wal_checkpoint({mode})"))
-        .fetch_one(&mut *conn)
-        .await;
+    let sql = match mode {
+        "PASSIVE" => "PRAGMA wal_checkpoint(PASSIVE)",
+        "TRUNCATE" => "PRAGMA wal_checkpoint(TRUNCATE)",
+        _ => unreachable!("checkpoint mode must be one of the internal modes"),
+    };
+    let result = sqlx::query(sql).fetch_one(&mut *conn).await;
     match result {
         Ok(row) => {
             telemetry.checkpoint.record(started.elapsed().as_secs_f64());

@@ -24,12 +24,16 @@ pub async fn route(
                     .lock()
                     .await;
                 let signage_point = slots
-                    .get_signage_point(sp_hash)
+                    .get_recent_signage_point(sp_hash)
                     .ok_or_else(|| sp_not_in_cache(sp_hash))?;
                 let received = slots
                     .received_time(sp_hash)
                     .ok_or_else(|| sp_not_in_cache(sp_hash))?;
                 let mut response = Map::new();
+                if let Some((index, filter)) = slots.recent_filter_context(sp_hash) {
+                    response.insert("signage_point_index".into(), Value::from(index));
+                    response.insert("filter_challenge".into(), to_value(&filter)?);
+                }
                 response.insert("signage_point".to_string(), to_value(&signage_point)?);
                 response.insert("time_received".to_string(), Value::from(received));
                 response.insert("reverted".to_string(), Value::from(false));
@@ -44,13 +48,17 @@ pub async fn route(
                     .lock()
                     .await;
                 let eos = slots
-                    .get_sub_slot(challenge_hash)
-                    .map(|(eos, _, _)| eos.clone())
+                    .get_recent_eos(challenge_hash)
+                    .cloned()
                     .ok_or_else(|| eos_not_in_cache(challenge_hash))?;
                 let received = slots
                     .received_time(challenge_hash)
                     .ok_or_else(|| eos_not_in_cache(challenge_hash))?;
                 let mut response = Map::new();
+                if let Some((index, filter)) = slots.recent_filter_context(challenge_hash) {
+                    response.insert("signage_point_index".into(), Value::from(index));
+                    response.insert("filter_challenge".into(), to_value(&filter)?);
+                }
                 response.insert("eos".to_string(), to_value(&eos)?);
                 response.insert("time_received".to_string(), Value::from(received));
                 response.insert("reverted".to_string(), Value::from(false));

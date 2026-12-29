@@ -1,10 +1,13 @@
 //! Behavioral tests for the arithmetic / hashing / bitwise / string
 //! operators. Operands are quoted; results follow canonical CLVM operator semantics.
-use crate::clvm::program::Program;
+use crate::clvm::arena::Arena;
+use crate::clvm::dialect::{ChiaDialect, Dialect};
+use crate::clvm::program::{Program, SerializedProgram};
 use crate::clvm::sexp::SExp;
 use crate::clvm::utils::INFINITE_COST;
 use crate::errors::ClvmError;
 use num_bigint::BigInt;
+use std::io::ErrorKind;
 
 #[test]
 fn op_sha256_matches_the_reference_digest() {
@@ -54,6 +57,201 @@ fn int(sexp: &SExp) -> BigInt {
 }
 fn bytes(sexp: &SExp) -> Vec<u8> {
     sexp.atom().unwrap().as_ref().to_vec()
+}
+
+fn run_hex(program: &str, flags: u32) -> Result<(u64, String), ClvmError> {
+    let bytes = SerializedProgram::from_hex(program).unwrap();
+    let (cost, output) =
+        Program::from_serial(&bytes)?.run(INFINITE_COST, flags, &Program::default())?;
+    Ok((cost, hex::encode(output.serialized()?.to_bytes())))
+}
+
+#[test]
+fn raw_operator_arguments_end_at_a_terminal_atom() {
+    for (program, cost, output) in [
+        (
+            "ffff0b80ff01ff0203",
+            769,
+            "a0a12871fee210fb8619291eaea194581cbd2531e4b23759d225f6806923f63222",
+        ),
+        ("ffff1080ff01ff0203", 845, "03"),
+        ("ffff1180ff0aff0203", 845, "08"),
+        ("ffff1280ff02ff0304", 1089, "06"),
+        ("ffff0e80ff01ff0203", 528, "820102"),
+        ("ffff1880ff0301", 467, "03"),
+        ("ffff2180ff8001", 590, "80"),
+        ("ffff2280ff0107", 590, "01"),
+        #[cfg(feature = "bls")]
+        (
+            "ffff1d8007",
+            101664,
+            "b0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        ),
+    ] {
+        assert_eq!(
+            run_hex(program, 0).unwrap(),
+            (cost, output.to_owned()),
+            "{program}"
+        );
+    }
+}
+
+#[test]
+fn division_limit_uses_the_encoded_dividend_length() {
+    use crate::clvm::utils::{DISABLE_OP, NEW_COST_MODEL, NO_NEG_DIV};
+    for (op, quotient, cost, cost_per_byte) in [("13", "01", 9235, 4), ("14", "ff0180", 13461, 6)] {
+        // Pad the value seven so that the boundary cases do the same arithmetic.
+        for (length, prefix) in [(2048, "c800"), (2049, "c801")] {
+            let program = format!(
+                "ff{op}ffff01{prefix}{}07ffff010780",
+                "00".repeat(length - 1)
+            );
+            let expected = (
+                cost + (length as u64 - 2048) * cost_per_byte,
+                quotient.to_owned(),
+            );
+            assert_eq!(run_hex(&program, 0).unwrap(), expected);
+            assert_eq!(
+                run_hex(&program, DISABLE_OP | NEW_COST_MODEL).unwrap().1,
+                quotient
+            );
+            for flags in [DISABLE_OP, DISABLE_OP | NO_NEG_DIV] {
+                if length > 2048 {
+                    assert!(
+                        matches!(run_hex(&program, flags), Err(ClvmError::Unsupported(message)) if message.contains("operand too large"))
+                    );
+                } else {
+                    assert_eq!(run_hex(&program, flags).unwrap(), expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn operand_cost_is_checked_before_returning_an_operator_result() {
+    let mut arena = Arena::new();
+    let args = arena
+        .import(&SExp::from(vec![SExp::from(2), SExp::from(3)]))
+        .unwrap();
+    let dialect = ChiaDialect::new(0);
+    // SHA-256 includes its 32-byte digest allocation in the reported cost.
+    for (op, budget, reported) in [
+        (11, 359, 679),
+        (16, 745, 745),
+        (17, 745, 745),
+        (18, 989, 989),
+        (19, 996, 996),
+        (20, 1128, 1128),
+        (24, 634, 634),
+    ] {
+        let opcode = arena.new_atom(&[op]).unwrap();
+        let error = dialect
+            .op(&arena, opcode, args, budget - 1)
+            .err()
+            .expect("insufficient budget");
+        if op == 24 {
+            assert!(
+                matches!(error, ClvmError::IoError(e) if e.kind() == ErrorKind::InvalidData && e.to_string() == "cost 634 exceeded 633")
+            );
+        } else {
+            assert!(
+                matches!(error, ClvmError::CostExceeded(cost, max) if (cost, max) == (budget, budget - 1)),
+                "operator {op}: {error:?}"
+            );
+        }
+        assert_eq!(
+            dialect.op(&arena, opcode, args, budget).unwrap().0,
+            reported,
+            "operator {op}"
+        );
+    }
+}
+
+#[test]
+fn sha_and_multiply_validate_the_first_argument_before_the_base_budget() {
+    let mut arena = Arena::new();
+    let pair = arena.import(&SExp::from((1u8, 2u8))).unwrap();
+    let pair_args = arena
+        .new_pair(pair, crate::clvm::arena::NodePtr::NIL)
+        .unwrap();
+    let valid_args = arena.import(&SExp::from(vec![SExp::from(1)])).unwrap();
+    let dialect = ChiaDialect::new(0);
+    for (op, budget) in [(11, 220), (18, 91)] {
+        let opcode = arena.new_atom(&[op]).unwrap();
+        let result = dialect.op(&arena, opcode, pair_args, budget);
+        if op == 11 {
+            assert!(
+                matches!(result, Err(ClvmError::IoError(e)) if e.kind() == ErrorKind::InvalidInput)
+            );
+        } else {
+            assert!(matches!(result, Err(ClvmError::ExpectedAtomGotPair(_))));
+        }
+        assert!(
+            matches!(dialect.op(&arena, opcode, valid_args, budget), Err(ClvmError::IoError(e)) if e.kind() == ErrorKind::InvalidData)
+        );
+    }
+}
+
+#[test]
+fn division_budget_precedes_zero_divisor_error() {
+    let mut arena = Arena::new();
+    let args = arena
+        .import(&SExp::from(vec![SExp::from(2), SExp::default()]))
+        .unwrap();
+    let dialect = ChiaDialect::new(0);
+    for (op, budget) in [(19, 992), (20, 1122)] {
+        let opcode = arena.new_atom(&[op]).unwrap();
+        assert!(
+            matches!(dialect.op(&arena, opcode, args, budget - 1), Err(ClvmError::CostExceeded(cost, max)) if (cost, max) == (budget, budget - 1))
+        );
+        assert!(
+            matches!(dialect.op(&arena, opcode, args, budget), Err(ClvmError::Unsupported(e)) if e.contains("div with 0"))
+        );
+    }
+}
+
+#[test]
+fn coinid_requires_a_canonical_unsigned_amount() {
+    let prefix = format!(
+        "ff30ffff01a0{}ffff01a0{}ff",
+        "11".repeat(32),
+        "22".repeat(32)
+    );
+    for flags in [0, crate::clvm::utils::CANONICAL_INTS] {
+        for amount in ["ff0100", "ff01820001"] {
+            assert!(
+                matches!(run_hex(&format!("{prefix}{amount}80"), flags), Err(ClvmError::InvalidInput(message)) if message.contains("leading zeroes"))
+            );
+        }
+        for (amount, cost, digest) in [
+            (
+                "80",
+                885,
+                "a05189c77d29fe5d546a045ec46986852785fea5c13ac7da9c115ff5fb6edf817c",
+            ),
+            (
+                "ff0101",
+                861,
+                "a04a9fde315fe45879b6d5e2ab6ae6582c9909b96c1197602efc6679eb17157d99",
+            ),
+            (
+                "ff01820080",
+                861,
+                "a0d254c74c04ffcffe39ebc936fddba7a203723dcc083ef3004fc3f70477d6a7d4",
+            ),
+            (
+                "ff018900ffffffffffffffff",
+                861,
+                "a03ef8011d9bbe0a3e37b7485c6e316a9cd3aac32f213beac9b766aa71b6cb6c0d",
+            ),
+        ] {
+            assert_eq!(
+                run_hex(&format!("{prefix}{amount}80"), flags).unwrap(),
+                (cost, digest.to_owned())
+            );
+        }
+    }
 }
 
 #[test]

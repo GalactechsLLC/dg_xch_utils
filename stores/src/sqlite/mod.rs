@@ -1,6 +1,7 @@
 mod block;
 mod checkpoint;
 mod coin;
+mod index_space;
 mod maintenance;
 
 use crate::error::StoreError;
@@ -15,6 +16,31 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
+
+/// Which deferred indexes the full node may create automatically on SQLite.
+/// Changing this setting never drops an existing index.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SqliteIndexes {
+    #[default]
+    Full,
+    Basic,
+    Reorg,
+    Off,
+}
+
+impl std::str::FromStr for SqliteIndexes {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "full" => Ok(Self::Full),
+            "basic" => Ok(Self::Basic),
+            "reorg" => Ok(Self::Reorg),
+            "off" => Ok(Self::Off),
+            _ => Err("--sqlite-indexes must be full, basic, reorg or off".into()),
+        }
+    }
+}
 
 /// A sqlx-SQLite backend for the coin + block stores. One single writer connection (sqlite is
 /// single-writer) behind an async mutex; a separate WAL read pool so point reads stay lock-free while a
@@ -89,17 +115,18 @@ impl SqliteStore {
             // WRITER_CACHE_BULK_KIB) — because catch-up batch commits span many blocks and spill
             // at 64 MiB.
             .pragma("cache_size", "-65536")
-            // Keep the writer-COMMIT autocheckpoint out of normal operation: an autocheckpoint
-            // firing inside a confirm COMMIT copies the whole accumulated WAL into the DB file
-            // and fsyncs it on the hot path. The dedicated checkpointer below does that
-            // copy+fsync off the writer. This threshold (262 144 pages ≈ 1 GiB) is only a
-            // disk-fill failsafe for when that background task is gone.
-            .pragma("wal_autocheckpoint", "262144");
+            // The dedicated checkpointer owns WAL draining. A size-triggered
+            // autocheckpoint otherwise copies/fsyncs a large WAL inside COMMIT,
+            // putting background maintenance back on the block-confirmation path.
+            .pragma("wal_autocheckpoint", "0");
         let mut writer = opts.clone().connect().await?;
         // The store opens in the bulk (catch-up) phase; `set_near_tip` re-profiles on each flip.
-        sqlx::query(&format!("PRAGMA cache_size = -{WRITER_CACHE_BULK_KIB}"))
-            .execute(&mut writer)
-            .await?;
+        // SQLite PRAGMA assignments do not accept bind parameters; this is an i64 constant.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA cache_size = -{WRITER_CACHE_BULK_KIB}"
+        )))
+        .execute(&mut writer)
+        .await?;
         migrate(&mut writer).await?;
         let read = SqlitePoolOptions::new()
             .max_connections(4)
@@ -145,7 +172,7 @@ impl SqliteStore {
                 .pragma("temp_store", "FILE")
                 .pragma("cache_size", "-16384")
                 .pragma("mmap_size", "0")
-                .pragma("threads", "2")
+                .pragma("threads", index_sort_threads().to_string())
                 .pragma("wal_autocheckpoint", "0"),
             schema_gate: Arc::new(Mutex::new(())),
         })
@@ -181,10 +208,17 @@ impl SqliteStore {
         if kib == 0 || kib > i32::MAX as u64 {
             return Err(StoreError::Batch("writer cache KiB is out of range".into()));
         }
-        let mut guard = self.writer.lock().await;
+        // The writer can be held for many minutes (a WAL reset at open, an index build).
+        // Record the size and let the queued re-profile apply it, so startup does not wait.
+        let Ok(mut guard) = self.writer.try_lock() else {
+            self.bulk_cache_kib.store(kib, Ordering::Relaxed);
+            self.apply_writer_cache_profile();
+            return Ok(());
+        };
         self.bulk_cache_kib.store(kib, Ordering::Relaxed);
         if !self.near_tip.load(Ordering::Relaxed) {
-            sqlx::query(&format!("PRAGMA cache_size = -{kib}"))
+            // Only the range-checked u64 above is formatted, never SQL text from a caller.
+            sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA cache_size = -{kib}")))
                 .execute(&mut *guard)
                 .await?;
             self.telemetry
@@ -206,7 +240,8 @@ impl SqliteStore {
             } else {
                 bulk_cache_kib.load(Ordering::Relaxed)
             };
-            if let Err(e) = sqlx::query(&format!("PRAGMA cache_size = -{kib}"))
+            // Both cache profiles are u64 values; decimal formatting cannot inject SQL.
+            if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA cache_size = -{kib}")))
                 .execute(&mut *guard)
                 .await
             {
@@ -218,6 +253,13 @@ impl SqliteStore {
     }
 }
 
+/// Sorter threads for an index build. The sort dominates `CREATE INDEX` on a large table and
+/// scales to SQLite's compiled limit of 8; each thread's memory is bounded by the maintenance
+/// connection's 16 MiB cache.
+pub(crate) fn index_sort_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8))
+}
+
 async fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
     sqlx::raw_sql(include_str!("../../migrations/sqlite/0001_coin_record.sql"))
         .execute(&mut *conn)
@@ -225,9 +267,21 @@ async fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
     sqlx::raw_sql(include_str!("../../migrations/sqlite/0002_block.sql"))
         .execute(&mut *conn)
         .await?;
-    // 0003 (service indexes) and 0006 (reorg indexes) are deferred to `build_indexes` at the
-    // sync->tip transition: secondary coin_record indexes are pure write-amplification during
-    // sync (see the postgres migrate note).
+    // The rollback indexes (0006) cost a few percent of bulk-sync write time, so a new database
+    // has them from its first coin and a reorg never waits for a build. A database that
+    // already holds coins without them keeps deferring: creating them here would scan the
+    // whole table before the node could start. Its first reorg, or the at-tip build, adds them.
+    let empty: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM coin_record)")
+        .fetch_one(&mut *conn)
+        .await?;
+    if empty {
+        sqlx::raw_sql(include_str!(
+            "../../migrations/sqlite/0006_reorg_indexes.sql"
+        ))
+        .execute(&mut *conn)
+        .await?;
+    }
+    // Defer 0003 (service) to the selected at-tip build.
     #[cfg(feature = "hint")]
     sqlx::raw_sql(include_str!("../../migrations/sqlite/0004_hint.sql"))
         .execute(&mut *conn)

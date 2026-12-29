@@ -252,11 +252,26 @@ impl From<NetSpaceResp> for u64 {
         a.space
     }
 }
+
+/// Network space in bytes. Older peers return only the total, all attributed to PoS1.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NetworkSpaceEstimate {
+    #[serde(deserialize_with = "dg_xch_core::formatting::parse_u128")]
+    pub space: u128,
+    #[serde(default, deserialize_with = "dg_xch_core::formatting::parse_u128")]
+    pub space_v1: u128,
+    #[serde(default, deserialize_with = "dg_xch_core::formatting::parse_u128")]
+    pub space_v2: u128,
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SignagePointOrEOSResp {
     pub signage_point: Option<SignagePoint>,
     pub eos: Option<SubSlotBundle>,
     pub time_received: f64,
+    #[serde(default)]
+    pub signage_point_index: Option<u8>,
+    #[serde(default)]
+    pub filter_challenge: Option<dg_xch_core::blockchain::sized_bytes::Bytes32>,
     pub reverted: bool,
     pub success: bool,
 }
@@ -264,6 +279,8 @@ impl From<SignagePointOrEOSResp> for SignagePointOrEOS {
     fn from(a: SignagePointOrEOSResp) -> Self {
         SignagePointOrEOS {
             signage_point: a.signage_point,
+            signage_point_index: a.signage_point_index,
+            filter_challenge: a.filter_challenge,
             eos: a.eos,
             time_received: a.time_received,
             reverted: a.reverted,

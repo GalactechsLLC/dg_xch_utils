@@ -49,7 +49,7 @@ pub struct ProofCore {
 
 impl ProofCore {
     pub fn new(params: ProofParams) -> Result<Self, Error> {
-        let fragment_codec = ProofFragmentCodec::new(params.plot_id(), u32::from(params.k()))?;
+        let fragment_codec = ProofFragmentCodec::for_params(&params)?;
         Ok(Self {
             hashing: ProofHashing::new(params.clone()),
             fragment_codec,

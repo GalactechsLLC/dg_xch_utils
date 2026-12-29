@@ -1,9 +1,6 @@
-//! Test constants override `NUM_SPS_SUB_SLOT=32`, so the overflow boundary is
-//! `32 - NUM_SP_INTERVALS_EXTRA(3) = 29`.
-//!
-//! `calculate_iterations_quality` keeps the v1 `size: u8` signature; versions are routed
-//! through `calculate_iterations_quality_for_proof`, and the v2 vectors run against
-//! `expected_plot_size_v2` / `calculate_iterations_quality_v2`.
+//! The overflow tests use 32 signage points, so overflow starts at index 29.
+//! Grouped PoS2 proofs use the pre-SP transaction height for strength compensation.
+//! The heightless v2 functions cover the legacy plot format.
 //!
 //! An astronomically-large quotient clamps to `u64::MAX` (see
 //! `clamps_to_u64_max_on_overflow`); the impossible proof is still rejected downstream, where
@@ -148,9 +145,7 @@ fn test_expected_plot_size_v1() {
     }
 }
 
-// Five v1 farmer classes and three v2 classes. The v2 classes share the network's fixed v2
-// plot size, so they hold identical space and win identically; strength plays no part in the
-// lottery. A ~400k-iteration probabilistic vector with a 1% tolerance.
+// The three legacy v2 classes share the same k and receive identical quality draws.
 #[test]
 fn test_win_percentage() {
     struct FarmerClass {
@@ -247,7 +242,7 @@ fn test_win_percentage() {
     assert_eq!(classes[6].wins, classes[7].wins);
 }
 
-// The v2 size is one constant, blind to strength, plot index and group.
+// The legacy v2 size depends only on k.
 #[test]
 fn test_expected_plot_size_v2() {
     let c = ConsensusConstants {
@@ -255,6 +250,30 @@ fn test_expected_plot_size_v2() {
         ..MAINNET
     };
     assert_eq!(expected_plot_size_v2(c.plot_size_v2), 988_513_566);
+}
+
+#[test]
+fn grouped_v2_strength_compensation_uses_the_pre_sp_filter_era() {
+    use crate::consensus::constants::TESTNET_11;
+    let q = Bytes32::from([7; 32]);
+    let sp = Bytes32::from([9; 32]);
+    let required = |strength, height| {
+        calculate_iterations_quality_v2_at_height(&TESTNET_11, strength, q, 30, sp, height)
+    };
+
+    // Chia 3.0.0-b2 pot_iterations.py, k28. Testnet11's initial eight filter
+    // bits drop to seven and then six, while the effective width caps at 13.
+    let first = TESTNET_11.hard_fork2_height + TESTNET_11.plot_filter_v2_relative_height[8];
+    let second = TESTNET_11.hard_fork2_height + TESTNET_11.plot_filter_v2_relative_height[7];
+    for height in [first - 1, first, second - 1, second] {
+        assert_eq!(required(2, height), 87_358);
+        assert_eq!(required(7, height), 2_729);
+    }
+    assert_eq!(required(8, first - 1), 2_729);
+    assert_eq!(required(8, first), 1_364);
+    assert_eq!(required(8, second), 1_364);
+    assert_eq!(required(9, second - 1), 1_364);
+    assert_eq!(required(9, second), 682);
 }
 
 #[test]

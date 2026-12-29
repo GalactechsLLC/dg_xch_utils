@@ -8,10 +8,12 @@ use crate::clvm::sexp_ext::SExpNumber;
 use crate::constants::{
     ADD, APPLY, CONS, DIV, DIVMOD, KEYWORD_FROM_ATOM, MUL, NULL_SEXP, ONE_SEXP, QUOTE, SUB,
 };
+use crate::curry_and_treehash::{shatree_atom, shatree_pair};
 use crate::errors::ClvmError;
-use crate::formatting::{bigint_to_bytes, number_from_slice, u32_from_slice, u64_from_bigint};
+use crate::formatting::{
+    bigint_to_bytes, number_from_slice, u32_from_slice, u64_from_bigint, unsigned_clvm_bytes,
+};
 use crate::traits::SizedBytes;
-use crate::utils::hash_256;
 use core::num::{
     NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroIsize, NonZeroU8,
     NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize,
@@ -218,19 +220,8 @@ impl<'a> SExp<'a> {
     #[must_use]
     pub fn tree_hash(&self) -> Bytes32 {
         match self {
-            SExp::Pair(pair) => {
-                let mut byte_buf = Vec::new();
-                byte_buf.push(2);
-                byte_buf.extend(pair.first().tree_hash());
-                byte_buf.extend(pair.rest().tree_hash());
-                hash_256(&byte_buf).into()
-            }
-            SExp::Atom(atom) => {
-                let mut byte_buf = Vec::new();
-                byte_buf.push(1);
-                byte_buf.extend(atom.as_ref());
-                hash_256(&byte_buf).into()
-            }
+            SExp::Pair(pair) => shatree_pair(&pair.first().tree_hash(), &pair.rest().tree_hash()),
+            SExp::Atom(atom) => shatree_atom(atom.as_ref()),
         }
     }
 
@@ -1111,11 +1102,7 @@ where
 
 impl<'a> From<u8> for SExp<'a> {
     fn from(u: u8) -> SExp<'a> {
-        if u == 0 {
-            NULL_SEXP
-        } else {
-            SExp::Atom(AtomBuf::new(vec![u]))
-        }
+        SExp::from(u16::from(u))
     }
 }
 
@@ -1204,19 +1191,20 @@ impl_to_sexp_sized_bytes!(
 );
 
 macro_rules! impl_ints {
-    ($($name: ident);*) => {
+    ($signed:literal; $($name: ident);*) => {
         $(
             impl From<$name> for SExp<'static> {
                 fn from(num: $name) -> SExp<'static> {
                     if num == 0 {
                         return NULL_SEXP;
                     }
-                    let as_ary = num.to_be_bytes();
-                    let mut as_bytes = as_ary.as_slice();
-                    while as_bytes.len() > 1 && as_bytes[0] == ( (as_bytes[1] & 0x80 > 0) as u8 * 0xFF) {
-                        as_bytes = &as_bytes[1..];
-                    }
-                    SExp::Atom(AtomBuf::new(as_bytes.to_vec()))
+                    let raw = num.to_be_bytes();
+                    let bytes = if $signed {
+                        trim_twos_complement_be(&raw).to_vec()
+                    } else {
+                        unsigned_clvm_bytes(&raw)
+                    };
+                    SExp::Atom(AtomBuf::new(bytes))
                 }
             }
             impl From<&$name> for SExp<'static> {
@@ -1244,19 +1232,8 @@ macro_rules! impl_ints {
     ()=>{};
 }
 
-impl_ints!(
-    usize;
-    u16;
-    u32;
-    u64;
-    u128;
-    isize;
-    i8;
-    i16;
-    i32;
-    i64;
-    i128
-);
+impl_ints!(false; usize; u16; u32; u64; u128);
+impl_ints!(true; isize; i8; i16; i32; i64; i128);
 
 impl ChiaSerialize for SExp<'_> {
     fn to_bytes(&self, _version: ChiaProtocolVersion) -> Result<Vec<u8>, Error>
@@ -1320,9 +1297,7 @@ macro_rules! impl_nz_ints {
             impl From<$ty> for SExp<'static> {
                 #[inline]
                 fn from(num: $ty) -> SExp<'static> {
-                    let raw = num.get().to_be_bytes();
-                    let trimmed = trim_twos_complement_be(&raw);
-                    SExp::Atom(AtomBuf::new(trimmed.to_vec()))
+                    SExp::from(num.get())
                 }
             }
 

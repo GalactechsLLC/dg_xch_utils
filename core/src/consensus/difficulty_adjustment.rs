@@ -373,7 +373,16 @@ pub fn consensus_walk_window(constants: &ConsensusConstants) -> usize {
 pub fn difficulty_record_depth(constants: &ConsensusConstants, prev_height: u32) -> u32 {
     // The can_finish_sub_and_full_epoch walk floor: the last sub-epoch boundary at or below prev.
     let mut lowest = prev_height - (prev_height % constants.sub_epoch_blocks);
-    if height_can_be_first_in_epoch(constants, prev_height.saturating_add(1)) {
+    // Unfinished blocks also predict the next summary with can_finish_soon,
+    // which can retarget before the next confirmed height enters the epoch.
+    if height_can_be_first_in_epoch(constants, prev_height.saturating_add(1))
+        || height_can_be_first_in_epoch(
+            constants,
+            prev_height
+                .saturating_add(constants.max_sub_slot_blocks)
+                .saturating_add(2),
+        )
+    {
         let height_in_next_epoch = prev_height
             + 2 * constants.max_sub_slot_blocks
             + u32::from(constants.min_blocks_per_challenge_block)

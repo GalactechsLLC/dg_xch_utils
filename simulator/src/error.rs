@@ -84,8 +84,7 @@ pub enum SimError {
     /// A quantity shared by both tiers disagreed between them. Distinct from `Consensus`: a block
     /// the engine rejects is a modelled outcome, a broken invariant means the run is not usable.
     Invariant(String),
-    /// The current sub-slot's signage points are used up: no non-overflow position yields an
-    /// in-range successor. The caller crosses into a new sub-slot to keep farming.
+    /// No eligible successor was found in the scanned sub-slots.
     SubSlotExhausted,
 }
 
@@ -99,10 +98,7 @@ impl fmt::Display for SimError {
             SimError::Io(e) => write!(f, "io error: {e}"),
             SimError::Invariant(s) => write!(f, "shared invariant violated: {s}"),
             SimError::SubSlotExhausted => {
-                write!(
-                    f,
-                    "sub-slot signage points exhausted; cross into a new sub-slot"
-                )
+                write!(f, "sub-slot signage points exhausted")
             }
         }
     }

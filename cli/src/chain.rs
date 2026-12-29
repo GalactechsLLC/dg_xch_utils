@@ -131,10 +131,10 @@ pub fn run(args: ChainArgs) -> Result<(), Error> {
                 output.display()
             );
             eprintln!(
-                "Start the node with --chain-config {} --ssl-dir {} --db sqlite://{}",
+                "Start the node with --chain-config {} --ssl-dir {} --db rocksdb://{}",
                 manifest.display(),
                 output.join("ssl").display(),
-                output.join("data/chain.db").display()
+                output.join("data/rocks").display()
             );
             Ok(())
         }

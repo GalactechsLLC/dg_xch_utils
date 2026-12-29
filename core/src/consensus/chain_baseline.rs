@@ -2,6 +2,8 @@ use crate::blockchain::sized_bytes::Bytes32;
 use crate::consensus::constants::ConsensusConstants;
 
 pub(super) const DGX_V1_BASELINE: ConsensusConstants = ConsensusConstants {
+    signature_profile: crate::signatures::SignatureProfile::Bls12381Aug,
+    falcon_aggregation: None,
     rewards: crate::consensus::block_rewards::RewardSchedule::CHIA,
     slot_blocks_target: 32,
     min_blocks_per_challenge_block: 16,
@@ -62,6 +64,10 @@ pub(super) const DGX_V1_BASELINE: ConsensusConstants = ConsensusConstants {
     min_plot_strength: 2,
     max_plot_strength: 32,
     plot_v1_phase_out_epoch_bits: 8,
+    plot_filter_v2_relative_height: [0; 9],
+    chia_hf2_activation_height: None,
+    filter_window_size: 0,
+    max_effective_plot_filter_bits: 0,
     plot_filter_v2_first_adjustment_height: 0xFFFF_FFFB,
     plot_filter_v2_second_adjustment_height: 0xFFFF_FFFC,
     plot_filter_v2_third_adjustment_height: 0xFFFF_FFFD,

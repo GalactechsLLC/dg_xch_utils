@@ -444,3 +444,49 @@ async fn sub_epoch_segments_round_trip_replace_and_survive_reopen() {
         "segments survive a restart"
     );
 }
+
+#[tokio::test]
+async fn batched_block_record_reads_preserve_order_duplicates_and_missing_hashes() {
+    let (store, records) = stored_with_records().await;
+    let mut hashes: Vec<_> = (0..600)
+        .map(|index| records[index % records.len()].header_hash)
+        .collect();
+    hashes.reverse();
+    for position in [0, 255, 256, 512] {
+        hashes.insert(position, synth_hash(0x7f, position as u32));
+    }
+    let expected: Vec<_> = hashes
+        .iter()
+        .filter_map(|hash| {
+            records
+                .iter()
+                .find(|record| record.header_hash == *hash)
+                .cloned()
+        })
+        .collect();
+    assert_eq!(
+        store.get_block_records_by_hash(&hashes).await.unwrap(),
+        expected
+    );
+    assert!(
+        store
+            .get_block_records_by_hash(&[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .get_block_records_by_hash(&[records[0].header_hash])
+            .await
+            .unwrap(),
+        vec![records[0].clone()]
+    );
+    assert!(
+        store
+            .get_block_records_by_hash(&[synth_hash(0x7e, 0)])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

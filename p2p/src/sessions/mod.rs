@@ -10,6 +10,7 @@ use dg_xch_core::protocols::full_node::{RequestPeers, RespondPeers};
 use dg_xch_core::protocols::introducer::{RequestPeersIntroducer, RespondPeersIntroducer};
 use dg_xch_core::protocols::{ChiaMessage, ProtocolMessageTypes};
 use dg_xch_serialize::ChiaProtocolVersion;
+use std::collections::HashSet;
 use std::io::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,26 +30,42 @@ pub type OnConnectHook = Arc<
         + Sync,
 >;
 
-async fn keepalive_ok(peer: &OutboundPeer, settings: &P2pSettings, id: u16) -> bool {
+async fn keepalive_ok(
+    peer: &OutboundPeer,
+    settings: &P2pSettings,
+    book: &Arc<Mutex<AddressBook>>,
+) -> bool {
     let version = ChiaProtocolVersion::default();
     let Ok(msg) = ChiaMessage::new(
         ProtocolMessageTypes::RequestPeers,
         version,
         &RequestPeers {},
-        Some(id),
+        None,
     ) else {
         return false;
     };
-    oneshot::<RespondPeers>(
+    let response = oneshot::<RespondPeers>(
         peer.client.connection.clone(),
         msg,
         Some(ProtocolMessageTypes::RespondPeers),
         version,
-        Some(id),
+        None,
         Some(settings.pong_deadline.as_millis() as u64),
     )
-    .await
-    .is_ok()
+    .await;
+    match response {
+        Ok(response) => {
+            let accepted = book.lock().await.insert_many(&response.peer_list);
+            log::debug!(
+                "peer discovery endpoint={}:{} received={} accepted={accepted}",
+                peer.endpoint.0,
+                peer.endpoint.1,
+                response.peer_list.len()
+            );
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 // Hold a live channel until it closes or a stop is requested. is_closed is checked every
@@ -62,32 +79,53 @@ enum HoldExit {
     Shutdown,
 }
 
-async fn hold(peer: &OutboundPeer, run: &Arc<AtomicBool>, settings: &P2pSettings) -> HoldExit {
+async fn hold(
+    peer: &OutboundPeer,
+    run: &Arc<AtomicBool>,
+    settings: &P2pSettings,
+    book: &Arc<Mutex<AddressBook>>,
+) -> HoldExit {
     let mut hb = tokio::time::interval(settings.heartbeat);
-    hb.tick().await; // consume the immediate first tick
-    let mut watch = tokio::time::interval(WATCH);
-    let mut probe_id: u16 = 0;
+    // The immediate tick bootstraps peer discovery on connection; later heartbeats refresh it.
+    hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let stopped = async {
+        loop {
+            if !run.load(Ordering::Relaxed) {
+                return HoldExit::Shutdown;
+            }
+            if !peer.run.load(Ordering::Relaxed) {
+                return HoldExit::LocalStop;
+            }
+            if peer.is_closed() {
+                return HoldExit::RemoteClosed;
+            }
+            sleep(WATCH).await;
+        }
+    };
+    tokio::pin!(stopped);
     loop {
-        if !run.load(Ordering::Relaxed) {
-            return HoldExit::Shutdown;
-        }
-        if !peer.run.load(Ordering::Relaxed) {
-            return HoldExit::LocalStop;
-        }
-        if peer.is_closed() {
-            return HoldExit::RemoteClosed;
-        }
         tokio::select! {
+            exit = &mut stopped => return exit,
             _ = hb.tick() => {
-                probe_id = probe_id.wrapping_add(1);
-                if !keepalive_ok(peer, settings, probe_id).await {
-                    peer.stop();
-                    return HoldExit::KeepaliveFailed;
+                // Stop promptly even if the peer never answers discovery. Cancelling the
+                // guarded request also frees its correlation id and any V3 reservation.
+                tokio::select! {
+                    exit = &mut stopped => return exit,
+                    ok = keepalive_ok(peer, settings, book) => {
+                        if !ok {
+                            peer.stop();
+                            return HoldExit::KeepaliveFailed;
+                        }
+                    }
                 }
             }
-            _ = watch.tick() => {}
         }
     }
+}
+
+struct SessionHooks {
+    handlers: Option<HandlerFactory>,
+    on_connect: Option<OnConnectHook>,
 }
 
 // session_outbound slot: take a random address, dial, hold, and on ANY stop reclaim the
@@ -98,31 +136,37 @@ async fn outbound_slot(
     settings: P2pSettings,
     run: Arc<AtomicBool>,
     identity: DialIdentity,
-    handlers: Option<HandlerFactory>,
-    on_connect: Option<OnConnectHook>,
+    hooks: SessionHooks,
+    manual_peers: Arc<HashSet<Endpoint>>,
 ) {
     while run.load(Ordering::Relaxed) {
         let Some(addr) = book.lock().await.take() else {
-            sleep(settings.retry_timeout).await;
+            nap(settings.retry_timeout, &run).await;
             continue;
         };
         let endpoint = (addr.host.clone(), addr.port);
-        if registry.reserve_outbound(&endpoint).await.is_err() {
+        // A configured peer can also arrive through gossip. Leave its dial and retry
+        // schedule to its own slot even when that slot is backing off.
+        if manual_peers.contains(&endpoint) || registry.reserve_outbound(&endpoint).await.is_err() {
             book.lock().await.reclaim(&addr, true);
             continue;
         }
         let peer_run = Arc::new(AtomicBool::new(true));
         let dial_started = std::time::Instant::now();
-        match dial_with_identity(
+        let dial = dial_with_identity(
             &addr.host,
             addr.port,
-            dial_handlers(handlers.as_ref()),
+            dial_handlers(hooks.handlers.as_ref()),
             peer_run.clone(),
             &settings,
             &identity,
-        )
-        .await
-        {
+        );
+        let Some(result) = while_running(&run, dial).await else {
+            registry.release_outbound(&endpoint).await;
+            book.lock().await.reclaim(&addr, false);
+            return;
+        };
+        match result {
             Ok(client) => {
                 let connected_at = std::time::Instant::now();
                 let peer_version = client
@@ -133,7 +177,7 @@ async fn outbound_slot(
                     .handshake
                     .as_ref()
                     .map_or("unknown", |handshake| handshake.software_version.as_str());
-                log::info!(
+                log::debug!(
                     "outbound peer connected endpoint={}:{} stage=established dial_ms={} protocol={} software={:?}",
                     addr.host,
                     addr.port,
@@ -148,10 +192,10 @@ async fn outbound_slot(
                 });
                 registry.register_outbound(peer.clone()).await;
                 // On-connect greetings: after the handshake, before the hold loop.
-                if let Some(hook) = &on_connect {
-                    hook(peer.clone()).await;
+                if let Some(hook) = &hooks.on_connect {
+                    let _ = while_running(&run, hook(peer.clone())).await;
                 }
-                let exit = hold(&peer, &run, &settings).await;
+                let exit = hold(&peer, &run, &settings, &book).await;
                 peer.stop();
                 registry.release_outbound(&endpoint).await;
                 let lifetime = connected_at.elapsed();
@@ -159,7 +203,7 @@ async fn outbound_slot(
                     book.lock().await.reclaim(&addr, false);
                 } else if exit == HoldExit::RemoteClosed && lifetime >= HEALTHY_SESSION_MIN {
                     book.lock().await.reclaim(&addr, false);
-                    log::info!(
+                    log::debug!(
                         "outbound peer disconnected endpoint={}:{} stage=established reason={exit:?} lifetime_ms={} action=reclaim",
                         addr.host,
                         addr.port,
@@ -167,7 +211,7 @@ async fn outbound_slot(
                     );
                 } else {
                     let retry = book.lock().await.cooldown(&addr, settings.retry_timeout);
-                    log::info!(
+                    log::debug!(
                         "outbound peer disconnected endpoint={}:{} stage=established reason={exit:?} lifetime_ms={} action=cooldown failures={} retry_ms={}",
                         addr.host,
                         addr.port,
@@ -181,7 +225,7 @@ async fn outbound_slot(
                 registry.release_outbound(&endpoint).await;
                 let retry = book.lock().await.cooldown(&addr, settings.retry_timeout);
                 if error.to_string().starts_with("Chia handshake failed") {
-                    log::info!(
+                    log::debug!(
                         "outbound dial failed endpoint={}:{} stage=handshake elapsed_ms={} failures={} retry_ms={} error={}",
                         addr.host,
                         addr.port,
@@ -206,7 +250,7 @@ async fn outbound_slot(
         // Pace each slot even when other candidates are immediately available; per-endpoint
         // cooldown above prevents a saturated address from cycling through another slot.
         if run.load(Ordering::Relaxed) {
-            sleep(settings.jittered_backoff(0)).await;
+            nap(settings.jittered_backoff(0), &run).await;
         }
     }
 }
@@ -214,30 +258,38 @@ async fn outbound_slot(
 // session_manual: a configured peer that reconnects forever on every drop, never aged out.
 async fn manual_slot(
     endpoint: Endpoint,
+    book: Arc<Mutex<AddressBook>>,
     registry: Arc<PeerRegistry>,
     settings: P2pSettings,
     run: Arc<AtomicBool>,
     identity: DialIdentity,
-    handlers: Option<HandlerFactory>,
-    on_connect: Option<OnConnectHook>,
+    hooks: SessionHooks,
 ) {
     let mut attempt = 0u32;
     while run.load(Ordering::Relaxed) {
+        // Share endpoint reservations with the other outbound sessions.
+        if registry.reserve_outbound(&endpoint).await.is_err() {
+            nap(settings.jittered_backoff(0), &run).await;
+            continue;
+        }
         let peer_run = Arc::new(AtomicBool::new(true));
         let dial_started = std::time::Instant::now();
-        match dial_with_identity(
+        let dial = dial_with_identity(
             &endpoint.0,
             endpoint.1,
-            dial_handlers(handlers.as_ref()),
+            dial_handlers(hooks.handlers.as_ref()),
             peer_run.clone(),
             &settings,
             &identity,
-        )
-        .await
-        {
+        );
+        let Some(result) = while_running(&run, dial).await else {
+            registry.release_outbound(&endpoint).await;
+            return;
+        };
+        match result {
             Ok(client) => {
                 let connected_at = std::time::Instant::now();
-                log::info!(
+                log::debug!(
                     "manual peer connected endpoint={}:{} stage=established dial_ms={}",
                     endpoint.0,
                     endpoint.1,
@@ -250,10 +302,10 @@ async fn manual_slot(
                 });
                 registry.register_outbound(peer.clone()).await;
                 // On-connect greetings, exactly as the outbound slot (a manual peer is a full node).
-                if let Some(hook) = &on_connect {
-                    hook(peer.clone()).await;
+                if let Some(hook) = &hooks.on_connect {
+                    let _ = while_running(&run, hook(peer.clone())).await;
                 }
-                let exit = hold(&peer, &run, &settings).await;
+                let exit = hold(&peer, &run, &settings, &book).await;
                 peer.stop();
                 registry.release_outbound(&endpoint).await;
                 let lifetime = connected_at.elapsed();
@@ -263,7 +315,7 @@ async fn manual_slot(
                     attempt = attempt.saturating_add(1);
                 }
                 if exit != HoldExit::Shutdown {
-                    log::info!(
+                    log::debug!(
                         "manual peer disconnected endpoint={}:{} stage=established reason={exit:?} lifetime_ms={} retry_attempt={attempt}",
                         endpoint.0,
                         endpoint.1,
@@ -272,9 +324,10 @@ async fn manual_slot(
                 }
             }
             Err(error) => {
+                registry.release_outbound(&endpoint).await;
                 attempt = attempt.saturating_add(1);
                 if error.to_string().starts_with("Chia handshake failed") {
-                    log::info!(
+                    log::debug!(
                         "manual peer dial failed endpoint={}:{} stage=handshake elapsed_ms={} retry_attempt={attempt} error={error}",
                         endpoint.0,
                         endpoint.1,
@@ -291,7 +344,7 @@ async fn manual_slot(
             }
         }
         if run.load(Ordering::Relaxed) {
-            sleep(settings.jittered_backoff(attempt)).await;
+            nap(settings.jittered_backoff(attempt), &run).await;
         }
     }
 }
@@ -354,18 +407,23 @@ async fn seed_once_with_identity(
 // Introducer-retry backoff ceiling: doubles from `settings.retry_timeout` up to a 5-minute cap.
 const INTRODUCER_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(300);
 
-// Shutdown-prompt sleep: nap in WATCH slices so a capped introducer backoff (up to 300s) never
-// stalls `Supervisor::stop` — the JoinSet drain waits for every session task to notice the run
-// flag, and a monolithic `sleep(300s)` would hold the drain hostage.
-async fn nap(total: std::time::Duration, run: &Arc<AtomicBool>) {
-    let deadline = tokio::time::Instant::now() + total;
-    while run.load(Ordering::Relaxed) {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return;
+// Stop promptly even during a stalled connection, handshake or long retry delay.
+// The supervisor drains every session, so one uninterruptible wait delays shutdown.
+async fn while_running<T>(run: &AtomicBool, task: impl Future<Output = T>) -> Option<T> {
+    let stopped = async {
+        while run.load(Ordering::Relaxed) {
+            sleep(WATCH).await;
         }
-        sleep(WATCH.min(deadline - now)).await;
+    };
+    tokio::select! {
+        biased;
+        () = stopped => None,
+        result = task => Some(result),
     }
+}
+
+async fn nap(total: std::time::Duration, run: &AtomicBool) {
+    let _ = while_running(run, sleep(total)).await;
 }
 
 // session_introducer: retry the introducer seed while the node is peer-starved — below the
@@ -391,7 +449,11 @@ async fn introducer_slot(
             nap(settings.retry_timeout, &run).await;
             continue;
         }
-        match seed_once_with_identity(&host, port, book.clone(), &settings, &identity).await {
+        let seed = seed_once_with_identity(&host, port, book.clone(), &settings, &identity);
+        let Some(result) = while_running(&run, seed).await else {
+            return;
+        };
+        match result {
             Ok(n) => log::info!("seeded {n} addresses from introducer {host}:{port}"),
             Err(e) => log::warn!(
                 "introducer seed failed ({host}:{port}), retrying in {}s: {e}",
@@ -415,6 +477,8 @@ pub struct Supervisor {
     settings: P2pSettings,
     identity: DialIdentity,
     tasks: JoinSet<()>,
+    manual_peers: HashSet<Endpoint>,
+    outbound_started: bool,
     // Per-connection handler map factory applied to every outbound/manual dial (the server's
     // full_node_handlers_client). None → bare connections (empty handler map).
     handlers: Option<HandlerFactory>,
@@ -438,6 +502,8 @@ impl Supervisor {
             settings,
             identity,
             tasks: JoinSet::new(),
+            manual_peers: HashSet::new(),
+            outbound_started: false,
             handlers: None,
             on_connect: None,
         }
@@ -458,17 +524,25 @@ impl Supervisor {
         self.book.lock().await.insert_many(peers)
     }
 
-    // Hold target_outbound self-healing slots (the sync-concurrency width).
+    /// Fill any outbound slots left after assigning manual peers.
     pub fn start_outbound(&mut self) {
-        for _ in 0..self.settings.target_outbound {
+        if self.outbound_started {
+            return;
+        }
+        self.outbound_started = true;
+        let manual = Arc::new(std::mem::take(&mut self.manual_peers));
+        for _ in manual.len()..self.settings.target_outbound {
             self.tasks.spawn(outbound_slot(
                 self.book.clone(),
                 self.registry.clone(),
                 self.settings,
                 self.run.clone(),
                 self.identity.clone(),
-                self.handlers.clone(),
-                self.on_connect.clone(),
+                SessionHooks {
+                    handlers: self.handlers.clone(),
+                    on_connect: self.on_connect.clone(),
+                },
+                manual.clone(),
             ));
         }
     }
@@ -495,9 +569,8 @@ impl Supervisor {
         let run = self.run.clone();
         self.tasks.spawn(async move {
             while run.load(Ordering::Relaxed) {
-                if let Err(error) =
-                    seed_once_with_identity(&host, port, book.clone(), &settings, &identity).await
-                {
+                let seed = seed_once_with_identity(&host, port, book.clone(), &settings, &identity);
+                if let Some(Err(error)) = while_running(&run, seed).await {
                     log::warn!("introducer registration failed ({host}:{port}): {error}");
                 }
                 nap(std::time::Duration::from_secs(900), &run).await;
@@ -505,15 +578,28 @@ impl Supervisor {
         });
     }
 
+    /// Assign a persistent endpoint to one outbound slot. Call before `start_outbound`.
     pub fn start_manual(&mut self, host: &str, port: u16) {
+        let endpoint = (host.to_string(), port);
+        if self.manual_peers.contains(&endpoint) {
+            return;
+        }
+        if self.outbound_started || self.manual_peers.len() >= self.settings.target_outbound {
+            log::warn!("no free outbound slot for manual peer {host}:{port}");
+            return;
+        }
+        self.manual_peers.insert(endpoint.clone());
         self.tasks.spawn(manual_slot(
-            (host.to_string(), port),
+            endpoint,
+            self.book.clone(),
             self.registry.clone(),
             self.settings,
             self.run.clone(),
             self.identity.clone(),
-            self.handlers.clone(),
-            self.on_connect.clone(),
+            SessionHooks {
+                handlers: self.handlers.clone(),
+                on_connect: self.on_connect.clone(),
+            },
         ));
     }
 

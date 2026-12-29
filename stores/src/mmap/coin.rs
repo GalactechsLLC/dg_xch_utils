@@ -313,12 +313,12 @@ impl CoinStore for MmapStore {
         // captured before any mutation.
         let fork_hash = self.heights.get(fork_height)?;
         let b = batch.mmap_batch()?;
-        b.sweep = Some(crate::types::StagedSweep {
+        b.sweep = Some(Box::new(crate::types::StagedSweep {
             fork_height,
             fork_hash,
             deletions,
             unspends,
-        });
+        }));
         Ok(count)
     }
 
@@ -436,6 +436,10 @@ impl CoinStore for MmapStore {
         &self,
         height: u32,
     ) -> Result<Vec<CoinRecord>, StoreError> {
+        // A spent height of zero marks an unspent coin: nothing is removed at height zero.
+        if height == 0 {
+            return Ok(Vec::new());
+        }
         self.scan_coins(|cr| cr.spent_block_index == height).await
     }
 

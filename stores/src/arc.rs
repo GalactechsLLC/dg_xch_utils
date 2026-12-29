@@ -14,6 +14,56 @@ use std::sync::Arc;
 // wrapper — the single-writer/WAL-reader concurrency lives inside the backend, unchanged.
 #[async_trait]
 impl<T: CoinStore + Send + Sync> CoinStore for Arc<T> {
+    fn supports_explorer_queries(&self) -> bool {
+        (**self).supports_explorer_queries()
+    }
+
+    fn supports_wallet_sync(&self) -> bool {
+        (**self).supports_wallet_sync()
+    }
+
+    fn supports_coin_browse(&self) -> bool {
+        (**self).supports_coin_browse()
+    }
+
+    async fn coin_counts(&self) -> Result<(u64, u64), StoreError> {
+        (**self).coin_counts().await
+    }
+
+    #[cfg(feature = "coin-index")]
+    async fn coin_list(
+        &self,
+        request: &dg_xch_core::protocols::explorer::CoinListRequest,
+        height: u32,
+    ) -> Result<(u64, Vec<CoinRecord>), StoreError> {
+        (**self).coin_list(request, height).await
+    }
+
+    async fn wallet_coin_records(
+        &self,
+        request: &dg_xch_core::protocols::wallet_sync::WalletCoinRecordsRequest,
+        height: u32,
+    ) -> Result<dg_xch_core::protocols::wallet_sync::WalletCoinRecordsResponse, StoreError> {
+        (**self).wallet_coin_records(request, height).await
+    }
+
+    #[cfg(feature = "coin-index")]
+    async fn coin_page(
+        &self,
+        request: &dg_xch_core::protocols::explorer::CoinPageRequest,
+        height: u32,
+    ) -> Result<Vec<CoinRecord>, StoreError> {
+        (**self).coin_page(request, height).await
+    }
+    #[cfg(feature = "coin-index")]
+    async fn coin_summary(
+        &self,
+        ph: &Bytes32,
+        height: u32,
+    ) -> Result<dg_xch_core::protocols::explorer::CoinSummary, StoreError> {
+        (**self).coin_summary(ph, height).await
+    }
+
     async fn prepare_coin_window(
         &self,
         changes: Vec<crate::types::OwnedCoinChanges>,
@@ -82,6 +132,16 @@ impl<T: CoinStore + Send + Sync> CoinStore for Arc<T> {
     // skip the reorg-index build (the engine's store is Arc-wrapped on the live path).
     async fn ensure_reorg_indexes(&self) -> Result<(), StoreError> {
         (**self).ensure_reorg_indexes().await
+    }
+
+    async fn rolled_back_coin_states(
+        &self,
+        fork_height: u32,
+        peak_height: u32,
+    ) -> Result<Vec<CoinRecord>, StoreError> {
+        (**self)
+            .rolled_back_coin_states(fork_height, peak_height)
+            .await
     }
 
     #[cfg(feature = "coin-index")]
@@ -159,6 +219,11 @@ impl<T: CoinStore + Send + Sync> CoinStore for Arc<T> {
 
 #[async_trait]
 impl<T: BlockStore + Send + Sync> BlockStore for Arc<T> {
+    async fn block_count_metrics(
+        &self,
+    ) -> Result<dg_xch_core::protocols::full_node::BlockCountMetrics, StoreError> {
+        (**self).block_count_metrics().await
+    }
     async fn prepare_archive(
         &self,
         records: Vec<(BlockRecord, BlockStatus)>,
@@ -175,6 +240,17 @@ impl<T: BlockStore + Send + Sync> BlockStore for Arc<T> {
         (**self).persist_prepared_archive_in(batch, prepared).await
     }
 
+    async fn get_mmr_checkpoint(&self, hash: &Bytes32) -> Result<Option<Vec<u8>>, StoreError> {
+        (**self).get_mmr_checkpoint(hash).await
+    }
+    async fn put_mmr_checkpoint_in(
+        &self,
+        batch: &mut BatchHandle,
+        hash: &Bytes32,
+        peaks: &[u8],
+    ) -> Result<(), StoreError> {
+        (**self).put_mmr_checkpoint_in(batch, hash, peaks).await
+    }
     async fn get_block_record(&self, hh: &Bytes32) -> Result<Option<BlockRecord>, StoreError> {
         (**self).get_block_record(hh).await
     }
@@ -301,6 +377,12 @@ impl<T: BlockStore + Send + Sync> BlockStore for Arc<T> {
     }
     async fn build_indexes(&self) -> Result<(), StoreError> {
         (**self).build_indexes().await
+    }
+    async fn build_index_step(
+        &self,
+        indexes: crate::sqlite::SqliteIndexes,
+    ) -> Result<bool, StoreError> {
+        (**self).build_index_step(indexes).await
     }
     async fn shed_service_indexes(&self) -> Result<(), StoreError> {
         (**self).shed_service_indexes().await

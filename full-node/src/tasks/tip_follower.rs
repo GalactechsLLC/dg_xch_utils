@@ -1,5 +1,5 @@
 use crate::server::{ActiveNode, NodeServices};
-use log::info;
+use log::debug;
 use portfu::prelude::{PortfuError, State, task};
 
 /// Follow peer announcements while the node is near the chain tip.
@@ -11,8 +11,8 @@ pub async fn tip_follower(server: State<portfu::prelude::Server>) -> Result<(), 
     let Some(services) = super::node_state::<NodeServices>(&server.0).await else {
         return Ok(());
     };
-    info!("tip follower task starting");
+    debug!("tip follower task starting");
     active.0.run_tip_follower(&services.0).await;
-    info!("tip follower task stopped");
+    debug!("tip follower task stopped");
     Ok(())
 }

@@ -8,7 +8,8 @@ pub(in crate::node) async fn process_ub_inbox<S: BlockStore + CoinStore + Send +
         return;
     }
     for block in blocks {
-        let Ok(partial_hash) = block.reward_chain_block.hash() else {
+        let proof_rules = node.constants.proof_rules_for_block_version(block.version);
+        let Ok(partial_hash) = block.reward_chain_block.hash_for_constants(&proof_rules) else {
             // Was a silent continue: a ready UB dies here with nothing logged.
             node.producer.candidate_dropped("ub_reward_hash_fail");
             warn!(
@@ -48,7 +49,7 @@ pub(in crate::node) async fn process_ub_inbox<S: BlockStore + CoinStore + Send +
                 // whose prev is not in the chain cannot validate). This is the expected
                 // steady-state outcome while syncing (the bulk of this counter).
                 node.producer.candidate_dropped("ub_prev_unknown");
-                info!(
+                debug!(
                     "unfinished block parked: parent block not in store (we are behind) event={} reason={} partial={} prev={}",
                     "producer.ub.dropped", "ub_prev_unknown", partial_hash, prev_hash
                 );
@@ -90,7 +91,7 @@ pub(in crate::node) async fn process_ub_inbox<S: BlockStore + CoinStore + Send +
         // DoS bound), then the per-(reward, foliage) cache
         // check. Together they bound a burst of duplicate announces to ONE header validation and
         // ONE generator run.
-        match block.hash() {
+        match block.hash_for_constants(&proof_rules) {
             Ok(ub_hash) => {
                 if node.unfinished.lock().await.seen(ub_hash) {
                     node.producer.candidate_dropped("ub_duplicate");
@@ -169,9 +170,17 @@ pub(in crate::node) async fn process_ub_inbox<S: BlockStore + CoinStore + Send +
             foliage_transaction_block: block.foliage_transaction_block,
             transactions_filter: dg_xch_core::blockchain::unsized_bytes::UnsizedBytes::default(),
         };
+        let primitives = match ChainPrimitives::unfinished(&block, &node.constants) {
+            Ok(primitives) => primitives,
+            Err(error) => {
+                node.producer.candidate_dropped("ub_authorization_fail");
+                warn!("unfinished block authorization failed: {error:?}");
+                continue;
+            }
+        };
         match validate_unfinished_header_block(
             &node.constants,
-            &dg_xch_node::header::PrimitiveVerifier(&dg_xch_node::NativePrimitives),
+            &dg_xch_node::header::PrimitiveVerifier(&primitives),
             &records,
             &header,
             ValidationState { ssi, difficulty },
@@ -192,7 +201,7 @@ pub(in crate::node) async fn process_ub_inbox<S: BlockStore + CoinStore + Send +
                 // the p2p ban list (same posture as the tx path, p2p/src/handlers.rs
                 // TransactionAnnounceAction::Ban).
                 if let Err((reason, e)) =
-                    validate_ub_body(node, &block, height, prev.as_ref()).await
+                    validate_ub_body(node, &block, height, prev.as_ref(), &records, ssi).await
                 {
                     node.producer.candidate_dropped(reason);
                     info!(
@@ -206,7 +215,7 @@ pub(in crate::node) async fn process_ub_inbox<S: BlockStore + CoinStore + Send +
                     continue;
                 }
                 // The "added unfinished block" INFO line.
-                info!(
+                debug!(
                     "added unfinished block event={} partial={}",
                     "producer.ub.added", partial_hash
                 );
@@ -243,6 +252,14 @@ pub(in crate::node) async fn process_ub_inbox<S: BlockStore + CoinStore + Send +
                         let slot = node.slot_state.lock().await;
                         slot.get_sub_slot(&rcb.pos_ss_cc_challenge_hash)
                             .and_then(|(eos, _, _)| eos.reward_chain.hash().ok())
+                            .or_else(|| {
+                                dg_xch_node::farmer::validated_slot_reward_hash(
+                                    rcb.pos_ss_cc_challenge_hash,
+                                    &block.finished_sub_slots,
+                                    prev.as_ref(),
+                                    &records,
+                                )
+                            })
                     } else {
                         None
                     };
@@ -253,7 +270,38 @@ pub(in crate::node) async fn process_ub_inbox<S: BlockStore + CoinStore + Send +
                         rcb.reward_chain_sp_vdf.as_ref(),
                         pos_sub_slot_rc_hash,
                     );
+                    let mut authorization = block.authorization.clone();
+                    if let Some(auth) = authorization.as_mut() {
+                        auth.transactions.clear();
+                        auth.labrador = None;
+                        auth.retain_references(&[
+                            rcb.challenge_chain_sp_signature,
+                            rcb.reward_chain_sp_signature,
+                        ]);
+                    }
+                    let header_mmr_root = match unfinished_mmr_root(
+                        node,
+                        &block,
+                        &records,
+                        required_iters,
+                        ssi,
+                    )
+                    .await
+                    {
+                        Ok(root) => root,
+                        Err(error) => {
+                            node.producer.candidate_dropped("timelord_mmr_unavailable");
+                            warn!("cannot relay unfinished block {partial_hash}: {error}");
+                            node.unfinished
+                                .lock()
+                                .await
+                                .remove_requesting(&partial_hash, foliage_hash.as_ref());
+                            continue;
+                        }
+                    };
                     rc_prev.map(|rc_prev| NewUnfinishedBlockTimelord {
+                        header_mmr_root,
+                        authorization,
                         reward_chain_block: block.reward_chain_block.clone(),
                         difficulty,
                         sub_slot_iters: ssi,
@@ -299,11 +347,59 @@ pub(in crate::node) async fn process_ub_inbox<S: BlockStore + CoinStore + Send +
     }
 }
 
+async fn unfinished_mmr_root<S: BlockStore + CoinStore + Send + Sync + 'static>(
+    node: &FullNode<S>,
+    block: &UnfinishedBlock,
+    records: &HashMap<Bytes32, dg_xch_core::blockchain::block_record::BlockRecord>,
+    required_iters: u64,
+    ssi: u64,
+) -> std::io::Result<dg_xch_core::protocols::timelord::TimelordMmrRoot> {
+    use dg_xch_core::consensus::get_block_challenge::unfinished_pre_sp_height;
+    use dg_xch_core::consensus::pot_iterations::{
+        calculate_ip_iters, calculate_sp_iters, is_overflow_block,
+    };
+    use dg_xch_core::protocols::timelord::TimelordMmrRoot;
+    let c = &node.constants;
+    if !c.uses_chia_hf2() {
+        return Ok(TimelordMmrRoot::Legacy);
+    }
+    let rcb = &block.reward_chain_block;
+    let sp = rcb.signage_point_index;
+    let prev = block.foliage.prev_block_hash;
+    let height = unfinished_pre_sp_height(c, records, block, ssi)?;
+    if !c.uses_chia_pos2_at(height) {
+        return Ok(TimelordMmrRoot::Legacy);
+    }
+    if !c.chia_hf2_active(height) {
+        return Ok(TimelordMmrRoot::Chia(None));
+    }
+    let ip_iters = calculate_ip_iters(c, ssi, sp, required_iters)?;
+    let sp_iters = calculate_sp_iters(c, ssi, sp)?;
+    let overflow = is_overflow_block(c, sp)?;
+    let total = rcb
+        .total_iters
+        .checked_sub(u128::from(ip_iters))
+        .and_then(|start| start.checked_add(u128::from(sp_iters)))
+        .and_then(|sp| sp.checked_sub(if overflow { u128::from(ssi) } else { 0 }))
+        .ok_or_else(|| std::io::Error::other("invalid signage point total iterations"))?;
+    let root = node
+        .chaser
+        .lock()
+        .await
+        .engine_mut()
+        .mmr_root_for_sp(prev, total)
+        .await
+        .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
+    Ok(TimelordMmrRoot::Chia(root))
+}
+
 pub(in crate::node) async fn validate_ub_body<S: BlockStore + CoinStore + Send + Sync + 'static>(
     node: &Arc<FullNode<S>>,
     block: &UnfinishedBlock,
     height: u32,
     prev: Option<&BlockRecord>,
+    records: &HashMap<Bytes32, BlockRecord>,
+    ssi: u64,
 ) -> Result<(), (&'static str, NodeError)> {
     let mut refs: Vec<GeneratorReference> =
         Vec::with_capacity(block.transactions_generator_ref_list.len());
@@ -333,13 +429,27 @@ pub(in crate::node) async fn validate_ub_body<S: BlockStore + CoinStore + Send +
         Some(previous) if previous.is_transaction_block() => previous.height,
         Some(previous) => previous.prev_transaction_block_height,
     };
-    validate_unfinished_block_body(
-        &NativePrimitives,
+    let pre_sp_height = if node.constants.uses_chia_pos2_at(height) {
+        dg_xch_core::consensus::get_block_challenge::unfinished_pre_sp_height(
+            &node.constants,
+            records,
+            block,
+            ssi,
+        )
+        .map_err(|e| ("ub_body_fail", NodeError::from(e)))?
+    } else {
+        prev_tx_height
+    };
+    let primitives = ChainPrimitives::unfinished(block, &node.constants)
+        .map_err(|error| ("ub_authorization_fail", NodeError::from(error)))?;
+    validate_unfinished_block_body_at_sp(
+        &primitives,
         &node.constants,
         block,
         &refs,
         height,
         prev_tx_height,
+        pre_sp_height,
     )
     .map(|_| ())
     .map_err(classify_ub_body_error)
@@ -517,7 +627,39 @@ pub(in crate::node) async fn assemble_infusion_block<
     };
 
     // 5. assemble the FullBlock from the unfinished block + infusion-point VDFs.
-    let block = match unfinished_block_to_full_block(
+    let active = dg_xch_core::consensus::get_block_challenge::post_hard_fork2(
+        &node.constants,
+        &records,
+        prev_b
+            .as_ref()
+            .map_or(node.constants.genesis_challenge, |r| r.header_hash),
+        unfinished.reward_chain_block.signage_point_index,
+        finished_sub_slots.len(),
+    )
+    .ok()?;
+    if u8::from(active) != unfinished.version {
+        return None;
+    }
+    let root = if active {
+        node.chaser
+            .lock()
+            .await
+            .engine_mut()
+            .mmr_root_for_sp(
+                prev_b
+                    .as_ref()
+                    .map_or(node.constants.genesis_challenge, |r| r.header_hash),
+                sp_total_iters,
+            )
+            .await
+            .ok()?
+    } else {
+        None
+    };
+    let proof_rules = node
+        .constants
+        .proof_rules_for_block_version(unfinished.version);
+    let block = match dg_xch_core::consensus::producer::unfinished_block_to_full_block_with_context(
         &unfinished,
         req.challenge_chain_ip_vdf,
         req.challenge_chain_ip_proof.clone(),
@@ -529,6 +671,8 @@ pub(in crate::node) async fn assemble_infusion_block<
         prev_b.as_ref(),
         is_transaction_block,
         difficulty,
+        &proof_rules,
+        root,
     ) {
         Ok(b) => b,
         Err(e) => {
@@ -577,7 +721,7 @@ pub(in crate::node) async fn process_ip_inbox<S: BlockStore + CoinStore + Send +
             Ok(None) => {
                 // Validated but did not become the peak (a competing/heavier chain already leads, or we
                 // already hold it); no NewPeak in that case.
-                info!(
+                debug!(
                     "infusion point: assembled block confirmed but did not advance the peak height={} partial={}",
                     height, partial
                 );

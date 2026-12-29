@@ -5,7 +5,7 @@
 use crate::blockchain::block_record::BlockRecord;
 use crate::blockchain::class_group_element::ClassgroupElement;
 use crate::blockchain::header_block::HeaderBlock;
-use crate::blockchain::proof_of_space::{ProofOfSpace, is_proof_version_active, is_v1_phased_out};
+use crate::blockchain::proof_of_space::{ProofOfSpace, is_proof_eligible};
 use crate::blockchain::sized_bytes::{Bytes32, Bytes48, Bytes96};
 use crate::blockchain::vdf_info::VdfInfo;
 use crate::blockchain::vdf_proof::VdfProof;
@@ -13,11 +13,14 @@ use crate::clvm::bls_bindings::verify_signature;
 use crate::consensus::constants::ConsensusConstants;
 use crate::consensus::deficit::calculate_deficit;
 use crate::consensus::difficulty_adjustment::can_finish_sub_and_full_epoch;
-use crate::consensus::get_block_challenge::{get_block_challenge, pre_sp_tx_block_height};
-use crate::consensus::make_sub_epoch_summary::make_sub_epoch_summary;
+use crate::consensus::get_block_challenge::{
+    final_eos_is_already_included, get_block_challenge, get_filter_challenge_from_chain,
+    pre_sp_tx_block_height,
+};
+use crate::consensus::make_sub_epoch_summary::make_sub_epoch_summary_for_trigger;
 use crate::consensus::pot_iterations::{
-    calculate_ip_iters, calculate_iterations_quality_for_proof, calculate_sp_interval_iters,
-    calculate_sp_iters, is_overflow_block,
+    calculate_ip_iters, calculate_iterations_quality_for_proof_at_height,
+    calculate_sp_interval_iters, calculate_sp_iters, is_overflow_block,
 };
 use crate::consensus::vdf_info_computation::get_signage_point_vdf_info;
 use crate::consensus::{missing, rejected};
@@ -53,7 +56,17 @@ impl HeaderSigTag {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct ProofValidationContext {
+    pub height: u32,
+    pub pre_sp_tx_height: u32,
+    pub filter: Option<(Bytes32, u8)>,
+}
+
 pub trait HeaderValidationVerifier {
+    fn signature_profile(&self) -> crate::signatures::SignatureProfile {
+        crate::signatures::SignatureProfile::Bls12381Aug
+    }
     // VDF validation (basic, non normalization-aware form).
     fn validate_vdf(
         &self,
@@ -74,12 +87,26 @@ pub trait HeaderValidationVerifier {
         height: u32,
     ) -> Option<Bytes32>;
 
+    fn pospace_quality_with_context(
+        &self,
+        constants: &ConsensusConstants,
+        proof: &ProofOfSpace,
+        challenge: Bytes32,
+        cc_sp_hash: Bytes32,
+        context: ProofValidationContext,
+    ) -> Option<Bytes32> {
+        self.pospace_quality_string(constants, proof, challenge, cc_sp_hash, context.height)
+    }
+
     fn verify_bls_sig(&self, pk: &Bytes48, msg: &[u8], sig: &Bytes96, _tag: HeaderSigTag) -> bool {
         bls_verify(pk, msg, sig)
     }
 }
 
 impl<T: HeaderValidationVerifier + ?Sized> HeaderValidationVerifier for &T {
+    fn signature_profile(&self) -> crate::signatures::SignatureProfile {
+        (*self).signature_profile()
+    }
     fn validate_vdf(
         &self,
         constants: &ConsensusConstants,
@@ -100,6 +127,17 @@ impl<T: HeaderValidationVerifier + ?Sized> HeaderValidationVerifier for &T {
         height: u32,
     ) -> Option<Bytes32> {
         (*self).pospace_quality_string(constants, proof_of_space, challenge, cc_sp_hash, height)
+    }
+
+    fn pospace_quality_with_context(
+        &self,
+        constants: &ConsensusConstants,
+        proof: &ProofOfSpace,
+        challenge: Bytes32,
+        cc_sp_hash: Bytes32,
+        context: ProofValidationContext,
+    ) -> Option<Bytes32> {
+        (*self).pospace_quality_with_context(constants, proof, challenge, cc_sp_hash, context)
     }
 
     fn verify_bls_sig(&self, pk: &Bytes48, msg: &[u8], sig: &Bytes96, tag: HeaderSigTag) -> bool {
@@ -134,35 +172,48 @@ pub fn validate_pospace_and_get_required_iters(
     difficulty: u64,
     prev_transaction_block_height: u32,
 ) -> Result<Option<u64>, Error> {
-    if !is_proof_version_active(
-        proof_of_space.version,
-        prev_transaction_block_height,
-        constants,
-    ) {
-        return Ok(None);
-    }
-    // A v1 proof past the phase-out window is no longer a valid proof of space.
-    if proof_of_space.version == 0
-        && is_v1_phased_out(
-            proof_of_space.proof.as_ref(),
-            prev_transaction_block_height,
-            constants,
-        )
-    {
-        return Ok(None);
-    }
-    let Some(q_str) =
-        verifier.pospace_quality_string(constants, proof_of_space, challenge, cc_sp_hash, height)
-    else {
-        return Ok(None);
-    };
-    Ok(Some(calculate_iterations_quality_for_proof(
+    Ok(required_iters_with_context(
+        verifier,
         constants,
         proof_of_space,
-        q_str,
+        challenge,
+        cc_sp_hash,
+        difficulty,
+        ProofValidationContext {
+            height,
+            pre_sp_tx_height: prev_transaction_block_height,
+            filter: None,
+        },
+        false,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn required_iters_with_context(
+    verifier: &impl HeaderValidationVerifier,
+    constants: &ConsensusConstants,
+    proof: &ProofOfSpace,
+    challenge: Bytes32,
+    cc_sp_hash: Bytes32,
+    difficulty: u64,
+    context: ProofValidationContext,
+    height_agnostic: bool,
+) -> Option<u64> {
+    let rules = constants.proof_rules_at_height(context.pre_sp_tx_height);
+    let constants = &rules;
+    if !height_agnostic && !is_proof_eligible(proof, context.pre_sp_tx_height, constants) {
+        return None;
+    }
+    let quality =
+        verifier.pospace_quality_with_context(constants, proof, challenge, cc_sp_hash, context)?;
+    Some(calculate_iterations_quality_for_proof_at_height(
+        constants,
+        proof,
+        quality,
         difficulty,
         cc_sp_hash,
-    )))
+        context.pre_sp_tx_height,
+    ))
 }
 
 // The pre-infusion half of a block — every field an UnfinishedBlock already carries. Both the
@@ -189,6 +240,8 @@ impl UnfinishedParts<'_> {
 /// finished sub-slots, signage-point VDFs, proof of space,
 /// foliage signatures/bindings, and the pre-infusion difficulty context. The
 /// pre-infusion pipeline validates gossiped unfinished blocks through this before caching.
+/// Overflow candidates may omit the final EOS. As in Chia, slot-proof checks
+/// are deferred in that case; completed headers always validate all EOS proofs.
 ///
 /// # Errors
 /// Fail-closed: any violation is `Err` with the rejection name.
@@ -200,7 +253,7 @@ pub fn validate_unfinished_header_block(
     vs: ValidationState,
     check_sub_epoch_summary: bool,
 ) -> Result<u64, Error> {
-    validate_unfinished_parts(
+    validate_unfinished_parts_with_mode(
         constants,
         verifier,
         blocks,
@@ -214,6 +267,7 @@ pub fn validate_unfinished_header_block(
         },
         vs,
         check_sub_epoch_summary,
+        HeaderMode::Unfinished,
     )
 }
 
@@ -228,6 +282,37 @@ pub fn validate_unfinished_parts(
     vs: ValidationState,
     check_sub_epoch_summary: bool,
 ) -> Result<u64, Error> {
+    validate_unfinished_parts_with_mode(
+        constants,
+        verifier,
+        blocks,
+        block,
+        vs,
+        check_sub_epoch_summary,
+        HeaderMode::Finished,
+    )
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum HeaderMode {
+    Unfinished,
+    Finished,
+    WeightProof,
+}
+
+#[allow(clippy::too_many_lines)]
+fn validate_unfinished_parts_with_mode(
+    constants: &ConsensusConstants,
+    verifier: &impl HeaderValidationVerifier,
+    blocks: &HashMap<Bytes32, BlockRecord>,
+    block: &UnfinishedParts<'_>,
+    vs: ValidationState,
+    check_sub_epoch_summary: bool,
+    mode: HeaderMode,
+) -> Result<u64, Error> {
+    if constants.signature_profile != verifier.signature_profile() {
+        return Err(rejected("UNSUPPORTED_SIGNATURE_PROFILE"));
+    }
     let c = constants;
     let rcb = &block.reward_chain_block;
     let e = rejected;
@@ -243,7 +328,18 @@ pub fn validate_unfinished_parts(
         return Err(e("INVALID_PREV_BLOCK_HASH"));
     }
     let overflow = is_overflow_block(c, rcb.signage_point_index).map_err(|_| e("overflow"))?;
-    let finished_sub_slots_since_prev = block.finished_sub_slots.len();
+    let missing_final_slot = mode == HeaderMode::Unfinished
+        && overflow
+        && (genesis_block
+            || !final_eos_is_already_included(
+                block.finished_sub_slots.len(),
+                block.prev_header_hash(),
+                rcb.total_iters,
+                vs.ssi,
+                blocks,
+            )?);
+    let finished_sub_slots_since_prev =
+        block.finished_sub_slots.len() + usize::from(missing_final_slot);
     let new_sub_slot = finished_sub_slots_since_prev > 0;
 
     let (mut can_finish_se, mut can_finish_epoch) = (false, false);
@@ -269,7 +365,7 @@ pub fn validate_unfinished_parts(
 
     // 2. finished slots crossed since prev_b
     let mut ses_hash: Option<Bytes32> = None;
-    if new_sub_slot {
+    if new_sub_slot && !missing_final_slot {
         for (n, sub_slot) in block.finished_sub_slots.iter().enumerate() {
             let cc = &sub_slot.challenge_chain;
             let rc = &sub_slot.reward_chain;
@@ -551,11 +647,12 @@ pub fn validate_unfinished_parts(
                 let prev_prev = blocks
                     .get(&pb.prev_hash)
                     .ok_or_else(|| missing(pb.prev_hash))?;
-                let expected = make_sub_epoch_summary(
+                let expected = make_sub_epoch_summary_for_trigger(
                     c,
                     blocks,
                     height,
                     prev_prev,
+                    pb,
                     if can_finish_epoch {
                         Some(vs.difficulty)
                     } else {
@@ -597,7 +694,7 @@ pub fn validate_unfinished_parts(
         blocks,
         genesis_block,
         overflow,
-        false,
+        missing_final_slot,
     )?;
     if challenge != rcb.pos_ss_cc_challenge_hash {
         return Err(e("INVALID_CC_CHALLENGE"));
@@ -612,18 +709,42 @@ pub fn validate_unfinished_parts(
         blocks,
         block.prev_header_hash(),
         rcb.signage_point_index,
-        block.finished_sub_slots.len(),
+        if c.uses_chia_pos2_at(height) {
+            finished_sub_slots_since_prev
+        } else {
+            block.finished_sub_slots.len()
+        },
     )?;
-    let required_iters = validate_pospace_and_get_required_iters(
+    let rules = c.proof_rules_at_height(pre_sp_tx_h);
+    let public_v2 = rules.uses_chia_hf2() && rcb.proof_of_space.version == 1;
+    let height_agnostic = public_v2 && mode == HeaderMode::WeightProof;
+    let filter = if public_v2 && !height_agnostic {
+        get_filter_challenge_from_chain(
+            c,
+            blocks,
+            block.finished_sub_slots,
+            block.prev_header_hash(),
+            challenge,
+            rcb.signage_point_index,
+        )?
+        .map(|hash| (hash, rcb.signage_point_index))
+    } else {
+        None
+    };
+    let required_iters = required_iters_with_context(
         verifier,
-        c,
+        &rules,
         &rcb.proof_of_space,
         challenge,
         cc_sp_hash,
-        height,
         vs.difficulty,
-        pre_sp_tx_h,
-    )?
+        ProofValidationContext {
+            height,
+            pre_sp_tx_height: pre_sp_tx_h,
+            filter,
+        },
+        height_agnostic,
+    )
     .ok_or(e("INVALID_POSPACE"))?;
 
     // 7. required iters
@@ -671,6 +792,47 @@ pub fn validate_unfinished_parts(
 
     let sp_total_iters = total_iters - u128::from(ip_iters) + u128::from(sp_iters)
         - if overflow { u128::from(vs.ssi) } else { 0 };
+    // The SP precedes the missing boundary. Match Chia's placeholder slot for
+    // VDF input reconstruction only; it is never treated as a validated EOS.
+    let mut sp_slots = std::borrow::Cow::Borrowed(block.finished_sub_slots);
+    if missing_final_slot {
+        use crate::blockchain::{
+            challenge_chain_subslot::ChallengeChainSubSlot,
+            end_of_subslot_bundle::EndOfSubSlotBundle, reward_chain_subslot::RewardChainSubSlot,
+            subslot_proofs::SubSlotProofs,
+        };
+        let vdf = VdfInfo::new(
+            Bytes32::default(),
+            1,
+            ClassgroupElement::get_default_element(),
+        );
+        let proof = VdfProof {
+            witness_type: 0,
+            witness: Default::default(),
+            normalized_to_identity: false,
+        };
+        sp_slots.to_mut().push(EndOfSubSlotBundle {
+            challenge_chain: ChallengeChainSubSlot {
+                challenge_chain_end_of_slot_vdf: vdf,
+                infused_challenge_chain_sub_slot_hash: None,
+                subepoch_summary_hash: None,
+                new_sub_slot_iters: None,
+                new_difficulty: None,
+            },
+            infused_challenge_chain: None,
+            reward_chain: RewardChainSubSlot {
+                end_of_slot_vdf: vdf,
+                challenge_chain_sub_slot_hash: Bytes32::default(),
+                infused_challenge_chain_sub_slot_hash: None,
+                deficit: 0,
+            },
+            proofs: SubSlotProofs {
+                challenge_chain_slot_proof: proof.clone(),
+                infused_challenge_chain_slot_proof: None,
+                reward_chain_slot_proof: proof,
+            },
+        });
+    }
     let (
         cc_vdf_challenge,
         rc_vdf_challenge,
@@ -680,7 +842,7 @@ pub fn validate_unfinished_parts(
         rc_vdf_iters,
     ) = get_signage_point_vdf_info(
         c,
-        block.finished_sub_slots,
+        &sp_slots,
         overflow,
         prev_b,
         blocks,
@@ -825,7 +987,7 @@ pub fn validate_unfinished_parts(
         }
     }
     // 18. unfinished reward chain block hash
-    if rcb.hash()? != foliage.foliage_block_data.unfinished_reward_block_hash {
+    if rcb.hash_for_constants(&rules)? != foliage.foliage_block_data.unfinished_reward_block_hash {
         return Err(e("INVALID_URSB_HASH"));
     }
     // 19. pool target max height
@@ -925,11 +1087,52 @@ pub fn validate_finished_header_block(
     vs: ValidationState,
     check_sub_epoch_summary: bool,
 ) -> Result<u64, Error> {
+    validate_finished_header_with_mode(
+        constants,
+        verifier,
+        blocks,
+        block,
+        vs,
+        check_sub_epoch_summary,
+        HeaderMode::Finished,
+    )
+}
+
+/// Validate a recent weight-proof header with the sparse chain context available to a light client.
+pub fn validate_weight_proof_header_block(
+    constants: &ConsensusConstants,
+    verifier: &impl HeaderValidationVerifier,
+    blocks: &HashMap<Bytes32, BlockRecord>,
+    block: &HeaderBlock,
+    vs: ValidationState,
+    check_sub_epoch_summary: bool,
+) -> Result<u64, Error> {
+    validate_finished_header_with_mode(
+        constants,
+        verifier,
+        blocks,
+        block,
+        vs,
+        check_sub_epoch_summary,
+        HeaderMode::WeightProof,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn validate_finished_header_with_mode(
+    constants: &ConsensusConstants,
+    verifier: &impl HeaderValidationVerifier,
+    blocks: &HashMap<Bytes32, BlockRecord>,
+    block: &HeaderBlock,
+    vs: ValidationState,
+    check_sub_epoch_summary: bool,
+    mode: HeaderMode,
+) -> Result<u64, Error> {
     let c = constants;
     let e = rejected;
     let rcb = &block.reward_chain_block;
     let unfinished_rcb = block.reward_chain_block.get_unfinished();
-    let required_iters = validate_unfinished_parts(
+    let required_iters = validate_unfinished_parts_with_mode(
         c,
         verifier,
         blocks,
@@ -943,6 +1146,7 @@ pub fn validate_finished_header_block(
         },
         vs,
         check_sub_epoch_summary,
+        mode,
     )?;
 
     let genesis_block = block.height() == 0;
@@ -1142,7 +1346,19 @@ pub fn validate_finished_header_block(
     }
 
     // 32. reward block hash
-    if block.foliage.reward_block_hash != rcb.hash()? {
+    let proof_rules = if c.chia_hf2_activation_height.is_some() {
+        let pre_sp = pre_sp_tx_block_height(
+            c,
+            blocks,
+            block.prev_header_hash(),
+            rcb.signage_point_index,
+            block.finished_sub_slots.len(),
+        )?;
+        c.proof_rules_at_height(pre_sp)
+    } else {
+        *c
+    };
+    if block.foliage.reward_block_hash != rcb.hash_for_constants(&proof_rules)? {
         return Err(e("INVALID_REWARD_BLOCK_HASH"));
     }
     // 33. reward block is_transaction_block

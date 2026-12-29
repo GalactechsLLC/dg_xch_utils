@@ -62,7 +62,7 @@ fn chain_bound_signatures_cannot_replay_between_chia_and_fork() {
 }
 
 #[test]
-fn fork_preserves_chia_rules_except_identity_and_prefarm() {
+fn legacy_fork_preserves_its_launch_rules_identity_and_prefarm() {
     let definition: ChainDefinition =
         serde_json::from_str(r#"{"network_id":"dgx","genesis_seed":"dg_xch/dgx/no-prefarm/v1","rewards":{"genesis_pool":0,"genesis_farmer":0,"initial_pool":1750000000000,"initial_farmer":250000000000,"halving_interval":5045760,"max_halvings":4}}"#).unwrap();
     assert_eq!(definition, ChainDefinition::default());
@@ -107,7 +107,7 @@ fn fork_preserves_chia_rules_except_identity_and_prefarm() {
     fork.genesis_pre_farm_pool_puzzle_hash = MAINNET.genesis_pre_farm_pool_puzzle_hash;
     fork.genesis_pre_farm_farmer_puzzle_hash = MAINNET.genesis_pre_farm_farmer_puzzle_hash;
     fork.bech32_prefix = MAINNET.bech32_prefix;
-    assert_eq!(fork, MAINNET);
+    assert_eq!(fork, crate::consensus::constants::LEGACY_MAINNET);
 }
 
 #[test]
@@ -212,6 +212,58 @@ fn published_dgx_definition_matches_the_versioned_preset() {
 }
 
 #[test]
+fn network_preset_updates_preserve_existing_v3_genesis_hashes() {
+    for (base_network, expected) in [
+        (
+            ChiaNetwork::Testnet0,
+            "1b9f4672b175049a5e8337b3a1676f5438fe2f3dccf329db898c562573df2358",
+        ),
+        (
+            ChiaNetwork::Testnet7,
+            "14f801486e3d1d6c63d2d23a75537fda4fb70c5f96bb6e8ea0c104cc7287bace",
+        ),
+    ] {
+        let definition = ChainDefinition {
+            base_network: Some(base_network),
+            ..Default::default()
+        };
+        let constants = definition.constants().unwrap();
+        assert_eq!(constants.genesis_challenge, Bytes32::const_hex(expected));
+        assert_eq!(constants.plot_size_v2, 28);
+        assert_eq!(constants.mempool_block_buffer, 10);
+        assert!(!constants.uses_chia_hf2());
+    }
+}
+
+#[test]
+fn scheduled_hf2_rejects_unreachable_upgrades() {
+    let mut definition = ChainDefinition::development("strength test".into());
+    definition.consensus.as_mut().unwrap().min_plot_strength = 18;
+    // Legacy proofs permit this strength, but grouped plots are capped at 17.
+    assert!(definition.constants().is_ok());
+    definition.chia_hf2_activation_height = Some(1_000);
+    assert!(definition.constants().is_err());
+    definition.consensus.as_mut().unwrap().min_plot_strength = 17;
+    let rules = definition.constants().unwrap().proof_rules_at_height(1_000);
+    assert_eq!((rules.min_plot_strength, rules.max_plot_strength), (17, 17));
+    definition.consensus.as_mut().unwrap().plot_filter_v2_bits = 5;
+    definition.consensus.as_mut().unwrap().min_plot_strength = 13;
+    assert!(definition.constants().is_err());
+    definition.consensus.as_mut().unwrap().min_plot_strength = 12;
+    assert!(definition.constants().is_ok());
+    definition.consensus.as_mut().unwrap().max_plot_strength = 16;
+    assert!(definition.constants().is_err());
+
+    let simulated = ChainDefinition {
+        base_network: Some(ChiaNetwork::Simulator),
+        pos2_activation_height: Some(0),
+        chia_hf2_activation_height: Some(1_000),
+        ..Default::default()
+    };
+    assert!(simulated.constants().is_err());
+}
+
+#[test]
 fn chain_selections_round_trip_and_preserve_legacy_definitions() {
     for selection in [
         ChainSelection::default(),
@@ -278,4 +330,109 @@ fn launch_parameters_require_at_least_one_valid_plot_strength() {
         definition.consensus.as_mut().unwrap().min_plot_strength = ceiling + 1;
         assert!(definition.constants().is_err());
     }
+}
+
+#[test]
+fn pos2_test_preserves_legacy_testnet11_rules_except_chain_identity_and_activation() {
+    let definition = ChainDefinition::dg_pos2_test();
+    let mut constants = definition.constants().unwrap();
+    let baseline = crate::consensus::constants::LEGACY_TESTNET_11;
+    assert_eq!(constants.hard_fork2_height, 0);
+    assert_eq!(constants.bech32_prefix, "txch");
+    assert!(constants.is_testnet);
+    assert_ne!(constants.genesis_challenge, baseline.genesis_challenge);
+    assert_ne!(
+        constants.agg_sig_me_additional_data,
+        baseline.agg_sig_me_additional_data
+    );
+    constants.hard_fork2_height = baseline.hard_fork2_height;
+    constants.genesis_challenge = baseline.genesis_challenge;
+    constants.agg_sig_me_additional_data = baseline.agg_sig_me_additional_data;
+    assert_eq!(constants, baseline);
+    let selected = ChainSelection::from_config("dg_pos2_test", None).unwrap();
+    assert_eq!(selected, ChainSelection::Custom(definition.clone()));
+    assert!(selected.resolve().unwrap().allows_bootstrap);
+    assert_eq!(
+        serde_json::from_slice::<ChainDefinition>(&serde_json::to_vec(&definition).unwrap())
+            .unwrap(),
+        definition
+    );
+}
+
+#[test]
+fn inherited_chain_rejects_ambiguous_launch_rules() {
+    let mut definition = ChainDefinition::dg_pos2_test();
+    definition.consensus = Some(LaunchConsensus::default());
+    assert!(definition.constants().is_err());
+    let definition = ChainDefinition {
+        pos2_activation_height: Some(0),
+        ..Default::default()
+    };
+    assert!(definition.constants().is_err());
+}
+
+#[test]
+fn published_pos2_test_definition_matches_preset() {
+    let definition: ChainDefinition =
+        serde_json::from_str(include_str!("../../../../config/chains/dg_pos2_test.json")).unwrap();
+    assert_eq!(definition, ChainDefinition::dg_pos2_test());
+}
+
+#[test]
+fn fn_dsa_v2_profiles_reject_legacy_falcon_chain_definitions() {
+    use crate::signatures::{SignatureProfile, labrador::LabradorProfile};
+    let mut definition = ChainDefinition::falcon_development("migration fixture".into());
+    assert_eq!(definition.signature_profile, SignatureProfile::FnDsa512V2);
+    assert_eq!(definition.network_id, "dgx-falcon-dev-v2");
+    let current = serde_json::to_value(&definition).unwrap();
+    assert_eq!(current["signature_profile"], "fn_dsa512_v2");
+    let mut legacy = current.clone();
+    legacy["signature_profile"] = serde_json::json!("falcon512_sp1");
+    assert!(serde_json::from_value::<ChainDefinition>(legacy).is_err());
+    for (profile, old_name, new_name) in [
+        (
+            LabradorProfile::Packed11V2,
+            "labrador-packed11-v1",
+            "labrador-packed11-v2",
+        ),
+        (
+            LabradorProfile::Packed11ZkV2,
+            "labrador-packed11-zk-v1",
+            "labrador-packed11-zk-v2",
+        ),
+    ] {
+        definition.falcon_aggregation = Some(profile);
+        let mut value = serde_json::to_value(&definition).unwrap();
+        assert_eq!(value["falcon_aggregation"], new_name);
+        assert_eq!(
+            serde_json::from_value::<ChainDefinition>(value.clone()).unwrap(),
+            definition
+        );
+        value["falcon_aggregation"] = serde_json::json!(old_name);
+        assert!(serde_json::from_value::<ChainDefinition>(value).is_err());
+    }
+}
+
+#[test]
+fn scheduled_falcon_upgrade_preserves_the_existing_chain_and_historical_rules() {
+    let mut definition = ChainDefinition::falcon_development("historical-replay".into());
+    let old = definition.constants().unwrap();
+    definition.chia_hf2_activation_height = Some(150_000);
+    let new = definition.constants().unwrap();
+    assert_eq!(old.genesis_challenge, new.genesis_challenge);
+    assert_eq!(
+        old.agg_sig_me_additional_data,
+        new.agg_sig_me_additional_data
+    );
+    assert_eq!(old.signature_profile, new.signature_profile);
+    assert!(!new.proof_rules_at_height(149_999).uses_chia_hf2());
+    assert!(new.chia_hf2_active(150_000));
+    assert_eq!(
+        new.proof_rules_at_height(150_000).hard_fork2_height,
+        150_000
+    );
+    assert_eq!(
+        old.number_zero_bits_plot_filter_v2,
+        new.number_zero_bits_plot_filter_v2
+    );
 }

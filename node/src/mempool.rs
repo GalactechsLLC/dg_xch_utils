@@ -7,18 +7,20 @@ use dg_xch_core::blockchain::spend::{ELIGIBLE_FOR_DEDUP, ELIGIBLE_FOR_FF};
 use dg_xch_core::blockchain::spend_bundle::SpendBundle;
 use dg_xch_core::blockchain::spend_bundle_conditions::SpendBundleConditions;
 use dg_xch_core::blockchain::tx_status::TXStatus;
+use dg_xch_core::blockchain::utils::AggSigAmountEncoding;
 use dg_xch_core::clvm::bls_bindings::aggregate_signatures;
 use dg_xch_core::clvm::utils::is_clvm_canonical;
 use dg_xch_core::consensus::block_generator::{
     BlockGeneratorFlags, BlockGeneratorInput, MAX_SPENDS_PER_BLOCK, additions_for_conditions,
     compressed_solution_generator_from_coin_spends, conditions_from_spend_bundle,
-    execute_block_generator_result, removals_for_conditions, spend_bundle_generator_length,
+    execute_block_generator_result, interned_solution_generator_from_coin_spends,
+    mempool_execution_height, removals_for_conditions, spend_bundle_byte_cost,
 };
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::consensus::fast_forward::{fast_forward_singleton, supports_fast_forward};
 use dg_xch_core::consensus::producer::BlockTransactions;
 use dg_xch_stores::{CoinStore, StoreError};
-use log::{info, warn};
+use log::{debug, warn};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -590,6 +592,7 @@ fn process_item_spends(
     if fast_forwarded > 0 {
         // Re-run the rebased bundle to make sure it remains valid.
         let new_bundle = SpendBundle {
+            authorization: Default::default(),
             coin_spends: post_ff.iter().map(|(spend, ..)| spend.clone()).collect(),
             aggregated_signature: item.bundle.aggregated_signature,
         };
@@ -730,6 +733,7 @@ pub struct Mempool {
     // The most recent transaction block's (height, timestamp): the reference frame for every
     // time-lock check at admission.
     peak: Option<(u32, u64)>,
+    private_amount_activation: Option<u32>,
     items: HashMap<Bytes32, MempoolItem>,
     // index coin id -> owning item names: a coin may be spent by SEVERAL resident items
     // (identical dedup spends coexist; multiple FF spends of one singleton chain), and a
@@ -799,6 +803,9 @@ impl Mempool {
             total_cost: 0,
             total_fee: 0,
             peak: None,
+            private_amount_activation: constants
+                .chia_hf2_activation_height
+                .filter(|_| constants.uses_chia_hf2()),
             items: HashMap::new(),
             by_coin: HashMap::new(),
             seq: 0,
@@ -842,7 +849,39 @@ impl Mempool {
     // and timestamp — for the next block to be farmed, that peak IS the previous transaction
     // block the locks validate against.
     pub fn set_peak(&mut self, height: u32, timestamp: u64) {
-        self.peak = Some((height, timestamp));
+        self.update_peak(height, timestamp);
+    }
+
+    fn accepts_amount_encoding(&self, encoding: Option<AggSigAmountEncoding>, height: u32) -> bool {
+        match (self.private_amount_activation, encoding) {
+            (Some(at), Some(encoding)) => {
+                (height >= at) == (encoding == AggSigAmountEncoding::Chia)
+            }
+            _ => true,
+        }
+    }
+
+    fn update_peak(&mut self, height: u32, timestamp: u64) -> usize {
+        let previous = self.peak.replace((height, timestamp));
+        let crossed = self
+            .private_amount_activation
+            .zip(previous)
+            .is_some_and(|(at, (old, _))| (height >= at) != (old >= at));
+        if !crossed {
+            return 0;
+        }
+        self.seen.clear();
+        self.seen_order.clear();
+        let stale: Vec<_> = self
+            .items
+            .values()
+            .filter(|item| !self.accepts_amount_encoding(item.conds.amount_encoding, height))
+            .map(|item| item.name)
+            .collect();
+        for name in &stale {
+            self.remove(name);
+        }
+        stale.len()
     }
 
     #[must_use]
@@ -983,6 +1022,11 @@ impl Mempool {
         let Some((peak_height, peak_timestamp)) = self.peak else {
             return Err(MempoolError::NoPeak);
         };
+        if !self.accepts_amount_encoding(conds.amount_encoding, peak_height) {
+            return Err(MempoolError::InvalidSpendBundle(
+                "amount signature expired at fork",
+            ));
+        }
         let cost = conds.cost;
         if cost == 0 {
             return Err(MempoolError::ZeroCost);
@@ -1119,7 +1163,7 @@ impl Mempool {
             let new_bcs = bundle_coin_spends.iter().find(|b| b.coin_id() == *coin_id);
             let new_ff = new_bcs.is_some_and(BundleCoinSpend::supports_fast_forward);
             let new_dedup = new_bcs.is_some_and(|b| b.eligible_for_dedup);
-            for owner in owners.clone() {
+            for &owner in owners {
                 if conflict_names.contains(&owner) {
                     continue;
                 }
@@ -1635,8 +1679,29 @@ impl Mempool {
         height: u32,
         timeout: Duration,
     ) -> Option<BlockTransactions> {
+        self.create_block_generator_at_sp(constants, height, self.peak?.0, timeout)
+    }
+
+    pub fn create_block_generator_at_sp(
+        &self,
+        constants: &ConsensusConstants,
+        height: u32,
+        previous_tx_height: u32,
+        timeout: Duration,
+    ) -> Option<BlockTransactions> {
         self.peak?;
-        let block_overhead = QUOTE_BYTES * constants.cost_per_byte + QUOTE_EXECUTION_COST;
+        let flags = BlockGeneratorFlags::for_block(constants, height, previous_tx_height);
+        let rules_height = mempool_execution_height(constants, height, previous_tx_height);
+        let quote_execution_cost = if flags.interned_spend_list {
+            0
+        } else {
+            QUOTE_EXECUTION_COST
+        };
+        let block_overhead = if flags.interned_spend_list {
+            0
+        } else {
+            QUOTE_BYTES * constants.cost_per_byte + QUOTE_EXECUTION_COST
+        };
         let max_cost = constants.max_block_cost_clvm.saturating_sub(block_overhead);
         let start = Instant::now();
 
@@ -1655,6 +1720,15 @@ impl Mempool {
         let mut skipped_items: usize = 0;
         let mut coin_spends: Vec<CoinSpend> = Vec::new();
         let mut sigs: Vec<Bytes96> = Vec::new();
+        let mut falcon_signatures = HashMap::new();
+        let mut falcon_count = 0usize;
+        #[cfg(feature = "labrador")]
+        let mut wallet_evidence = dg_xch_core::signatures::labrador::Evidence::default();
+        #[cfg(feature = "labrador")]
+        let wallet_zk = constants.falcon_aggregation
+            == Some(dg_xch_core::signatures::labrador::LabradorProfile::Packed11ZkV2);
+        #[cfg(feature = "labrador")]
+        let mut wallet_bytes = 0usize;
         let mut additions: Vec<Coin> = Vec::new();
         let mut removals: Vec<Coin> = Vec::new();
         // Dedup state: coin id -> (solution bytes, per-spend cost) of the first-selected spend of
@@ -1665,9 +1739,48 @@ impl Mempool {
         let mut ff_state: HashMap<Bytes32, UnspentLineageInfo> = HashMap::new();
 
         for item in self.items_by_fee() {
+            // A candidate's signage point can precede the current mempool transaction peak.
+            if !self.accepts_amount_encoding(item.conds.amount_encoding, rules_height) {
+                continue;
+            }
+            if !constants.signature_profile.is_bls()
+                && falcon_count + item.conds.falcon_signatures.len()
+                    > dg_xch_core::signatures::falcon_block::MAX_TRANSACTION_SIGNATURES
+            {
+                continue;
+            }
+            #[cfg(feature = "labrador")]
+            if wallet_zk {
+                let auth = item.bundle.authorization.as_ref()?;
+                let proofs = match &auth.labrador {
+                    Some(bytes) => {
+                        dg_xch_core::signatures::labrador::evidence_stats(
+                            item.conds.falcon_signatures.len(),
+                            bytes,
+                        )
+                        .ok()?
+                        .0
+                    }
+                    None => 0,
+                };
+                // Bound the composed proof before committing any selection state.
+                // This estimate includes per-occurrence indices and group framing.
+                let size = auth
+                    .labrador
+                    .as_ref()
+                    .map_or(auth.transactions.len() * 666, Vec::len)
+                    + item.conds.falcon_signatures.len() * 2
+                    + 16;
+                if wallet_evidence.proof_count() + proofs
+                    > dg_xch_core::signatures::labrador::MAX_ZK_PROOFS
+                    || wallet_bytes + size > 1024 * 1024 - 8192
+                {
+                    continue;
+                }
+            }
             // The wall-clock budget for the whole selection.
             if start.elapsed() >= timeout {
-                info!("block assembly: timeout reached, stopping selection");
+                debug!("block assembly: timeout reached, stopping selection");
                 break;
             }
             // The fee sum must stay a representable coin amount.
@@ -1684,8 +1797,12 @@ impl Mempool {
                 .bundle_coin_spends
                 .iter()
                 .any(|b| b.eligible_for_dedup || b.supports_fast_forward());
-            let processed = if item.bundle_coin_spends.is_empty() {
-                // No per-spend metadata (test-synthesized conditions): plain assembly.
+            let processed = if item.bundle_coin_spends.is_empty()
+                || !constants.signature_profile.is_bls()
+            {
+                // Falcon witnesses bind exact coin/condition occurrences, so
+                // fast-forwarding or deduplication cannot rewrite their spends.
+                // The same path covers test items without per-spend metadata.
                 ProcessedItem {
                     unique_spends: item.bundle.coin_spends.clone(),
                     unique_additions: additions_for_conditions(&item.conds, &[]),
@@ -1695,7 +1812,7 @@ impl Mempool {
                 }
             } else if skipped_items >= PRIORITY_TX_THRESHOLD {
                 if has_special {
-                    info!(
+                    debug!(
                         "block assembly: skipping dedup/FF item past priority threshold item={}",
                         item.name
                     );
@@ -1717,15 +1834,15 @@ impl Mempool {
                     new_dedup: Vec::new(),
                 }
             } else {
-                match process_item_spends(item, &dedup_spends, &ff_state, constants, height) {
+                match process_item_spends(item, &dedup_spends, &ff_state, constants, rules_height) {
                     Ok(processed) => processed,
                     Err(ProcessError::SkipDedup(why)) => {
                         // Not counted against the skip budget.
-                        info!("block assembly: dedup skip item={} why={}", item.name, why);
+                        debug!("block assembly: dedup skip item={} why={}", item.name, why);
                         continue;
                     }
                     Err(ProcessError::Failed(why)) => {
-                        info!(
+                        debug!(
                             "block assembly: item failed dedup/FF processing item={} why={}",
                             item.name, why
                         );
@@ -1747,9 +1864,7 @@ impl Mempool {
             let item_plain_byte_cost = if processed.unique_spends.is_empty() {
                 0
             } else {
-                (spend_bundle_generator_length(&processed.unique_spends) as u64)
-                    .saturating_sub(QUOTE_BYTES)
-                    .saturating_mul(constants.cost_per_byte)
+                spend_bundle_byte_cost(&processed.unique_spends, &flags, constants).ok()?
             };
             let item_exec_cond = item_cost.saturating_sub(item_plain_byte_cost);
             // Fit decision. The 6,000-spend cap is hard. For cost: if the PLAIN sum fits, the
@@ -1765,14 +1880,22 @@ impl Mempool {
                     Vec::with_capacity(coin_spends.len() + processed.unique_spends.len());
                 tentative.extend(coin_spends.iter().cloned());
                 tentative.extend(processed.unique_spends.iter().cloned());
-                match compressed_solution_generator_from_coin_spends(&tentative) {
-                    Ok(program) => {
-                        let byte_cost =
-                            (program.as_ref().len() as u64).saturating_mul(constants.cost_per_byte);
+                let storage_cost = if flags.interned_spend_list {
+                    spend_bundle_byte_cost(&tentative, &flags, constants)
+                        .map_err(|e| format!("{e:?}"))
+                } else {
+                    compressed_solution_generator_from_coin_spends(&tentative)
+                        .map(|program| {
+                            (program.as_ref().len() as u64).saturating_mul(constants.cost_per_byte)
+                        })
+                        .map_err(|e| format!("{e:?}"))
+                };
+                match storage_cost {
+                    Ok(byte_cost) => {
                         // block_cost = compressed byte cost + quote-execution + Σ exec/cond
                         // costs, compared to the FULL block budget.
                         let total = byte_cost
-                            .saturating_add(QUOTE_EXECUTION_COST)
+                            .saturating_add(quote_execution_cost)
                             .saturating_add(exec_cond_sum)
                             .saturating_add(item_exec_cond);
                         total <= constants.max_block_cost_clvm
@@ -1799,6 +1922,52 @@ impl Mempool {
             removals.extend(processed.unique_spends.iter().map(|cs| cs.coin));
             coin_spends.extend(processed.unique_spends);
             sigs.push(item.bundle.aggregated_signature);
+            if !constants.signature_profile.is_bls() {
+                falcon_count += item.conds.falcon_signatures.len();
+                let auth = item.bundle.authorization.as_ref()?;
+                if auth.genesis != constants.genesis_challenge || !auth.header.is_empty() {
+                    return None;
+                }
+                #[cfg(feature = "labrador")]
+                if wallet_zk {
+                    wallet_evidence
+                        .add(
+                            &item
+                                .conds
+                                .falcon_signatures
+                                .iter()
+                                .map(|c| c.requirement())
+                                .collect::<Vec<_>>(),
+                            auth.transaction_witness().ok()?,
+                        )
+                        .ok()?;
+                    wallet_bytes += auth
+                        .labrador
+                        .as_ref()
+                        .map_or(auth.transactions.len() * 666, Vec::len)
+                        + item.conds.falcon_signatures.len() * 2
+                        + 16;
+                }
+                if auth.labrador.is_none() {
+                    if auth.transactions.len() != item.conds.falcon_signatures.len() {
+                        return None;
+                    }
+                    for (condition, signature) in
+                        item.conds.falcon_signatures.iter().zip(&auth.transactions)
+                    {
+                        if falcon_signatures
+                            .insert((condition.coin_id, condition.condition_index), *signature)
+                            .is_some()
+                        {
+                            return None;
+                        }
+                    }
+                } else if constants.falcon_aggregation
+                    != Some(dg_xch_core::signatures::labrador::LabradorProfile::Packed11ZkV2)
+                {
+                    return None;
+                }
+            }
             additions.extend(processed.unique_additions);
             cost_sum = new_cost_sum;
             exec_cond_sum = exec_cond_sum.saturating_add(item_exec_cond);
@@ -1822,19 +1991,16 @@ impl Mempool {
         // subtree-deduplicated. Same program as the plain form (identical run output, conditions,
         // tree hash), fewer bytes — so the re-run cost below is the compressed byte cost and the
         // block packs more transactions.
-        let program = match compressed_solution_generator_from_coin_spends(&coin_spends) {
+        let encoded = if flags.interned_spend_list {
+            interned_solution_generator_from_coin_spends(&coin_spends)
+        } else {
+            compressed_solution_generator_from_coin_spends(&coin_spends)
+        };
+        let program = match encoded {
             Ok(program) => program,
             Err(e) => {
                 // The spends were parsed at admission; a serialize failure here is a bug.
                 warn!("block assembly: generator serialization failed: {e:?}");
-                return None;
-            }
-        };
-        // The included items' aggregate signatures combined.
-        let aggregated_signature = match aggregate_signatures(sigs.iter()) {
-            Ok(sig) => sig,
-            Err(e) => {
-                warn!("block assembly: signature aggregation failed: {e}");
                 return None;
             }
         };
@@ -1845,7 +2011,7 @@ impl Mempool {
             generator_refs: Vec::new(),
             constants: *constants,
             height,
-            flags: BlockGeneratorFlags::for_height(constants, height),
+            flags: flags.clone(),
         });
         let conds = match rerun {
             Ok(conds) => conds,
@@ -1865,7 +2031,95 @@ impl Mempool {
             );
             return None;
         }
-        info!(
+        let authorization = if constants.signature_profile.is_bls() {
+            Default::default()
+        } else if constants.falcon_aggregation
+            == Some(dg_xch_core::signatures::labrador::LabradorProfile::Packed11ZkV2)
+        {
+            #[cfg(feature = "labrador")]
+            {
+                let requirements = conds
+                    .falcon_signatures
+                    .iter()
+                    .map(|c| c.requirement())
+                    .collect::<Vec<_>>();
+                let auth = wallet_evidence
+                    .finish(constants.genesis_challenge, &requirements)
+                    .ok()?;
+                dg_xch_core::consensus::block_generator::validate_block_authorization(
+                    &conds,
+                    &auth.transaction_witness().ok()?,
+                    constants,
+                )
+                .ok()?;
+                auth.into()
+            }
+            #[cfg(not(feature = "labrador"))]
+            {
+                return None;
+            }
+        } else {
+            let signatures = conds
+                .falcon_signatures
+                .iter()
+                .map(|c| falcon_signatures.remove(&(c.coin_id, c.condition_index)))
+                .collect::<Option<Vec<_>>>()?;
+            if !falcon_signatures.is_empty() {
+                return None;
+            }
+            dg_xch_core::consensus::block_generator::validate_block_authorization(
+                &conds,
+                &dg_xch_core::signatures::AuthorizationWitness::FalconDirect(&signatures),
+                constants,
+            )
+            .ok()?;
+            #[allow(unused_mut)]
+            let mut auth = dg_xch_core::signatures::extension::FalconAuthorization {
+                genesis: constants.genesis_challenge,
+                header: Vec::new(),
+                transactions: signatures,
+                labrador: None,
+            };
+            #[cfg(feature = "labrador")]
+            if let Some(profile) = constants.falcon_aggregation {
+                use dg_xch_core::signatures::labrador::{self, Aggregation};
+                let requirements = conds
+                    .falcon_signatures
+                    .iter()
+                    .map(|c| c.requirement())
+                    .collect::<Vec<_>>();
+                match labrador::prepare(
+                    profile,
+                    constants.genesis_challenge,
+                    &requirements,
+                    &auth.transactions,
+                ) {
+                    Aggregation::Pending => return None,
+                    Aggregation::Direct => {}
+                    Aggregation::Proof(proof) => {
+                        auth.transactions.clear();
+                        auth.labrador = Some(proof);
+                    }
+                }
+            }
+            auth.into()
+        };
+        // The included items' aggregate signatures combined.
+        let aggregated_signature = if constants.signature_profile.is_bls() {
+            match aggregate_signatures(sigs.iter()) {
+                Ok(sig) => sig,
+                Err(e) => {
+                    warn!("block assembly: signature aggregation failed: {e}");
+                    return None;
+                }
+            }
+        } else {
+            dg_xch_core::signatures::falcon_condition::transaction_reference(
+                constants.genesis_challenge,
+                &conds.falcon_signatures,
+            )
+        };
+        debug!(
             "block assembly: {} spends, {} additions, cost {}, fees {}",
             coin_spends.len(),
             additions.len(),
@@ -1873,6 +2127,8 @@ impl Mempool {
             fee_sum
         );
         Some(BlockTransactions {
+            interned_spend_list: flags.interned_spend_list,
+            authorization,
             program,
             block_refs: Vec::new(),
             additions,
@@ -1897,7 +2153,7 @@ impl Mempool {
         timestamp: u64,
         spent: &[Bytes32],
     ) -> Result<NewPeakResult, MempoolError> {
-        self.peak = Some((height, timestamp));
+        let obsolete_signatures = self.update_peak(height, timestamp);
         // Expiry sweep first (`assert_before_seconds <= timestamp OR assert_before_height <=
         // block_height`) on the EFFECTIVE bounds computed at admission.
         let expired_names: Vec<Bytes32> = self
@@ -1935,7 +2191,7 @@ impl Mempool {
             let Some(owners) = self.by_coin.get(spend) else {
                 continue;
             };
-            for owner in owners.clone() {
+            for &owner in owners {
                 if to_remove.contains(&owner) {
                     continue;
                 }
@@ -2049,13 +2305,19 @@ impl Mempool {
                 owners.push(owner);
             }
         }
-        let dropped = to_remove.len();
+        let dropped = obsolete_signatures + to_remove.len();
+        let mut seen_changed = false;
         for name in &to_remove {
             // A block-included item leaves the seen cache too, so a reorg can resubmit it.
-            self.remove_seen(name);
+            seen_changed |= self.seen.remove(name);
             // BLOCK_INCLUSION removal: pure bookkeeping, NO `remove_tx` — these items are fed to
             // the estimator as confirmations below.
             self.remove_inner(name);
+        }
+        if seen_changed {
+            // Compact the FIFO once for the whole block, not once per included
+            // transaction. Retaining the existing order preserves FIFO eviction.
+            self.seen_order.retain(|name| self.seen.contains(name));
         }
         // Feed the fee estimator this block's confirmations. Runs even for an empty `included`
         // so the tracker's block history / decay advances in lock-step with the chain.

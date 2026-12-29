@@ -58,8 +58,8 @@ impl ProofHashing {
         }
     }
 
-    /// `g(x)`: an x value's `match_info`. Testnet plots fold in a constant so they cannot be farmed
-    /// on mainnet.
+    /// Computes the `match_info` for x. Only legacy testnet plots apply the XOR mask.
+    /// Grouped plots use the same hash on every network.
     #[must_use]
     pub fn g(&self, x: u32) -> u32 {
         let x = if self.params.is_testnet() {
@@ -148,7 +148,8 @@ impl ProofHashing {
     #[must_use]
     pub fn challenge_with_plot_id_hash(&self, challenge: Bytes32) -> [u32; 8] {
         let challenge_words = words_from_bytes32(challenge);
-        hash_block_256(&block_with_plot_id(self.params.plot_id(), &challenge_words))
+        let group = self.params.group_id().unwrap_or(self.params.plot_id());
+        hash_block_256(&block_with_plot_id(group, &challenge_words))
     }
 
     /// One 64 bit challenge per chain link, produced by re-hashing the previous digest back into

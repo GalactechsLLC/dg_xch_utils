@@ -26,6 +26,7 @@ fn ses_chain(n: usize, tag: u8) -> Vec<SubEpochSummary> {
         rc[31] = u8::try_from(i).expect("small fixture");
         rc[30] = 0x5e;
         let s = SubEpochSummary {
+            challenge_merkle_root: None,
             prev_subepoch_summary_hash: prev,
             reward_chain_hash: Bytes32::from(rc),
             num_blocks_overflow: 0,
@@ -207,4 +208,16 @@ async fn empty_store_or_trivial_summaries_are_unknown() {
             .expect("fork point"),
         WpForkPoint::Unknown
     );
+}
+
+// A node that has confirmed only part of the first sub-epoch has no summary of its own. The
+// walk reaches genesis, so the fork point is genesis and the sync can proceed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chain_inside_its_first_sub_epoch_forks_at_genesis() {
+    let received = ses_chain(8, 0xaa);
+    let store = store_with_local_summaries(&[], 5).await;
+    let fork = wp_fork_point(store.as_ref(), &received, SUB_EPOCH_BLOCKS)
+        .await
+        .expect("fork point");
+    assert_eq!(fork, WpForkPoint::NoForkDetected { conservative: 0 });
 }

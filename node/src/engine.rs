@@ -18,11 +18,12 @@ use dg_xch_core::consensus::block_generator::{
     BlockGeneratorFlags, BlockGeneratorInput, CoinSpendContext, ConditionValidationContext,
     GeneratorReference, MAX_SPENDS_PER_BLOCK, additions_for_conditions, canonical_additions_root,
     canonical_removals_root, hints_for_conditions, removals_for_conditions,
-    transactions_generator_refs_root, transactions_generator_root, transactions_info_hash,
-    validate_block_conditions,
+    transactions_generator_refs_root, transactions_generator_root,
+    transactions_generator_root_for_flags, transactions_info_hash,
+    validate_block_conditions_for_chain,
 };
 use dg_xch_core::consensus::block_header_validation::{
-    ValidationState, validate_pospace_and_get_required_iters,
+    ProofValidationContext, ValidationState, required_iters_with_context,
 };
 use dg_xch_core::consensus::coinbase::{create_farmer_coin, create_pool_coin};
 use dg_xch_core::consensus::constants::ConsensusConstants;
@@ -31,14 +32,16 @@ use dg_xch_core::consensus::difficulty_adjustment::{
     consensus_walk_window, difficulty_record_depth, get_next_sub_slot_iters_and_difficulty,
 };
 use dg_xch_core::consensus::full_block_to_block_record::header_block_to_sub_block_record;
-use dg_xch_core::consensus::make_sub_epoch_summary::make_sub_epoch_summary;
+use dg_xch_core::consensus::make_sub_epoch_summary::make_sub_epoch_summary_for_trigger;
 use dg_xch_core::consensus::pot_iterations::is_overflow_block;
 use dg_xch_core::errors::ChiaError;
+use dg_xch_core::signatures::AuthorizationWitness;
 use dg_xch_core::traits::SizedBytes;
 use dg_xch_core::utils::hash_256;
 use dg_xch_stores::types::BlockStatus;
 use dg_xch_stores::{BatchHandle, BlockStore, CoinStore};
 use log::debug;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 // Out-of-span generator seeds live in a plain `HashMap<u32, SerializedProgram>` on the engine
@@ -51,6 +54,61 @@ use std::collections::{HashMap, HashSet};
 // heights are never confirmed, so they have no confirm-time drain — the per-window clear is their
 // removal point. (A prior FIFO-cap design bounded retention but could evict a still-needed ref
 // mid-window, walling the node with GeneratorRefHasNoGenerator; the per-window clear cannot.)
+
+/// Resolve the public generator fork rules at signage from cached or confirmed ancestors.
+/// Outside a transition window, the candidate height selects the same rules without I/O.
+pub async fn generator_rule_height<F>(
+    c: &ConsensusConstants,
+    block: &FullBlock,
+    mut lookup: impl FnMut(Bytes32) -> F,
+) -> Result<u32, NodeError>
+where
+    F: std::future::Future<Output = Result<Option<BlockRecord>, NodeError>>,
+{
+    let height = block.height();
+    let near_transition = [
+        c.soft_fork8_height,
+        c.soft_fork9_height,
+        c.chia_hf2_height(),
+    ]
+    .into_iter()
+    .any(|at| {
+        at > 0
+            && height
+                .checked_sub(at)
+                .is_some_and(|distance| distance < c.sub_epoch_blocks)
+    });
+    if !c.uses_chia_pos2_at(height) || !near_transition {
+        return Ok(height);
+    }
+    let sp = block.reward_chain_block.signage_point_index;
+    let overflow = dg_xch_core::consensus::pot_iterations::is_overflow_block(c, sp)?;
+    let mut slots = block.finished_sub_slots.len();
+    let mut hash = block.prev_header_hash();
+    while hash != c.genesis_challenge {
+        let record = lookup(hash).await?.ok_or_else(|| {
+            NodeError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("missing pre-signage transaction ancestor {hash}"),
+            ))
+        })?;
+        if record.height == 0
+            || (record.is_transaction_block()
+                && dg_xch_core::consensus::get_block_challenge::is_infused_before_sp(
+                    c,
+                    record.signage_point_index,
+                    sp,
+                    slots,
+                    overflow,
+                )?)
+        {
+            return Ok(record.height);
+        }
+        slots += usize::from(record.first_in_sub_slot());
+        hash = record.prev_hash;
+    }
+    Ok(0)
+}
 
 /// The expensive PURE half of body validation (CLVM generator run + BLS aggregate verify),
 /// precomputed off-thread by the window pipeline and bound to its block inputs and constants.
@@ -68,6 +126,7 @@ struct BodyIdentity {
     transactions_info_hash: Bytes32,
     generator_root: Bytes32,
     generator_refs_root: Bytes32,
+    version: u8,
     constants: ConsensusConstants,
 }
 
@@ -77,11 +136,11 @@ impl BodyIdentity {
             NodeError::Invalid("transaction block missing transactions_info".into())
         })?;
         let generator = block
-            .transactions_generator
-            .as_ref()
+            .generator_program()
             .ok_or_else(|| NodeError::Invalid("no generator to precompute".into()))?;
         Ok(Self {
             header_hash: block.header_hash()?,
+            version: block.version,
             height: block.height(),
             transactions_info_hash: transactions_info_hash(info)?,
             generator_root: transactions_generator_root(generator),
@@ -114,6 +173,17 @@ impl PrecomputedBody {
     }
 }
 
+fn records_with_previous<'a>(
+    records: &'a HashMap<Bytes32, BlockRecord>,
+    previous: &BlockRecord,
+) -> Cow<'a, HashMap<Bytes32, BlockRecord>> {
+    let mut view = Cow::Borrowed(records);
+    if records.get(&previous.header_hash) != Some(previous) {
+        view.to_mut().insert(previous.header_hash, previous.clone());
+    }
+    view
+}
+
 fn generator_refs_digest(refs: &[GeneratorReference]) -> Bytes32 {
     let mut bytes = Vec::with_capacity(refs.len() * 40);
     for reference in refs {
@@ -130,7 +200,7 @@ fn generator_refs_digest(refs: &[GeneratorReference]) -> Bytes32 {
 /// construction site, no drift.
 ///
 /// # Errors
-/// As `ConsensusPrimitives::run_block_generator` / `verify_block_aggregate_signature`.
+/// As `ConsensusPrimitives::run_block_generator` / `verify_block_authorization`.
 pub fn run_body_expensive<P: ConsensusPrimitives>(
     primitives: &P,
     constants: &ConsensusConstants,
@@ -138,7 +208,28 @@ pub fn run_body_expensive<P: ConsensusPrimitives>(
     generator_refs: &[GeneratorReference],
     verify_sig: bool,
 ) -> Result<(SpendBundleConditions, bool), NodeError> {
-    let Some(generator) = block.transactions_generator.clone() else {
+    let bound = primitives.for_block(block, constants)?;
+    let primitives = bound.as_ref().unwrap_or(primitives);
+    let flags = BlockGeneratorFlags::for_block_version(constants, block.height(), block.version);
+    run_body_with_flags(
+        primitives,
+        constants,
+        block,
+        generator_refs,
+        verify_sig,
+        flags,
+    )
+}
+
+fn run_body_with_flags<P: ConsensusPrimitives>(
+    primitives: &P,
+    constants: &ConsensusConstants,
+    block: &FullBlock,
+    generator_refs: &[GeneratorReference],
+    verify_sig: bool,
+    flags: BlockGeneratorFlags,
+) -> Result<(SpendBundleConditions, bool), NodeError> {
+    let Some(generator) = block.generator_program().cloned() else {
         return Err(NodeError::Invalid("no generator to precompute".into()));
     };
     let ti = block
@@ -148,16 +239,21 @@ pub fn run_body_expensive<P: ConsensusPrimitives>(
     let input = BlockGeneratorInput {
         transactions_generator: generator,
         generator_refs: generator_refs.to_vec(),
-        constants: *constants,
+        constants: ConsensusConstants {
+            max_block_cost_clvm: constants.max_block_cost_clvm.min(ti.cost),
+            ..*constants
+        },
         height: block.height(),
-        // The CLVM flag ladder keys off the block's OWN height — mainnet 5,496,002 validates
-        // with post-fork cost accounting while its prev tx block is pre-fork.
-        flags: BlockGeneratorFlags::for_height(constants, block.height()),
+        flags,
     };
     let conds = primitives.run_block_generator(&input)?;
     let mut verified = false;
     if verify_sig {
-        primitives.verify_block_aggregate_signature(&conds, &ti.aggregated_signature, constants)?;
+        primitives.verify_block_authorization(
+            &conds,
+            &AuthorizationWitness::BlsAggregate(&ti.aggregated_signature),
+            constants,
+        )?;
         verified = true;
     }
     Ok((conds, verified))
@@ -171,10 +267,37 @@ pub fn validate_unfinished_block_body<P: ConsensusPrimitives>(
     height: u32,
     prev_tx_height: u32,
 ) -> Result<Option<SpendBundleConditions>, NodeError> {
+    validate_unfinished_block_body_at_sp(
+        primitives,
+        constants,
+        block,
+        generator_refs,
+        height,
+        prev_tx_height,
+        prev_tx_height,
+    )
+}
+
+/// Validate using the separate transaction heights at the signage point and at infusion.
+pub fn validate_unfinished_block_body_at_sp<P: ConsensusPrimitives>(
+    primitives: &P,
+    constants: &ConsensusConstants,
+    block: &UnfinishedBlock,
+    generator_refs: &[GeneratorReference],
+    height: u32,
+    prev_tx_height: u32,
+    pre_sp_height: u32,
+) -> Result<Option<SpendBundleConditions>, NodeError> {
+    if !block.has_valid_generator_fields()
+        || block.version != u8::from(constants.chia_hf2_active(pre_sp_height))
+    {
+        return Err(ChiaError::InvalidBlockVersion.into());
+    }
     let Some(ti) = block.transactions_info.as_ref() else {
         // Non-transaction unfinished block: reject a generator or a foliage transaction block
         // that should not be there.
-        if block.transactions_generator.is_some() {
+        if block.generator_program().is_some() || !block.transactions_generator_ref_list.is_empty()
+        {
             return Err(ChiaError::InvalidTransactionsGeneratorHash.into());
         }
         if block.foliage_transaction_block.is_some() {
@@ -194,7 +317,7 @@ pub fn validate_unfinished_block_body<P: ConsensusPrimitives>(
     // SF9 body rules key on the PREVIOUS transaction block's height, the OPPOSITE keying from
     // the CLVM flag ladder's own-height rule.
     let sf9 = prev_tx_height >= constants.soft_fork9_height;
-    let Some(generator) = block.transactions_generator.clone() else {
+    let Some(generator) = block.generator_program().cloned() else {
         // Empty transaction block: zeroed generator root, empty ref list, zero cost, and the
         // aggregate signature verifies over the empty spend set. conds stays None.
         if ti.generator_root != Bytes32::default() {
@@ -211,7 +334,11 @@ pub fn validate_unfinished_block_body<P: ConsensusPrimitives>(
             return Err(ChiaError::InvalidBlockCost.into());
         }
         let empty = SpendBundleConditions::default();
-        primitives.verify_block_aggregate_signature(&empty, &ti.aggregated_signature, constants)?;
+        primitives.verify_block_authorization(
+            &empty,
+            &AuthorizationWitness::BlsAggregate(&ti.aggregated_signature),
+            constants,
+        )?;
         return Ok(None);
     };
     // TOO_MANY_GENERATOR_REFS: generator back-reference lists are banned past SF9, checked
@@ -221,7 +348,8 @@ pub fn validate_unfinished_block_body<P: ConsensusPrimitives>(
     }
     // Structural identity BEFORE the expensive run: the generator and ref-list roots must match
     // the transactions_info the foliage committed to.
-    if transactions_generator_root(&generator) != ti.generator_root {
+    let flags = BlockGeneratorFlags::for_block(constants, height, pre_sp_height);
+    if transactions_generator_root_for_flags(&generator, &flags, constants)? != ti.generator_root {
         return Err(ChiaError::InvalidTransactionsGeneratorHash.into());
     }
     let refs_root = transactions_generator_refs_root(&block.transactions_generator_ref_list)?;
@@ -238,7 +366,7 @@ pub fn validate_unfinished_block_body<P: ConsensusPrimitives>(
         height,
         // The CLVM flag ladder keys on the block's OWN height — from the
         // UNCLAMPED constants' fork heights (the clamp only narrows the cost budget).
-        flags: BlockGeneratorFlags::for_height(constants, height),
+        flags,
     };
     let conds = primitives.run_block_generator(&input)?;
     // Rule 9 (INVALID_BLOCK_COST): the claimed cost must be exact. Rule 7
@@ -248,7 +376,7 @@ pub fn validate_unfinished_block_body<P: ConsensusPrimitives>(
     }
     // SF9 (INVALID_TRANSACTIONS_GENERATOR_ENCODING): canonical CLVM serialization, checked after
     // the cost comparison.
-    if sf9 && !is_canonical_serialization(generator.as_ref()) {
+    if sf9 && block.version == 0 && !is_canonical_serialization(generator.as_ref()) {
         return Err(ChiaError::ComplexGeneratorReceived.into());
     }
     // SF9 (TOO_MANY_SPENDS): at most 6,000 spends per block.
@@ -256,7 +384,11 @@ pub fn validate_unfinished_block_body<P: ConsensusPrimitives>(
         return Err(ChiaError::TooManySpends.into());
     }
     // The signature set is aggregate-verified here as well.
-    primitives.verify_block_aggregate_signature(&conds, &ti.aggregated_signature, constants)?;
+    primitives.verify_block_authorization(
+        &conds,
+        &AuthorizationWitness::BlsAggregate(&ti.aggregated_signature),
+        constants,
+    )?;
     Ok(Some(conds))
 }
 
@@ -277,6 +409,11 @@ pub struct BlockDelta {
     // coin store in the SAME batch as the deltas (`CoinStore::apply_hints_in`). Empty for a
     // non-transaction / hintless block.
     pub hints: Vec<(Bytes32, Bytes32)>,
+    // What the farmer of this block signed: the unfinished reward block the foliage block data
+    // names, and the digest of that foliage block data. Infusion changes neither, so they tie a
+    // finished block back to the unfinished block it was made from.
+    pub unfinished_reward_hash: Bytes32,
+    pub foliage_block_data_hash: Bytes32,
 }
 
 // The fork view for coin-store body validation: the coin additions/removals of every UNAPPLIED
@@ -377,6 +514,8 @@ pub struct Engine<S, P> {
     constants: ConsensusConstants,
     cache: BlockRecordCache,
     pending: HashMap<Bytes32, BlockDelta>,
+    mmr_states: HashMap<Bytes32, dg_xch_core::consensus::header_mmr::HeaderMmr>,
+    mmr_order: std::collections::VecDeque<Bytes32>,
     // Generators of STAGED (not yet confirmed) window blocks, by height — the ref-resolution
     // overlay for in-window generator back-references. Inserted at stage, drained at confirm;
     // bounded by the window size.
@@ -433,6 +572,8 @@ where
             cache: BlockRecordCache::new(consensus_walk_window(&constants)),
             constants,
             pending: HashMap::new(),
+            mmr_states: HashMap::new(),
+            mmr_order: Default::default(),
             staged_generators: HashMap::new(),
             summary_chain: Vec::new(),
             seed_generators: HashMap::new(),
@@ -671,6 +812,9 @@ where
         self.store
             .persist_prepared_archive_in(&mut batch, prepared)
             .await?;
+        for (delta, _, _, _) in staged {
+            self.persist_mmr_checkpoint(delta, &mut batch).await?;
+        }
         Ok(batch)
     }
 
@@ -746,7 +890,7 @@ where
             }
         }
         self.cache.insert(delta.record.clone());
-        if let Some(g) = &block.transactions_generator {
+        if let Some(g) = block.generator_program() {
             self.staged_generators.insert(delta.height, g.clone());
         }
         // Fork-view overlay: the NEXT window blocks validate their removals against this
@@ -1169,6 +1313,11 @@ where
         }
     }
 
+    /// Replace a per-block immutable authorization context between validations.
+    pub fn replace_primitives(&mut self, primitives: P) {
+        self.primitives = primitives;
+    }
+
     #[must_use]
     pub fn primitives(&self) -> &P {
         &self.primitives
@@ -1211,6 +1360,16 @@ where
         vdf_sink: Option<&crate::header::HeaderSink>,
         pre: Option<PrecomputedBody>,
     ) -> Result<Option<BlockDelta>, NodeError> {
+        if let Some(bound) = self.primitives.for_block(block, &self.constants)? {
+            self.primitives = bound;
+        }
+        if self.primitives.signature_profile() != self.constants.signature_profile
+            || !self.primitives.check_block_context(block)
+        {
+            return Err(NodeError::Invalid(
+                "wrong signature profile or missing block authorization context".into(),
+            ));
+        }
         let pre = pre.filter(|body| body.matches(block, &self.constants));
         let header_hash = block.header_hash()?;
         if !self
@@ -1301,11 +1460,30 @@ where
                 )));
             }
         }
+        let rule_height = self.generator_rule_height(block).await?;
+        let active = self.constants.chia_hf2_active(rule_height);
+        if !block.has_valid_generator_fields() || block.version != u8::from(active) {
+            return Err(ChiaError::InvalidBlockVersion.into());
+        }
+        if !block.is_transaction_block()
+            && (block.generator_program().is_some()
+                || block.transactions_info.is_some()
+                || !block.transactions_generator_ref_list.is_empty())
+        {
+            return Err(NodeError::Invalid("NOT_BLOCK_BUT_HAS_DATA".into()));
+        }
         // Body validation: the pure half (generator/sig/roots-of-generator identity) in
         // `validate_body`, then the coin-store-backed half (body rules 3, 5, 10-21) — both
         // BEFORE record derivation, keeping the engine's body-first rejection order.
         let (conds, additions, removals) = if block.is_transaction_block() {
-            let out = self.validate_body(block, &generator_refs, prev_tx, pre)?;
+            let out = self.validate_body(
+                &self.primitives,
+                block,
+                &generator_refs,
+                prev_tx,
+                rule_height,
+                pre,
+            )?;
             self.validate_body_coin_rules(block, out.0.as_ref(), &out.1, &out.2, prev_tx)
                 .await?;
             out
@@ -1347,12 +1525,146 @@ where
             }
             Err(e) => return Err(e),
         };
+        if self.constants.uses_chia_hf2() && block.height() >= self.constants.chia_hf2_height() {
+            if block.version == 1
+                && block.reward_chain_block.header_mmr_root
+                    != self
+                        .mmr_root_for_sp(
+                            block.prev_header_hash(),
+                            record.sp_total_iters(&self.constants)?,
+                        )
+                        .await?
+            {
+                return Err(ChiaError::InvalidHeaderMmrRoot.into());
+            }
+            let mut state = self.mmr_through(block.prev_header_hash()).await?;
+            state.append(
+                header_hash,
+                dg_xch_core::consensus::header_mmr::coin_commitments_root(
+                    &removals,
+                    additions.iter().filter(|c| !c.coinbase).map(|c| c.coin),
+                )?,
+            );
+            self.remember_mmr(header_hash, state);
+        }
         let delta = self.derive_delta(block, record, conds, additions, removals)?;
         Ok(Some(delta))
     }
 
     fn is_record_miss(e: &NodeError) -> bool {
         matches!(e, NodeError::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    fn remember_mmr(
+        &mut self,
+        hash: Bytes32,
+        state: dg_xch_core::consensus::header_mmr::HeaderMmr,
+    ) {
+        if self.mmr_states.insert(hash, state).is_none() {
+            self.mmr_order.push_back(hash);
+            if self.mmr_order.len() > self.cache.capacity()
+                && let Some(old) = self.mmr_order.pop_front()
+            {
+                self.mmr_states.remove(&old);
+            }
+        }
+    }
+
+    async fn mmr_through(
+        &mut self,
+        mut hash: Bytes32,
+    ) -> Result<dg_xch_core::consensus::header_mmr::HeaderMmr, NodeError> {
+        use dg_xch_core::consensus::header_mmr::{HeaderMmr, coin_commitments_root};
+        let mut missing = Vec::new();
+        let first = self.constants.chia_hf2_height();
+        let mut state = loop {
+            if hash == self.constants.genesis_challenge {
+                break HeaderMmr::default();
+            }
+            if let Some(peaks) = self.mmr_states.get(&hash) {
+                break peaks.clone();
+            }
+            let record = self.record_for_walk(&hash).await?.ok_or_else(|| {
+                NodeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("missing MMR record {hash}"),
+                ))
+            })?;
+            if record.height < first {
+                break HeaderMmr::default();
+            }
+            if record.height.is_multiple_of(256)
+                && let Some(bytes) = self.store.get_mmr_checkpoint(&hash).await?
+            {
+                break HeaderMmr::restore(u64::from(record.height - first) + 1, &bytes)?;
+            }
+            missing.push(hash);
+            if record.height == first {
+                break HeaderMmr::default();
+            }
+            hash = record.prev_hash;
+        };
+        for hash in missing.into_iter().rev() {
+            let delta = if let Some(delta) = self
+                .staged_deltas
+                .get(&hash)
+                .or_else(|| self.pending.get(&hash))
+            {
+                std::borrow::Cow::Borrowed(delta)
+            } else {
+                std::borrow::Cow::Owned(self.delta_from_store(&hash).await?)
+            };
+            let root = coin_commitments_root(
+                &delta.removals,
+                delta
+                    .additions
+                    .iter()
+                    .filter(|coin| !coin.coinbase)
+                    .map(|coin| coin.coin),
+            )?;
+            state.append(hash, root);
+            self.remember_mmr(hash, state.clone());
+        }
+        Ok(state)
+    }
+
+    /// Commit to the branch's blocks infused strictly before the signage point.
+    pub async fn mmr_root_for_sp(
+        &mut self,
+        mut parent: Bytes32,
+        sp_total_iters: u128,
+    ) -> Result<Option<Bytes32>, NodeError> {
+        while parent != self.constants.genesis_challenge {
+            let record = self.record_for_walk(&parent).await?.ok_or_else(|| {
+                NodeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("missing MMR record {parent}"),
+                ))
+            })?;
+            if record.height < self.constants.chia_hf2_height() {
+                return Ok(None);
+            }
+            if record.total_iters < sp_total_iters {
+                return Ok(self.mmr_through(parent).await?.root());
+            }
+            parent = record.prev_hash;
+        }
+        Ok(None)
+    }
+
+    async fn persist_mmr_checkpoint(
+        &self,
+        delta: &BlockDelta,
+        batch: &mut BatchHandle,
+    ) -> Result<(), NodeError> {
+        if delta.height.is_multiple_of(256)
+            && let Some(state) = self.mmr_states.get(&delta.header_hash)
+        {
+            self.store
+                .put_mmr_checkpoint_in(batch, &delta.header_hash, &state.checkpoint())
+                .await?;
+        }
+        Ok(())
     }
 
     /// Store fallback for the consensus ancestry walks (cache miss → DB read).
@@ -1425,6 +1737,7 @@ where
         self.store
             .persist_prepared_archive_in(&mut batch, prepared)
             .await?;
+        self.persist_mmr_checkpoint(delta, &mut batch).await?;
         Ok(batch)
     }
 
@@ -1454,6 +1767,7 @@ where
                 .await
         }
         .await?;
+        self.persist_mmr_checkpoint(delta, batch).await?;
         Ok(())
     }
 
@@ -1574,22 +1888,29 @@ where
             additions,
             removals,
             hints,
+            unfinished_reward_hash: block
+                .foliage
+                .foliage_block_data
+                .unfinished_reward_block_hash,
+            foliage_block_data_hash: block.foliage.foliage_block_data.hash()?,
         })
     }
 
     #[allow(clippy::type_complexity)]
     fn validate_body(
         &self,
+        primitives: &P,
         block: &FullBlock,
         generator_refs: &[GeneratorReference],
         prev_tx: (u32, Option<u64>),
+        rule_height: u32,
         pre: Option<PrecomputedBody>,
     ) -> Result<(Option<SpendBundleConditions>, Vec<CoinRecord>, Vec<Bytes32>), NodeError> {
         log::debug!("body.validate height={}", block.height());
         let ti = block.transactions_info.as_ref().ok_or_else(|| {
             NodeError::Invalid("transaction block missing transactions_info".into())
         })?;
-        let generator = match block.transactions_generator.clone() {
+        let generator = match block.generator_program().cloned() {
             Some(g) => g,
             None => {
                 // A transaction block MAY omit its generator (an empty transaction block): the
@@ -1613,9 +1934,9 @@ where
                 }
                 if block.height() >= self.assume_valid {
                     let empty = SpendBundleConditions::default();
-                    self.primitives.verify_block_aggregate_signature(
+                    primitives.verify_block_authorization(
                         &empty,
-                        &ti.aggregated_signature,
+                        &AuthorizationWitness::BlsAggregate(&ti.aggregated_signature),
                         &self.constants,
                     )?;
                 }
@@ -1639,22 +1960,29 @@ where
         if sf9 && !block.transactions_generator_ref_list.is_empty() {
             return Err(ChiaError::TooManyGeneratorRefs.into());
         }
+        let flags = BlockGeneratorFlags::for_block(&self.constants, block.height(), rule_height);
         let (conds, sig_already_verified) = match pre.filter(|body| {
             body.matches(block, &self.constants)
                 && body.refs_digest == generator_refs_digest(generator_refs)
+                && flags
+                    == BlockGeneratorFlags::for_block_version(
+                        &self.constants,
+                        block.height(),
+                        block.version,
+                    )
         }) {
             Some(p) => (p.conds, p.agg_sig_verified),
-            None => run_body_expensive(
-                &self.primitives,
+            None => run_body_with_flags(
+                primitives,
                 &self.constants,
                 block,
                 generator_refs,
                 false,
+                flags.clone(),
             )?,
         };
 
-        // Generator identity + cost against the block's own transactions_info.
-        let gen_root = transactions_generator_root(&generator);
+        let gen_root = transactions_generator_root_for_flags(&generator, &flags, &self.constants)?;
         if gen_root != ti.generator_root {
             return Err(ChiaError::InvalidTransactionsGeneratorHash.into());
         }
@@ -1669,7 +1997,7 @@ where
         }
         // SF9 (INVALID_TRANSACTIONS_GENERATOR_ENCODING): canonical CLVM serialization, checked
         // after the cost comparison.
-        if sf9 && !is_canonical_serialization(generator.as_ref()) {
+        if sf9 && block.version == 0 && !is_canonical_serialization(generator.as_ref()) {
             return Err(ChiaError::ComplexGeneratorReceived.into());
         }
         // SF9 (TOO_MANY_SPENDS): at most 6,000 spends per block.
@@ -1685,9 +2013,9 @@ where
         if block.height() >= self.assume_valid {
             // Seam: BLS aggregate verify — skipped only when the precompute already ran it.
             if !sig_already_verified {
-                self.primitives.verify_block_aggregate_signature(
+                primitives.verify_block_authorization(
                     &conds,
-                    &ti.aggregated_signature,
+                    &AuthorizationWitness::BlsAggregate(&ti.aggregated_signature),
                     &self.constants,
                 )?;
             }
@@ -1896,7 +2224,7 @@ where
                 previous_transaction_block_timestamp: prev_tx.1,
                 coin_context,
             };
-            validate_block_conditions(c, &ctx)?;
+            validate_block_conditions_for_chain(c, &ctx, &self.constants)?;
         }
         Ok(())
     }
@@ -2023,6 +2351,13 @@ where
         Ok(self.store.get_block_record(hash).await?)
     }
 
+    async fn generator_rule_height(&self, block: &FullBlock) -> Result<u32, NodeError> {
+        generator_rule_height(&self.constants, block, |hash| async move {
+            self.record_for_walk(&hash).await
+        })
+        .await
+    }
+
     // Previous-TRANSACTION-block context (height, timestamp) for the CLVM flag ladder and the
     // time-lock conditions: ASSERT_HEIGHT/SECONDS validate against the previous transaction
     // block's height/timestamp, never this block's own. `candidate` is this block's own
@@ -2114,7 +2449,17 @@ where
                 .resolve_generator_refs(&block.transactions_generator_ref_list)
                 .await?;
             let prev_tx = self.prev_tx_context(prev.as_ref(), Some(&record)).await?;
-            self.validate_body(&block, &generator_refs, prev_tx, None)?
+            let bound = self.primitives.for_block(&block, &self.constants)?;
+            let primitives = bound.as_ref().unwrap_or(&self.primitives);
+            let rule_height = self.generator_rule_height(&block).await?;
+            self.validate_body(
+                primitives,
+                &block,
+                &generator_refs,
+                prev_tx,
+                rule_height,
+                None,
+            )?
         } else {
             (None, Vec::new(), Vec::new())
         };
@@ -2383,17 +2728,22 @@ where
             header.finished_sub_slots.len(),
         )
         .map_err(NodeError::Io)?;
-        dg_xch_core::consensus::block_header_validation::validate_pospace_and_get_required_iters(
+        let pos_challenge = if overflow { prev_challenge } else { challenge };
+        let filter = self.header_plot_filter(ancestors, header, pos_challenge, pre)?;
+        required_iters_with_context(
             &crate::header::PrimitiveVerifier(&self.primitives),
             &self.constants,
             &rcb.proof_of_space,
-            if overflow { prev_challenge } else { challenge },
+            pos_challenge,
             cc_sp_hash,
-            header.height(),
             difficulty,
-            pre,
+            ProofValidationContext {
+                height: header.height(),
+                pre_sp_tx_height: pre,
+                filter,
+            },
+            false,
         )
-        .map_err(NodeError::Io)?
         .ok_or_else(|| NodeError::Invalid(format!("invalid pospace at height {}", header.height())))
     }
 
@@ -2536,30 +2886,24 @@ where
                     header.height()
                 ))
             })?;
-        let previous_transaction_height = if prev.height >= self.constants.hard_fork2_height
-            || header.reward_chain_block.proof_of_space.version != 0
-        {
-            let mut ancestors = self.cache.records().clone();
-            ancestors.insert(prev.header_hash, prev.clone());
-            dg_xch_core::consensus::get_block_challenge::pre_sp_tx_block_height(
-                &self.constants,
-                &ancestors,
-                header.prev_header_hash(),
-                header.reward_chain_block.signage_point_index,
-                header.finished_sub_slots.len(),
-            )?
-        } else {
-            0
-        };
-        self.pospace_required_iters_at(header, difficulty, previous_transaction_height)
-    }
-
-    fn pospace_required_iters_at(
-        &self,
-        header: &HeaderBlock,
-        difficulty: u64,
-        previous_transaction_height: u32,
-    ) -> Result<u64, NodeError> {
+        let rcb = &header.reward_chain_block;
+        let (pre_sp_tx_height, filter) =
+            if prev.height >= self.constants.hard_fork2_height || rcb.proof_of_space.version != 0 {
+                let ancestors = records_with_previous(self.cache.records(), prev);
+                let pre = dg_xch_core::consensus::get_block_challenge::pre_sp_tx_block_height(
+                    &self.constants,
+                    &ancestors,
+                    header.prev_header_hash(),
+                    rcb.signage_point_index,
+                    header.finished_sub_slots.len(),
+                )?;
+                (
+                    pre,
+                    self.header_plot_filter(&ancestors, header, rcb.pos_ss_cc_challenge_hash, pre)?,
+                )
+            } else {
+                (0, None)
+            };
         log::debug!("pospace height={}", header.height());
         let rcb = &header.reward_chain_block;
         let challenge = rcb.pos_ss_cc_challenge_hash;
@@ -2567,18 +2911,45 @@ where
             None => challenge,
             Some(v) => v.output.hash().map_err(NodeError::Io)?,
         };
-        validate_pospace_and_get_required_iters(
+        required_iters_with_context(
             &crate::header::PrimitiveVerifier(&self.primitives),
             &self.constants,
             &rcb.proof_of_space,
             challenge,
             cc_sp_hash,
-            header.height(),
             difficulty,
-            previous_transaction_height,
+            ProofValidationContext {
+                height: header.height(),
+                pre_sp_tx_height,
+                filter,
+            },
+            false,
         )
-        .map_err(NodeError::Io)?
         .ok_or_else(|| NodeError::Invalid(format!("invalid pospace at height {}", header.height())))
+    }
+
+    fn header_plot_filter(
+        &self,
+        ancestors: &HashMap<Bytes32, BlockRecord>,
+        header: &HeaderBlock,
+        challenge: Bytes32,
+        pre_sp_height: u32,
+    ) -> Result<Option<(Bytes32, u8)>, NodeError> {
+        let rcb = &header.reward_chain_block;
+        if !self.constants.uses_chia_pos2_at(pre_sp_height) || rcb.proof_of_space.version != 1 {
+            return Ok(None);
+        }
+        Ok(
+            dg_xch_core::consensus::get_block_challenge::get_filter_challenge_from_chain(
+                &self.constants,
+                ancestors,
+                &header.finished_sub_slots,
+                header.prev_header_hash(),
+                challenge,
+                rcb.signage_point_index,
+            )?
+            .map(|hash| (hash, rcb.signage_point_index)),
+        )
     }
 
     // Build the BlockRecord via core's header_block_to_sub_block_record with real deficit + required_iters.
@@ -2638,19 +3009,19 @@ where
             None => None,
             Some(expected) => {
                 let first_cc = &header.finished_sub_slots[0].challenge_chain;
-                let constructed = prev
-                    .and_then(|p| ancestors.get(&p.prev_hash))
-                    .and_then(|pp| {
-                        make_sub_epoch_summary(
-                            &self.constants,
-                            ancestors,
-                            header.height(),
-                            pp,
-                            first_cc.new_difficulty,
-                            first_cc.new_sub_slot_iters,
-                        )
-                        .ok()
-                    });
+                let constructed = prev.and_then(|p| {
+                    let pp = ancestors.get(&p.prev_hash)?;
+                    make_sub_epoch_summary_for_trigger(
+                        &self.constants,
+                        ancestors,
+                        header.height(),
+                        pp,
+                        p,
+                        first_cc.new_difficulty,
+                        first_cc.new_sub_slot_iters,
+                    )
+                    .ok()
+                });
                 // Third source, after local construction and the headers-first candidate: the
                 // anchor's weight-proof summary chain. Summary i is included at the start of
                 // sub-epoch i+1, so the entry for this boundary is at sub_epoch - 1; the
@@ -2806,13 +3177,11 @@ where
     ) -> Result<AddBlockOutcome, NodeError> {
         // A reorg's rollback (`rollback_to_in`: DELETE WHERE confirmed_index > $1 / UPDATE WHERE
         // spent_index > $1) and its rolled-back-state read (`rolled_back_coin_states`: per-height
-        // confirmed_index/spent_index lookups) filter coin_record by columns whose indexes the SQL
-        // backends DEFER to the sync->tip build (write-amp on the forward path). But a reorg can land
-        // BELOW tip — a node stuck on a minority equal-weight tie-break branch must reorg to rejoin
-        // the heavier chain, long before that build fires — and without the indexes each query
-        // seq-scans the whole coin table — on a large table each rollback query scans every
-        // row, stalling the reorg indefinitely. Ensure them here, idempotently, before any
-        // rollback query runs.
+        // confirmed_index/spent_index lookups) filter coin_record by indexed columns. A database
+        // created by this version has those indexes from the start and this call returns at once.
+        // An older one may still be without them mid-sync, so they are built here, once. If
+        // SQLite's disk estimate prevents creation, it can still load wallet changes in one scan
+        // and run the rollback without indexes.
         self.store.ensure_reorg_indexes().await?;
         self.pending.insert(delta.header_hash, delta.clone());
         let branch = self.candidate_branch(delta).await?;

@@ -3,6 +3,24 @@ use dg_xch_core::clvm::sexp::{AtomBuf, SExp};
 use dg_xch_puzzles::p2_conditions::puzzle_for_conditions;
 
 #[test]
+fn knapsack_repeated_trials_preserve_best_subset() {
+    let coins: Vec<_> = [2, 4]
+        .into_iter()
+        .map(|amount| Coin {
+            parent_coin_info: [1; 32].into(),
+            puzzle_hash: [2; 32].into(),
+            amount,
+        })
+        .collect();
+    // No exact match exists, so selection exhausts repeated trials and returns
+    // the saved best subset even after the active trial scratch is cleared.
+    for seed in [[0; 32], [1; 32], [255; 32]] {
+        let selected = knapsack_coin_algorithm(&coins, 5, 100, 2, Some(seed)).unwrap();
+        assert_eq!(selected, coins.iter().copied().collect());
+    }
+}
+
+#[test]
 fn compute_memos_for_spend_reads_nested_memo_list() {
     let parent_coin = Coin {
         parent_coin_info: Bytes32::from([1u8; 32].to_vec()),

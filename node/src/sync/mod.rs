@@ -1,3 +1,4 @@
+mod fetch_health;
 mod headers;
 pub mod peer_manager;
 pub mod prefetch;
@@ -40,7 +41,7 @@ pub use prefetch::{
     READAHEAD_MAX_PER_PEER, READAHEAD_MIN_DEPTH, READAHEAD_START_DEPTH, WindowReadahead,
     depth_within_budget,
 };
-pub use source::{BlockRangeSource, OutboundPeerSource, request_weight_proof};
+pub use source::{BlockRangeSource, OutboundPeerSource, request_block, request_weight_proof};
 pub use watchdog::StallWatchdog;
 pub use window::{Claim, Reservation, ReservationWindow};
 
@@ -154,6 +155,7 @@ pub async fn wp_fork_point<S: BlockStore + Sync>(
     let mut agree: Option<(usize, usize)> = None; // (summary index, position in `collected`)
     let mut mismatched = false;
     let mut steps = 0u32;
+    let mut reached_genesis = false;
     loop {
         let Some(rec) = store.get_block_record(&cursor).await? else {
             break; // the store's record floor (checkpoint-anchored history ends here)
@@ -182,6 +184,7 @@ pub async fn wp_fork_point<S: BlockStore + Sync>(
             }
         }
         if rec.height == 0 {
+            reached_genesis = true;
             break;
         }
         cursor = rec.prev_hash;
@@ -191,6 +194,12 @@ pub async fn wp_fork_point<S: BlockStore + Sync>(
         }
     }
     let Some((agree_idx, pos)) = agree else {
+        // A chain still inside its first sub-epoch carries no summary to compare. It was
+        // walked to genesis, so genesis is the fork point. Without this a node that has
+        // confirmed a few hundred blocks could never anchor and would stop syncing.
+        if reached_genesis && collected.is_empty() {
+            return Ok(WpForkPoint::NoForkDetected { conservative: 0 });
+        }
         return Ok(WpForkPoint::Unknown);
     };
     // An agreement index <= 2 clamps to 0; otherwise two summaries below the agreement. A light
@@ -586,6 +595,10 @@ where
     #[must_use]
     pub fn engine(&self) -> &Engine<S, P> {
         &self.engine
+    }
+
+    pub fn engine_mut(&mut self) -> &mut Engine<S, P> {
+        &mut self.engine
     }
 
     #[must_use]
@@ -1206,7 +1219,7 @@ where
     ) -> Vec<u32> {
         let in_span: std::collections::HashSet<u32> = blocks
             .iter()
-            .filter(|b| b.transactions_generator.is_some())
+            .filter(|b| b.generator_program().is_some())
             .map(FullBlock::height)
             .collect();
         let mut missing = std::collections::BTreeSet::new();
@@ -1245,7 +1258,7 @@ where
     ) -> std::collections::HashMap<u32, dg_xch_core::clvm::program::SerializedProgram> {
         let in_span: std::collections::HashSet<u32> = blocks
             .iter()
-            .filter(|b| b.transactions_generator.is_some())
+            .filter(|b| b.generator_program().is_some())
             .map(FullBlock::height)
             .collect();
         let mut out = std::collections::HashMap::new();
@@ -1381,7 +1394,7 @@ where
             )> = Vec::new();
             let mut tx_total = 0u64;
             for block in &blocks {
-                if !block.is_transaction_block() || block.transactions_generator.is_none() {
+                if !block.is_transaction_block() || block.generator_program().is_none() {
                     continue;
                 }
                 tx_total += 1;
@@ -1403,7 +1416,7 @@ where
                 for (i, r) in block.transactions_generator_ref_list.iter().enumerate() {
                     let generator = match by_height
                         .get(r)
-                        .and_then(|b| b.transactions_generator.clone())
+                        .and_then(|b| b.generator_program().cloned())
                     {
                         Some(g) => Some(g),
                         None => match self.engine.staged_generator(*r) {
@@ -2282,7 +2295,7 @@ pub fn precompute_window_bodies_standalone<P: crate::primitives::ConsensusPrimit
         bool,
     )> = Vec::new();
     for block in blocks {
-        if !block.is_transaction_block() || block.transactions_generator.is_none() {
+        if !block.is_transaction_block() || block.generator_program().is_none() {
             continue;
         }
         if block.transactions_generator_ref_list.len()
@@ -2295,7 +2308,7 @@ pub fn precompute_window_bodies_standalone<P: crate::primitives::ConsensusPrimit
         for (i, r) in block.transactions_generator_ref_list.iter().enumerate() {
             match by_height
                 .get(r)
-                .and_then(|b| b.transactions_generator.clone())
+                .and_then(|b| b.generator_program().cloned())
                 .or_else(|| extra.get(r).cloned())
             {
                 Some(g) => refs.push(

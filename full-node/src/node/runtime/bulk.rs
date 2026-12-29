@@ -8,7 +8,7 @@ impl<S> FullNode<S>
 where
     S: BlockStore + CoinStore + Send + Sync + 'static,
 {
-    /// From-zero bulk sync: fetch the weight proof to the highest peer-announced tip, verify it, epoch-anchor
+    /// From-zero bulk sync: fetch the weight proof for the heaviest live claim, verify it, epoch-anchor
     /// the recent-chain headers, and download + confirm the recent bodies through the reservation window
     /// across all live outbound peers (the W==P contract). Returns the confirmed peak, or `None` if no tip or
     /// no live peer is available yet (retry next tick). After this lands, the cheap tip-follow driver takes
@@ -92,8 +92,7 @@ where
         self.sync_from_anchor.read().await.is_some()
     }
 
-    /// Establish — once per landing — the `_sync` trust anchor for a MID-CHAIN deep gap
-    ///: a validated weight proof for the heaviest claim (cached
+    /// Establish the trust anchor for a deep gap using a validated weight proof (cached
     /// across ticks by [`FullNode::validated_proof`]), the fork point of its summaries against our
     /// chain (`get_fork_point`), the `check_fork_next_block` peer
     /// probe, and — when the fork point is below our
@@ -122,7 +121,7 @@ where
             .await
             .map_err(|e| Error::other(e.to_string()))?
         else {
-            // No confirmed peak: the from-zero fast-sync arm owns the band, never this anchor.
+            // No confirmed peak: the batch pipeline must first confirm genesis.
             return Ok(false);
         };
         let fork = wp_fork_point(
@@ -289,28 +288,27 @@ where
         Ok(false)
     }
 
-    pub(in crate::node) async fn local_peak_weight(&self) -> Option<u128> {
-        let (hash, _) = self.store.get_peak().await.ok().flatten()?;
-        self.store
-            .get_block_record(&hash)
-            .await
-            .ok()
-            .flatten()
-            .map(|rec| rec.weight)
+    /// Forward sync starts at the next height. Rank only claims that advance both height
+    /// and weight so a heavier competing fork cannot hide a reachable target.
+    pub(crate) async fn sync_target(&self) -> Option<PeakClaim> {
+        self.try_sync_target().await.ok().flatten()
     }
 
-    /// The sync target: the HEAVIEST live peer claim (`sync_store.get_heaviest_peak`, already
-    /// net of quarantined peaks and retracted/stale claims), gated to claims strictly heavier than
-    /// our confirmed peak — lighter announcements drop at `new_peak` ("Not interested in less
-    /// heavy peaks") and `request_validate_wp` refuses a target not heavier than the local peak
-    /// ("already caught up"). `None` means caught up or nothing (heavier) claimed: a longer-but-
-    /// LIGHTER fork is not a target, and every consumer band (tip_follower / FOLLOW fill / bulk)
-    /// idles instead of grinding toward it.
-    pub(crate) async fn sync_target(&self) -> Option<PeakClaim> {
-        let heaviest = self.peak_book.heaviest()?;
-        match self.local_peak_weight().await {
-            Some(local_weight) if heaviest.weight <= local_weight => None,
-            _ => Some(heaviest),
-        }
+    /// The forward target, with "the store could not be read" kept apart from "no peer is
+    /// ahead". The two must not look alike to a caller that treats no target as caught up.
+    pub(crate) async fn try_sync_target(
+        &self,
+    ) -> Result<Option<PeakClaim>, dg_xch_stores::StoreError> {
+        // Only an empty store allows an unrestricted target.
+        let Some((hash, height)) = self.store.get_peak().await? else {
+            return Ok(self.peak_book.forward_target(None));
+        };
+        let record = self.store.get_block_record(&hash).await?;
+        let Some(record) = record.filter(|r| r.height == height && r.header_hash == hash) else {
+            return Err(dg_xch_stores::StoreError::Corrupt(format!(
+                "peak {hash} at height {height} has no matching block record"
+            )));
+        };
+        Ok(self.peak_book.forward_target(Some((height, record.weight))))
     }
 }

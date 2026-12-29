@@ -185,7 +185,7 @@ fn round_trip_property_pseudo_random() {
 }
 
 #[test]
-fn arg_cursor_matches_sexp_iter_semantics() {
+fn arg_cursor_visits_pair_elements_and_stops_at_any_atom() {
     let mut a = Arena::new();
     let list = a
         .import(&SExp::from(vec![
@@ -206,13 +206,12 @@ fn arg_cursor_matches_sexp_iter_semantics() {
     while cur.next(&a).is_some() {
         count += 1;
     }
-    assert_eq!(count, 3);
+    assert_eq!(count, 2);
     let nil = a.import(&NULL_SEXP).unwrap();
     let mut cur = ArgCursor::new(nil);
     assert!(cur.next(&a).is_none());
     let one = a.import(&ONE_SEXP).unwrap();
     let mut cur = ArgCursor::new(one);
-    assert_eq!(cur.next(&a), Some(NodePtr::ONE));
     assert!(cur.next(&a).is_none());
 }
 

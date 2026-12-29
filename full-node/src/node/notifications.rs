@@ -6,8 +6,8 @@ where
 {
     /// Record the peer a gossiped transaction arrived FROM — its dispatch peer id AND its remote
     /// host — so the `NewTransaction` re-broadcast excludes it (`broadcast_added_tx`'s
-    /// `current_peer`). The host is what excludes an OUTBOUND origin, whose
-    /// dispatch id is our own shared client-cert hash. Bounded: entries
+    /// `current_peer`). The captured remote host also matches outbound registry endpoints.
+    /// Bounded: entries
     /// older than 60s are pruned on insert and the map is capped — an unconsumed entry (failed
     /// admission) cannot accumulate.
     pub async fn note_tx_origin(&self, txid: Bytes32, peer: Bytes32, host: Option<IpAddr>) {
@@ -88,6 +88,52 @@ where
             broadcast_new_peak_wallet(&self.net, &wallets, &announce).await;
         }
         info!("sync-end transition fired height={}", height);
+    }
+
+    // One line per block added at the tip: what the block carried and what the node holds
+    // after it, so a healthy node shows steady progress at the default log level.
+    pub(super) async fn log_block_added(&self, d: &BlockDelta, reorg: bool) {
+        let (mempool_txs, mempool_cost, mempool_max_cost, mempool_fees) = {
+            let mempool = self.mempool.lock().await;
+            (
+                mempool.len(),
+                mempool.total_cost(),
+                mempool.max_total_cost(),
+                mempool.total_fees(),
+            )
+        };
+        let mempool_full_pct = if mempool_max_cost == 0 {
+            0.0
+        } else {
+            mempool_cost as f64 * 100.0 / mempool_max_cost as f64
+        };
+        // Only a transaction block carries a timestamp, coins and fees.
+        let block = if d.timestamp == 0 {
+            "tx_block=false".to_owned()
+        } else {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            format!(
+                "tx_block=true additions={} removals={} fees={} age_secs={}",
+                d.additions.len(),
+                d.removals.len(),
+                d.record.fees.unwrap_or(0),
+                now.saturating_sub(d.timestamp)
+            )
+        };
+        info!(
+            "block added height={} header={} {} reorg={} mempool_txs={} mempool_full_pct={:.1} mempool_fees={} peers_out={} peers_in={}",
+            d.height,
+            d.header_hash,
+            block,
+            reorg,
+            mempool_txs,
+            mempool_full_pct,
+            mempool_fees,
+            self.outbound_peer_count.load(Ordering::Relaxed),
+            self.inbound_peers.read().await.len()
+        );
     }
 
     // The transaction block framing a peak: walk from the peak to the nearest record carrying a

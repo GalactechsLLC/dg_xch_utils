@@ -1,4 +1,23 @@
 use super::*;
+use num_traits::Zero;
+
+#[test]
+fn bigint_metadata_preserves_sign_and_word_boundaries() {
+    for (value, bits, low_word) in [
+        (BigInt::zero(), 0, 0),
+        (BigInt::one(), 1, 1),
+        (BigInt::from(u64::MAX), 64, u64::MAX),
+        (BigInt::one() << 64usize, 65, 0),
+        ((BigInt::one() << 64usize) + 1u8, 65, 1),
+        ((BigInt::one() << 511usize) + 37u8, 512, 37),
+        ((BigInt::one() << 1024usize) - 1u8, 1024, u64::MAX),
+    ] {
+        assert_eq!(bit_len(&value), bits);
+        assert_eq!(u64_low_word(&value), low_word);
+        assert_eq!(bit_len(&(-&value)), bits);
+        assert_eq!(u64_low_word(&(-&value)), 0);
+    }
+}
 
 #[test]
 fn cached_discriminant_is_byte_identical_to_direct_derivation() {

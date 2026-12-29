@@ -11,6 +11,7 @@ use dg_xch_core::consensus::block_rewards::RewardSchedule;
 use dg_xch_core::consensus::constants::SIMULATOR;
 use dg_xch_core::consensus::pot_iterations::{calculate_ip_iters, calculate_sp_iters};
 use dg_xch_core::consensus::vdf_info_computation::get_signage_point_vdf_info;
+use dg_xch_node::primitives::NativePrimitives;
 use dg_xch_pos::pos2::ProofParams;
 use dg_xch_pos::pos2::chainer::SearchLimits;
 use dg_xch_pos::pos2::plotting::{NativePlot, PlotLimits};
@@ -76,6 +77,7 @@ async fn declare(
         max_height: 0,
     };
     let declaration = DeclareProofOfSpace {
+        authorization: Default::default(),
         challenge_hash: node.constants.genesis_challenge,
         challenge_chain_sp: cc_sp,
         signage_point_index: index,
@@ -102,6 +104,7 @@ async fn declare(
         &api,
         Bytes32::default(),
         SignedValues {
+            authorization: Default::default(),
             quality_string: request.quality_string,
             foliage_block_data_signature: sign(plot_key, request.foliage_block_data_hash.as_ref())
                 .into(),
@@ -233,16 +236,66 @@ async fn infuse(
         node.store.get_peak().await.unwrap(),
         Some((expected.header_hash().unwrap(), expected.height()))
     );
+    // The finished block carries the brand the node is configured with, or none: infusion leaves
+    // the signed foliage block data alone. `follow_step_blocks` validated the block in full.
+    let data = &expected.foliage.foliage_block_data;
+    assert_eq!(BlockBrand::detect(data), node.config.block_brand);
+    assert_eq!(*data, unfinished.foliage.foliage_block_data);
+    if node.config.block_brand.is_none() {
+        assert_eq!(
+            data.extension_data,
+            Bytes32::from(dg_xch_core::utils::hash_256(b""))
+        );
+    }
+    // Infusion rewrote the foliage, so the finished block's header is not the hash of the foliage
+    // the farmer signed. The block is still counted as ours, and exactly once.
+    assert_ne!(
+        expected.header_hash().unwrap(),
+        Bytes32::from(dg_xch_core::utils::hash_256(
+            unfinished
+                .foliage
+                .to_bytes(ChiaProtocolVersion::default())
+                .unwrap()
+        ))
+    );
+    assert_eq!(
+        node.producer.full_block_added.load(Ordering::Relaxed),
+        u64::from(expected.height()) + 1
+    );
+    assert!(
+        node.follow_step_blocks(std::slice::from_ref(&expected))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        node.producer.full_block_added.load(Ordering::Relaxed),
+        u64::from(expected.height()) + 1
+    );
     expected
 }
 
 #[tokio::test]
 #[ignore = "builds a CPU k18 plot and validates real bootstrap/signage/infusion proofs"]
 async fn native_pos2_genesis_and_successor_through_farmer_timelord_handlers() {
-    let _ = dg_logger::DruidGardenLoggerBuilder::new()
-        .current_level(log::Level::Warn)
-        .build()
-        .init();
+    farm_genesis_and_successor(None).await;
+}
+
+// The same real farming, signing, infusion and validation with the operator's brand configured.
+#[tokio::test]
+#[ignore = "builds a CPU k18 plot and validates real bootstrap/signage/infusion proofs"]
+async fn native_pos2_branded_blocks_are_signed_infused_and_validated() {
+    farm_genesis_and_successor(Some(BlockBrand::new("Druid Garden/v1:").unwrap())).await;
+}
+
+async fn farm_genesis_and_successor(brand: Option<BlockBrand>) {
+    // Two tests share this body and the logger installs once per process.
+    static LOGGER: std::sync::Once = std::sync::Once::new();
+    LOGGER.call_once(|| {
+        let _ = dg_logger::DruidGardenLoggerBuilder::new()
+            .current_level(log::Level::Warn)
+            .build()
+            .init();
+    });
     let plot_key = SecretKey::key_gen_v3(&[0x21; 32], &[]).unwrap();
     let pool_key = SecretKey::key_gen_v3(&[0x22; 32], &[]).unwrap();
     let template = ProofOfSpace::v2(
@@ -307,6 +360,7 @@ async fn native_pos2_genesis_and_successor_through_farmer_timelord_handlers() {
                 trusted_cidrs: Vec::new(),
                 rpc_tls: crate::config::RpcTlsMode::Local,
                 debug_endpoints: false,
+                block_brand: brand,
             },
             store,
             constants,
@@ -328,7 +382,7 @@ async fn native_pos2_genesis_and_successor_through_farmer_timelord_handlers() {
         .unwrap()
         .unwrap();
     let records = HashMap::from([(previous.header_hash, previous.clone())]);
-    let mut successor = None;
+    let mut successors = Vec::new();
     for index in 4..61u8 {
         let sp_iters =
             calculate_sp_iters(&constants, constants.sub_slot_iters_starting, index).unwrap();
@@ -378,11 +432,14 @@ async fn native_pos2_genesis_and_successor_through_farmer_timelord_handlers() {
                 .iter()
                 .any(|point| point.challenge_chain_sp == cc_hash)
         );
-        successor =
-            Some(declare(&node, &plot_key, &pool_key, proof, index, cc_hash, rc_hash).await);
-        break;
+        successors.push(declare(&node, &plot_key, &pool_key, proof, index, cc_hash, rc_hash).await);
+        if successors.len() == 2 {
+            break;
+        }
     }
-    let successor = successor.expect("bounded real-signage proof search");
+    assert_eq!(successors.len(), 2, "bounded real-signage proof search");
+    let later = successors.pop().unwrap();
+    let successor = successors.pop().unwrap();
     let rewards = &successor
         .transactions_info
         .as_ref()
@@ -394,6 +451,21 @@ async fn native_pos2_genesis_and_successor_through_farmer_timelord_handlers() {
     let block = infuse(&node, &successor, Some(&previous), &registry).await;
     assert_eq!(block.height(), 1);
     assert_eq!(block.prev_header_hash(), previous.header_hash);
+    assert!(
+        node.unfinished
+            .lock()
+            .await
+            .get_block(&later.reward_chain_block.hash().unwrap())
+            .is_some(),
+        "a later infusion candidate prepared at the same height survives peak advancement"
+    );
+    assert!(
+        node.unfinished
+            .lock()
+            .await
+            .get_block(&successor.reward_chain_block.hash().unwrap())
+            .is_none()
+    );
     assert!(
         block
             .transactions_info

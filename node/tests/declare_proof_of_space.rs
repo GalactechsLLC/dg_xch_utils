@@ -115,6 +115,7 @@ fn rc_sp_hash(rcb: &RewardChainBlock) -> Bytes32 {
 fn synth_declare(v: &BlockView) -> DeclareProofOfSpace {
     let rcb = v.rcb;
     DeclareProofOfSpace {
+        authorization: Default::default(),
         // The resolved cc challenge (must equal the SP's cc challenge, which is
         // `pos_ss_cc_challenge_hash`); the genesis check and try_build_candidate's cc-match key off it.
         challenge_hash: rcb.pos_ss_cc_challenge_hash,
@@ -226,6 +227,7 @@ fn drive(v: &BlockView) -> Outcome {
         declare.farmer_puzzle_hash,
         v.timestamp.max(1),
         v.rcb.pos_ss_cc_challenge_hash,
+        None,
     ) else {
         return Outcome::Fail(format!(
             "height {height}: assemble_candidate returned None — no RequestSignedValues emitted for an \

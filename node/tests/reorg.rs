@@ -71,6 +71,8 @@ fn delta(
         additions,
         removals,
         hints: Vec::new(),
+        unfinished_reward_hash: Bytes32::default(),
+        foliage_block_data_hash: Bytes32::default(),
     }
 }
 
@@ -413,7 +415,6 @@ impl<S: CoinStore + Send + Sync> CoinStore for FaultStore<S> {
         self.inner.apply_hints(pairs).await
     }
     // hint tier: pure delegation (the fault seams live on the write path, not the hint scan).
-    #[cfg(feature = "hint")]
     async fn get_coins_for_hint(
         &self,
         hint: &Bytes32,

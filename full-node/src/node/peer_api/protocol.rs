@@ -14,6 +14,20 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> FullNodeApi for StoreApi
         StoreApi::max_block_count_per_requests(self)
     }
 
+    async fn requires_hard_fork_2(&self) -> bool {
+        if !self.constants.uses_chia_hf2() {
+            return false;
+        }
+        match self.store.get_peak().await {
+            Ok(Some((_, height))) => height >= self.constants.chia_hf2_height(),
+            Ok(None) => false,
+            Err(error) => {
+                log::warn!("Unable to verify HF2 activation for a legacy peer: {error:?}");
+                true
+            }
+        }
+    }
+
     fn max_subscriptions(&self, peer: &Bytes32, host: Option<IpAddr>) -> u32 {
         StoreApi::max_subscriptions(self, peer, host)
     }
@@ -28,6 +42,14 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> FullNodeApi for StoreApi
 
     async fn gossip_peers(&self) -> Vec<TimestampedPeerInfo> {
         StoreApi::gossip_peers(self).await
+    }
+
+    async fn on_respond_peers(&self, peers: Vec<TimestampedPeerInfo>) {
+        let accepted = self.peer_addresses.lock().await.insert_many(&peers);
+        log::debug!(
+            "peer discovery received={} accepted={accepted}",
+            peers.len()
+        );
     }
 
     async fn on_new_peak(&self, peer: Bytes32, peak: NewPeak) {
@@ -277,6 +299,13 @@ impl<S: BlockStore + CoinStore + Send + Sync + 'static> FullNodeApi for StoreApi
 
     async fn timelord_peak(&self) -> Option<Box<NewPeakTimelord>> {
         StoreApi::timelord_peak(self).await
+    }
+
+    async fn farmer_signage_point(&self) -> Option<NewSignagePoint> {
+        if !self.production_ready().await {
+            return None;
+        }
+        self.slot_state.lock().await.latest_farmer_signage_point()
     }
 
     async fn timelord_genesis(&self) -> Option<NewGenesisTimelord> {

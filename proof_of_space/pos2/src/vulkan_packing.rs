@@ -1,6 +1,6 @@
 use crate::compact::PackedChunk;
 use crate::compact::resident::TRANSFER_BYTES;
-use crate::compute::{allocate, check_cancelled};
+use crate::compute::{GPU_BACKEND, allocate, check_cancelled};
 use crate::vulkan_full::{Context, DevicePlot};
 use std::io::{Error, ErrorKind};
 use std::sync::atomic::AtomicBool;
@@ -101,7 +101,7 @@ impl Drop for PackedReader<'_> {
     fn drop(&mut self) {
         if std::env::var_os("DGX_POS2_PROFILE").is_some() {
             eprintln!(
-                "pos2_vulkan_packing seconds={:.3} chunks={} batches={} d2h_bytes={} allocation_seconds={:.3} host_enqueue_seconds={:.3} host_wait_seconds={:.3} staging_seconds={:.3}",
+                "pos2_{GPU_BACKEND}_packing seconds={:.3} chunks={} batches={} d2h_bytes={} allocation_seconds={:.3} host_enqueue_seconds={:.3} host_wait_seconds={:.3} staging_seconds={:.3}",
                 self.started.elapsed().as_secs_f64(),
                 self.chunk_count,
                 self.batches,

@@ -4,7 +4,53 @@ use dg_xch_core::blockchain::sized_bytes::{Bytes32, Bytes48};
 use dg_xch_core::clvm::program::{Program, SerializedProgram};
 use dg_xch_core::clvm::sexp::SExp;
 use dg_xch_core::consensus::coinbase::pool_parent_id;
+use dg_xch_core::curry_and_treehash::calculate_hash_of_quoted_mod_hash;
 use std::io::Error;
+
+mod embedded {
+    use dg_parser_macro::parse_program_hex;
+
+    parse_program_hex!(
+        FORWARD,
+        "src/pool_v2/forward_to_pool_puzzle_hash_dpuz.clsp.hex"
+    );
+    parse_program_hex!(CLAIM, "src/pool_v2/claim_pool_rewards_dpuz.clsp.hex");
+    parse_program_hex!(HEIGHTLOCK, "src/pool_v2/heightlock.clsp.hex");
+    parse_program_hex!(
+        DESTINATIONS,
+        "src/pool_v2/fixed_create_coin_destinations.clsp.hex"
+    );
+    parse_program_hex!(BANNED, "src/pool_v2/send_message_banned.clsp.hex");
+}
+
+mod modules {
+    use dg_xch_core::clvm::program::Program;
+    use std::sync::LazyLock;
+
+    // Curry shares owned subtrees, while borrowed generated trees must be copied.
+    // Retain one owned copy per immutable module for all PlotNFT constructions.
+    macro_rules! owned_modules {
+        ($($name:ident = $program:path;)+) => {
+            $(pub(super) static $name: LazyLock<Program<'static>> =
+                LazyLock::new(|| $program.to_owned());)+
+        };
+    }
+
+    owned_modules! {
+        BLS_MEMBER = crate::programs::BLS_WITH_TAPROOT_MEMBER_PROGRAM;
+        RESTRICTIONS = crate::programs::RESTRICTIONS_PROGRAM;
+        FEEDER = crate::programs::DELEGATED_PUZZLE_FEEDER_PROGRAM;
+        SINGLETON_MEMBER = crate::programs::SINGLETON_MEMBER_PROGRAM;
+        ENFORCE_WRAPPERS = crate::programs::ENFORCE_DPUZ_WRAPPERS_PROGRAM;
+        FIXED_MEMBER = crate::programs::FIXED_PUZZLE_MEMBER_PROGRAM;
+        ONE_OF_N = crate::programs::ONE_OF_N_PROGRAM;
+        SINGLETON = crate::programs::SINGLETON_TOP_LAYER_V1_1_PROGRAM;
+        FORWARD = super::embedded::FORWARD_PROGRAM;
+        CLAIM = super::embedded::CLAIM_PROGRAM;
+        HEIGHTLOCK = super::embedded::HEIGHTLOCK_PROGRAM;
+        DESTINATIONS = super::embedded::DESTINATIONS_PROGRAM;
+    }
+}
 
 #[derive(Clone)]
 pub struct PoolConfig {
@@ -14,22 +60,69 @@ pub struct PoolConfig {
 }
 
 #[derive(Clone)]
-pub struct PlotNft {
+pub struct PlotNft<K = Bytes48> {
     pub launcher_id: Bytes32,
     pub genesis_challenge: Bytes32,
-    pub synthetic_public_key: Bytes48,
+    pub synthetic_public_key: K,
     pub pool: Option<PoolConfig>,
     pub exiting: bool,
 }
 
-fn program(bytes: &[u8]) -> Result<Program<'static>, Error> {
-    Ok(SerializedProgram::from_bytes(bytes)
-        .to_program()?
-        .to_owned())
+/// The owner member authorizes the delegated puzzle. Pool restrictions, reward
+/// claims and singleton lineage are identical for the two signature profiles.
+pub trait PoolOwner: Clone {
+    fn validate(&self) -> Result<(), Error>;
+    fn atom(&self) -> Program<'static>;
+    fn member(&self) -> Result<Program<'static>, Error>;
 }
 
-fn embedded(hex: &str) -> Result<Program<'static>, Error> {
-    program(&hex::decode(hex.trim()).map_err(Error::other)?)
+impl PoolOwner for Bytes48 {
+    fn validate(&self) -> Result<(), Error> {
+        blst::min_pk::PublicKey::key_validate(self.as_ref())
+            .map(|_| ())
+            .map_err(|_| Error::other("invalid PlotNFT public key"))
+    }
+    fn atom(&self) -> Program<'static> {
+        (*self).into()
+    }
+    fn member(&self) -> Result<Program<'static>, Error> {
+        Ok(modules::BLS_MEMBER.curry(&[self.atom()]))
+    }
+}
+
+impl PoolOwner for dg_xch_core::signatures::falcon::FalconPublicKey {
+    fn validate(&self) -> Result<(), Error> {
+        if dg_xch_core::signatures::falcon::FnDsa512V2::valid_public_key(self) {
+            Ok(())
+        } else {
+            Err(Error::other(
+                "invalid or unsupported Falcon PlotNFT public key",
+            ))
+        }
+    }
+    fn atom(&self) -> Program<'static> {
+        Program::to(self.to_vec())
+    }
+    fn member(&self) -> Result<Program<'static>, Error> {
+        // MIPS supplies the delegated puzzle hash as the first environment item.
+        // Emit exactly (AGG_SIG_ME key delegated_hash ()); there is no BLS
+        // taproot/point-add branch and no unsigned hidden-puzzle alternative.
+        fn cons(a: SExp<'static>, b: SExp<'static>) -> SExp<'static> {
+            vec![SExp::from(4u8), a, b].into()
+        }
+        fn quote(value: SExp<'static>) -> SExp<'static> {
+            SExp::from(1u8).cons(value)
+        }
+        let nil = SExp::from(Vec::<u8>::new());
+        let condition = cons(
+            quote(50u8.into()),
+            cons(
+                quote(self.to_vec().into()),
+                cons(2u8.into(), quote(vec![nil.clone()].into())),
+            ),
+        );
+        Ok(Program::new(cons(condition, quote(nil))))
+    }
 }
 
 fn list(items: Vec<Program<'static>>) -> Program<'static> {
@@ -52,14 +145,12 @@ fn mips(
 ) -> Result<Program<'static>, Error> {
     let mut inner = member;
     if !restrictions.is_empty() {
-        inner = program(crate::programs::RESTRICTIONS_SRC)?
+        inner = modules::RESTRICTIONS
             .curry(&[list(Vec::new()), list(restrictions), inner])
             .to_owned();
     }
     if top {
-        inner = program(crate::programs::DELEGATED_PUZZLE_FEEDER_SRC)?
-            .curry(&[inner])
-            .to_owned();
+        inner = modules::FEEDER.curry(&[inner]).to_owned();
     }
     Ok(
         list(vec![Program::to(2u8), Program::to(5u8), Program::to(7u8)])
@@ -77,7 +168,7 @@ pub fn singleton_struct(launcher: Bytes32) -> Program<'static> {
 
 pub fn reward_puzzle(launcher: Bytes32) -> Result<Program<'static>, Error> {
     mips(
-        program(crate::programs::SINGLETON_MEMBER_SRC)?
+        modules::SINGLETON_MEMBER
             .curry(&[singleton_struct(launcher)])
             .to_owned(),
         Vec::new(),
@@ -85,7 +176,7 @@ pub fn reward_puzzle(launcher: Bytes32) -> Result<Program<'static>, Error> {
     )
 }
 
-impl PlotNft {
+impl<K: PoolOwner> PlotNft<K> {
     pub fn claim_reward(
         &self,
         singleton: Coin,
@@ -166,34 +257,29 @@ impl PlotNft {
             .pool
             .as_ref()
             .ok_or_else(|| Error::other("PlotNFT is not pooling"))?;
-        Ok(embedded(include_str!(
-            "pool_v2/forward_to_pool_puzzle_hash_dpuz.clsp.hex"
-        ))?
-        .curry(&[
-            pool.target.into(),
-            pool.memoization.to_program()?.to_owned(),
-        ])
-        .to_owned())
+        Ok(modules::FORWARD
+            .curry(&[
+                pool.target.into(),
+                pool.memoization.to_program()?.to_owned(),
+            ])
+            .to_owned())
     }
 
     pub fn claim_puzzle(&self) -> Result<Program<'static>, Error> {
         let genesis: &[u8] = self.genesis_challenge.as_ref();
-        Ok(
-            embedded(include_str!("pool_v2/claim_pool_rewards_dpuz.clsp.hex"))?
-                .curry(&[
-                    Program::to(genesis[..16].to_vec()),
-                    crate::programs::SINGLETON_TOP_LAYER_V1_1_TREE_HASH.into(),
-                    singleton_struct(self.launcher_id).tree_hash().into(),
-                    reward_puzzle(self.launcher_id)?.tree_hash().into(),
-                    self.forward_puzzle()?.tree_hash().into(),
-                ])
-                .to_owned(),
-        )
+        Ok(modules::CLAIM
+            .curry(&[
+                Program::to(genesis[..16].to_vec()),
+                crate::programs::SINGLETON_TOP_LAYER_V1_1_TREE_HASH.into(),
+                singleton_struct(self.launcher_id).tree_hash().into(),
+                reward_puzzle(self.launcher_id)?.tree_hash().into(),
+                self.forward_puzzle()?.tree_hash().into(),
+            ])
+            .to_owned())
     }
 
     fn user_member(&self) -> Result<Program<'static>, Error> {
-        program(crate::programs::BLS_WITH_TAPROOT_MEMBER_SRC)
-            .map(|puzzle| puzzle.curry(&[self.synthetic_public_key.into()]).to_owned())
+        self.synthetic_public_key.member()
     }
 
     fn user_restriction(&self) -> Result<Program<'static>, Error> {
@@ -202,27 +288,23 @@ impl PlotNft {
             .as_ref()
             .ok_or_else(|| Error::other("PlotNFT is not pooling"))?;
         let first = if self.exiting {
-            embedded(include_str!("pool_v2/heightlock.clsp.hex"))?
+            modules::HEIGHTLOCK
                 .curry(&[Program::to(pool.relative_lock_height)])
                 .to_owned()
         } else {
             let mut waiting_room = self.clone();
             waiting_room.exiting = true;
-            embedded(include_str!(
-                "pool_v2/fixed_create_coin_destinations.clsp.hex"
-            ))?
-            .curry(&[waiting_room.inner_puzzle()?.tree_hash().into()])
-            .to_owned()
+            modules::DESTINATIONS
+                .curry(&[waiting_room.inner_puzzle()?.tree_hash().into()])
+                .to_owned()
         };
-        let banned = embedded(include_str!("pool_v2/send_message_banned.clsp.hex"))?;
-        Ok(program(crate::programs::ENFORCE_DPUZ_WRAPPERS_SRC)?
+        Ok(modules::ENFORCE_WRAPPERS
             .curry(&[
-                quoted(&program(crate::programs::ADD_DPUZ_WRAPPER_SRC)?)
-                    .tree_hash()
+                calculate_hash_of_quoted_mod_hash(&crate::programs::ADD_DPUZ_WRAPPER_TREE_HASH)
                     .into(),
                 list(vec![
-                    quoted(&first).tree_hash().into(),
-                    quoted(&banned).tree_hash().into(),
+                    calculate_hash_of_quoted_mod_hash(&first.tree_hash()).into(),
+                    calculate_hash_of_quoted_mod_hash(&embedded::BANNED_TREE_HASH).into(),
                 ]),
             ])
             .to_owned())
@@ -234,7 +316,7 @@ impl PlotNft {
 
     fn pool_branch(&self) -> Result<Program<'static>, Error> {
         mips(
-            program(crate::programs::FIXED_PUZZLE_MEMBER_SRC)?
+            modules::FIXED_MEMBER
                 .curry(&[self.claim_puzzle()?.tree_hash().into()])
                 .to_owned(),
             Vec::new(),
@@ -253,16 +335,14 @@ impl PlotNft {
         let right = self.pool_branch()?.tree_hash();
         let root = Program::to((left, right)).tree_hash();
         mips(
-            program(crate::programs::ONE_OF_N_SRC)?
-                .curry(&[root.into()])
-                .to_owned(),
+            modules::ONE_OF_N.curry(&[root.into()]).to_owned(),
             Vec::new(),
             true,
         )
     }
 
     pub fn puzzle(&self) -> Result<Program<'static>, Error> {
-        Ok(program(crate::programs::SINGLETON_TOP_LAYER_V1_1_SRC)?
+        Ok(modules::SINGLETON
             .curry(&[singleton_struct(self.launcher_id), self.inner_puzzle()?])
             .to_owned())
     }
@@ -271,7 +351,7 @@ impl PlotNft {
         fn memo(items: Vec<Program<'static>>) -> Program<'static> {
             Program::new(SExp::from("CHIP-0043").cons(list(items).sexp().to_owned()))
         }
-        let mut additional = vec![self.synthetic_public_key.into()];
+        let mut additional = vec![self.synthetic_public_key.atom()];
         let hint = if let Some(pool) = &self.pool {
             additional.extend([
                 pool.target.into(),
@@ -292,7 +372,7 @@ impl PlotNft {
                     Program::to(0u8),
                 ]),
             ]);
-            let member = program(crate::programs::FIXED_PUZZLE_MEMBER_SRC)?
+            let member = modules::FIXED_MEMBER
                 .curry(&[self.claim_puzzle()?.tree_hash().into()])
                 .tree_hash();
             let pool = memo(vec![
@@ -320,19 +400,18 @@ impl PlotNft {
     pub fn launch(
         origin: Coin,
         genesis_challenge: Bytes32,
-        synthetic_public_key: Bytes48,
+        synthetic_public_key: K,
         pool: Option<PoolConfig>,
         hint: Bytes32,
     ) -> Result<crate::pool_launch::PoolLaunch, Error> {
         if origin.amount == 0 {
             return Err(Error::other("PlotNFT launch needs a funding coin"));
         }
-        blst::min_pk::PublicKey::key_validate(synthetic_public_key.as_ref())
-            .map_err(|_| Error::other("invalid PlotNFT public key"))?;
+        synthetic_public_key.validate()?;
         if pool.as_ref().is_some_and(|pool| {
             pool.relative_lock_height == 0
                 || pool.relative_lock_height > 1000
-                || pool.memoization.to_bytes().len() > 4096
+                || pool.memoization.as_ref().len() > 4096
         }) {
             return Err(Error::other(
                 "invalid pooling-v2 lock height or memoization",
@@ -360,7 +439,7 @@ impl PlotNft {
             ]),
             list(vec![Program::to(60u8), Program::to(0u8)]),
         ]));
-        let revision = program(crate::programs::SINGLETON_TOP_LAYER_V1_1_SRC)?
+        let revision = modules::SINGLETON
             .curry(&[singleton_struct(launcher.name()), inner])
             .to_owned();
         let revision_coin = Coin {
@@ -399,8 +478,7 @@ impl PlotNft {
             spends: vec![
                 CoinSpend {
                     coin: launcher,
-                    puzzle_reveal: program(crate::programs::SINGLETON_LAUNCHER_SRC)?
-                        .serialized()?,
+                    puzzle_reveal: crate::programs::SINGLETON_LAUNCHER_PROGRAM.serialized()?,
                     solution: launcher_solution.serialized()?,
                 },
                 CoinSpend {

@@ -41,9 +41,11 @@ const SIGNAGE_FAMILIES: [&str; 2] = [
     "fullnode_current_signage_point",
 ];
 
-/// The candidate-drop reason that names the "unfinished block ready but no timelord attached" wall.
+/// The series that count an unfinished block that was ready with no timelord attached, whoever
+/// farmed it.
+const NO_TIMELORD_FAMILY: &str = "fullnode_producer_timelord_delivery_total";
 const NO_TIMELORD_SERIES: &str =
-    "fullnode_producer_candidates_dropped_total{reason=\"no_timelord_peer\"}";
+    "fullnode_producer_timelord_delivery_total{result=\"no_timelord_peer\"}";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -488,24 +490,20 @@ async fn scrape_metrics(host: &str, port: u16, timeout_secs: u64) -> Result<Stri
 }
 
 /// Extract the numeric value of an exact metric series line (name including any label set).
-fn metric_value(body: &str, series: &str) -> Option<f64> {
-    for line in body.lines() {
-        if line.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix(series) {
-            // Guard against a longer metric name sharing this prefix: the next char must be space or {.
-            if !(rest.starts_with(' ') || rest.starts_with('{')) {
-                continue;
-            }
-            if let Some(tok) = rest.split_whitespace().last()
-                && let Ok(n) = tok.parse::<f64>()
-            {
-                return Some(n);
-            }
-        }
+/// The no-timelord deliveries over every origin, or `None` when the node does not export the family.
+fn no_timelord_value(body: &str) -> Option<f64> {
+    if !body.contains(NO_TIMELORD_FAMILY) {
+        return None;
     }
-    None
+    Some(
+        body.lines()
+            .filter(|line| {
+                line.starts_with("fullnode_producer_timelord_delivery_total{")
+                    && line.contains("result=\"no_timelord_peer\"")
+            })
+            .filter_map(|line| line.split_whitespace().last()?.parse::<f64>().ok())
+            .sum(),
+    )
 }
 
 /// Assert the producer + signage metric families are present. Returns (ok, no_timelord_peer value).
@@ -537,7 +535,7 @@ fn assert_metric_families(body: &str) -> (bool, f64) {
              by the farmer cadence capture"
         );
     }
-    let no_tl = metric_value(body, NO_TIMELORD_SERIES).unwrap_or(0.0);
+    let no_tl = no_timelord_value(body).unwrap_or(0.0);
     (ok, no_tl)
 }
 
@@ -576,7 +574,7 @@ async fn main() {
     let mut wall_ok = true;
     if metrics_available {
         match scrape_metrics(&args.metrics_host, args.metrics_port, 15).await {
-            Ok(body) => match metric_value(&body, NO_TIMELORD_SERIES) {
+            Ok(body) => match no_timelord_value(&body) {
                 Some(after_val) => {
                     println!("  {NO_TIMELORD_SERIES}: baseline={baseline_no_tl} after={after_val}");
                     check(

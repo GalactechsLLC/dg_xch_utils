@@ -5,6 +5,7 @@ use crate::constants::{COMPAT_CHIA, OPT_REFERENCE};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{Error, ErrorKind};
+use std::mem::take;
 use std::sync::atomic::Ordering;
 
 impl<'a> Compiler<'a> {
@@ -150,6 +151,16 @@ impl<'a> Compiler<'a> {
             forms.push(body);
             operator.bytes = Cow::Borrowed(b"\0let");
         }
+        // The two hinted spellings bind like `assign`; `assign-inline` helpers start inline.
+        let inline_hint = matches!(
+            operator.bytes.as_ref(),
+            b"assign-inline" | b"\0assign-inline"
+        );
+        if matches!(operator.bytes.as_ref(), b"assign-inline" | b"assign-lambda") {
+            operator.bytes = Cow::Borrowed(b"assign");
+        } else if operator.bytes.as_ref() == b"\0assign-inline" {
+            operator.bytes = Cow::Borrowed(b"\0assign");
+        }
         if !matches!(operator.bytes.as_ref(), b"assign" | b"\0assign" | b"\0let") {
             let mut result = vec![start, operator];
             for form in forms {
@@ -175,8 +186,27 @@ impl<'a> Compiler<'a> {
         }
         let mut bindings = vec![];
         let mut names = HashSet::new();
+        let repeats_allowed =
+            self.flags & COMPAT_CHIA != 0 && self.compiler_version.load(Ordering::Relaxed) >= 21;
+        let mut repeats = 0usize;
         for pair in forms.as_chunks::<2>().0 {
-            let mut pattern = pair[0].clone().into_iter();
+            // The Chia dialects accept a name repeated inside one pattern, as in
+            // `(_ _ value)`, and it refers to its first place, so the later places get names
+            // nothing can refer to. A name bound by two bindings is still an error.
+            let mut binding = pair[0].clone();
+            if repeats_allowed {
+                let mut seen = HashSet::new();
+                for token in &mut binding {
+                    if token.t_type == TokenType::Expression
+                        && token.bytes.as_ref() != b"@"
+                        && !seen.insert(token.bytes.clone())
+                    {
+                        token.bytes = Cow::Owned(format!("\0repeat_{repeats:08}").into_bytes());
+                        repeats += 1;
+                    }
+                }
+            }
+            let mut pattern = binding.clone().into_iter();
             let mut args = vec![];
             parse_assign_pattern(&mut pattern, num_bigint::BigInt::from(1u8), &mut args)?;
             if pattern.next().is_some() {
@@ -193,7 +223,7 @@ impl<'a> Compiler<'a> {
                     ));
                 }
             }
-            bindings.push((pair[0].clone(), pair[1].clone(), args));
+            bindings.push((binding, pair[1].clone(), args));
         }
         if operator.bytes.as_ref() == b"assign" {
             // The modern frontend orders bindings before reversing their renamed forms.
@@ -242,7 +272,11 @@ impl<'a> Compiler<'a> {
             let mut remainder = vec![
                 start.clone(),
                 Token {
-                    bytes: Cow::Borrowed(b"\0assign"),
+                    bytes: Cow::Borrowed(if inline_hint {
+                        b"\0assign-inline".as_slice()
+                    } else {
+                        b"\0assign".as_slice()
+                    }),
                     ..operator.clone()
                 },
             ];
@@ -285,6 +319,9 @@ impl<'a> Compiler<'a> {
         }
         pattern.push(end.clone());
         result.push(end);
+        if inline_hint {
+            self.inline_assigns.lock().insert(name.bytes.clone());
+        }
         generated.push(Function {
             name,
             argument_names,
@@ -307,6 +344,13 @@ impl<'a> Compiler<'a> {
             index: 0,
             t_type: TokenType::EndCons,
         };
+        // A call the optimizer can run now may leave functions nothing else calls.
+        let body = self.body.lock().clone();
+        let declared = self.functions.read().clone();
+        if let Some(body) = self.fold_constant_calls(&body, &declared)? {
+            *self.body.lock() = body;
+            self.prune_unused();
+        }
         let mut functions = self.functions.read().clone();
         functions.extend(self.inline_functions.read().clone());
         functions.sort_by_key(|f| {
@@ -398,12 +442,25 @@ impl<'a> Compiler<'a> {
             .write()
             .extend(generated.iter().map(|f| f.name.bytes.clone()));
         functions.extend(generated);
-        let inline_names: HashSet<_> = self
+        if self.opt_level == OPT_REFERENCE
+            && self.flags & COMPAT_CHIA != 0
+            && self.compiler_version.load(Ordering::Relaxed) == 23
+        {
+            let declared = functions.clone();
+            for function in &mut functions {
+                function.function_body =
+                    self.fold_constants(take(&mut function.function_body), &declared)?;
+            }
+            let body = self.fold_constants(take(&mut *self.body.lock()), &declared)?;
+            *self.body.lock() = body;
+        }
+        let mut inline_names: HashSet<_> = self
             .inline_functions
             .read()
             .iter()
             .map(|f| f.name.bytes.clone())
             .collect();
+        inline_names.extend(self.inline_assigns.lock().iter().cloned());
         self.optimize_assigns(&functions, inline_names)
     }
 }

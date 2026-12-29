@@ -15,13 +15,31 @@ use std::sync::atomic::Ordering;
 const SELECT_COIN: &str = "SELECT confirmed_index, spent_index, coinbase, puzzle_hash, coin_parent, \
     amount, timestamp FROM coin_record WHERE coin_name = ?";
 
+// `spent_index > 0` is there only so the partial spent index qualifies. SQLite seeks an index
+// with the first lower bound it finds in the WHERE clause, so the height bound must come
+// first. With `spent_index > 0` first it seeks to the start of the index and walks every
+// spent coin up to the range, which on mainnet is a 48 GB read for a two block reorg.
+const UNSPEND_ABOVE: &str =
+    "UPDATE coin_record SET spent_index = 0 WHERE spent_index > ?1 AND spent_index > 0";
+
+// One table pass if the rollback indexes could not be built. SQLite can use both
+// range indexes for the OR when available. Each coin appears once, ordered by its
+// first change in the abandoned span, with additions before removals at a height.
+// The height bounds come before `spent_index > 0` for the reason given above.
+#[cfg(feature = "coin-index")]
+const ROLLED_BACK_COINS: &str = "SELECT confirmed_index, spent_index, coinbase, puzzle_hash, \
+    coin_parent, amount, timestamp FROM coin_record \
+    WHERE confirmed_index BETWEEN ?1 AND ?2 OR (spent_index >= ?1 AND spent_index <= ?2 AND spent_index > 0) \
+    ORDER BY CASE WHEN confirmed_index BETWEEN ?1 AND ?2 THEN confirmed_index ELSE spent_index END, \
+    (confirmed_index BETWEEN ?1 AND ?2) DESC, coin_name";
+
 const COIN_LOOKUP_BATCH: usize = 256;
 
 #[cfg(test)]
 #[path = "../../tests/unit/sqlite/coin_lookup_tests.rs"]
 mod coin_lookup_tests;
 
-fn coin_lookup_query(names: &[Bytes32]) -> sqlx::QueryBuilder<'_, sqlx::Sqlite> {
+fn coin_lookup_query(names: &[Bytes32]) -> sqlx::QueryBuilder<sqlx::Sqlite> {
     let mut query = sqlx::QueryBuilder::new("WITH requested(ordinal, coin_name) AS (");
     query.push_values(names.iter().enumerate(), |mut bindings, (ordinal, name)| {
         bindings.push_bind(ordinal as i64).push_bind(*name);
@@ -135,7 +153,7 @@ async fn rollback_to_on(
         .execute(&mut *conn)
         .await?
         .rows_affected();
-    let unspent = sqlx::query("UPDATE coin_record SET spent_index = 0 WHERE spent_index > ?")
+    let unspent = sqlx::query(UNSPEND_ABOVE)
         .bind(i64::from(fork_height))
         .execute(&mut *conn)
         .await?
@@ -198,6 +216,126 @@ fn prepare_coin_changes(
 
 #[async_trait]
 impl CoinStore for SqliteStore {
+    fn supports_explorer_queries(&self) -> bool {
+        cfg!(feature = "coin-index")
+    }
+
+    fn supports_wallet_sync(&self) -> bool {
+        cfg!(feature = "hint")
+    }
+
+    #[cfg(feature = "hint")]
+    async fn wallet_coin_records(
+        &self,
+        request: &dg_xch_core::protocols::wallet_sync::WalletCoinRecordsRequest,
+        height: u32,
+    ) -> Result<dg_xch_core::protocols::wallet_sync::WalletCoinRecordsResponse, StoreError> {
+        let mut query = crate::wallet_sync::query::<sqlx::Sqlite>(request, height)?;
+        // One statement provides a consistent snapshot across selectors and record hydration.
+        let rows = query
+            .build()
+            .persistent(false)
+            .fetch_all(&self.read)
+            .await?;
+        let records = rows
+            .iter()
+            .map(row_to_coin_record)
+            .collect::<Result<_, _>>()?;
+        Ok(crate::wallet_sync::response(request, height, records))
+    }
+
+    #[cfg(feature = "coin-index")]
+    async fn coin_page(
+        &self,
+        request: &dg_xch_core::protocols::explorer::CoinPageRequest,
+        height: u32,
+    ) -> Result<Vec<CoinRecord>, StoreError> {
+        request
+            .validate()
+            .map_err(|error| StoreError::Corrupt(error.into()))?;
+        let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT confirmed_index, spent_index, coinbase, puzzle_hash, coin_parent, amount, timestamp FROM coin_record WHERE ",
+        );
+        let (column, ids) = if request.parent_ids.is_empty() {
+            ("puzzle_hash", &request.puzzle_hashes)
+        } else {
+            ("coin_parent", &request.parent_ids)
+        };
+        q.push(column).push(" IN (");
+        {
+            let mut hashes = q.separated(",");
+            for hash in ids {
+                hashes.push_bind(*hash);
+            }
+        }
+        q.push(") AND confirmed_index <= ")
+            .push_bind(i64::from(height));
+        if let Some(spent) = request.spent {
+            if spent {
+                q.push(" AND spent_index > 0 AND spent_index <= ")
+                    .push_bind(i64::from(height));
+            } else {
+                q.push(" AND (spent_index = 0 OR spent_index > ")
+                    .push_bind(i64::from(height))
+                    .push(")");
+            }
+        }
+        q.push(" ORDER BY confirmed_index DESC, coin_name DESC LIMIT ")
+            .push_bind(i64::from(request.limit))
+            .push(" OFFSET ")
+            .push_bind(i64::from(request.offset));
+        let rows = q.build().fetch_all(&self.read).await?;
+        rows.iter()
+            .map(|row| {
+                let mut record = row_to_coin_record(row)?;
+                if record.spent_block_index > height {
+                    record.spent_block_index = 0;
+                    record.spent = false;
+                }
+                Ok(record)
+            })
+            .collect()
+    }
+    #[cfg(feature = "coin-index")]
+    async fn coin_summary(
+        &self,
+        ph: &Bytes32,
+        height: u32,
+    ) -> Result<dg_xch_core::protocols::explorer::CoinSummary, StoreError> {
+        let started = std::time::Instant::now();
+        let mut total = crate::explorer::Summary::default();
+        let mut cursor: Option<Bytes32> = None;
+        // A stable read transaction prevents mixing state across keyset batches.
+        let mut tx = self.read.begin().await?;
+
+        loop {
+            crate::explorer::work_deadline(started)?;
+            let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT coin_name, confirmed_index, spent_index, coinbase, puzzle_hash, coin_parent, amount, timestamp FROM coin_record WHERE puzzle_hash=",
+            );
+            q.push_bind(*ph)
+                .push(" AND confirmed_index <= ")
+                .push_bind(i64::from(height));
+            if let Some(cursor) = cursor {
+                q.push(" AND coin_name > ").push_bind(cursor);
+            }
+            q.push(" ORDER BY coin_name LIMIT 1000");
+            let rows = q.build().fetch_all(&mut *tx).await?;
+            for row in &rows {
+                total.add(&row_to_coin_record(row)?, height)?;
+            }
+            if let Some(row) = rows.last() {
+                cursor = Some(sqlx::Row::try_get(row, "coin_name")?);
+            }
+            if rows.len() < 1000 {
+                break;
+            }
+        }
+        crate::explorer::work_deadline(started)?;
+        tx.commit().await?;
+        Ok(total.finish())
+    }
+
     async fn prepare_coin_window(
         &self,
         changes: Vec<crate::types::OwnedCoinChanges>,
@@ -374,11 +512,45 @@ impl CoinStore for SqliteStore {
         rollback_to_on(batch.sqlite_conn()?, fork_height).await
     }
 
+    #[cfg(feature = "coin-index")]
+    async fn rolled_back_coin_states(
+        &self,
+        fork_height: u32,
+        peak_height: u32,
+    ) -> Result<Vec<CoinRecord>, StoreError> {
+        if fork_height >= peak_height {
+            return Ok(Vec::new());
+        }
+        let span = fork_height + 1..=peak_height;
+        let rows = sqlx::query(ROLLED_BACK_COINS)
+            .bind(i64::from(*span.start()))
+            .bind(i64::from(*span.end()))
+            .fetch_all(&self.read)
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let mut record = row_to_coin_record(&row)?;
+                if span.contains(&record.confirmed_block_index) {
+                    // Coins created and spent on this branch disappear, retaining
+                    // their spend metadata just as in the CoinStore default.
+                    record.confirmed_block_index = 0;
+                    record.timestamp = 0;
+                } else {
+                    record.spent_block_index = 0;
+                    record.spent = false;
+                }
+                Ok(record)
+            })
+            .collect()
+    }
+
     async fn ensure_reorg_indexes(&self) -> Result<(), StoreError> {
-        self.run_schema(crate::strip_sql_comments(include_str!(
-            "../../migrations/sqlite/0006_reorg_indexes.sql"
-        )))
+        self.run_schema_steps(
+            super::maintenance::index_sql(super::SqliteIndexes::Reorg),
+            super::maintenance::SchemaMode::BeforeRollback,
+        )
         .await
+        .map(|_| ())
     }
 
     #[cfg(feature = "coin-index")]
@@ -427,7 +599,7 @@ impl CoinStore for SqliteStore {
     ) -> Result<Vec<CoinRecord>, StoreError> {
         let rows = sqlx::query(
             "SELECT confirmed_index, spent_index, coinbase, puzzle_hash, coin_parent, amount, \
-             timestamp FROM coin_record WHERE spent_index = ?",
+             timestamp FROM coin_record WHERE spent_index = ? AND spent_index > 0",
         )
         .bind(i64::from(height))
         .fetch_all(&self.read)
@@ -466,7 +638,8 @@ impl CoinStore for SqliteStore {
                 break;
             }
             let remaining = i64::try_from(max_items - out.len()).unwrap_or(i64::MAX);
-            let rows = sqlx::query(&sql)
+            // spent_clause is selected from fixed literals; all request values are bound.
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(*ph)
                 .bind(i64::from(min_height))
                 .bind(i64::from(min_height))
@@ -526,7 +699,8 @@ impl CoinStore for SqliteStore {
         let mut conn = self.read.acquire().await?;
         let mut merged = std::collections::HashMap::new();
         for ph in puzzle_hashes {
-            let rows = sqlx::query(&sql)
+            // height_filter is a fixed match-arm literal; values remain bind parameters.
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(*ph)
                 .bind(i64::from(min_height))
                 .bind(i64::from(min_height))
@@ -541,7 +715,8 @@ impl CoinStore for SqliteStore {
             merge_coin_states_bounded(&mut merged, states, max_items + 1);
             #[cfg(feature = "hint")]
             if filters.include_hinted {
-                let rows = sqlx::query(&hint_sql)
+                // Same literal-only height_filter as the direct puzzle-hash query.
+                let rows = sqlx::query(sqlx::AssertSqlSafe(hint_sql.as_str()))
                     .bind(*ph)
                     .bind(i64::from(min_height))
                     .bind(i64::from(min_height))

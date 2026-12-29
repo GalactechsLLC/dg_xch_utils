@@ -5,6 +5,7 @@ use log::{Level, Log, Metadata, Record, SetLoggerError};
 use parking_lot::{Mutex, RwLock};
 use serde::de::Error as SerdeError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +22,7 @@ const TIMESTAMP_FORMAT_UTC: &[FormatItem] =
     format_description!("[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:3]Z");
 const TIMESTAMP_FORMAT_SIMPLE: &[FormatItem] =
     format_description!("[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:2]");
+const BUFFER_SIZE: usize = 1024;
 
 pub enum TimestampFormat {
     Local,
@@ -110,7 +112,7 @@ impl DruidGardenLoggerBuilder {
     }
     pub fn build(mut self) -> DruidGardenLogger {
         self.target_levels.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut bus = Bus::new(1024);
+        let mut bus = Bus::new(BUFFER_SIZE);
         let buffer = Arc::new(RwLock::new(VecDeque::new()));
         let thread_buffer_ref = buffer.clone();
         let thread_buffer_rx = bus.add_rx();
@@ -145,10 +147,7 @@ impl DruidGardenLoggerBuilder {
                         Ok(v) => {
                             err_count = 0;
                             let mut lock = thread_buffer_ref.write();
-                            lock.push_back(v);
-                            while lock.len() > 1024 {
-                                lock.pop_front();
-                            }
+                            push_buffer_event(&mut lock, v);
                         }
                         Err(e) => {
                             err_count += 1;
@@ -193,11 +192,25 @@ impl DruidGardenLogger {
     }
 }
 
+fn push_buffer_event(buffer: &mut VecDeque<LogEvent>, event: LogEvent) {
+    // Evict before inserting so a full history does not double its allocation.
+    while buffer.len() >= BUFFER_SIZE {
+        buffer.pop_front();
+    }
+    buffer.push_back(event);
+}
+
 fn serialize_level<S>(level: &Level, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
-    serializer.serialize_str(&level.to_string().to_lowercase())
+    serializer.serialize_str(match level {
+        Level::Error => "error",
+        Level::Warn => "warn",
+        Level::Info => "info",
+        Level::Debug => "debug",
+        Level::Trace => "trace",
+    })
 }
 
 fn deserialize_level<'de, D>(deserializer: D) -> Result<Level, D::Error>
@@ -257,9 +270,9 @@ impl Log for DruidGardenLogger {
                             if !self.printed_error.load(Ordering::SeqCst) {
                                 self.printed_error.store(true, Ordering::SeqCst);
                                 let timestamp_error =
-                                    "Failed to detect Local Offset, Defaulting to UTC"
-                                        .yellow()
-                                        .to_string();
+                                    "Failed to detect Local Offset, Defaulting to UTC";
+                                #[cfg(feature = "color")]
+                                let timestamp_error = timestamp_error.yellow().to_string();
                                 println!("{timestamp_error}")
                             }
                             OffsetDateTime::now_utc()
@@ -301,8 +314,16 @@ impl Log for DruidGardenLogger {
             } else {
                 String::new()
             };
-            let level_str = format!("{:<5}", log_event.level.to_string());
-            let level_prefix = if self.use_colors {
+            let level_str = match log_event.level {
+                Level::Error => "ERROR",
+                Level::Warn => "WARN ",
+                Level::Info => "INFO ",
+                Level::Debug => "DEBUG",
+                Level::Trace => "TRACE",
+            };
+            let level_prefix = Cow::Borrowed(level_str);
+            #[cfg(feature = "color")]
+            let level_prefix: Cow<'_, str> = if self.use_colors {
                 match record.level() {
                     Level::Error => level_str.red().to_string(),
                     Level::Warn => level_str.yellow().to_string(),
@@ -310,8 +331,9 @@ impl Log for DruidGardenLogger {
                     Level::Debug => level_str.purple().to_string(),
                     Level::Trace => level_str.magenta().to_string(),
                 }
+                .into()
             } else {
-                level_str
+                level_prefix
             };
             let target_module = if self.show_target {
                 &log_event.target
@@ -320,7 +342,10 @@ impl Log for DruidGardenLogger {
             };
             let thread = if self.show_thread {
                 let cur = std::thread::current();
-                format!("({}) ", cur.name().unwrap_or(&format!("{:?}", cur.id())))
+                match cur.name() {
+                    Some(name) => format!("({name}) "),
+                    None => format!("({:?}) ", cur.id()),
+                }
             } else {
                 String::new()
             };
@@ -339,4 +364,132 @@ impl Log for DruidGardenLogger {
     }
 
     fn flush(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::TryRecvError;
+
+    fn logger(bus_capacity: usize) -> DruidGardenLogger {
+        DruidGardenLogger {
+            use_colors: false,
+            show_thread: false,
+            show_timestamp: false,
+            show_level: true,
+            show_target: true,
+            current_level: Level::Error,
+            timestamp_format: TimestampFormat::UTC,
+            target_levels: Vec::new(),
+            start_instant: Instant::now(),
+            printed_error: AtomicBool::new(false),
+            buffer: Arc::new(RwLock::new(VecDeque::new())),
+            // No process-wide logger or Ctrl-C handler is installed by these tests.
+            buffer_thread: Arc::new(std::thread::spawn(|| {})),
+            bus: Mutex::new(Bus::new(bus_capacity)),
+        }
+    }
+
+    fn event(message: String) -> LogEvent {
+        LogEvent {
+            level: Level::Info,
+            target: "test".to_owned(),
+            message,
+            timestamp: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn first_matching_target_prefix_controls_console_filtering() {
+        let mut logger = logger(1);
+        logger.target_levels = vec![
+            ("app".to_owned(), Level::Warn),
+            ("app".to_owned(), Level::Trace),
+            ("app::detail".to_owned(), Level::Trace),
+        ];
+        let enabled = |target, level| {
+            logger.enabled(&Metadata::builder().target(target).level(level).build())
+        };
+        assert!(enabled("app::detail", Level::Warn));
+        assert!(!enabled("app::detail", Level::Info));
+        assert!(enabled("application", Level::Warn));
+        assert!(!enabled("other", Level::Warn));
+        assert!(enabled("other", Level::Error));
+    }
+
+    #[test]
+    fn filtered_records_still_reach_all_subscribers_with_module_fallback() {
+        let logger = logger(1);
+        let mut first = logger.subscribe();
+        let mut second = logger.subscribe();
+        let record = Record::builder()
+            .level(Level::Info)
+            .target("")
+            .module_path(Some("app::module"))
+            .args(format_args!("message 42"))
+            .build();
+        assert!(!logger.enabled(record.metadata()));
+        logger.log(&record);
+        for reader in [&mut first, &mut second] {
+            let event = reader.try_recv().unwrap();
+            assert_eq!(event.level, Level::Info);
+            assert_eq!(event.target, "app::module");
+            assert_eq!(event.message, "message 42");
+            assert_eq!(event.timestamp.offset(), time::UtcOffset::UTC);
+            assert!(matches!(reader.try_recv(), Err(TryRecvError::Empty)));
+        }
+    }
+
+    #[test]
+    fn a_full_bus_drops_the_new_event_for_every_subscriber() {
+        let logger = logger(1);
+        let mut fast = logger.subscribe();
+        let mut slow = logger.subscribe();
+        let log_message = |message| {
+            logger.log(
+                &Record::builder()
+                    .level(Level::Info)
+                    .target("test")
+                    .args(format_args!("{message}"))
+                    .build(),
+            );
+        };
+        log_message("first");
+        assert_eq!(fast.try_recv().unwrap().message, "first");
+        log_message("dropped");
+        assert_eq!(slow.try_recv().unwrap().message, "first");
+        assert!(matches!(fast.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(slow.try_recv(), Err(TryRecvError::Empty)));
+        log_message("after drain");
+        assert_eq!(fast.try_recv().unwrap().message, "after drain");
+        assert_eq!(slow.try_recv().unwrap().message, "after drain");
+    }
+
+    #[test]
+    fn history_keeps_the_newest_events_without_growing_when_full() {
+        let mut buffer = VecDeque::new();
+        for index in 0..BUFFER_SIZE {
+            push_buffer_event(&mut buffer, event(index.to_string()));
+        }
+        let capacity = buffer.capacity();
+        for index in BUFFER_SIZE..BUFFER_SIZE * 3 {
+            push_buffer_event(&mut buffer, event(index.to_string()));
+        }
+        assert_eq!(buffer.capacity(), capacity);
+        assert_eq!(buffer.len(), BUFFER_SIZE);
+        for (index, event) in buffer.iter().enumerate() {
+            assert_eq!(event.message, (BUFFER_SIZE * 2 + index).to_string());
+        }
+    }
+
+    #[test]
+    fn history_trims_an_externally_expanded_buffer() {
+        let mut buffer: VecDeque<_> = (0..BUFFER_SIZE + 10)
+            .map(|index| event(index.to_string()))
+            .collect();
+        push_buffer_event(&mut buffer, event("newest".to_owned()));
+        assert_eq!(buffer.len(), BUFFER_SIZE);
+        assert_eq!(buffer.front().unwrap().message, "11");
+        assert_eq!(buffer.back().unwrap().message, "newest");
+    }
 }

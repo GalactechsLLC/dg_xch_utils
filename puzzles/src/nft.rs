@@ -225,7 +225,105 @@ impl NftCoin {
         owners: &std::collections::HashSet<Bytes32>,
         max_cost: u64,
     ) -> Result<Option<Self>, Error> {
+        let mut remaining = max_cost;
+        Self::parse_child_with_budget(coin, parent, owners, &mut remaining)
+    }
+
+    pub fn parse_child_with_budget(
+        coin: Coin,
+        parent: &CoinSpend,
+        owners: &std::collections::HashSet<Bytes32>,
+        remaining: &mut u64,
+    ) -> Result<Option<Self>, Error> {
         let puzzle = parent.puzzle_reveal.to_program()?;
+        let Some((mut info, p2, inner)) = NftInfo::from_puzzle(&puzzle)? else {
+            return Ok(None);
+        };
+        if parent.coin.name() != coin.parent_coin_info
+            || puzzle.tree_hash() != parent.coin.puzzle_hash
+        {
+            return Err(Error::other("NFT parent mismatch"));
+        }
+        if *remaining == 0 {
+            return Err(Error::other("NFT execution budget exhausted"));
+        }
+        let (additions, spent_cost) = parent.compute_additions_with_cost(*remaining)?;
+        *remaining = remaining
+            .checked_sub(spent_cost)
+            .ok_or_else(|| Error::other("NFT execution budget exceeded"))?;
+        if !additions.contains(&coin) {
+            return Err(Error::other("NFT is not an output of its parent"));
+        }
+        let solution = parent.solution.to_program()?;
+        let inner_solution = solution
+            .rest()?
+            .rest()?
+            .first()?
+            .first()?
+            .first()?
+            .to_owned();
+        let mut run = |program: &Program<'_>, args: &Program<'_>| {
+            if *remaining == 0 {
+                return Err(Error::other("NFT execution budget exhausted"));
+            }
+            let (cost, result) = program.run(*remaining, 0, args)?;
+            *remaining = remaining
+                .checked_sub(cost)
+                .ok_or_else(|| Error::other("NFT execution budget exceeded"))?;
+            Ok(result)
+        };
+        let conditions = run(&p2, &inner_solution)?;
+        let mut destination = None;
+        for condition in conditions.sexp().ref_list() {
+            let fields = condition.ref_list();
+            if fields.first() == Some(&&SExp::from(51))
+                && fields.len() >= 3
+                && fields[2].as_int()?.to_u64().is_some_and(|v| v % 2 == 1)
+            {
+                destination = Some(Bytes32::try_from(fields[1])?);
+            } else if fields.first() == Some(&&SExp::from(-10)) && fields.len() >= 2 {
+                info.current_owner = if fields[1].atom()?.as_ref().is_empty() {
+                    None
+                } else {
+                    Some(Bytes32::try_from(fields[1])?)
+                };
+            } else if fields.first() == Some(&&SExp::from(-24)) && fields.len() == 3 {
+                let updater = Program::new(fields[1].to_owned());
+                if updater.tree_hash() != info.metadata_updater {
+                    return Err(Error::other("NFT metadata updater mismatch"));
+                }
+                let args = Program::to(vec![
+                    info.metadata.sexp().to_owned(),
+                    info.metadata_updater.into(),
+                    fields[2].to_owned(),
+                ]);
+                let updated = run(&updater, &args)?;
+                info.metadata = updated.first()?.first()?.to_owned();
+                info.metadata_updater =
+                    Bytes32::try_from(updated.first()?.rest()?.first()?.sexp())?;
+            }
+        }
+        let owner = destination.ok_or_else(|| Error::other("NFT has no child"))?;
+        if !owners.contains(&owner) || info.puzzle_hash(owner) != coin.puzzle_hash {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            coin,
+            info,
+            owner_puzzle_hash: owner,
+            lineage_proof: Program::to(vec![
+                SExp::from(parent.coin.parent_coin_info),
+                inner.tree_hash().into(),
+                parent.coin.amount.into(),
+            ]),
+        }))
+    }
+}
+impl NftInfo {
+    /// Decode the standard NFT1 layers without trusting an advertised asset ID.
+    pub fn from_puzzle(
+        puzzle: &Program<'_>,
+    ) -> Result<Option<(Self, Program<'static>, Program<'static>)>, Error> {
         let (module, args) = puzzle.uncurry()?;
         if module.tree_hash() != programs::SINGLETON_TOP_LAYER_V1_1_TREE_HASH {
             return Ok(None);
@@ -294,7 +392,7 @@ impl NftCoin {
             .to_u64()
             .and_then(|v| u16::try_from(v).ok())
             .ok_or_else(|| Error::other("invalid royalty amount"))?;
-        let mut info = NftInfo {
+        let info = NftInfo {
             launcher_id: launcher,
             metadata,
             metadata_updater: updater,
@@ -302,69 +400,9 @@ impl NftCoin {
             royalty_puzzle_hash: Bytes32::try_from(fields[1])?,
             royalty_basis_points: points,
         };
-        if parent.coin.name() != coin.parent_coin_info
-            || puzzle.tree_hash() != parent.coin.puzzle_hash
-        {
-            return Err(Error::other("NFT parent mismatch"));
+        if info.royalty_basis_points > 10_000 {
+            return Err(Error::other("NFT royalty exceeds 100%"));
         }
-        let (additions, spent_cost) = parent.compute_additions_with_cost(max_cost)?;
-        if !additions.contains(&coin) {
-            return Err(Error::other("NFT is not an output of its parent"));
-        }
-        let solution = parent.solution.to_program()?;
-        let inner_solution = solution
-            .rest()?
-            .rest()?
-            .first()?
-            .first()?
-            .first()?
-            .to_owned();
-        let (cost, conditions) = p2.run(max_cost.saturating_sub(spent_cost), 0, &inner_solution)?;
-        let mut remaining = max_cost.saturating_sub(spent_cost).saturating_sub(cost);
-        let mut destination = None;
-        for condition in conditions.sexp().ref_list() {
-            let fields = condition.ref_list();
-            if fields.first() == Some(&&SExp::from(51))
-                && fields.len() >= 3
-                && fields[2].as_int()?.to_u64().is_some_and(|v| v % 2 == 1)
-            {
-                destination = Some(Bytes32::try_from(fields[1])?);
-            } else if fields.first() == Some(&&SExp::from(-10)) && fields.len() >= 2 {
-                info.current_owner = if fields[1].atom()?.as_ref().is_empty() {
-                    None
-                } else {
-                    Some(Bytes32::try_from(fields[1])?)
-                };
-            } else if fields.first() == Some(&&SExp::from(-24)) && fields.len() == 3 {
-                let updater = Program::new(fields[1].to_owned());
-                if updater.tree_hash() != info.metadata_updater {
-                    return Err(Error::other("NFT metadata updater mismatch"));
-                }
-                let args = Program::to(vec![
-                    info.metadata.sexp().to_owned(),
-                    info.metadata_updater.into(),
-                    fields[2].to_owned(),
-                ]);
-                let (cost, updated) = updater.run(remaining, 0, &args)?;
-                remaining = remaining.saturating_sub(cost);
-                info.metadata = updated.first()?.first()?.to_owned();
-                info.metadata_updater =
-                    Bytes32::try_from(updated.first()?.rest()?.first()?.sexp())?;
-            }
-        }
-        let owner = destination.ok_or_else(|| Error::other("NFT has no child"))?;
-        if !owners.contains(&owner) || info.puzzle_hash(owner) != coin.puzzle_hash {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            coin,
-            info,
-            owner_puzzle_hash: owner,
-            lineage_proof: Program::to(vec![
-                SExp::from(parent.coin.parent_coin_info),
-                inner.tree_hash().into(),
-                parent.coin.amount.into(),
-            ]),
-        }))
+        Ok(Some((info, p2, inner.to_owned())))
     }
 }

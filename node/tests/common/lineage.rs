@@ -87,6 +87,8 @@ fn branch_delta(
         additions: vec![addition],
         removals: vec![removal],
         hints: Vec::new(),
+        unfinished_reward_hash: Bytes32::default(),
+        foliage_block_data_hash: Bytes32::default(),
     }
 }
 
@@ -110,6 +112,8 @@ fn base_delta(template: &BlockRecord) -> BlockDelta {
         }],
         removals: Vec::new(),
         hints: Vec::new(),
+        unfinished_reward_hash: Bytes32::default(),
+        foliage_block_data_hash: Bytes32::default(),
     }
 }
 

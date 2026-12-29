@@ -137,3 +137,91 @@ fn fetch_returns_a_bounded_random_subset() {
     let sample = book.fetch();
     assert!(sample.len() >= settings.address_lower && sample.len() <= settings.address_upper);
 }
+
+#[test]
+fn fetch_samples_wrapped_ring_without_duplicates_or_mutating_it() {
+    let settings = P2pSettings {
+        host_pool_capacity: 6,
+        address_lower: 3,
+        address_upper: 3,
+        ..P2pSettings::default()
+    };
+    let mut book = AddressBook::new(&settings);
+    let peers: Vec<_> = (0..10)
+        .map(|i| peer("1.1.1.1", 8000 + i, i.into()))
+        .collect();
+    book.insert_many(&peers);
+    assert!(
+        !book.pool.as_slices().1.is_empty(),
+        "exercise both ring slices"
+    );
+    let before = book.serialize();
+    for _ in 0..32 {
+        let sample = book.fetch();
+        assert_eq!(sample.len(), 3);
+        let endpoints: HashSet<_> = sample.iter().map(endpoint).collect();
+        assert_eq!(endpoints.len(), sample.len());
+        assert!(endpoints.is_subset(&book.pooled));
+        assert_eq!(book.serialize(), before);
+    }
+    book.address_lower = 6;
+    book.address_upper = 6;
+    assert_eq!(
+        book.fetch().iter().map(endpoint).collect::<HashSet<_>>(),
+        book.pooled
+    );
+}
+
+#[test]
+fn aging_preserves_ring_order_and_only_removes_expired_retry_state() {
+    let settings = P2pSettings {
+        host_pool_capacity: 6,
+        ..P2pSettings::default()
+    };
+    let mut book = AddressBook::new(&settings);
+    let peers: Vec<_> = (0..10)
+        .map(|i| peer("1.1.1.1", 8000 + i, if i % 2 == 0 { 100 } else { 0 }))
+        .collect();
+    book.insert_many(&peers);
+    let now = Instant::now();
+    book.cooldown_at(&peers[4], Duration::from_secs(1), now);
+    book.cooldown_at(&peers[5], Duration::from_secs(1), now);
+    book.age(100, 50);
+    assert_eq!(
+        book.pool.iter().map(|peer| peer.port).collect::<Vec<_>>(),
+        [8004, 8006, 8008]
+    );
+    assert_eq!(
+        book.pool.iter().map(endpoint).collect::<HashSet<_>>(),
+        book.pooled
+    );
+    assert!(book.retry.contains_key(&endpoint(&peers[4])));
+    assert!(!book.retry.contains_key(&endpoint(&peers[5])));
+    assert_eq!(
+        book.insert_many(&peers[4..5]),
+        0,
+        "retained peers remain deduplicated"
+    );
+    assert_eq!(
+        book.insert_many(&peers[5..6]),
+        1,
+        "expired peers may be rediscovered"
+    );
+}
+
+#[test]
+fn healthy_candidate_fast_path_preserves_reservations() {
+    let mut book = AddressBook::new(&P2pSettings::default());
+    assert!(!book.has_ready());
+    assert!(book.take().is_none());
+    let peers: Vec<_> = (0..20).map(|i| peer("1.1.1.1", 8000 + i, 1)).collect();
+    book.insert_many(&peers);
+    let mut picked = HashSet::new();
+    while let Some(peer) = book.take() {
+        assert!(picked.insert(endpoint(&peer)));
+        assert!(!book.pooled.contains(&endpoint(&peer)));
+        assert!(book.reserved.contains(&endpoint(&peer)));
+    }
+    assert_eq!(picked.len(), 20);
+    assert!(!book.has_ready());
+}

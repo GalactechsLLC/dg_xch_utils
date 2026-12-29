@@ -69,3 +69,34 @@ fn small_ints_serialize_without_leading_zeros() {
     assert_eq!(SExp::from(128_u32).atom().unwrap().as_ref(), &[0x00, 0x80]);
     assert_eq!(SExp::from(127_u32).atom().unwrap().as_ref(), &[0x7f]);
 }
+
+#[test]
+fn unsigned_clvm_integers_keep_their_positive_sign() {
+    for (value, want) in [
+        (SExp::from(0u8), vec![]),
+        (SExp::from(127u8), vec![0x7f]),
+        (SExp::from(128u8), vec![0, 0x80]),
+        (SExp::from(u8::MAX), vec![0, 0xff]),
+        (SExp::from(255u16), vec![0, 0xff]),
+        (SExp::from(u16::MAX), vec![0, 0xff, 0xff]),
+        (SExp::from(u32::MAX), vec![0, 0xff, 0xff, 0xff, 0xff]),
+        (SExp::from(NonZeroU32::MAX), vec![0, 0xff, 0xff, 0xff, 0xff]),
+        (SExp::from(-1i8), vec![0xff]),
+        (SExp::from(-129i16), vec![0xff, 0x7f]),
+        (SExp::from(vec![0xffu8]), vec![0xff]),
+    ] {
+        assert_eq!(value.atom().unwrap().as_ref(), want);
+    }
+    assert_eq!(
+        SExp::from(u64::MAX).atom().unwrap().as_int(),
+        u64::MAX.into()
+    );
+    assert_eq!(
+        SExp::from(u128::MAX).atom().unwrap().as_int(),
+        u128::MAX.into()
+    );
+    assert_eq!(
+        SExp::from(usize::MAX).atom().unwrap().as_int(),
+        usize::MAX.into()
+    );
+}

@@ -5,6 +5,9 @@ use dg_xch_core::blockchain::coin_spend::CoinSpend;
 use dg_xch_core::blockchain::full_block::FullBlock;
 use dg_xch_core::blockchain::mempool_item::MempoolItem as MempoolItemJson;
 use dg_xch_core::blockchain::npc_result::NPCResult;
+use dg_xch_core::blockchain::proof_of_space::{
+    base_plot_filter_bits_v2, calculate_prefix_bits, v1_cut_off_height,
+};
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::consensus::block_generator::{
     BlockGeneratorFlags, BlockGeneratorInput, GeneratorReference, additions_for_conditions,
@@ -48,9 +51,12 @@ pub const MAX_BLOCKS_PER_REQUEST: u32 = 128;
 pub const MAX_IDS_PER_REQUEST: usize = 32_690;
 /// Request-body cap (1 MiB). An oversize body is refused with HTTP 413.
 pub const MAX_RPC_BODY_BYTES: usize = 1024 * 1024;
+/// Transaction JSON expands the binary witness (byte arrays can take four times
+/// their wire size). Keep this allowance scoped to authenticated transaction submission.
+pub const MAX_PUSH_TX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const RPC_TRUST_STORE: &str = "rpc-clients";
-// UI_ACTUAL_SPACE_CONSTANT_FACTOR — the netspace estimate's plot-efficiency constant.
-const UI_ACTUAL_SPACE_CONSTANT_FACTOR: f64 = 0.762;
+// Chia's UI converts theoretical PoS1 bytes to actual bytes. PoS2 already uses actual bytes.
+const UI_ACTUAL_SPACE_CONSTANT_FACTOR: f64 = 0.78;
 
 #[derive(Debug)]
 pub enum RpcError {
@@ -104,7 +110,7 @@ pub struct NodeLive {
     /// The `--network` id (`selected_network`).
     pub network_id: String,
     pub local_port: u16,
-    /// The heaviest claimed peer peak — sync_tip_height.
+    /// Forward sync target height, or zero when no live peer can advance the local peak.
     pub claimed_peak: Arc<AtomicU32>,
     /// Phase-2 slot state: recent signage points + finished sub-slots.
     pub slot_state: Arc<Mutex<SlotState>>,
@@ -188,19 +194,10 @@ pub(crate) fn eos_not_in_cache(challenge_hash: &Bytes32) -> RpcError {
     ))
 }
 
-// The v1 plot-filter halvings ladder, keyed on the newer block's height.
-pub(crate) fn plot_filter_prefix_bits(constants: &ConsensusConstants, height: u32) -> u8 {
-    let mut bits = constants.number_zero_bits_plot_filter;
-    if height >= constants.plot_filter_32_height {
-        bits = bits.saturating_sub(4);
-    } else if height >= constants.plot_filter_64_height {
-        bits = bits.saturating_sub(3);
-    } else if height >= constants.plot_filter_128_height {
-        bits = bits.saturating_sub(2);
-    } else if height >= constants.hard_fork_height {
-        bits = bits.saturating_sub(1);
-    }
-    bits
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct NetworkSpace {
+    pub v1: u128,
+    pub v2: u128,
 }
 
 #[allow(
@@ -212,18 +209,35 @@ pub(crate) fn network_space_between(
     constants: &ConsensusConstants,
     older: &BlockRecord,
     newer: &BlockRecord,
-) -> Option<u128> {
+) -> Option<NetworkSpace> {
     let delta_weight = newer.weight.checked_sub(older.weight)?;
     let delta_iters = newer.total_iters.checked_sub(older.total_iters)?;
     if delta_iters == 0 {
         return None;
     }
-    let prefix_bits = plot_filter_prefix_bits(constants, newer.height);
-    let estimate = UI_ACTUAL_SPACE_CONSTANT_FACTOR
-        * (delta_weight as f64 / delta_iters as f64)
-        * constants.difficulty_constant_factor as f64
-        * 2f64.powi(i32::from(prefix_bits));
-    Some(estimate as u128)
+    let v1_bits = calculate_prefix_bits(constants, newer.height);
+    let rate = delta_weight as f64 / delta_iters as f64;
+    let factor = constants.difficulty_constant_factor as f64;
+    let v1 = UI_ACTUAL_SPACE_CONSTANT_FACTOR * rate * factor * 2f64.powi(i32::from(v1_bits));
+
+    // Match Chia's display estimate. The phase-out schedule approximates the
+    // mix of proofs without scanning every block in the measurement window.
+    let height = newer.prev_transaction_block_height;
+    let rules = constants.proof_rules_at_height(height);
+    if !rules.uses_chia_hf2() || height <= rules.hard_fork2_height {
+        return Some(NetworkSpace {
+            v1: v1 as u128,
+            v2: 0,
+        });
+    }
+    let duration = v1_cut_off_height(&rules) - u64::from(rules.hard_fork2_height);
+    let progress = (f64::from(height - rules.hard_fork2_height) / duration as f64).min(1.0);
+    let v2_bits = base_plot_filter_bits_v2(&rules, height);
+    let v2 = rate * factor * 2f64.powi(i32::from(v2_bits));
+    Some(NetworkSpace {
+        v1: ((1.0 - progress) * v1) as u128,
+        v2: (progress * v2) as u128,
+    })
 }
 
 // The MempoolItem JSON shape (spend_bundle / fee / cost / npc_result / spend_bundle_name /
@@ -251,7 +265,7 @@ pub(crate) async fn generator_input_for_block<S: CoinStore + BlockStore + ?Sized
     constants: &ConsensusConstants,
     block: &FullBlock,
 ) -> Result<BlockGeneratorInput, RpcError> {
-    let Some(generator) = block.transactions_generator.clone() else {
+    let Some(generator) = block.generator_program().cloned() else {
         return Err(RpcError::BadRequest(
             "block carries no transactions generator".to_string(),
         ));
@@ -270,12 +284,20 @@ pub(crate) async fn generator_input_for_block<S: CoinStore + BlockStore + ?Sized
             generator: g,
         });
     }
+    let pre_sp = dg_xch_node::engine::generator_rule_height(constants, block, |hash| async move {
+        Ok(store.get_block_record(&hash).await?)
+    })
+    .await
+    .map_err(|err| match err {
+        dg_xch_node::NodeError::Store(e) => RpcError::Store(e),
+        other => RpcError::Corrupt(other.to_string()),
+    })?;
     Ok(BlockGeneratorInput {
         transactions_generator: generator,
         generator_refs,
         constants: *constants,
         height: block.height(),
-        flags: BlockGeneratorFlags::for_height(constants, block.height()),
+        flags: BlockGeneratorFlags::for_block(constants, block.height(), pre_sp),
     })
 }
 
@@ -288,7 +310,7 @@ pub(crate) async fn generator_input_for_block<S: CoinStore + BlockStore + ?Sized
 /// Returns [`RpcError::BadRequest`] if the coin is unknown, not spent at `height`, or its block or
 /// generator is missing; [`RpcError::Store`] on a query failure; [`RpcError::Corrupt`] if a confirmed
 /// generator back-reference is absent.
-pub(crate) async fn puzzle_and_solution_coin_spend<S: CoinStore + BlockStore + ?Sized>(
+pub async fn puzzle_and_solution_coin_spend<S: CoinStore + BlockStore + ?Sized>(
     store: &S,
     constants: &ConsensusConstants,
     coin_id: &Bytes32,
@@ -312,7 +334,7 @@ pub(crate) async fn puzzle_and_solution_coin_spend<S: CoinStore + BlockStore + ?
         .get_block(&record.header_hash)
         .await?
         .ok_or_else(|| RpcError::BadRequest(format!("block {} has no body", record.header_hash)))?;
-    if block.transactions_generator.is_none() {
+    if block.generator_program().is_none() {
         return Err(RpcError::BadRequest(format!(
             "block at height {height} carries no transactions generator"
         )));
@@ -341,10 +363,21 @@ pub struct PortfuRpcTlsContext {
 /// remain usable. Protected routes select one of these named stores and require a matching cert:
 /// `chia-peers` for the Chia protocol and `rpc-clients` for administrative APIs.
 pub fn build_portfu_rpc_tls_context(mode: &RpcTlsMode) -> Result<PortfuRpcTlsContext, IoError> {
+    let server_name =
+        std::env::var("DGX_FULL_NODE_TLS_SERVER_NAME").unwrap_or_else(|_| "localhost".into());
+    build_portfu_rpc_tls_context_for_host(mode, &server_name)
+}
+
+/// Use the real service DNS name for TLS hostname verification in distributed deployments.
+pub fn build_portfu_rpc_tls_context_for_host(
+    mode: &RpcTlsMode,
+    server_name: &str,
+) -> Result<PortfuRpcTlsContext, IoError> {
+    rustls::pki_types::ServerName::try_from(server_name.to_owned()).map_err(IoError::other)?;
     let (rpc_ca, identity_key) = match mode {
         RpcTlsMode::PrivateCa { ssl_dir } => {
             let (ca_crt, ca_key) = resolve_private_ca(ssl_dir)?;
-            if ca_crt == CHIA_CA_CRT.as_bytes() {
+            if dg_xch_core::ssl::contains_chia_ca(&ca_crt)? {
                 return Err(IoError::other(
                     "refusing to root RPC client-auth at the public network CA; supply a private CA",
                 ));
@@ -364,12 +397,12 @@ pub fn build_portfu_rpc_tls_context(mode: &RpcTlsMode) -> Result<PortfuRpcTlsCon
         ],
     };
     let (cert_bytes, key_bytes) =
-        generate_ca_signed_cert_data_for_host(&rpc_ca, &identity_key, "localhost")?;
+        generate_ca_signed_cert_data_for_host(&rpc_ca, &identity_key, server_name)?;
     let certs = load_certs_from_bytes(&cert_bytes)?;
     let node_id = Bytes32::new(hash_256(
         certs.first().map(AsRef::as_ref).unwrap_or_default(),
     ));
-    let tls_config = TlsConfig::new(TlsIdentity::new("localhost", cert_bytes, key_bytes))
+    let tls_config = TlsConfig::new(TlsIdentity::new(server_name, cert_bytes, key_bytes))
         .client_auth(client_auth)
         .versions(TlsVersionPolicy::Tls13Only);
     Ok(PortfuRpcTlsContext {
@@ -434,6 +467,44 @@ pub(crate) fn apply_coin_query_window(
                     .is_none_or(|end| record.confirmed_block_index < end)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod space_tests {
+    use super::*;
+    use dg_xch_core::consensus::constants::TESTNET_11;
+
+    #[test]
+    fn space_tracks_the_previous_transaction_through_testnet11_phase_out() {
+        let records: Vec<BlockRecord> =
+            serde_json::from_str(include_str!("../tests/fixtures/block_records.json")).unwrap();
+        let older = &records[0];
+        let mut newer = older.clone();
+        let rules = ConsensusConstants {
+            difficulty_constant_factor: 100,
+            ..TESTNET_11
+        };
+        assert_eq!(network_space_between(&rules, older, &newer), None);
+        newer.weight += 1;
+        newer.total_iters += 1;
+        // The filter drops one bit every 4,608 blocks during the first four reductions.
+        let hf2 = rules.hard_fork2_height;
+        for (elapsed, v1, v2) in [
+            (0, 19_968, 0),
+            (4_608, 16_224, 2_400),
+            (12_288, 9_984, 3_200),
+            (24_576, 0, 1_600),
+            (24_577, 0, 1_600),
+        ] {
+            newer.height = hf2 + elapsed + 5;
+            newer.prev_transaction_block_height = hf2 + elapsed;
+            assert_eq!(
+                network_space_between(&rules, older, &newer),
+                Some(NetworkSpace { v1, v2 }),
+                "elapsed {elapsed}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -5,6 +5,9 @@ use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::clvm::program::Program;
 use dg_xch_core::clvm::sexp::SExp;
 use dg_xch_core::clvm::utils::INFINITE_COST;
+use dg_xch_core::curry_and_treehash::{
+    calculate_hash_of_quoted_mod_hash, curry_and_treehash, shatree_atom,
+};
 use std::io::{Error, ErrorKind};
 
 parse_program_hex!(
@@ -71,20 +74,18 @@ impl<'a> Cat<'a> {
     }
     pub fn tree_hash(&self) -> Bytes32 {
         match self {
-            Cat::V1(_, _) => CAT_1_PROGRAM.tree_hash(),
-            Cat::V2(_, _) => CAT_2_PROGRAM.tree_hash(),
+            Cat::V1(_, _) => CAT_1_TREE_HASH,
+            Cat::V2(_, _) => CAT_2_TREE_HASH,
         }
     }
     pub fn curried_tree_hash(&self) -> Result<Bytes32, Error> {
         let args = self.curried_args();
-        Ok(self
-            .puzzle_reveal()
-            .curry(&[
-                Program::new(args.mod_hash.into()),
-                Program::new(args.tail_program_hash.into()),
-                args.inner_puzzle.to_owned(),
-            ])
-            .tree_hash())
+        Ok(curried_cat_hash(
+            self.tree_hash(),
+            args.mod_hash,
+            args.tail_program_hash,
+            args.inner_puzzle.tree_hash(),
+        ))
     }
     pub fn curried_args(&'a self) -> &'a CatPuzzleCurriedArgs<'a> {
         match self {
@@ -289,6 +290,56 @@ pub struct CatSpend {
     pub inner_solution: Program<'static>,
 }
 
+fn curried_cat_hash(
+    module_hash: Bytes32,
+    curried_module_hash: Bytes32,
+    asset_id: Bytes32,
+    inner_puzzle_hash: Bytes32,
+) -> Bytes32 {
+    curry_and_treehash(
+        &calculate_hash_of_quoted_mod_hash(&module_hash),
+        &[
+            shatree_atom(curried_module_hash.as_ref()),
+            shatree_atom(asset_id.as_ref()),
+            inner_puzzle_hash,
+        ],
+    )
+}
+
+#[test]
+fn direct_cat_hash_matches_constructed_puzzles() {
+    let inner_puzzles = [
+        Program::to(0u8),
+        Program::to(1u8),
+        Program::to(vec![0xffu8; 4096]),
+        Program::to(vec![SExp::from(1u8), SExp::from(vec![0u8; 32])]),
+    ];
+    for (module, module_hash) in [
+        (&CAT_1_PROGRAM, CAT_1_TREE_HASH),
+        (&CAT_2_PROGRAM, CAT_2_TREE_HASH),
+    ] {
+        for curried_module_hash in [module_hash, Bytes32::from([0u8; 32])] {
+            for inner in &inner_puzzles {
+                let asset_id = Bytes32::from([0x80u8; 32]);
+                let expected = module.curry(&[
+                    Program::to(curried_module_hash),
+                    Program::to(asset_id),
+                    inner.clone(),
+                ]);
+                assert_eq!(
+                    curried_cat_hash(
+                        module_hash,
+                        curried_module_hash,
+                        asset_id,
+                        inner.tree_hash(),
+                    ),
+                    expected.tree_hash(),
+                );
+            }
+        }
+    }
+}
+
 pub fn puzzle_for_cat(asset_id: Bytes32, inner_puzzle: &Program<'_>) -> Program<'static> {
     CAT_2_PROGRAM
         .curry(&[
@@ -321,7 +372,12 @@ pub fn spend_ring(
                 "CAT ring has mixed assets or duplicate inputs",
             ));
         }
-        if puzzle_for_cat(spend.asset_id, &spend.inner_puzzle).tree_hash() != spend.coin.puzzle_hash
+        if curried_cat_hash(
+            CAT_2_TREE_HASH,
+            CAT_2_TREE_HASH,
+            spend.asset_id,
+            spend.inner_puzzle.tree_hash(),
+        ) != spend.coin.puzzle_hash
         {
             return Err(Error::other("CAT inner puzzle does not match coin"));
         }
@@ -408,7 +464,12 @@ pub fn issue_cat(
     let asset_id = tail.tree_hash();
     let coin = Coin {
         parent_coin_info: parent,
-        puzzle_hash: puzzle_for_cat(asset_id, &inner_puzzle).tree_hash(),
+        puzzle_hash: curried_cat_hash(
+            CAT_2_TREE_HASH,
+            CAT_2_TREE_HASH,
+            asset_id,
+            inner_puzzle.tree_hash(),
+        ),
         amount,
     };
     spend_ring(
@@ -442,6 +503,16 @@ impl CatCoin {
         owners: &std::collections::HashSet<Bytes32>,
         max_cost: u64,
     ) -> Result<Option<Self>, Error> {
+        let mut remaining = max_cost;
+        Self::parse_child_with_budget(coin, parent, owners, &mut remaining)
+    }
+
+    pub fn parse_child_with_budget(
+        coin: Coin,
+        parent: &dg_xch_core::blockchain::coin_spend::CoinSpend,
+        owners: &std::collections::HashSet<Bytes32>,
+        remaining: &mut u64,
+    ) -> Result<Option<Self>, Error> {
         if parent.coin.name() != coin.parent_coin_info {
             return Err(Error::other("CAT parent does not match coin"));
         }
@@ -460,24 +531,22 @@ impl CatCoin {
         if args.mod_hash != CAT_2_TREE_HASH {
             return Err(Error::other("invalid CAT module hash"));
         }
-        if !parent
-            .compute_additions_with_cost(max_cost)?
-            .0
-            .contains(&coin)
-        {
+        if *remaining == 0 {
+            return Err(Error::other("CAT execution budget exhausted"));
+        }
+        let (outputs, cost) = parent.compute_additions_with_cost(*remaining)?;
+        *remaining = remaining
+            .checked_sub(cost)
+            .ok_or_else(|| Error::other("CAT execution budget exceeded"))?;
+        if !outputs.contains(&coin) {
             return Err(Error::other("CAT is not an output of its parent"));
         }
-        use dg_xch_core::curry_and_treehash::{
-            calculate_hash_of_quoted_mod_hash, curry_and_treehash, shatree_atom,
-        };
         for owner in owners {
-            let expected = curry_and_treehash(
-                &calculate_hash_of_quoted_mod_hash(&CAT_2_TREE_HASH),
-                &[
-                    shatree_atom(CAT_2_TREE_HASH.as_ref()),
-                    shatree_atom(args.tail_program_hash.as_ref()),
-                    *owner,
-                ],
+            let expected = curried_cat_hash(
+                CAT_2_TREE_HASH,
+                CAT_2_TREE_HASH,
+                args.tail_program_hash,
+                *owner,
             );
             if expected == coin.puzzle_hash {
                 return Ok(Some(Self {

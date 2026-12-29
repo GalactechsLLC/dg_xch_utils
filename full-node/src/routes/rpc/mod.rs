@@ -1,8 +1,8 @@
 //! Authenticated Chia RPC routes.
 
 use crate::rpc::{
-    MAX_BLOCK_RECORDS_PER_REQUEST, MAX_BLOCKS_PER_REQUEST, MAX_RPC_BODY_BYTES, Node, RpcError,
-    apply_coin_query_window, check_id_cap, eos_not_in_cache, generator_input_for_block,
+    MAX_BLOCK_RECORDS_PER_REQUEST, MAX_BLOCKS_PER_REQUEST, MAX_RPC_BODY_BYTES, NetworkSpace, Node,
+    RpcError, apply_coin_query_window, check_id_cap, eos_not_in_cache, generator_input_for_block,
     mempool_item_json, network_space_between, puzzle_and_solution_coin_spend, sp_not_in_cache,
 };
 use async_trait::async_trait;
@@ -77,6 +77,7 @@ mod get_all_mempool_items;
 mod get_all_mempool_tx_ids;
 mod get_auto_farming;
 mod get_block;
+mod get_block_count_metrics;
 mod get_block_record;
 mod get_block_record_by_height;
 mod get_block_records;
@@ -84,7 +85,45 @@ mod get_block_spends;
 mod get_block_spends_with_conditions;
 mod get_blockchain_state;
 mod get_blocks;
+mod get_coin_counts;
+#[cfg(feature = "coin-index")]
+mod get_coin_list;
+#[cfg(feature = "coin-index")]
+mod get_coin_page;
 mod get_coin_record_by_name;
+#[cfg(feature = "coin-index")]
+mod get_coin_summary;
+static EXPLORER_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+// A chain-wide answer belongs to one peak: the one the caller named, which must still be
+// the node's peak when the read starts and when it ends.
+async fn pinned_peak(node: &Node, wanted: &Bytes32) -> Result<(Bytes32, u32), RpcError> {
+    if !node.synced.load(Ordering::Relaxed) {
+        return Err(RpcError::BadRequest(
+            "Node is syncing; explorer queries unavailable".into(),
+        ));
+    }
+    let peak = node
+        .store
+        .get_peak()
+        .await?
+        .ok_or_else(|| RpcError::BadRequest("Node peak unavailable".into()))?;
+    if peak.0 != *wanted {
+        return Err(RpcError::BadRequest(
+            "Node checkpoint changed; retry".into(),
+        ));
+    }
+    Ok(peak)
+}
+
+async fn still_pinned(node: &Node, peak: (Bytes32, u32)) -> Result<(), RpcError> {
+    if node.store.get_peak().await? != Some(peak) {
+        return Err(RpcError::BadRequest(
+            "Node checkpoint changed; retry".into(),
+        ));
+    }
+    Ok(())
+}
 #[cfg(feature = "hint")]
 mod get_coin_records_by_hint;
 #[cfg(feature = "hint")]
@@ -106,8 +145,10 @@ mod get_node_details;
 mod get_puzzle_and_solution;
 mod get_recent_signage_point_or_eos;
 mod get_routes;
+mod get_rpc_capabilities;
 mod get_unfinished_block_headers;
 mod get_version;
+mod get_wallet_coin_records;
 mod healthz;
 mod push_tx;
 mod set_auto_farming;
@@ -187,8 +228,21 @@ where
     F: FnOnce(Arc<Node>, Vec<u8>) -> Fut,
     Fut: Future<Output = Result<Option<Map<String, Value>>, RpcError>>,
 {
+    serve_portfu_with_body_limit(node, request, MAX_RPC_BODY_BYTES, handler).await
+}
+
+async fn serve_portfu_with_body_limit<F, Fut>(
+    node: State<Node>,
+    request: &mut Request,
+    max_body_bytes: usize,
+    handler: F,
+) -> Result<Response, PortfuError>
+where
+    F: FnOnce(Arc<Node>, Vec<u8>) -> Fut,
+    Fut: Future<Output = Result<Option<Map<String, Value>>, RpcError>>,
+{
     let body = match request
-        .consume_body_bytes_limited(MAX_RPC_BODY_BYTES, RPC_BODY_READ_TIMEOUT)
+        .consume_body_bytes_limited(max_body_bytes, RPC_BODY_READ_TIMEOUT)
         .await
     {
         Ok(body) => body,
@@ -197,7 +251,7 @@ where
                 StatusCode::PAYLOAD_TOO_LARGE,
                 serde_json::json!({
                     "success": false,
-                    "error": format!("request body exceeds {MAX_RPC_BODY_BYTES} bytes"),
+                    "error": format!("request body exceeds {max_body_bytes} bytes"),
                 }),
             ));
         }
@@ -238,8 +292,18 @@ pub fn route_names() -> Vec<&'static str> {
         get_unfinished_block_headers::PATH,
         get_network_space::PATH,
         get_recent_signage_point_or_eos::PATH,
+        get_rpc_capabilities::PATH,
+        get_wallet_coin_records::PATH,
         get_coin_records_by_names::PATH,
         get_coin_record_by_name::PATH,
+        #[cfg(feature = "coin-index")]
+        get_coin_page::PATH,
+        #[cfg(feature = "coin-index")]
+        get_coin_summary::PATH,
+        get_coin_counts::PATH,
+        #[cfg(feature = "coin-index")]
+        get_coin_list::PATH,
+        get_block_count_metrics::PATH,
         #[cfg(feature = "coin-index")]
         get_coin_records_by_parent_ids::PATH,
         #[cfg(feature = "coin-index")]
@@ -311,6 +375,13 @@ pub(super) fn obj_with(key: &str, value: Value) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert(key.to_string(), value);
     m
+}
+
+fn network_space_fields(space: NetworkSpace) -> Map<String, Value> {
+    let mut fields = obj_with("space", json_u128(space.v1.saturating_add(space.v2)));
+    fields.insert("space_v1".into(), json_u128(space.v1));
+    fields.insert("space_v2".into(), json_u128(space.v2));
+    fields
 }
 
 // A u128 as JSON: an exact integer while it fits u64, else an f64 (serde_json cannot carry

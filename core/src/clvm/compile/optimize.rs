@@ -1,6 +1,6 @@
 use crate::clvm::compile::conditions::read_form;
 use crate::clvm::compile::tokenizer::{Token, TokenType};
-use crate::clvm::compile::utils::{get_program_size, parse_value};
+use crate::clvm::compile::utils::{get_program_size, is_assign, parse_value};
 use crate::clvm::compile::{Compiler, Function};
 use crate::clvm::sexp::SExp;
 use crate::constants::{COMPAT_CHIA, NULL_SEXP, OPT_SIZE};
@@ -49,7 +49,7 @@ impl ReferenceNames {
                     self.next += 3;
                     self.list_expanded = true;
                 }
-                b"assign" => {
+                name if is_assign(name) => {
                     for child in expression
                         .children
                         .iter()
@@ -143,10 +143,15 @@ pub fn share_expressions<'a>(
             b""
         }
     };
+    // A call with no arguments, such as `(x)`, is an expression like any other call.
+    let is_call = |index: usize| {
+        let range = &expressions[index].range;
+        range.len() > 2 && tokens[range.start].t_type == TokenType::StartCons
+    };
     let mut bound = HashSet::new();
     let mut patterns = HashSet::new();
     for (index, expression) in expressions.iter().enumerate() {
-        if operator(index) == b"assign" {
+        if is_assign(operator(index)) {
             for child in expression
                 .children
                 .iter()
@@ -166,9 +171,10 @@ pub fn share_expressions<'a>(
     }
     let mut groups: HashMap<Vec<Cow<'a, [u8]>>, Vec<usize>> = HashMap::new();
     for (index, expression) in expressions.iter().enumerate().skip(1) {
-        if expression.children.is_empty()
+        if !is_call(index)
             || patterns.contains(&expression.range.start)
-            || matches!(operator(index), b"assign" | b"q" | b"quote")
+            || is_assign(operator(index))
+            || matches!(operator(index), b"q" | b"quote")
             || tokens[expression.range.clone()]
                 .iter()
                 .any(|token| bound.contains(&token.bytes))
@@ -238,7 +244,7 @@ pub fn share_expressions<'a>(
     // Reference ordering uses hashes of the uniquely named source expressions.
     let mut hashes = vec![NULL_SEXP; expressions.len()];
     for (index, expression) in expressions.iter().enumerate().rev() {
-        hashes[index] = if expression.children.is_empty() {
+        hashes[index] = if !is_call(index) {
             let token = &tokens[expression.range.start];
             if let Some(name) = names.get(token.bytes.as_ref()) {
                 SExp::from(name.clone())
@@ -279,8 +285,7 @@ pub fn share_expressions<'a>(
         let mut target = target.unwrap_or(0);
         while target != 0 {
             let parent = expressions[target].parent.unwrap();
-            if operator(parent) == b"assign" && expressions[parent].children.last() == Some(&target)
-            {
+            if is_assign(operator(parent)) && expressions[parent].children.last() == Some(&target) {
                 break;
             }
             target = parent;
@@ -374,10 +379,33 @@ impl<'a> Compiler<'a> {
         functions: &[Function<'a>],
         mut inline_names: HashSet<Cow<'a, [u8]>>,
     ) -> Result<(), Error> {
-        let dependencies: Vec<Vec<usize>> = functions
+        // The strict dialects define `/` as an inline function over `divmod`, so it takes part
+        // in the dependency graph that decides which generated helpers may be inlined.
+        let mut nodes = functions.to_vec();
+        let mut graph_inline = inline_names.clone();
+        if self.compiler_version.load(Ordering::Relaxed) >= 23
+            && self.flags & COMPAT_CHIA != 0
+            && !nodes.iter().any(|f| f.name.bytes.as_ref() == b"/")
+        {
+            let name = Token {
+                bytes: Cow::Borrowed(b"/".as_slice()),
+                index: 0,
+                t_type: TokenType::Expression,
+            };
+            graph_inline.insert(name.bytes.clone());
+            nodes.push(Function {
+                name,
+                argument_names: vec![],
+                has_rest_arg: false,
+                function_body: vec![],
+                argument_pattern: vec![],
+                generated: false,
+            });
+        }
+        let dependencies: Vec<Vec<usize>> = nodes
             .iter()
             .map(|function| {
-                functions
+                nodes
                     .iter()
                     .enumerate()
                     .filter(|(_, other)| {
@@ -391,9 +419,9 @@ impl<'a> Compiler<'a> {
             })
             .collect();
         let mut groups = vec![];
-        for (index, function) in functions.iter().enumerate() {
+        for (index, function) in nodes.iter().enumerate() {
             if !dependencies[index].is_empty()
-                || (!function.generated && !inline_names.contains(&function.name.bytes))
+                || (!function.generated && !graph_inline.contains(&function.name.bytes))
             {
                 continue;
             }
@@ -404,8 +432,8 @@ impl<'a> Compiler<'a> {
                 if !visited.insert(index) {
                     continue;
                 }
-                let function = &functions[index];
-                if !function.generated && !inline_names.contains(&function.name.bytes) {
+                let function = &nodes[index];
+                if !function.generated && !graph_inline.contains(&function.name.bytes) {
                     roots.push(index);
                 } else {
                     pending.extend(
@@ -420,14 +448,14 @@ impl<'a> Compiler<'a> {
             if roots.is_empty() {
                 roots.push(index);
             }
-            roots.sort_by(|a, b| functions[*a].name.bytes.cmp(&functions[*b].name.bytes));
+            roots.sort_by(|a, b| nodes[*a].name.bytes.cmp(&nodes[*b].name.bytes));
             roots.dedup();
             groups.push(roots);
         }
         groups.sort_by_key(|group| {
             group
                 .iter()
-                .map(|index| functions[*index].name.bytes.clone())
+                .map(|index| nodes[*index].name.bytes.clone())
                 .collect::<Vec<_>>()
         });
         groups.dedup();
@@ -449,35 +477,39 @@ impl<'a> Compiler<'a> {
                 }
                 let mut candidates: Vec<_> = reached
                     .into_iter()
-                    .filter(|index| functions[*index].generated)
+                    .filter(|index| nodes[*index].generated)
                     .collect();
-                candidates.sort_by(|a, b| functions[*a].name.bytes.cmp(&functions[*b].name.bytes));
+                candidates.sort_by(|a, b| nodes[*a].name.bytes.cmp(&nodes[*b].name.bytes));
                 candidates
             })
             .collect();
-        let set_functions = |names: &HashSet<Cow<'a, [u8]>>| {
-            let (inline, regular): (Vec<_>, Vec<_>) = functions
-                .iter()
-                .cloned()
-                .partition(|f| names.contains(&f.name.bytes));
-            *self.table_names.write() = self
-                .declaration_order
-                .read()
-                .iter()
-                .filter(|name| {
-                    regular.iter().any(|f| &f.name.bytes == *name)
-                        || (self.compiler_version.load(Ordering::Relaxed) != 21
-                            && self
-                                .embedded_files
-                                .read()
-                                .iter()
-                                .any(|(token, _)| &token.bytes == *name))
-                })
-                .cloned()
-                .collect();
-            *self.functions.write() = regular;
-            *self.inline_functions.write() = inline;
-        };
+        let set_functions =
+            |names: &HashSet<Cow<'a, [u8]>>| {
+                let (inline, regular): (Vec<_>, Vec<_>) = functions
+                    .iter()
+                    .cloned()
+                    .partition(|f| names.contains(&f.name.bytes));
+                *self.table_names.write() =
+                    self.declaration_order
+                        .read()
+                        .iter()
+                        .filter(|name| {
+                            regular.iter().any(|f| &f.name.bytes == *name)
+                                || self.constants.read().iter().any(|constant| {
+                                    constant.tabled && &constant.name.bytes == *name
+                                })
+                                || (self.compiler_version.load(Ordering::Relaxed) != 21
+                                    && self
+                                        .embedded_files
+                                        .read()
+                                        .iter()
+                                        .any(|(token, _)| &token.bytes == *name))
+                        })
+                        .cloned()
+                        .collect();
+                *self.functions.write() = regular;
+                *self.inline_functions.write() = inline;
+            };
         if self.compiler_version.load(Ordering::Relaxed) == 21 {
             // CL21 keeps let helpers inline; later dialects select them by program size.
             inline_names.extend(

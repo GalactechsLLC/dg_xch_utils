@@ -41,6 +41,10 @@ impl<'a> Tokenizer<'a> {
             index: AtomicUsize::new(0),
         }
     }
+    /// The whole text being read.
+    pub(super) fn source(&self) -> &[u8] {
+        &self.stream
+    }
     pub fn consume_whitespace(&self) {
         for c in &self.stream[self.index.load(Ordering::Relaxed)..] {
             if SPACE_CHARS.contains(c) || EOL_CHARS.contains(c) {

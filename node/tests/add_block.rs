@@ -1,4 +1,6 @@
 mod common;
+#[path = "../../tests/support/grouped_pos2.rs"]
+mod grouped_pos2;
 
 use dg_xch_core::blockchain::coin_record::CoinRecord;
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
@@ -9,6 +11,40 @@ use std::collections::HashSet;
 
 fn names(records: &[CoinRecord]) -> HashSet<Bytes32> {
     records.iter().map(|c| c.coin.name()).collect()
+}
+
+#[tokio::test]
+async fn add_stock_chia_beta_grouped_blocks_from_genesis() {
+    let (constants, blocks) = grouped_pos2::chain();
+    assert_eq!(blocks.len(), 4);
+    let mut engine = Engine::new(common::new_store().await, NativePrimitives, constants);
+    for (height, block) in (0_u32..).zip(&blocks) {
+        assert_eq!(block.height(), height);
+        assert_eq!(block.version, 1);
+        assert_eq!(block.reward_chain_block.proof_of_space.version, 1);
+        assert_eq!(block.transactions_generator_buffer.is_some(), height > 0);
+        assert_eq!(
+            block.reward_chain_block.header_mmr_root.is_some(),
+            height > 0
+        );
+        let result = engine.add_block(block).await.unwrap();
+        assert_eq!(
+            result,
+            if height == 0 {
+                AddBlockOutcome::NewPeak { height }
+            } else {
+                AddBlockOutcome::Extended { height }
+            }
+        );
+        assert_eq!(
+            engine.store().get_peak().await.unwrap(),
+            Some((block.header_hash().unwrap(), height))
+        );
+    }
+    assert_eq!(
+        blocks.last().unwrap().header_hash().unwrap(),
+        Bytes32::const_hex("c402c172b801d95f3d90c035d727383b9275e176e294be2084dd2b86e2ea6f79")
+    );
 }
 
 // Validate + apply a real mainnet block through the full engine path; prove the engine-derived coin

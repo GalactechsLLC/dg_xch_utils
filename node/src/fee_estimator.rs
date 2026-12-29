@@ -157,13 +157,19 @@ impl FeeStat {
 
     // Decay every average toward zero.
     fn update_moving_averages(&mut self) {
-        for j in 0..self.buckets.len() {
-            for i in 0..self.confirmed_average.len() {
-                self.confirmed_average[i][j] *= self.decay;
-                self.failed_average[i][j] *= self.decay;
+        // Each period is stored contiguously. Walk rows rather than jumping
+        // between allocations for every bucket; every value still decays once.
+        for row in self
+            .confirmed_average
+            .iter_mut()
+            .chain(&mut self.failed_average)
+        {
+            for value in row {
+                *value *= self.decay;
             }
-            self.tx_ct_avg[j] *= self.decay;
-            self.m_fee_rate_avg[j] *= self.decay;
+        }
+        for value in self.tx_ct_avg.iter_mut().chain(&mut self.m_fee_rate_avg) {
+            *value *= self.decay;
         }
     }
 
@@ -330,8 +336,8 @@ impl FeeStat {
         let mut tx_sum = 0.0;
         let min_bucket = best_near_bucket.min(best_far_bucket);
         let max_bucket = best_near_bucket.max(best_far_bucket);
-        for i in min_bucket..=max_bucket {
-            tx_sum += self.tx_ct_avg[i];
+        for count in &self.tx_ct_avg[min_bucket..=max_bucket] {
+            tx_sum += count;
         }
         if found_answer && tx_sum != 0.0 {
             tx_sum /= 2.0;

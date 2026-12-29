@@ -38,7 +38,7 @@ pub(in crate::node) async fn broadcast_ub_announcements<
     }
     let peers = registry.live_peers().await;
     if peers.is_empty() {
-        info!(
+        debug!(
             "unfinished block(s) validated but no full-node peer to announce to event={} pending={}",
             "producer.ub.no_full_node_peer",
             announces.len()
@@ -78,7 +78,7 @@ pub(in crate::node) async fn broadcast_ub_announcements<
         }
         // S7 — one broadcast (to all full-node peers) per validated partial.
         node.producer.ub_broadcast("full_node");
-        info!(
+        debug!(
             "unfinished block announced to full-node peers event={} partial={} peer_type={} peers={}",
             "producer.ub.broadcast",
             ann.unfinished_reward_hash,
@@ -162,7 +162,7 @@ pub(in crate::node) async fn process_compact_vdf_inbox<
             );
             continue;
         }
-        info!(
+        debug!(
             "replaced compact vdf proof height={} field={}",
             resp.height, resp.field_vdf
         );
@@ -351,17 +351,31 @@ pub(in crate::node) async fn broadcast_ub_timelord_announcements<
             timelords.push(peer.clone());
         }
     }
+    // Ours, or another farmer's that we are relaying: only a block our own farmer signed is ours.
+    let origins: Vec<&'static str> = {
+        let farmed = node.farmed.lock().await;
+        announces
+            .iter()
+            .map(|ann| {
+                let data = &ann.foliage.foliage_block_data;
+                let ours = data.hash().is_ok_and(|digest| {
+                    farmed.contains(&FarmedKey {
+                        unfinished_reward_hash: data.unfinished_reward_block_hash,
+                        foliage_block_data_hash: digest,
+                    })
+                });
+                if ours { "local" } else { "relayed" }
+            })
+            .collect()
+    };
     if timelords.is_empty() {
-        // THE expected first-block wall: a UB is ready to infuse but no timelord is connected, so it
-        // never completes into a FullBlock. Count each
-        // stranded UB so the /metrics funnel names this stage exactly — the METRIC fires per UB.
-        for _ in &announces {
-            node.producer.candidate_dropped("no_timelord_peer");
+        // No timelord is connected to us directly. That loses nothing: the unfinished block still
+        // goes to our full-node peers, and the network's timelords infuse it. So this is a delivery
+        // count, by origin, and never a dropped candidate.
+        for origin in &origins {
+            node.producer.timelord_delivery(origin, "no_timelord_peer");
         }
-        // The LOG is debounced: on a node that intentionally runs without a timelord peer (the
-        // network infuses for it) this state is EXPECTED and fired 284×/window as WARN — log noise
-        // that buried real warnings. One INFO per NO_TIMELORD_LOG_SECS carries the stranded count
-        // since the last line; the per-UB evidence lives in the counter, queryable any time.
+        // One debug line per NO_TIMELORD_LOG_SECS carries the count since the last line.
         static LAST_LOG_UNIX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static STRANDED_SINCE_LOG: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
@@ -377,15 +391,16 @@ pub(in crate::node) async fn broadcast_ub_timelord_announcements<
                 .is_ok()
         {
             let n = STRANDED_SINCE_LOG.swap(0, Ordering::Relaxed);
-            info!(
+            debug!(
                 "unfinished blocks ready but no timelord peer connected (expected on a \
-                 network-infused node; see fullnode_producer_candidates_dropped_total) event={} stranded_since_last_log={}",
+                 network-infused node; see fullnode_producer_timelord_delivery_total) event={} since_last_log={}",
                 "producer.ub.no_timelord_peer", n
             );
         }
         return;
     }
-    for ann in &announces {
+    for (ann, origin) in announces.iter().zip(&origins) {
+        node.producer.timelord_delivery(origin, "sent");
         for peer in &timelords {
             let version = *peer.protocol_version.read().await;
             let Ok(msg) = dg_xch_core::protocols::ChiaMessage::new(
@@ -404,10 +419,10 @@ pub(in crate::node) async fn broadcast_ub_timelord_announcements<
         }
         // S7t — one broadcast (to all timelord peers) per ready partial.
         node.producer.ub_broadcast("timelord");
-        info!(
+        debug!(
             "unfinished block announced to timelord peers event={} partial={:?} peer_type={} timelords={}",
             "producer.ub.broadcast",
-            ann.reward_chain_block.hash().ok(),
+            ann.foliage.foliage_block_data.unfinished_reward_block_hash,
             "timelord",
             timelords.len()
         );

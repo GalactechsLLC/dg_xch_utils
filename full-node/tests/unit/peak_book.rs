@@ -202,3 +202,133 @@ fn retract_hash_drops_all_claimants_of_that_tip() {
     assert_eq!(b.heaviest(), Some(claim([0xAA; 32], 100, 1_000)));
     assert_eq!(published.load(Ordering::Relaxed), 100);
 }
+
+#[test]
+fn forward_target_keeps_competing_forks_without_blocking_progress() {
+    let (b, published) = book();
+    let height = 9_719_552;
+    let local = Some((height, 1_000));
+    let honest = claim([0xAA; 32], height + 1, 1_010);
+    b.record(Bytes32::const_new([1; 32]), false, honest);
+    let peer = Bytes32::const_new([2; 32]);
+    // Include the observed mainnet stall and the boundaries of the old 384-block heuristic.
+    for fork_height in [4_763_357, height - 385, height - 384, height - 1, height] {
+        let fork = claim([0xEE; 32], fork_height, 2_000);
+        b.record(peer, true, fork);
+        assert_eq!(b.heaviest(), Some(fork));
+        assert_eq!(b.forward_target(local), Some(honest));
+        assert_eq!(published.load(Ordering::Relaxed), height + 1);
+        assert!(!b.is_quarantined(&fork.header_hash));
+        // A rewind can make the original claim reachable without another announcement.
+        assert_eq!(b.forward_target(Some((fork_height - 1, 900))), Some(fork));
+    }
+    assert_eq!(b.forward_target(Some((height + 1, 1_010))), None);
+    assert_eq!(published.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn conflicting_claims_never_quarantine_an_honest_hash() {
+    let (b, _) = book();
+    let local = Some((1_000, 5_000));
+    let honest = claim([0xAB; 32], 1_001, 5_010);
+    let incorrect = claim([0xAB; 32], 10, u128::MAX);
+    b.record(Bytes32::const_new([1; 32]), true, incorrect);
+    assert_eq!(b.forward_target(local), None);
+    assert!(b.record(Bytes32::const_new([2; 32]), false, honest));
+    assert_eq!(b.forward_target(local), Some(honest));
+    assert!(!b.is_quarantined(&honest.header_hash));
+    assert_eq!(b.outbound_tip(), Some(honest.height));
+}
+
+#[test]
+fn forward_target_excludes_stale_claims_even_with_a_full_quarantine_cache() {
+    let (b, published) = book();
+    for i in 0..BAD_PEAK_CACHE_SIZE {
+        b.quarantine(Bytes32::const_new([u8::try_from(i).unwrap(); 32]), 2_000);
+    }
+    let local = Some((1_000, 5_000));
+    let active = claim([0xAA; 32], 1_001, 5_001);
+    let expired_peer = Bytes32::const_new([3; 32]);
+    b.record(Bytes32::const_new([1; 32]), false, active);
+    b.record(
+        Bytes32::const_new([2; 32]),
+        true,
+        claim([0xBB; 32], 10, u128::MAX),
+    );
+    b.record(expired_peer, true, claim([0xCC; 32], 2_000, 10_000));
+    b.lock().claims.get_mut(&expired_peer).unwrap().recorded_at -=
+        STALE_CLAIM_TTL + Duration::from_secs(1);
+    assert_eq!(b.forward_target(local), Some(active));
+    assert_eq!(published.load(Ordering::Relaxed), active.height);
+    assert_eq!(b.lock().bad.len(), BAD_PEAK_CACHE_SIZE);
+    b.reconcile(&std::collections::HashSet::new());
+    assert_eq!(b.heaviest(), Some(active));
+}
+
+// A claim becomes due for re-verification well before it expires, and a renewal restarts its
+// lifetime. Renewed forever, it never expires; left alone, it does.
+#[test]
+fn a_renewed_claim_outlives_the_ttl_and_an_unrenewed_one_expires() {
+    let (b, published) = book();
+    let guard = b.outbound_guard();
+    let peak = claim([0xAA; 32], 5_000_000, 1_000);
+    b.record(guard.key(), false, peak);
+    assert!(b.refresh_due().is_empty());
+
+    for _ in 0..5 {
+        b.advance_clock(CLAIM_REFRESH_AFTER);
+        assert_eq!(b.refresh_due(), vec![peak]);
+        assert!(b.refresh(&peak));
+        assert!(b.refresh_due().is_empty());
+        b.reconcile(&std::collections::HashSet::new());
+        assert_eq!(b.heaviest(), Some(peak));
+        assert_eq!(b.outbound_tip(), Some(peak.height));
+        assert_eq!(published.load(Ordering::Relaxed), peak.height);
+    }
+
+    b.advance_clock(STALE_CLAIM_TTL + Duration::from_secs(1));
+    assert!(b.refresh_due().is_empty(), "an expired claim is not probed");
+    assert_eq!(b.heaviest(), None);
+    assert_eq!(b.outbound_tip(), None);
+    assert!(!b.has_live_claims());
+    b.reconcile(&std::collections::HashSet::new());
+    assert_eq!(published.load(Ordering::Relaxed), 0);
+    assert!(!b.refresh(&peak), "a dropped claim cannot be renewed");
+}
+
+// Renewal is by claim content: every peer holding the verified claim is renewed, a peer that
+// has since announced something else is not, and a quarantined hash is never probed.
+#[test]
+fn refresh_renews_only_matching_selectable_claims() {
+    let (b, _) = book();
+    let guard = b.outbound_guard();
+    let inbound = Bytes32::const_new([1; 32]);
+    let moved_on = Bytes32::const_new([2; 32]);
+    let poisoned = Bytes32::const_new([3; 32]);
+    let peak = claim([0xAA; 32], 100, 1_000);
+    let bad = claim([0xEE; 32], 9_000_000, 9_000);
+    b.record(guard.key(), false, peak);
+    b.record(inbound, true, peak);
+    b.record(moved_on, true, peak);
+    b.record(poisoned, true, bad);
+    b.quarantine(bad.header_hash, bad.height);
+    b.advance_clock(CLAIM_REFRESH_AFTER);
+    let newer = claim([0xBB; 32], 101, 1_010);
+    b.record(moved_on, true, newer);
+
+    assert_eq!(b.refresh_due(), vec![peak], "one probe per distinct claim");
+    assert!(b.refresh(&peak));
+    assert!(
+        !b.refresh(&claim([0xAA; 32], 100, 999)),
+        "weight is part of the claim"
+    );
+
+    b.advance_clock(STALE_CLAIM_TTL - CLAIM_REFRESH_AFTER + Duration::from_secs(1));
+    let live: std::collections::HashSet<Bytes32> = [inbound, moved_on, poisoned].into();
+    b.reconcile(&live);
+    let g = b.lock();
+    assert!(g.claims.contains_key(&guard.key()));
+    assert!(g.claims.contains_key(&inbound));
+    assert_eq!(g.claims[&moved_on].claim, newer);
+    assert!(!g.claims.contains_key(&poisoned));
+}

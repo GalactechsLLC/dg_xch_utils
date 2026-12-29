@@ -4,14 +4,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
 fn database_phase_includes_caught_up_and_has_hysteresis() {
-    assert!(!database_near_tip(0, 0, false, false));
-    assert!(database_near_tip(100, 100, true, false));
-    assert!(database_near_tip(100, 120, true, false));
-    assert!(!database_near_tip(100, 121, true, false));
-    assert!(database_near_tip(100, 121, true, true));
-    assert!(database_near_tip(100, 164, true, true));
-    assert!(!database_near_tip(100, 165, true, true));
+    assert!(!database_near_tip(0, Some(0), false, false));
+    assert!(database_near_tip(100, Some(100), true, false));
+    assert!(database_near_tip(100, Some(120), true, false));
+    assert!(!database_near_tip(100, Some(121), true, false));
+    assert!(database_near_tip(100, Some(121), true, true));
+    assert!(database_near_tip(100, Some(164), true, true));
+    assert!(!database_near_tip(100, Some(165), true, true));
     assert!(!in_near_tip_band(100, 100, true));
+}
+
+// With no live peer claim the gap is unknown: a catch-up must stay in the catch-up write
+// profile and a caught-up node must stay in the near-tip one.
+#[test]
+fn database_phase_holds_when_no_peer_claim_is_live() {
+    assert!(!database_near_tip(4_978_118, None, true, false));
+    assert!(database_near_tip(4_978_118, None, true, true));
+    assert!(!database_near_tip(0, None, false, true));
 }
 
 #[test]
@@ -81,6 +90,7 @@ async fn reorg_rollback_states_reach_subscribed_wallets() {
         trusted_cidrs: Vec::new(),
         rpc_tls: crate::config::RpcTlsMode::Local,
         debug_endpoints: false,
+        block_brand: None,
     })
     .await
     .expect("boot");
@@ -141,6 +151,8 @@ async fn reorg_rollback_states_reach_subscribed_wallets() {
         additions: Vec::new(),
         removals: Vec::new(),
         hints: Vec::new(),
+        unfinished_reward_hash: Bytes32::default(),
+        foliage_block_data_hash: Bytes32::default(),
     };
     let cd = ConfirmedDelta {
         delta,
@@ -194,27 +206,6 @@ async fn reorg_rollback_states_reach_subscribed_wallets() {
 }
 
 #[test]
-fn fast_sync_triggers_only_from_near_empty_store_far_behind() {
-    assert!(wants_fast_sync(0, 9_000_000), "empty store, tip far ahead");
-    assert!(
-        wants_fast_sync(500, 9_000_000),
-        "near-empty store, tip far ahead"
-    );
-    assert!(
-        !wants_fast_sync(0, 10),
-        "gap smaller than a follow-worthy delta"
-    );
-    assert!(
-        !wants_fast_sync(9_000_000, 9_050_000),
-        "local already synced: tip-follow owns it"
-    );
-    assert!(
-        !wants_fast_sync(1500, 9_000_000),
-        "local past the fresh-store gate"
-    );
-}
-
-#[test]
 fn deep_mid_chain_gap_selects_the_wp_anchored_long_sync_band() {
     // A node at 2M offline for ~a month (gap ≈ 50k blocks): long sync (gap > 300).
     assert!(
@@ -232,8 +223,8 @@ fn deep_mid_chain_gap_selects_the_wp_anchored_long_sync_band() {
         !wants_long_sync(0, 900),
         "a tip below the weight-proof floor is never long-synced"
     );
-    assert!(wants_long_sync(0, 9_000_000) && wants_fast_sync(0, 9_000_000));
-    assert!(wants_long_sync(1500, 9_000_000) && !wants_fast_sync(1500, 9_000_000));
+    assert!(wants_long_sync(0, 9_000_000));
+    assert!(wants_long_sync(1500, 9_000_000));
 }
 
 // The gap-closes-mid-sync exit ladder: while the gap stays past the threshold
@@ -472,6 +463,9 @@ async fn peak_test_api(
         claim_guard,
         new_peak_signal: Arc::new(Notify::new()),
         known_peers: Arc::new(RwLock::new(Vec::new())),
+        peer_addresses: Arc::new(Mutex::new(dg_xch_p2p::AddressBook::new(
+            &dg_xch_p2p::P2pSettings::default(),
+        ))),
         tx_requested: Arc::new(Mutex::new(HashMap::new())),
         slot_state: Arc::new(Mutex::new(SlotState::new(MAINNET))),
         sp_inbox: Arc::new(Mutex::new(Vec::new())),
@@ -492,7 +486,8 @@ async fn peak_test_api(
         proof_candidates: Arc::new(Mutex::new(ProofCandidateStore::default())),
         candidates: Arc::new(Mutex::new(CandidateBlockStore::default())),
         producer: Arc::new(ProducerMetrics::default()),
-        farmed_headers: Arc::new(Mutex::new(VecDeque::new())),
+        farmed: Arc::new(Mutex::new(FarmedBlocks::default())),
+        block_brand: None,
         wallet: Arc::new(WalletNotifier::new()),
         trust: Arc::new(TrustPolicy::default()),
         wallet_sync_sem: Arc::new(LimitedSemaphore::new(
@@ -620,6 +615,7 @@ async fn caught_up_driver_continues_servicing_production_and_gossip() {
         signage_point_index: 0,
         peak_height: 0,
         last_tx_height: 0,
+        filter_challenge: None,
         sp_source_data: None,
     });
     let driver = tokio::spawn(sync_driver(
@@ -760,9 +756,7 @@ fn peak(hash: [u8; 32], height: u32, weight: u128) -> NewPeak {
     }
 }
 
-// WEIGHT is the
-// fork-choice ordering key, not height. A heavier-but-shorter peak must be the sync/weight-proof
-// target over a longer-but-lighter fork, regardless of announcement order.
+// With no confirmed local peak, weight ranks all live claims regardless of arrival order.
 #[tokio::test]
 async fn peak_selection_prefers_weight_over_height() {
     let heavy_short = peak([0xAA; 32], 100, 1_000);
@@ -800,6 +794,23 @@ async fn peak_selection_prefers_weight_over_height() {
         "heaviest claim is the target even when it is shorter than an earlier claim"
     );
     assert_eq!(claimed_peak.load(Ordering::Relaxed), 100);
+}
+
+#[tokio::test]
+async fn forward_announcement_wakes_follower_under_a_heavier_short_fork() {
+    use futures_util::FutureExt;
+
+    let (claimed_peak, book) = test_book();
+    let api = peak_test_api(&claimed_peak, &book, None).await;
+    assert_eq!(book.forward_target(Some((100, 1_000))), None);
+    api.on_new_peak(Bytes32::const_new([1; 32]), peak([0xAA; 32], 99, 2_000))
+        .await;
+    assert!(api.new_peak_signal.notified().now_or_never().is_none());
+    api.on_new_peak(Bytes32::const_new([2; 32]), peak([0xBB; 32], 101, 1_001))
+        .await;
+    assert!(api.new_peak_signal.notified().now_or_never().is_some());
+    assert_eq!(claimed_peak.load(Ordering::Relaxed), 101);
+    assert_eq!(book.heaviest().unwrap().height, 99);
 }
 
 // A peer's
@@ -906,6 +917,7 @@ async fn sync_target_weight_gates_against_the_local_peak() {
         trusted_cidrs: Vec::new(),
         rpc_tls: crate::config::RpcTlsMode::Local,
         debug_endpoints: false,
+        block_brand: None,
     };
     let node = FullNode::boot(config).await.expect("boot");
 
@@ -925,7 +937,10 @@ async fn sync_target_weight_gates_against_the_local_peak() {
         .await
         .expect("records");
     node.store.set_peak(&rec.header_hash).await.expect("peak");
-    assert_eq!(node.local_peak_weight().await, Some(rec.weight));
+    assert_eq!(
+        node.store.get_peak().await.unwrap(),
+        Some((rec.header_hash, rec.height))
+    );
 
     // A longer-but-LIGHTER fork claim: taller than local, lighter than local — refused.
     let peer = Bytes32::const_new([1; 32]);
@@ -944,7 +959,17 @@ async fn sync_target_weight_gates_against_the_local_peak() {
         "a longer-but-lighter fork must not become the sync target"
     );
 
-    // A strictly heavier claim IS the target.
+    // A heavier fork at our height cannot be fetched by the forward sync pipeline.
+    let competing = PeakClaim {
+        header_hash: Bytes32::const_new([0xDD; 32]),
+        height: rec.height,
+        weight: rec.weight + 200,
+    };
+    node.peak_book
+        .record(Bytes32::const_new([3; 32]), true, competing);
+    assert_eq!(node.sync_target().await, None);
+
+    // A claim that advances both height and weight becomes the target.
     let heavy = PeakClaim {
         header_hash: Bytes32::const_new([0xCC; 32]),
         height: rec.height + 1,
@@ -953,6 +978,8 @@ async fn sync_target_weight_gates_against_the_local_peak() {
     node.peak_book
         .record(Bytes32::const_new([2; 32]), true, heavy);
     assert_eq!(node.sync_target().await, Some(heavy));
+    assert_eq!(node.peak_book.heaviest(), Some(competing));
+    assert_eq!(node.claimed_peak.load(Ordering::Relaxed), heavy.height);
 
     // Quarantined (its weight proof failed): never re-selected, even though still claimed.
     node.peak_book.quarantine(heavy.header_hash, heavy.height);
@@ -983,8 +1010,8 @@ async fn follow_fill_clamps_the_frontier_to_the_servable_outbound_tip() {
         backend: Backend::Sqlite(db),
         network_id: "mainnet".to_string(),
         capture_dir: None,
-        // genesis-sync so the FOLLOW band owns the fill (no weight-proof long-sync detour).
-        genesis_sync: true,
+        // An empty store starts at genesis without a configuration override.
+        genesis_sync: false,
         sync_from: 0,
         uncompact: false,
         prefetch_memory_mb: None,
@@ -995,6 +1022,7 @@ async fn follow_fill_clamps_the_frontier_to_the_servable_outbound_tip() {
         trusted_cidrs: Vec::new(),
         rpc_tls: crate::config::RpcTlsMode::Local,
         debug_endpoints: false,
+        block_brand: None,
     };
     let node = Arc::new(FullNode::boot(config).await.expect("boot"));
 
@@ -1034,6 +1062,98 @@ async fn follow_fill_clamps_the_frontier_to_the_servable_outbound_tip() {
     );
 }
 
+#[tokio::test]
+async fn automatic_sync_uses_confirmed_state_instead_of_candidate_headers() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_template_directory, template) = super::super::hardening::node().await;
+    let mut config = template.config.clone();
+    drop(template);
+    config.backend = Backend::Sqlite(directory.path().join("chain.sqlite"));
+    config.sync_from = 0;
+    assert!(!config.genesis_sync, "no Helm or CLI workaround");
+    for network in ["mainnet", "testnet11"] {
+        config.network_id = network.to_owned();
+        config.backend = Backend::Sqlite(directory.path().join(format!("{network}.sqlite")));
+        let node = Arc::new(FullNode::boot(config.clone()).await.unwrap());
+        let outbound = node.peak_book.outbound_guard();
+        let claim = || PeakClaim {
+            header_hash: Bytes32::const_new([0xAA; 32]),
+            height: 9_000_000,
+            weight: u128::MAX,
+        };
+        node.peak_book.record(outbound.key(), false, claim());
+        assert_eq!(super::super::sync::test_follow_head(&node).await, Some(0));
+        assert_eq!(follow_fill_claimed(&node).await, Some(9_000_000));
+        assert!(!needs_long_sync_anchor(&node.config, None, 9_000_000));
+
+        // Failed checkpoint attempts can leave high candidate headers but no confirmed peak.
+        let records: Vec<BlockRecord> =
+            serde_json::from_str(include_str!("../../fixtures/block_records.json")).unwrap();
+        let candidate = records[0].clone();
+        node.store
+            .add_block_records(std::slice::from_ref(&candidate))
+            .await
+            .unwrap();
+        assert_eq!(node.store.get_peak().await.unwrap(), None);
+        assert_eq!(super::super::sync::test_follow_head(&node).await, Some(0));
+        assert_eq!(follow_fill_claimed(&node).await, Some(9_000_000));
+
+        let hash_at = |height: u32| {
+            let mut bytes = [0; 32];
+            bytes[28..].copy_from_slice(&height.to_be_bytes());
+            Bytes32::from(bytes)
+        };
+        // Persist a linked record history to exercise routing and restart behavior.
+        // Consensus validation itself is covered by the engine's integration tests.
+        let history: Vec<_> = (0..=1500)
+            .map(|height| {
+                let mut record = candidate.clone();
+                record.header_hash = hash_at(height);
+                record.height = height;
+                record.prev_hash = if height == 0 {
+                    node.constants.genesis_challenge
+                } else {
+                    hash_at(height - 1)
+                };
+                record
+            })
+            .collect();
+        node.store.add_block_records(&history).await.unwrap();
+        for height in [0, 1, 500, 1500] {
+            node.store.set_peak(&hash_at(height)).await.unwrap();
+            assert_eq!(
+                super::super::sync::test_follow_head(&node).await,
+                Some(height + 1)
+            );
+            assert!(needs_long_sync_anchor(
+                &node.config,
+                Some(height),
+                9_000_000
+            ));
+            assert_eq!(
+                follow_fill_claimed(&node).await,
+                None,
+                "prove the fork before resuming"
+            );
+            *node.long_sync_anchor.write().await = Some(Bytes32::const_new([0xAA; 32]));
+            assert_eq!(follow_fill_claimed(&node).await, Some(9_000_000));
+            *node.long_sync_anchor.write().await = None;
+        }
+
+        drop(node);
+        let resumed = Arc::new(FullNode::boot(config.clone()).await.unwrap());
+        let outbound = resumed.peak_book.outbound_guard();
+        resumed.peak_book.record(outbound.key(), false, claim());
+        assert_eq!(
+            super::super::sync::test_follow_head(&resumed).await,
+            Some(1501)
+        );
+        assert_eq!(follow_fill_claimed(&resumed).await, None);
+        *resumed.long_sync_anchor.write().await = Some(Bytes32::const_new([0xAA; 32]));
+        assert_eq!(follow_fill_claimed(&resumed).await, Some(9_000_000));
+    }
+}
+
 // Red-first (`--sync-from` wedge): the anchor stages ancestry but sets no peak — the first
 // confirmed body does — so gating the FOLLOW fill on a peak alone deadlocks the pipeline:
 // the producer waits on a peak that only its own fill can create, while the driver re-anchors
@@ -1069,6 +1189,7 @@ async fn follow_fill_opens_the_sync_from_band_once_anchored() {
         trusted_cidrs: Vec::new(),
         rpc_tls: crate::config::RpcTlsMode::Local,
         debug_endpoints: false,
+        block_brand: None,
     };
     let node = Arc::new(FullNode::boot(config).await.expect("boot"));
 
@@ -1198,6 +1319,7 @@ async fn signed_values_splices_farmer_sigs_and_queues_for_broadcast() {
         .expect("tx block");
     let quality_string = Bytes32::from([0x99u8; 32]);
     let signed = SignedValues {
+        authorization: Default::default(),
         quality_string,
         foliage_block_data_signature: sign(&sk, fbd_hash.as_ref()).into(),
         foliage_transaction_block_signature: sign(&sk, ftb_hash.as_ref()).into(),
@@ -1216,6 +1338,9 @@ async fn signed_values_splices_farmer_sigs_and_queues_for_broadcast() {
         claim_guard: None,
         new_peak_signal: Arc::new(Notify::new()),
         known_peers: Arc::new(RwLock::new(Vec::new())),
+        peer_addresses: Arc::new(Mutex::new(dg_xch_p2p::AddressBook::new(
+            &dg_xch_p2p::P2pSettings::default(),
+        ))),
         tx_requested: Arc::new(Mutex::new(HashMap::new())),
         slot_state: Arc::new(Mutex::new(SlotState::new(MAINNET))),
         sp_inbox: Arc::new(Mutex::new(Vec::new())),
@@ -1236,7 +1361,8 @@ async fn signed_values_splices_farmer_sigs_and_queues_for_broadcast() {
         proof_candidates: Arc::new(Mutex::new(ProofCandidateStore::default())),
         candidates,
         producer: Arc::new(ProducerMetrics::default()),
-        farmed_headers: Arc::new(Mutex::new(VecDeque::new())),
+        farmed: Arc::new(Mutex::new(FarmedBlocks::default())),
+        block_brand: None,
         wallet: Arc::new(WalletNotifier::new()),
         trust: Arc::new(TrustPolicy::default()),
         wallet_sync_sem: Arc::new(LimitedSemaphore::new(
@@ -1272,6 +1398,7 @@ async fn signed_values_splices_farmer_sigs_and_queues_for_broadcast() {
     // A bad fbd signature (wrong key) is rejected: nothing new queued.
     let wrong_sk = SecretKey::key_gen_v3(&[0xA5u8; 32], &[]).expect("sk2");
     let bad = SignedValues {
+        authorization: Default::default(),
         quality_string,
         foliage_block_data_signature: sign(&wrong_sk, fbd_hash.as_ref()).into(),
         foliage_transaction_block_signature: Bytes96::from([0u8; 96]),
@@ -1434,7 +1561,7 @@ async fn candidate_store_walks_match_chia() {
 // Build a genesis-style unfinished block (prev_block_hash == pos sub-slot cc challenge ==
 // GENESIS_CHALLENGE, signage-point index 0) via the same producer path the live emit uses. This is the
 // block a timelord's index-0 infusion point finishes into the genesis FullBlock.
-fn genesis_unfinished_block() -> UnfinishedBlock {
+pub(super) fn genesis_unfinished_block() -> UnfinishedBlock {
     use dg_xch_core::blockchain::class_group_element::ClassgroupElement;
     use dg_xch_core::blockchain::proof_of_space::{ProofBytes, ProofOfSpace};
     use dg_xch_core::blockchain::sized_bytes::Bytes48;
@@ -1568,6 +1695,9 @@ async fn infusion_return_handlers_queue_only_when_synced() {
         claim_guard: None,
         new_peak_signal: Arc::new(Notify::new()),
         known_peers: Arc::new(RwLock::new(Vec::new())),
+        peer_addresses: Arc::new(Mutex::new(dg_xch_p2p::AddressBook::new(
+            &dg_xch_p2p::P2pSettings::default(),
+        ))),
         tx_requested: Arc::new(Mutex::new(HashMap::new())),
         slot_state: Arc::new(Mutex::new(SlotState::new(MAINNET))),
         sp_inbox: sp_inbox.clone(),
@@ -1588,7 +1718,8 @@ async fn infusion_return_handlers_queue_only_when_synced() {
         proof_candidates: Arc::new(Mutex::new(ProofCandidateStore::default())),
         candidates: Arc::new(Mutex::new(CandidateBlockStore::default())),
         producer: Arc::new(ProducerMetrics::default()),
-        farmed_headers: Arc::new(Mutex::new(VecDeque::new())),
+        farmed: Arc::new(Mutex::new(FarmedBlocks::default())),
+        block_brand: None,
         wallet: Arc::new(WalletNotifier::new()),
         trust: Arc::new(TrustPolicy::default()),
         wallet_sync_sem: Arc::new(LimitedSemaphore::new(
@@ -1724,6 +1855,7 @@ async fn infusion_point_finishes_cached_genesis_unfinished_block() {
             trusted_cidrs: Vec::new(),
             rpc_tls: crate::config::RpcTlsMode::Local,
             debug_endpoints: false,
+            block_brand: None,
         })
         .await
         .expect("boot node"),
@@ -1767,7 +1899,7 @@ async fn infusion_point_finishes_cached_genesis_unfinished_block() {
 
     // It must equal the independent unfinished_block_to_full_block construction (prev None ⇒ genesis
     // tx block, height 0, weight == difficulty_starting, empty finished sub-slots).
-    let expected = unfinished_block_to_full_block(
+    let expected = dg_xch_core::consensus::producer::unfinished_block_to_full_block(
         &ub,
         req.challenge_chain_ip_vdf,
         req.challenge_chain_ip_proof.clone(),
@@ -1952,7 +2084,6 @@ impl dg_xch_stores::CoinStore for FaultStore {
     ) -> Result<(), dg_xch_stores::StoreError> {
         self.inner.apply_hints(pairs).await
     }
-    #[cfg(feature = "hint")]
     async fn get_coins_for_hint(
         &self,
         hint: &Bytes32,
@@ -2105,9 +2236,14 @@ impl dg_xch_stores::BlockStore for FaultStore {
         self.inner.persist_sub_epoch_segments(ses_hash, bytes).await
     }
     async fn build_indexes(&self) -> Result<(), dg_xch_stores::StoreError> {
-        self.build_calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.build_indexes().await
+    }
+    async fn build_index_step(
+        &self,
+        indexes: crate::config::SqliteIndexes,
+    ) -> Result<bool, dg_xch_stores::StoreError> {
+        self.build_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.build_index_step(indexes).await
     }
     async fn shed_service_indexes(&self) -> Result<(), dg_xch_stores::StoreError> {
         self.shed_calls
@@ -2153,6 +2289,7 @@ async fn ub_store_error_requeues_candidate_never_counts_it_as_prev_unknown() {
                 trusted_cidrs: Vec::new(),
                 rpc_tls: crate::config::RpcTlsMode::Local,
                 debug_endpoints: false,
+                block_brand: None,
             },
             store,
         )
@@ -2200,8 +2337,7 @@ async fn ub_store_error_requeues_candidate_never_counts_it_as_prev_unknown() {
     );
 }
 
-#[tokio::test]
-async fn deep_fall_behind_sheds_indexes_once_and_the_tip_edge_rebuilds() {
+async fn confirm_index_test_peak(store: &FaultStore, height: u32, age_secs: u64) {
     use dg_xch_core::blockchain::class_group_element::ClassgroupElement;
 
     // A minimal main-chain record at `height` whose transaction-block timestamp is `ts` —
@@ -2236,87 +2372,136 @@ async fn deep_fall_behind_sheds_indexes_once_and_the_tip_edge_rebuilds() {
         }
     }
 
-    async fn confirm_at<S: dg_xch_stores::BlockStore + dg_xch_stores::CoinStore>(
-        store: &S,
-        height: u32,
-        ts: u64,
-    ) {
-        let rec = rec_at(height, ts);
-        store
-            .add_block_records(std::slice::from_ref(&rec))
-            .await
-            .expect("record");
-        store.set_peak(&rec.header_hash).await.expect("peak");
-    }
-
-    async fn wait_count(counter: &Arc<std::sync::atomic::AtomicUsize>, want: usize) -> bool {
-        for _ in 0..200 {
-            if counter.load(Ordering::Relaxed) == want {
-                return true;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        counter.load(Ordering::Relaxed) == want
-    }
-
-    let nanos = SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
-        .as_nanos();
-    let db =
-        std::env::temp_dir().join(format!("fn_idxphase_{}_{nanos}.sqlite", std::process::id()));
-    let inner = open_backend(&Backend::Sqlite(db)).await.expect("store");
-    let store = Arc::new(FaultStore::new(inner, Arc::new(AtomicBool::new(false))));
-    let node = Arc::new(
-        FullNode::boot_with_store(
-            Config {
-                p2p: P2pSettings::default(),
-                listen: "127.0.0.1:0".parse().unwrap(),
-                rpc: "127.0.0.1:0".parse().unwrap(),
-                introducer: None,
-                manual_peers: Vec::new(),
-                advertise: None,
-                backend: Backend::Sqlite(std::path::PathBuf::from("unused")),
-                network_id: "mainnet".to_string(),
-                capture_dir: None,
-                genesis_sync: false,
-                sync_from: 0,
-                uncompact: false,
-                prefetch_memory_mb: None,
-                prefetch_max_inflight: None,
-                chain_definition: None,
-                performance: Default::default(),
-                trusted_peers: Vec::new(),
-                trusted_cidrs: Vec::new(),
-                rpc_tls: crate::config::RpcTlsMode::Local,
-                debug_endpoints: false,
-            },
-            store.clone(),
-        )
-        .expect("boot node"),
-    );
-    let now = || {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    };
+        .as_secs();
+    let rec = rec_at(height, now - age_secs);
+    store
+        .add_block_records(std::slice::from_ref(&rec))
+        .await
+        .expect("record");
+    store.set_peak(&rec.header_hash).await.expect("peak");
+}
 
-    confirm_at(&*store, 100, now()).await;
-    node.claimed_peak.store(100, Ordering::Relaxed);
+async fn index_test_node() -> (tempfile::TempDir, FullNode<FaultStore>) {
+    let directory = tempfile::tempdir().unwrap();
+    let backend = Backend::Sqlite(directory.path().join("chain.db"));
+    let inner = open_backend(&backend).await.expect("store");
+    let store = Arc::new(FaultStore::new(inner, Arc::new(AtomicBool::new(false))));
+    let node = FullNode::boot_with_store(
+        Config {
+            p2p: P2pSettings::default(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            rpc: "127.0.0.1:0".parse().unwrap(),
+            introducer: None,
+            manual_peers: Vec::new(),
+            advertise: None,
+            backend,
+            network_id: "mainnet".to_string(),
+            capture_dir: None,
+            genesis_sync: false,
+            sync_from: 0,
+            uncompact: false,
+            prefetch_memory_mb: None,
+            prefetch_max_inflight: None,
+            chain_definition: None,
+            performance: Default::default(),
+            trusted_peers: Vec::new(),
+            trusted_cidrs: Vec::new(),
+            rpc_tls: crate::config::RpcTlsMode::Local,
+            debug_endpoints: false,
+            block_brand: None,
+        },
+        store,
+    )
+    .expect("boot node");
+    (directory, node)
+}
+
+async fn run_index_pass(node: &FullNode<FaultStore>) {
     node.update_synced().await;
-    assert!(
-        wait_count(&store.build_calls, 1).await,
+    let mut tasks = node.maintenance_tasks.lock().await;
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+}
+
+// Advance only the scheduler delay. Keep real time running for SQLx worker I/O.
+async fn advance_index_delay() {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn sqlite_index_steps_resume_at_tip_and_stop_on_shutdown() {
+    use crate::config::SqliteIndexes;
+    let (_directory, mut node) = index_test_node().await;
+    let store = node.store.clone();
+    let telemetry = store.inner.telemetry().unwrap();
+    confirm_index_test_peak(&store, 100, 0).await;
+    node.claimed_peak.store(100, Ordering::Relaxed);
+    node.config.performance.sqlite_indexes = SqliteIndexes::Off;
+    run_index_pass(&node).await;
+    assert_eq!(store.build_calls.load(Ordering::Relaxed), 0);
+
+    // A new database already has the rollback indexes, so the Reorg set has nothing to build.
+    node.config.performance.sqlite_indexes = SqliteIndexes::Reorg;
+    run_index_pass(&node).await;
+    assert_eq!(telemetry.schema_statements.load(Ordering::Relaxed), 0);
+    let (_directory, mut node) = index_test_node().await;
+    let store = node.store.clone();
+    let telemetry = store.inner.telemetry().unwrap();
+    confirm_index_test_peak(&store, 100, 0).await;
+    node.claimed_peak.store(100, Ordering::Relaxed);
+
+    // The service indexes are built one statement per pass.
+    node.config.performance.sqlite_indexes = SqliteIndexes::Basic;
+    run_index_pass(&node).await;
+    assert_eq!(telemetry.schema_statements.load(Ordering::Relaxed), 1);
+    advance_index_delay().await;
+    node.claimed_peak.store(101, Ordering::Relaxed);
+    run_index_pass(&node).await;
+    assert_eq!(store.build_calls.load(Ordering::Relaxed), 1);
+    confirm_index_test_peak(&store, 101, 0).await;
+    run_index_pass(&node).await;
+    assert_eq!(telemetry.schema_statements.load(Ordering::Relaxed), 2);
+    advance_index_delay().await;
+    run_index_pass(&node).await;
+    // The Basic set has more statements left, so the next pass takes another step.
+    assert_eq!(store.build_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(telemetry.schema_statements.load(Ordering::Relaxed), 3);
+
+    // A late sync update after shutdown would otherwise start an opted-in drop.
+    node.config.performance.sqlite_shed_indexes = true;
+    confirm_index_test_peak(&store, 102, 3_600).await;
+    node.claimed_peak.store(102 + 50_001, Ordering::Relaxed);
+    node.run.store(false, Ordering::Relaxed);
+    node.stop_maintenance().await;
+    run_index_pass(&node).await;
+    assert_eq!(store.shed_calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn opt_in_deep_fall_behind_sheds_indexes_once_and_the_tip_edge_rebuilds() {
+    let (_directory, mut node) = index_test_node().await;
+    let store = node.store.clone();
+    confirm_index_test_peak(&store, 100, 0).await;
+    node.claimed_peak.store(100, Ordering::Relaxed);
+    run_index_pass(&node).await;
+    assert_eq!(
+        store.build_calls.load(Ordering::Relaxed),
+        1,
         "the sync->tip rising edge fires the deferred index build"
     );
 
     // A shallow fall (stale tip, a few blocks behind) must NOT shed — hysteresis.
-    confirm_at(&*store, 110, now() - 3_600).await;
+    confirm_index_test_peak(&store, 110, 3_600).await;
     node.claimed_peak.store(120, Ordering::Relaxed);
     for _ in 0..3 {
-        node.update_synced().await;
+        run_index_pass(&node).await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(
         store.shed_calls.load(Ordering::Relaxed),
         0,
@@ -2324,27 +2509,41 @@ async fn deep_fall_behind_sheds_indexes_once_and_the_tip_edge_rebuilds() {
     );
 
     node.claimed_peak.store(110 + 50_001, Ordering::Relaxed);
-    node.update_synced().await;
-    assert!(
-        wait_count(&store.shed_calls, 1).await,
+    run_index_pass(&node).await;
+    assert_eq!(
+        store.shed_calls.load(Ordering::Relaxed),
+        0,
+        "SQLite retains indexes during deep catch-up by default"
+    );
+
+    node.config.performance.sqlite_shed_indexes = true;
+    node.claimed_peak.store(110 + 50_000, Ordering::Relaxed);
+    run_index_pass(&node).await;
+    assert_eq!(store.shed_calls.load(Ordering::Relaxed), 0);
+    node.claimed_peak.store(110 + 50_001, Ordering::Relaxed);
+    run_index_pass(&node).await;
+    assert_eq!(
+        store.shed_calls.load(Ordering::Relaxed),
+        1,
         "the deep falling edge sheds the secondary indexes"
     );
     for _ in 0..3 {
-        node.update_synced().await;
+        run_index_pass(&node).await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(
         store.shed_calls.load(Ordering::Relaxed),
         1,
         "the shed is one-shot per falling edge"
     );
 
-    confirm_at(&*store, 200, now()).await;
+    advance_index_delay().await;
+    confirm_index_test_peak(&store, 200, 0).await;
     node.claimed_peak.store(200, Ordering::Relaxed);
-    node.update_synced().await;
-    assert!(
-        wait_count(&store.build_calls, 2).await,
-        "the next tip edge rebuilds what the shed dropped"
+    run_index_pass(&node).await;
+    assert_eq!(
+        store.build_calls.load(Ordering::Relaxed),
+        2,
+        "the next tip edge begins rebuilding the shed indexes"
     );
 }
 
@@ -2548,3 +2747,29 @@ fn full_node_sp_and_eos_announces_carry_chia_fields() {
 // wire data, exactly what a light wallet pulls during trusted sync.
 #[cfg(feature = "coin-index")]
 mod wallet_queries;
+
+#[tokio::test]
+async fn received_peer_gossip_reaches_the_bounded_dial_book() {
+    let (claimed, book) = test_book();
+    let api = peak_test_api(&claimed, &book, None).await;
+    let settings = P2pSettings {
+        host_pool_capacity: 2,
+        ..P2pSettings::default()
+    };
+    *api.peer_addresses.lock().await = dg_xch_p2p::AddressBook::new(&settings);
+    api.peer_addresses.lock().await.add_self("192.0.2.1", 8444);
+    let addresses = [1, 2, 2, 3, 4].map(|n| TimestampedPeerInfo {
+        host: format!("192.0.2.{n}"),
+        port: 8444,
+        timestamp: 1,
+    });
+    FullNodeApi::on_respond_peers(&api, addresses.to_vec()).await;
+    let mut addresses = api.peer_addresses.lock().await;
+    assert_eq!(addresses.len(), 2);
+    let first = addresses.take().unwrap();
+    let second = addresses.take().unwrap();
+    assert_ne!(first.host, second.host);
+    assert_ne!(first.host, "192.0.2.1");
+    assert_ne!(second.host, "192.0.2.1");
+    assert!(addresses.take().is_none());
+}

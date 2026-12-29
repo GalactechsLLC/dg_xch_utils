@@ -1,7 +1,18 @@
 use crate::clvm::assemble::assemble_text;
-use crate::clvm::program::Program;
+use crate::clvm::program::{Program, SerializedProgram};
 use crate::clvm::sexp::SExp;
+use crate::errors::ClvmError;
 use num_bigint::BigInt;
+
+#[test]
+fn serialized_program_parses_hex() {
+    let program = " 0XfF0180 ".parse::<SerializedProgram>().unwrap();
+    assert_eq!(program.as_ref(), &[0xff, 1, 0x80]);
+    assert!(matches!(
+        "0x0g".parse::<SerializedProgram>(),
+        Err(ClvmError::InvalidHex(_))
+    ));
+}
 
 fn nested_list() -> Program<'static> {
     // Program.to([10, 20, 30, [15, 17], 40, 50])

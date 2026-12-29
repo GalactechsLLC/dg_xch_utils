@@ -804,41 +804,21 @@ impl Arena {
     }
 }
 
-/// Argument-list cursor with the exact semantics of the tree walker's `SExpIter`: yields
-/// each pair's `first`; at a NON-NIL terminal atom yields that atom itself once, then stops
-/// (improper tails surface their tail); at nil stops. Holds no borrow between calls so ops
-/// can allocate while iterating.
+/// Yields the first element of each argument pair and stops at any terminal atom.
+/// Holds no borrow between calls so operators can allocate while iterating.
 pub struct ArgCursor {
     cur: NodePtr,
-    done: bool,
 }
 
 impl ArgCursor {
     #[must_use]
     pub fn new(args: NodePtr) -> Self {
-        Self {
-            cur: args,
-            done: false,
-        }
+        Self { cur: args }
     }
     pub fn next(&mut self, arena: &Arena) -> Option<NodePtr> {
-        if self.done {
-            return None;
-        }
-        match arena.node_kind(self.cur) {
-            NodeKind::Pair(first, rest) => {
-                self.cur = rest;
-                Some(first)
-            }
-            NodeKind::Atom => {
-                self.done = true;
-                if arena.non_nil(self.cur) {
-                    Some(self.cur)
-                } else {
-                    None
-                }
-            }
-        }
+        let (first, rest) = arena.next(self.cur)?;
+        self.cur = rest;
+        Some(first)
     }
 }
 

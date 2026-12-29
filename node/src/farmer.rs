@@ -13,9 +13,10 @@ use dg_xch_core::blockchain::signage_point::SignagePoint;
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::blockchain::subslot_bundle::SubSlotBundle;
 use dg_xch_core::blockchain::unfinished_block::UnfinishedBlock;
+use dg_xch_core::consensus::block_brand::BlockBrand;
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::consensus::pot_iterations::{
-    calculate_ip_iters, calculate_iterations_quality_for_proof, calculate_sp_iters,
+    calculate_ip_iters, calculate_iterations_quality_for_proof_at_height, calculate_sp_iters,
 };
 use dg_xch_core::consensus::producer::{
     FarmerSignatures, RewardBlockClaim, calculate_infusion_point_total_iters,
@@ -105,6 +106,70 @@ pub fn validate_declared_proof_with_context(
     lookup_sp: impl Fn(&Bytes32) -> Option<SignagePoint>,
     sub_slot_present: impl Fn(&Bytes32) -> bool,
 ) -> DeclareVerdict {
+    validate_declared_proof_with_filter(
+        constants,
+        declare,
+        height,
+        previous_transaction_height,
+        lookup_sp,
+        sub_slot_present,
+        |_, _| None,
+    )
+}
+
+pub fn validate_declared_proof_with_filter(
+    constants: &ConsensusConstants,
+    declare: &DeclareProofOfSpace,
+    height: u32,
+    previous_transaction_height: u32,
+    lookup_sp: impl Fn(&Bytes32) -> Option<SignagePoint>,
+    sub_slot_present: impl Fn(&Bytes32) -> bool,
+    filter_lookup: impl Fn(&Bytes32, u8) -> Option<Bytes32>,
+) -> DeclareVerdict {
+    if constants.signature_profile.is_bls() {
+        if !declare.authorization.is_none() {
+            return DeclareVerdict::InvalidProof;
+        }
+    } else {
+        let Some(auth) = declare.authorization.as_ref() else {
+            return DeclareVerdict::InvalidProof;
+        };
+        let key = declare.proof_of_space.plot_public_key;
+        let mut messages = vec![
+            (
+                key,
+                declare.challenge_chain_sp.const_bytes().to_vec(),
+                declare.challenge_chain_sp_signature,
+            ),
+            (
+                key,
+                declare.reward_chain_sp.const_bytes().to_vec(),
+                declare.reward_chain_sp_signature,
+            ),
+        ];
+        match (
+            declare.proof_of_space.pool_public_key,
+            declare.proof_of_space.pool_contract_puzzle_hash,
+            declare.pool_target,
+            declare.pool_signature,
+        ) {
+            (Some(pool), None, Some(target), Some(signature)) => {
+                use dg_xch_serialize::ChiaSerialize;
+                let Ok(message) = target.to_bytes(dg_xch_serialize::ChiaProtocolVersion::default())
+                else {
+                    return DeclareVerdict::InvalidProof;
+                };
+                messages.push((pool, message, signature));
+            }
+            // Portable plots commit the reward contract in their plot identity.
+            // Only the plot key signs the two signage-point messages.
+            (None, Some(_), None, None) => {}
+            _ => return DeclareVerdict::InvalidProof,
+        }
+        if !auth.verify_messages(constants.genesis_challenge, &messages) {
+            return DeclareVerdict::InvalidProof;
+        }
+    }
     // The proof must be for a signage point we have accepted.
     let Some(sp) = lookup_sp(&declare.challenge_chain_sp) else {
         return DeclareVerdict::UnknownSignagePoint;
@@ -122,14 +187,27 @@ pub fn validate_declared_proof_with_context(
         return DeclareVerdict::UnknownSubSlot;
     }
     // The proof of space itself must verify against our checker.
-    match verify_and_get_quality_string_with_context(
-        &declare.proof_of_space,
-        constants,
-        cc_hash,
-        declare.challenge_chain_sp,
-        height,
-        previous_transaction_height,
-    ) {
+    let quality = match filter_lookup(&cc_hash, declare.signage_point_index) {
+        Some(filter) => dg_xch_pos::verify_and_get_quality_string_with_filter(
+            &declare.proof_of_space,
+            constants,
+            cc_hash,
+            declare.challenge_chain_sp,
+            height,
+            previous_transaction_height,
+            filter,
+            declare.signage_point_index,
+        ),
+        None => verify_and_get_quality_string_with_context(
+            &declare.proof_of_space,
+            constants,
+            cc_hash,
+            declare.challenge_chain_sp,
+            height,
+            previous_transaction_height,
+        ),
+    };
+    match quality {
         Some(quality) => DeclareVerdict::Accepted(quality),
         None => DeclareVerdict::InvalidProof,
     }
@@ -162,6 +240,7 @@ pub fn new_signage_point_for_farmers(
         signage_point_index,
         peak_height,
         last_tx_height,
+        filter_challenge: None,
         sp_source_data: Some(SignagePointSourceData {
             sub_slot_data: None,
             vdf_data: Some(SPVDFSourceData {
@@ -195,6 +274,39 @@ pub fn timelord_rc_prev(
     } else {
         reward_chain_sp_vdf.map(|v| v.challenge)
     }
+}
+
+/// Recover an SP0 reward-chain hash when the ephemeral slot cache is cold.
+/// Call only after header validation. Follow this block's ancestry, never an
+/// unrelated fork's matching slot or the current peak by assumption.
+pub fn validated_slot_reward_hash<'a>(
+    challenge: Bytes32,
+    finished_sub_slots: &[SubSlotBundle],
+    mut previous: Option<&'a BlockRecord>,
+    records: &'a HashMap<Bytes32, BlockRecord>,
+) -> Option<Bytes32> {
+    for slot in finished_sub_slots.iter().rev() {
+        if slot.challenge_chain.hash().ok()? == challenge {
+            return slot.reward_chain.hash().ok();
+        }
+    }
+    // Bound traversal even if the supplied record map is corrupt.
+    for _ in 0..records.len() {
+        let record = previous?;
+        if let (Some(cc), Some(rc)) = (
+            &record.finished_challenge_slot_hashes,
+            &record.finished_reward_slot_hashes,
+        ) {
+            if cc.len() != rc.len() {
+                return None;
+            }
+            if let Some(index) = cc.iter().rposition(|hash| *hash == challenge) {
+                return Some(rc[index]);
+            }
+        }
+        previous = records.get(&record.prev_hash);
+    }
+    None
 }
 
 /// An accepted declaration, held until a block is assembled from it (or it ages out).
@@ -406,12 +518,40 @@ pub fn resolve_candidate_iters(
     cc_sp_hash: Bytes32,
     total_iters_pos_slot: u128,
 ) -> Option<CandidateIters> {
-    let required_iters = calculate_iterations_quality_for_proof(
+    resolve_candidate_iters_at_height(
+        constants,
+        quality_string,
+        pos,
+        difficulty,
+        sub_slot_iters,
+        signage_point_index,
+        cc_sp_hash,
+        total_iters_pos_slot,
+        0,
+    )
+}
+
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_candidate_iters_at_height(
+    constants: &ConsensusConstants,
+    quality_string: Bytes32,
+    pos: &ProofOfSpace,
+    difficulty: u64,
+    sub_slot_iters: u64,
+    signage_point_index: u8,
+    // The cc SP output hash the quality is bound to.
+    cc_sp_hash: Bytes32,
+    total_iters_pos_slot: u128,
+    pre_sp_tx_height: u32,
+) -> Option<CandidateIters> {
+    let required_iters = calculate_iterations_quality_for_proof_at_height(
         constants,
         pos,
         quality_string,
         difficulty,
         cc_sp_hash,
+        pre_sp_tx_height,
     );
     let sp_iters = calculate_sp_iters(constants, sub_slot_iters, signage_point_index).ok()?;
     let ip_iters = calculate_ip_iters(
@@ -492,6 +632,8 @@ pub fn assemble_candidate(
     timestamp: u64,
     // The candidate's `pos_ss_cc_challenge_hash`.
     cc_challenge_hash: Bytes32,
+    // The operator's brand for the blocks this node produces, None to leave them unbranded.
+    brand: Option<&BlockBrand>,
 ) -> Option<(UnfinishedBlock, RequestSignedValues)> {
     // Index 0 nulls the VDFs; index > 0 carries the real signage-point VDFs/proofs into the
     // reward block + unfinished block.
@@ -515,7 +657,7 @@ pub fn assemble_candidate(
         foliage_block_data_signature: g2_infinity(),
         foliage_transaction_block_signature: g2_infinity(),
     };
-    let block = create_unfinished_block_with_sigs(
+    let mut block = create_unfinished_block_with_sigs(
         constants,
         iters.infusion_point_total_iters,
         declare.signage_point_index,
@@ -535,13 +677,39 @@ pub fn assemble_candidate(
         prev.prev_block_hash,
         prev.prev_transaction_block_hash,
         pool_target,
-        declare.pool_signature,
+        if height == 0 && !constants.signature_profile.is_bls() {
+            None
+        } else {
+            declare.pool_signature
+        },
         farmer_reward_puzzle_hash,
         timestamp,
         b"",
         farmer_sigs,
     )
     .ok()?;
+    // The brand goes on before the farmer is asked to sign: the hash it signs below covers it.
+    if let Some(brand) = brand {
+        brand.apply(&mut block.foliage.foliage_block_data);
+    }
+
+    block.authorization = declare.authorization.clone();
+    if let Some(auth) = block.authorization.as_mut() {
+        let mut refs = vec![
+            declare.challenge_chain_sp_signature,
+            declare.reward_chain_sp_signature,
+        ];
+        refs.extend(block.foliage.foliage_block_data.pool_signature);
+        auth.retain_references(&refs);
+        if let Some(tx) = transactions {
+            let tx_auth = tx.authorization.as_ref()?;
+            if tx_auth.genesis != constants.genesis_challenge || !tx_auth.header.is_empty() {
+                return None;
+            }
+            auth.transactions.clone_from(&tx_auth.transactions);
+            auth.labrador.clone_from(&tx_auth.labrador);
+        }
+    }
 
     // RequestSignedValues carries the two foliage hashes the farmer signs.
     // foliage_transaction_block_hash is zeros for a non-transaction block.

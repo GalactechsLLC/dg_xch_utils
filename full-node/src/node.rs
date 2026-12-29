@@ -18,6 +18,7 @@ use dg_xch_core::blockchain::tx_status::TXStatus;
 use dg_xch_core::blockchain::unfinished_block::UnfinishedBlock;
 use dg_xch_core::blockchain::unfinished_header_block::UnfinishedHeaderBlock;
 use dg_xch_core::blockchain::weight_proof::WeightProof;
+use dg_xch_core::consensus::block_brand::BlockBrand;
 use dg_xch_core::consensus::block_generator::GeneratorReference;
 use dg_xch_core::consensus::block_header_validation::{
     ValidationState, validate_unfinished_header_block,
@@ -29,7 +30,6 @@ use dg_xch_core::consensus::difficulty_adjustment::get_next_sub_slot_iters_and_d
 use dg_xch_core::consensus::make_sub_epoch_summary::next_sub_epoch_summary;
 use dg_xch_core::consensus::producer::{
     RewardBlockClaim, has_valid_pool_sig, splice_farmer_foliage_signatures,
-    unfinished_block_to_full_block,
 };
 use dg_xch_core::errors::ChiaError;
 use dg_xch_core::protocols::farmer::{
@@ -55,6 +55,7 @@ use dg_xch_core::protocols::wallet::{
     RespondCoinState, RespondHeaderBlocks, RespondToCoinUpdates, RespondToPhUpdates,
     SendTransaction, TransactionAck,
 };
+use farmed::{FarmedBlocks, FarmedKey};
 // The additions/removals/children served surface reads the coin-index secondary indexes; without the
 // feature those store queries do not exist and the trait defaults (reject/empty) stand in.
 use crate::peak_book::{ClaimGuard, PeakBook, PeakClaim};
@@ -79,7 +80,6 @@ use dg_xch_node::engine::BlockDelta;
 use dg_xch_node::farmer::{
     AcceptedProof, CandidateBlockStore, CandidatePrev, DeclareVerdict, ProofCandidateStore,
     assemble_candidate, candidate_difficulty_and_ssi, new_signage_point_for_farmers,
-    resolve_candidate_iters,
 };
 use dg_xch_node::slots::{PeakSlotContext, SlotState};
 use dg_xch_node::sync::queue::BlockQueue;
@@ -89,8 +89,8 @@ use dg_xch_node::sync::source::{
 use dg_xch_node::sync::{WpForkPoint, wp_fork_point};
 use dg_xch_node::unfinished::UnfinishedCache;
 use dg_xch_node::{
-    BlockRecordCache, Chaser, ConfirmedDelta, Engine, Mempool, NativePrimitives, NodeError,
-    ReorgWalletDelta, SyncConfig, SyncError, SyncMetrics, validate_unfinished_block_body,
+    BlockRecordCache, ChainPrimitives, Chaser, ConfirmedDelta, Engine, Mempool, NodeError,
+    ReorgWalletDelta, SyncConfig, SyncError, SyncMetrics, validate_unfinished_block_body_at_sp,
 };
 #[cfg(test)]
 use dg_xch_p2p::P2pSettings;
@@ -116,6 +116,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, RwLock, mpsc, oneshot};
 
 mod candidate_builder;
+mod farmed;
 mod listeners;
 mod notifications;
 mod peer_api;
@@ -168,13 +169,9 @@ fn validation_batch() -> u32 {
         std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get),
     )
 }
-// Fast-sync trigger: a claimed peak this many blocks ahead of a near-empty local store means tip-follow
-// (FETCH_BATCH/request) would never converge — drive the weight-proof bulk sync instead. `local < GAP`
-// gates the RECENT-CHAIN JUMP to a fresh/near-empty store (a mid-chain node long-syncs the gap through
-// the batch pipeline instead — see `wants_long_sync`). The value doubles as the weight-proof anchor
-// floor: WEIGHT_PROOF_RECENT_BLOCKS (1000, core/src/consensus/constants.rs) — a tip below it
-// cannot be WP-anchored; from-zero batch sync covers that band.
-const FAST_SYNC_GAP: u32 = 1000;
+// Weight proofs require a recent chain of at least WEIGHT_PROOF_RECENT_BLOCKS headers.
+// Below this floor the ordinary batch pipeline validates the chain from genesis.
+const WEIGHT_PROOF_MIN_HEIGHT: u32 = 1000;
 // `sync_blocks_behind_threshold` (300): a peer's claimed tip more than this many blocks ahead of
 // the local peak enters the WP-anchored long-sync band, regardless of local height.
 const SYNC_BLOCKS_BEHIND_THRESHOLD: u32 = 300;
@@ -182,18 +179,12 @@ const SYNC_BLOCKS_BEHIND_THRESHOLD: u32 = 300;
 // node follows block-by-block off the NewPeak event (the normal case of receiving the next
 // block) rather than batch-syncing, so
 // the confirmed peak tracks the tip within 0-1. The tip_follower owns this band; batched catch-up
-// and bulk_sync own the wider bands.
+// and the batch pipeline own the wider bands.
 const SHORT_SYNC_BLOCKS_BEHIND_THRESHOLD: u32 = 20;
-// Falling-edge hysteresis for the secondary-index shed (`update_synced`): shed only when the node
-// is more than this many blocks behind the claimed network tip. The shed pays for itself only if
-// the index-lean catch-up saves more than the one-time drop + CONCURRENTLY-rebuild round trip
-// (hours over ~435M coin rows on slow storage), so the threshold must sit well past that
-// crossover AND far outside every normal tip excursion: the raw `synced` bit decays on a 1-block
-// dip or a restart wobble, and SYNC_BLOCKS_BEHIND_THRESHOLD-scale (300-block) long-syncs are
-// routine — none of those may churn a multi-GB index set. 50,000 blocks (~10.8 days of mainnet
-// tip advance at 4,608 blocks/day) is reachable only by a genuine outage or a leg whose confirm
-// rate lost to the chain for days — exactly the deep re-catch-up phase the shed exists for, with
-// the rebuild cost amortized over the tens of thousands of index-lean block applies that follow.
+// Only consider dropping deferred indexes during a deep catch-up. At 4,608 blocks
+// per day, 50,000 blocks are about 10.8 days of mainnet history. Rebuilding can
+// take hours and block confirmations on SQLite, so that backend also requires
+// explicit opt-in. Ordinary tip fluctuations must never trigger a rebuild.
 const SHED_TIP_LAG_BLOCKS: u32 = 50_000;
 // Tip-follower safety re-check: a stored notify permit means an advance is never missed, so this is
 // only a backstop against a lost wakeup.
@@ -224,10 +215,13 @@ pub struct FullNode<S = SqliteStore> {
     index_maintenance: Arc<runtime::IndexMaintenance>,
     maintenance_tasks: Mutex<tokio::task::JoinSet<()>>,
     constants: ConsensusConstants,
+    primitives: ChainPrimitives,
     claimed_peak: Arc<AtomicU32>,
-    // The per-peer peak-claim book (`sync_store`): per-connection claims, heaviest-claim selection,
-    // disconnect retraction, and the bad-peak quarantine. Publishes the heaviest claim's height into
-    // `claimed_peak` (the metrics gauge + declare plot-filter height), rolling it BACK on retraction.
+    // Live outbound connections as last counted by the sync progress task, which holds the
+    // peer registry. Read by the per-block log line.
+    outbound_peer_count: Arc<AtomicU32>,
+    // Retain competing peer claims and publish the forward sync target's height to
+    // `claimed_peak` for sync progress and lag reporting.
     peak_book: Arc<PeakBook>,
     // Wakes the tip_follower on a NewPeak announcement (shared with the StoreApi handler).
     new_peak_signal: Arc<Notify>,
@@ -246,6 +240,7 @@ pub struct FullNode<S = SqliteStore> {
     // this flag the producer waits on a peak that only the producer's own fill can create.
     sync_from_anchor: Arc<RwLock<Option<u32>>>,
     known_peers: Arc<RwLock<Vec<TimestampedPeerInfo>>>,
+    peer_addresses: Arc<Mutex<dg_xch_p2p::AddressBook>>,
     // The INBOUND peer sessions map, owned by the FullNode so the confirm path can reach wallet-type
     // peers directly: `notify_new_peak` broadcasts `NewPeakWallet` to every peer that handshook as
     // NodeType::Wallet (`full_node.update_wallets`). spawn_peer_server
@@ -266,9 +261,8 @@ pub struct FullNode<S = SqliteStore> {
     // txid -> (origin identity, when recorded): the peer a gossiped bundle arrived FROM, so the
     // NewTransaction re-broadcast can exclude it. The identity carries BOTH the dispatch peer
     // id AND the remote host:
-    // an inbound link's peer id is the peer's true cert hash (exact), but every outbound DIAL shares
-    // OUR client cert hash (clients websocket peer_id = hash of our own cert), so an outbound origin
-    // is only distinguishable by its remote host. Entries are consumed by
+    // dispatch uses the remote certificate hash in both directions; the outbound registry
+    // also carries the dialed host for origin matching. Entries are consumed by
     // the announce drain; unconsumed ones (failed admissions) age out. Bounded — see `note_tx_origin`.
     tx_origin: Arc<Mutex<HashMap<Bytes32, (TxOrigin, Instant)>>>,
     // Slot state + its driver-drained queues (received gossip in, relay announces out).
@@ -306,9 +300,9 @@ pub struct FullNode<S = SqliteStore> {
     // Block-producer pipeline counters — the
     // first-block funnel, shared with the read-loop StoreApi and rendered on /metrics.
     producer: Arc<ProducerMetrics>,
-    // Header hashes of unfinished blocks WE farmed, recorded at splice time so the follow driver can
-    // count our own block when it confirms (S8). Bounded FIFO shared with the read-loop StoreApi.
-    farmed_headers: Arc<Mutex<VecDeque<Bytes32>>>,
+    // The unfinished blocks our farmers signed, recorded at splice time so the follow driver can
+    // count our own block when it confirms (S8). Bounded; shared with the read-loop StoreApi.
+    farmed: Arc<Mutex<FarmedBlocks>>,
     // Signage-point telemetry: latest accepted SP index + running total.
     sp_current_index: Arc<AtomicU32>,
     signage_points_total: Arc<std::sync::atomic::AtomicU64>,
@@ -323,7 +317,7 @@ pub struct FullNode<S = SqliteStore> {
     // 4,413,681) window after window, and without this every window re-pulled them from the
     // peer. Bounded at SEED_REF_CACHE_CAP entries × the 1 MiB generator ceiling.
     seed_ref_cache: Mutex<VecDeque<(u32, dg_xch_core::clvm::program::SerializedProgram)>>,
-    chaser: Mutex<Chaser<Arc<S>, NativePrimitives>>,
+    chaser: Mutex<Chaser<Arc<S>, ChainPrimitives>>,
     // The consensus-walk record window (record_window.rs): the in-memory record cache
     // equivalent, serving difficulty_records_map without per-call store walks. Arc-shared with
     // the inbound StoreApi so the on-connect TIMELORD greeting can build a NewPeakTimelord.
@@ -353,7 +347,13 @@ fn in_near_tip_band(local: u32, claimed: u32, has_peak: bool) -> bool {
     gap > 0 && gap <= SHORT_SYNC_BLOCKS_BEHIND_THRESHOLD
 }
 
-fn database_near_tip(local: u32, claimed: u32, has_peak: bool, was_near_tip: bool) -> bool {
+// `claimed` is `None` when no live peer claim exists at all. That says nothing about how far
+// behind the node is, so the database keeps its current write profile instead of dropping a
+// catch-up into the small-cache, per-block near-tip one.
+fn database_near_tip(local: u32, claimed: Option<u32>, has_peak: bool, was_near_tip: bool) -> bool {
+    let Some(claimed) = claimed else {
+        return has_peak && was_near_tip;
+    };
     has_peak
         && claimed.saturating_sub(local)
             <= if was_near_tip {
@@ -363,12 +363,18 @@ fn database_near_tip(local: u32, claimed: u32, has_peak: bool, was_near_tip: boo
             }
 }
 
-fn wants_fast_sync(local: u32, claimed: u32) -> bool {
-    local < FAST_SYNC_GAP && claimed.saturating_sub(local) > FAST_SYNC_GAP
+fn wants_long_sync(local: u32, claimed: u32) -> bool {
+    claimed >= WEIGHT_PROOF_MIN_HEIGHT
+        && claimed.saturating_sub(local) > SYNC_BLOCKS_BEHIND_THRESHOLD
 }
 
-fn wants_long_sync(local: u32, claimed: u32) -> bool {
-    claimed >= FAST_SYNC_GAP && claimed.saturating_sub(local) > SYNC_BLOCKS_BEHIND_THRESHOLD
+// An empty store must build block and coin state from genesis. A confirmed peak,
+// including genesis at height zero, resumes from that chain's fork point; candidate
+// headers alone never authorize a recent-chain jump.
+fn needs_long_sync_anchor(config: &Config, peak: Option<u32>, claimed: u32) -> bool {
+    !config.genesis_sync
+        && config.sync_from == 0
+        && peak.is_some_and(|local| wants_long_sync(local, claimed))
 }
 
 // The action the mid-chain long-sync band takes once the WP fork point is resolved against the

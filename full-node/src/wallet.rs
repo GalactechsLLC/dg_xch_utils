@@ -110,20 +110,28 @@ impl Registry {
         puzzle_hash: Bytes32,
         coin_id: Bytes32,
         hint: Option<&Bytes32>,
-    ) -> HashSet<Bytes32> {
-        let mut peers = HashSet::new();
-        if let Some(p) = self.by_ph.get(&puzzle_hash) {
-            peers.extend(p.iter().copied());
-        }
-        if let Some(p) = self.by_coin.get(&coin_id) {
-            peers.extend(p.iter().copied());
-        }
-        if let Some(h) = hint
-            && let Some(p) = self.by_ph.get(h)
-        {
-            peers.extend(p.iter().copied());
-        }
-        peers
+    ) -> impl Iterator<Item = Bytes32> + '_ {
+        let puzzle_peers = self.by_ph.get(&puzzle_hash);
+        let coin_peers = self.by_coin.get(&coin_id);
+        let hint_peers = hint
+            .filter(|hash| **hash != puzzle_hash)
+            .and_then(|hash| self.by_ph.get(hash));
+        // Each index already contains unique peers. Exclude peers present in an
+        // earlier index rather than allocating and hashing a union for every coin.
+        puzzle_peers
+            .into_iter()
+            .flatten()
+            .chain(
+                coin_peers
+                    .into_iter()
+                    .flatten()
+                    .filter(move |peer| !puzzle_peers.is_some_and(|peers| peers.contains(*peer))),
+            )
+            .chain(hint_peers.into_iter().flatten().filter(move |peer| {
+                !puzzle_peers.is_some_and(|peers| peers.contains(*peer))
+                    && !coin_peers.is_some_and(|peers| peers.contains(*peer))
+            }))
+            .copied()
     }
 }
 
@@ -641,6 +649,53 @@ impl dg_xch_core::errors::ErrorCode for WalletError {
             WalletError::TooManySubscribers => 1,
             WalletError::TooManyItems => 2,
             WalletError::Store(inner) => inner.variant(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod matching_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_peer_union_delivers_once_across_overlapping_interests() {
+        let puzzle_hash = Bytes32::from([100; 32]);
+        let coin_id = Bytes32::from([101; 32]);
+        let hint = Bytes32::from([102; 32]);
+        let missing = Bytes32::from([103; 32]);
+        let mut registry = Registry::default();
+        // Every possible overlap across puzzle-hash, coin-id and hint interests.
+        for membership in 1_u8..8 {
+            let peer = Bytes32::from([membership; 32]);
+            if membership & 1 != 0 {
+                registry.by_ph.entry(puzzle_hash).or_default().insert(peer);
+            }
+            if membership & 2 != 0 {
+                registry.by_coin.entry(coin_id).or_default().insert(peer);
+            }
+            if membership & 4 != 0 {
+                registry.by_ph.entry(hint).or_default().insert(peer);
+            }
+        }
+        for puzzle in [puzzle_hash, missing] {
+            for coin in [coin_id, missing] {
+                for hint in [None, Some(&puzzle_hash), Some(&hint), Some(&missing)] {
+                    let mut expected = HashSet::new();
+                    for peers in [
+                        registry.by_ph.get(&puzzle),
+                        registry.by_coin.get(&coin),
+                        hint.and_then(|hash| registry.by_ph.get(hash)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        expected.extend(peers.iter().copied());
+                    }
+                    let actual: Vec<_> = registry.match_peers(puzzle, coin, hint).collect();
+                    assert_eq!(actual.len(), expected.len(), "duplicate notification");
+                    assert_eq!(actual.into_iter().collect::<HashSet<_>>(), expected);
+                }
+            }
         }
     }
 }

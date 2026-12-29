@@ -4,7 +4,9 @@ use dg_xch_core::blockchain::condition_with_args::Message;
 use dg_xch_core::blockchain::sized_bytes::{Bytes32, Bytes48, Bytes96};
 use dg_xch_core::blockchain::spend_bundle::SpendBundle;
 use dg_xch_core::blockchain::unsized_bytes::UnsizedBytes;
-use dg_xch_core::blockchain::utils::pkm_pairs_for_conditions;
+use dg_xch_core::blockchain::utils::{
+    AggSigAmountEncoding, pkm_pairs_for_conditions_with_encoding,
+};
 use dg_xch_core::blockchain::wallet_type::WalletType;
 use dg_xch_core::clvm::bls_bindings;
 use dg_xch_core::clvm::bls_bindings::{aggregate_verify_signature, verify_signature};
@@ -37,7 +39,7 @@ where
     F: Fn(&Bytes48) -> Fut,
     Fut: Future<Output = Result<SecretKey, Error>>,
 {
-    sign_coin_spends(
+    sign_coin_spends_with_encoding(
         vec![coin_spend],
         key_fn,
         pre_calculated_signatures,
@@ -46,6 +48,7 @@ where
             .max_block_cost_clvm
             .to_u64()
             .ok_or_else(|| Error::other("CLVM cost limit exceeds u64"))?,
+        AggSigAmountEncoding::at_height(constants, 0),
     )
     .await
 }
@@ -61,6 +64,29 @@ where
     F: Fn(&Bytes48) -> Fut,
     Fut: Future<Output = Result<SecretKey, Error>>,
 {
+    sign_coin_spends_with_encoding(
+        coin_spends,
+        key_fn,
+        pre_calculated_signatures,
+        additional_data,
+        max_cost,
+        AggSigAmountEncoding::for_domain(additional_data),
+    )
+    .await
+}
+
+pub async fn sign_coin_spends_with_encoding<F, Fut>(
+    coin_spends: Vec<CoinSpend>,
+    key_fn: F,
+    pre_calculated_signatures: HashMap<(Bytes48, Message), Bytes96>,
+    additional_data: &[u8],
+    max_cost: u64,
+    amount_encoding: AggSigAmountEncoding,
+) -> Result<SpendBundle, Error>
+where
+    F: Fn(&Bytes48) -> Fut,
+    Fut: Future<Output = Result<SecretKey, Error>>,
+{
     let mut signatures: Vec<Signature> = vec![];
     let mut pk_list: Vec<Bytes48> = vec![];
     let mut msg_list: Vec<Vec<u8>> = vec![];
@@ -71,9 +97,12 @@ where
         //Get AGG_SIG conditions
         let conditions = conditions_for_solution(&puzzle_reveal, &solution, max_cost)?.0;
         //Create signature
-        for (code, pk_bytes, msg) in
-            pkm_pairs_for_conditions(&conditions, coin_spend.coin, additional_data)?
-        {
+        for (code, pk_bytes, msg) in pkm_pairs_for_conditions_with_encoding(
+            &conditions,
+            coin_spend.coin,
+            additional_data,
+            amount_encoding,
+        )? {
             let pk = PublicKey::from_bytes(pk_bytes.as_ref()).map_err(|e| {
                 Error::other(format!(
                     "Failed to parse Public key: {}, {:?}",
@@ -119,6 +148,7 @@ where
         return Err(Error::other("aggregate signature verification failed"));
     }
     Ok(SpendBundle {
+        authorization: Default::default(),
         coin_spends,
         aggregated_signature: Bytes96::from(aggsig),
     })
@@ -135,6 +165,29 @@ where
     F: Fn(Bytes48, Message, &HashMap<(Bytes48, Message), Bytes96>) -> Fut,
     Fut: Future<Output = Result<Signature, Error>>,
 {
+    sign_coin_spends_vault_with_encoding(
+        coin_spends,
+        sig_fn,
+        pre_calculated_signatures,
+        additional_data,
+        max_cost,
+        AggSigAmountEncoding::for_domain(additional_data),
+    )
+    .await
+}
+
+pub async fn sign_coin_spends_vault_with_encoding<F, Fut>(
+    coin_spends: Vec<CoinSpend>,
+    sig_fn: F,
+    pre_calculated_signatures: HashMap<(Bytes48, Message), Bytes96>,
+    additional_data: &[u8],
+    max_cost: u64,
+    amount_encoding: AggSigAmountEncoding,
+) -> Result<SpendBundle, Error>
+where
+    F: Fn(Bytes48, Message, &HashMap<(Bytes48, Message), Bytes96>) -> Fut,
+    Fut: Future<Output = Result<Signature, Error>>,
+{
     let mut signatures: Vec<Signature> = vec![];
     let mut pk_list: Vec<Bytes48> = vec![];
     let mut msg_list: Vec<Vec<u8>> = vec![];
@@ -145,9 +198,12 @@ where
         //Get AGG_SIG conditions
         let conditions = conditions_for_solution(&puzzle_reveal, &solution, max_cost)?.0;
         //Create signature
-        for (code, pk_bytes, msg) in
-            pkm_pairs_for_conditions(&conditions, coin_spend.coin, additional_data)?
-        {
+        for (code, pk_bytes, msg) in pkm_pairs_for_conditions_with_encoding(
+            &conditions,
+            coin_spend.coin,
+            additional_data,
+            amount_encoding,
+        )? {
             let pk = PublicKey::from_bytes(pk_bytes.as_ref()).map_err(|e| {
                 Error::other(format!(
                     "Failed to parse Public key: {}, {:?}",
@@ -178,6 +234,7 @@ where
         return Err(Error::other("aggregate signature verification failed"));
     }
     Ok(SpendBundle {
+        authorization: Default::default(),
         coin_spends,
         aggregated_signature: Bytes96::from(aggsig),
     })
@@ -189,6 +246,29 @@ pub async fn partial_signature<F, Fut>(
     pre_calculated_signatures: HashMap<(Bytes48, Message), Bytes96>,
     additional_data: &[u8],
     max_cost: u64,
+) -> Result<SpendBundle, Error>
+where
+    F: Fn(&Bytes48) -> Fut,
+    Fut: Future<Output = Result<SecretKey, Error>>,
+{
+    partial_signature_with_encoding(
+        coin_spends,
+        key_fn,
+        pre_calculated_signatures,
+        additional_data,
+        max_cost,
+        AggSigAmountEncoding::for_domain(additional_data),
+    )
+    .await
+}
+
+pub async fn partial_signature_with_encoding<F, Fut>(
+    coin_spends: Vec<CoinSpend>,
+    key_fn: F,
+    pre_calculated_signatures: HashMap<(Bytes48, Message), Bytes96>,
+    additional_data: &[u8],
+    max_cost: u64,
+    amount_encoding: AggSigAmountEncoding,
 ) -> Result<SpendBundle, Error>
 where
     F: Fn(&Bytes48) -> Fut,
@@ -206,9 +286,12 @@ where
         //Create signature
         let mut total_messages = 0;
         let mut signed_messages = 0;
-        for (code, pk_bytes, msg) in
-            pkm_pairs_for_conditions(&conditions_dict, coin_spend.coin, additional_data)?
-        {
+        for (code, pk_bytes, msg) in pkm_pairs_for_conditions_with_encoding(
+            &conditions_dict,
+            coin_spend.coin,
+            additional_data,
+            amount_encoding,
+        )? {
             let pk = PublicKey::from_bytes(pk_bytes.as_ref()).map_err(|e| {
                 Error::other(format!(
                     "Failed to parse Public key: {}, {:?}",
@@ -257,12 +340,14 @@ where
             return Err(Error::other("Failed to Validate Aggregate Signature"));
         }
         SpendBundle {
+            authorization: Default::default(),
             coin_spends,
             aggregated_signature: Bytes96::from(aggsig),
         }
     } else {
         info!("Empty Signature List");
         SpendBundle {
+            authorization: Default::default(),
             coin_spends,
             aggregated_signature: Bytes96::default(),
         }
@@ -280,6 +365,27 @@ where
     F: Fn(&Bytes48, &[u8]) -> Fut,
     Fut: Future<Output = Result<Option<Signature>, Error>>,
 {
+    partial_signature_vault_with_encoding(
+        coin_spends,
+        key_fn,
+        additional_data,
+        max_cost,
+        AggSigAmountEncoding::for_domain(additional_data),
+    )
+    .await
+}
+
+pub async fn partial_signature_vault_with_encoding<F, Fut>(
+    coin_spends: Vec<CoinSpend>,
+    key_fn: F,
+    additional_data: &[u8],
+    max_cost: u64,
+    amount_encoding: AggSigAmountEncoding,
+) -> Result<SpendBundle, Error>
+where
+    F: Fn(&Bytes48, &[u8]) -> Fut,
+    Fut: Future<Output = Result<Option<Signature>, Error>>,
+{
     let mut signatures: Vec<Signature> = vec![];
     let mut pk_list: Vec<Bytes48> = vec![];
     let mut msg_list: Vec<Vec<u8>> = vec![];
@@ -292,9 +398,12 @@ where
         //Create signature
         let mut total_messages = 0;
         let mut signed_messages = 0;
-        for (code, pk_bytes, msg) in
-            pkm_pairs_for_conditions(&conditions_dict, coin_spend.coin, additional_data)?
-        {
+        for (code, pk_bytes, msg) in pkm_pairs_for_conditions_with_encoding(
+            &conditions_dict,
+            coin_spend.coin,
+            additional_data,
+            amount_encoding,
+        )? {
             let pk = PublicKey::from_bytes(pk_bytes.as_ref()).map_err(|e| {
                 Error::other(format!(
                     "Failed to parse Public key: {}, {:?}",
@@ -330,12 +439,14 @@ where
             return Err(Error::other("Failed to Validate Aggregate Signature"));
         }
         SpendBundle {
+            authorization: Default::default(),
             coin_spends,
             aggregated_signature: Bytes96::from(aggsig),
         }
     } else {
         info!("Empty Signature List");
         SpendBundle {
+            authorization: Default::default(),
             coin_spends,
             aggregated_signature: Bytes96::default(),
         }

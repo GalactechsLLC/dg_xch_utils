@@ -20,6 +20,151 @@ fn device_ordinal() -> usize {
     ordinal
 }
 
+fn grouped_request() -> PlotRequest {
+    PlotRequest {
+        farmer_public_key: SecretKey::key_gen_v3(&[7; 32], &[])
+            .unwrap()
+            .sk_to_pk()
+            .to_bytes(),
+        pool: PoolBinding::Contract([8; 32]),
+        k: 18,
+        strength: 2,
+        index: 0,
+        meta_group: 3,
+        testnet: false,
+    }
+}
+
+#[test]
+fn vulkan_dgxp_preflight_precedes_device_access() {
+    use std::io::ErrorKind;
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("test.dgplot");
+    let create = |request: &PlotRequest, cancelled| {
+        dg_xch_plotter::vulkan::create(
+            request,
+            &output,
+            PlotLimits::default(),
+            &AtomicBool::new(cancelled),
+            usize::MAX,
+        )
+        .unwrap_err()
+        .kind()
+    };
+    let mut request = grouped_request();
+    assert_eq!(create(&request, true), ErrorKind::Interrupted);
+    request.index = 1;
+    assert_eq!(create(&request, false), ErrorKind::InvalidData);
+    assert!(directory.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+#[ignore = "requires hardware Vulkan; BLS DGXP v1 byte parity"]
+fn vulkan_dgxp_bls_matches_cpu_byte_for_byte() {
+    use dg_xch_plotter::{SignatureProfile, packed, reader::PlotReader, vulkan as gpu};
+    use dg_xch_pos2::compact::CompactPlot;
+
+    let ordinal = device_ordinal();
+    let cancelled = AtomicBool::new(false);
+    let limits = PlotLimits::default();
+    let directory = tempfile::tempdir().unwrap();
+    let request = grouped_request();
+    let single = directory.path().join("single.dgplot");
+    let info = gpu::create(&request, &single, limits, &cancelled, ordinal).unwrap();
+    assert!(info.is_packed());
+    assert_eq!(info.signature_profile, SignatureProfile::Bls12381Aug);
+
+    // Rebuild the same BLS identity from its parameters and private memo.
+    let metadata = dg_xch_plotter::read_metadata(&single).unwrap();
+    let reader = PlotReader::open(&single, false, limits.memory_bytes).unwrap();
+    let mut cpu = std::io::Cursor::new(Vec::new());
+    packed::write_compact(
+        &mut cpu,
+        CompactPlot::build(reader.params().clone(), limits, &cancelled).unwrap(),
+        request.meta_group,
+        &metadata.memo,
+        limits.memory_bytes,
+        &cancelled,
+    )
+    .unwrap();
+    assert!(std::fs::read(&single).unwrap() == cpu.into_inner());
+}
+
+#[test]
+#[ignore = "requires hardware Vulkan; DGXP v1 group plotting and proof parity"]
+fn vulkan_dgxp_group_matches_cpu_and_proves_restored_members() {
+    use dg_xch_plotter::{SignatureProfile, packed, reader::PlotReader, vulkan as gpu};
+    use dg_xch_pos2::{chainer::SearchLimits, compact::CompactPlot};
+
+    let ordinal = device_ordinal();
+    let cancelled = AtomicBool::new(false);
+    let limits = PlotLimits::default();
+    let directory = tempfile::tempdir().unwrap();
+    // Public Falcon key IDs give the two writers the same group identity.
+    let request = PlotRequest {
+        farmer_public_key: [9; 48],
+        ..grouped_request()
+    };
+    let profile = SignatureProfile::FnDsa512V2;
+    let group = directory.path().join("group.dgplot");
+    let reference = directory.path().join("cpu.dgplot");
+    let restored = directory.path().join("restored.gplot");
+    let info =
+        gpu::create_layered(&request, profile, &group, 2, limits, &cancelled, ordinal).unwrap();
+    assert!(info.is_packed());
+    assert_eq!(info.group_size, 2);
+    assert_eq!(info.signature_profile, profile);
+    dg_xch_plotter::create_group_for_profile_with_engine(
+        &request,
+        profile,
+        &reference,
+        2,
+        limits,
+        &cancelled,
+        CompactPlot::build,
+    )
+    .unwrap();
+    assert!(std::fs::read(&group).unwrap() == std::fs::read(&reference).unwrap());
+    packed::transcode(&group, &restored, &cancelled).unwrap();
+    let mut layered = PlotReader::open_for_challenge(
+        &group,
+        false,
+        packed::layered_reader_bytes(request.k, info.group_size),
+    )
+    .unwrap();
+    let mut standard = PlotReader::open(&restored, false, limits.memory_bytes).unwrap();
+    let search = SearchLimits {
+        max_hashes: 10_000_000,
+        max_results: 1024,
+    };
+    for member in 0..info.group_size {
+        layered.select_group_member(member).unwrap();
+        standard.select_group_member(member).unwrap();
+        assert_eq!(layered.params(), standard.params());
+        let (challenge, chain) = (0u8..=255)
+            .find_map(|attempt| {
+                let challenge = [attempt; 32].into();
+                let chains = layered.qualities(challenge, search, &cancelled).unwrap();
+                assert_eq!(
+                    chains,
+                    standard.qualities(challenge, search, &cancelled).unwrap()
+                );
+                chains.first().map(|chain| (challenge, *chain))
+            })
+            .expect("expected a qualifying chain");
+        let mut engine = vulkan::Hasher::for_params(layered.params(), ordinal).unwrap();
+        let proof = layered
+            .prove_with_engine(&chain, challenge, limits, &cancelled, &mut engine)
+            .unwrap();
+        assert_eq!(
+            proof,
+            standard
+                .prove(&chain, challenge, limits, &cancelled)
+                .unwrap()
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires hardware Vulkan; bounded all-k kernel parity, not full-size plotting"]
 fn vulkan_bounded_k18_through_k32_kernels_match_cpu() {

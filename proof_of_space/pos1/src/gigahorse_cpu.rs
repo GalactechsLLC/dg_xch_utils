@@ -1,5 +1,6 @@
 use crate::chacha8::{ChachaContext, chacha8_get_keystream, chacha8_keysetup};
 use crate::constants::{K_BC, L_TARGETS};
+use crate::gigahorse::Gh3Compression;
 use rayon::prelude::*;
 use std::io::{Error, ErrorKind};
 use std::time::Instant;
@@ -65,6 +66,25 @@ pub struct C30Table5Entry {
     pub f_value: u64,
     pub metadata: [u8; 16],
     pub xs: [u32; 16],
+}
+
+pub fn retain_bucket_entries(
+    entries: &mut Vec<C30Table5Entry>,
+    layout: Gh3Compression,
+    bucket: u64,
+) -> Result<(), Error> {
+    if bucket >= layout.bucket_count() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid GigaHorse T5 bucket",
+        ));
+    }
+    // A bitmap recovers a superset of F5 entries. Membership must reflect the
+    // requested T5 bucket before quality matching combines adjacent buckets.
+    let shift = u32::from(layout.parameters()[2]) + 6;
+    entries.retain(|entry| entry.f_value >> shift == bucket);
+    entries.shrink_to_fit();
+    Ok(())
 }
 
 pub fn c30_quality_candidate(entry: &C30Table5Entry, challenge: &[u8; 32]) -> [u8; 32] {
@@ -287,6 +307,12 @@ fn next_table<Output: OutputNode>(
     if entries.len() == 0 {
         return Ok(Vec::new());
     }
+    if entries.len() > u32::MAX as usize {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "GH 3.0 table exceeds 32-bit reconstruction indices",
+        ));
+    }
     let started = Instant::now();
     let mut boundaries = vec![0];
     let mut previous = entries.f_value(0) / K_BC as u64;
@@ -402,21 +428,60 @@ pub fn reconstruct_c30_table5_checked(
     check: &(impl Fn() -> Result<(), Error> + Sync),
 ) -> Result<Vec<C30Table5Entry>, Error> {
     check()?;
-    if bitmap.len() != 8192 {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "C30 bitmap requires 524288 bits",
-        ));
-    }
-    let selected_count: u32 = bitmap.iter().map(|word| word.count_ones()).sum();
-    if selected_count == 0 {
-        return Ok(Vec::new());
-    }
-    if selected_count > 32768 {
+    let selected = validate_gh3_bitmap(bitmap)?;
+    if selected > 32768 {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "C30 bitmap exceeds the reconstruction resource limit",
         ));
+    }
+    reconstruct_gh3_table5_checked(plot_id, bitmap, u64::MAX, check)
+}
+
+fn validate_gh3_bitmap(bitmap: &[u64]) -> Result<u64, Error> {
+    if bitmap.len() != 8192 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "GH 3.0 bitmap requires 524288 bits",
+        ));
+    }
+    Ok(bitmap.iter().map(|word| u64::from(word.count_ones())).sum())
+}
+
+/// Conservative working-set estimate, not an allocator quota. All levels use
+/// the same 19-bit F1 bitmap, but higher levels retain substantially more F1
+/// entries. Include transient chunk flattening, sorting and retained ancestry.
+pub fn gh3_cpu_memory_estimate(bitmap: &[u64]) -> Result<u64, Error> {
+    let selected = validate_gh3_bitmap(bitmap)?;
+    if selected == 0 {
+        return Ok(0);
+    }
+    let first = selected * 8192 * 17 / 16;
+    if first >= u64::from(u32::MAX) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "GH 3.0 bitmap exceeds 32-bit reconstruction indices",
+        ));
+    }
+    Ok(first * 32 + (first * first / (1_u64 << 32)) * 64 + 512 * 1024 * 1024)
+}
+
+/// Reconstruct the shared F5 ancestry for canonical GH 3.0 C29-C33 bitmaps.
+pub fn reconstruct_gh3_table5_checked(
+    plot_id: &[u8; 32],
+    bitmap: &[u64],
+    memory_bytes: u64,
+    check: &(impl Fn() -> Result<(), Error> + Sync),
+) -> Result<Vec<C30Table5Entry>, Error> {
+    check()?;
+    let required = gh3_cpu_memory_estimate(bitmap)?;
+    if required > memory_bytes {
+        return Err(Error::other(format!(
+            "GH 3.0 CPU reconstruction estimates {required} bytes; budget is {memory_bytes}"
+        )));
+    }
+    if required == 0 {
+        return Ok(Vec::new());
     }
     let started = Instant::now();
     let mut key = [0; 32];
@@ -480,24 +545,40 @@ pub fn reconstruct_c30_table5_checked(
     Ok(result)
 }
 
-pub fn finish_c30_proofs(mut entries: Vec<C30Table5Entry>, challenge: &[u8; 32]) -> Vec<Vec<u8>> {
+pub fn finish_c30_proofs(entries: Vec<C30Table5Entry>, challenge: &[u8; 32]) -> Vec<Vec<u8>> {
+    finish_c30_proofs_checked(entries, challenge, &|| Ok(())).unwrap()
+}
+
+pub fn finish_c30_proofs_checked(
+    mut entries: Vec<C30Table5Entry>,
+    challenge: &[u8; 32],
+    check: &(impl Fn() -> Result<(), Error> + Sync),
+) -> Result<Vec<Vec<u8>>, Error> {
+    check()?;
     entries.sort_unstable_by_key(|entry| (entry.f_value, entry.xs));
+    check()?;
     entries.dedup_by(|left, right| left.f_value == right.f_value && left.xs == right.xs);
-    let fifth: Vec<_> = entries
-        .iter()
-        .map(|entry| Node {
+    check()?;
+    let mut fifth = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        if index % 256 == 0 {
+            check()?;
+        }
+        fifth.push(Node {
             f_value: entry.f_value,
             metadata: entry.metadata,
             children: [0; 2],
-        })
-        .collect();
-    let sixth: Vec<Node> = next_table(&fifth, 6, &|| Ok(())).unwrap();
-    let seventh: Vec<Node> = next_table(&sixth, 7, &|| Ok(())).unwrap();
+        });
+    }
+    let sixth: Vec<Node> = next_table(&fifth, 6, check)?;
+    let seventh: Vec<Node> = next_table(&sixth, 7, check)?;
     let target = u32::from_be_bytes(challenge[..4].try_into().unwrap());
-    seventh
-        .into_iter()
-        .filter(|node| (node.f_value >> 6) as u32 == target)
-        .map(|node| {
+    let mut proofs = Vec::new();
+    for (index, node) in seventh.into_iter().enumerate() {
+        if index % 256 == 0 {
+            check()?;
+        }
+        if (node.f_value >> 6) as u32 == target {
             let mut proof = Vec::with_capacity(256);
             for sixth_index in node.children {
                 for fifth_index in sixth[sixth_index as usize].children {
@@ -506,14 +587,205 @@ pub fn finish_c30_proofs(mut entries: Vec<C30Table5Entry>, challenge: &[u8; 32])
                     }
                 }
             }
-            proof
-        })
-        .collect()
+            proofs.push(proof);
+        }
+    }
+    check()?;
+    Ok(proofs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires C30_F5_SAMPLE and C30_PLOT_ID from a full CUDA plot"]
+    fn c30_plotting_full_f5_ancestry() {
+        let data = std::fs::read(std::env::var_os("C30_F5_SAMPLE").unwrap()).unwrap();
+        let mut id = [0_u8; 32];
+        hex::decode_to_slice(std::env::var("C30_PLOT_ID").unwrap(), &mut id).unwrap();
+        let mut key = [0_u8; 32];
+        key[0] = 1;
+        key[1..].copy_from_slice(&id[..31]);
+        let mut context = ChachaContext { input: [0; 16] };
+        chacha8_keysetup(&mut context, &key, None);
+        assert!(!data.is_empty());
+        assert_eq!(data.len() % 84, 0);
+        for record in data.as_chunks::<84>().0 {
+            let stored_y = u64::from_le_bytes(record[..8].try_into().unwrap());
+            let mut nodes = Vec::new();
+            for bytes in record[20..].as_chunks::<4>().0 {
+                let x = u32::from_le_bytes(*bytes);
+                let mut stream = Vec::new();
+                chacha8_get_keystream(&context, u64::from(x >> 4), 1, &mut stream);
+                let offset = (x as usize & 15) * 4;
+                let hash = u32::from_be_bytes(stream[offset..offset + 4].try_into().unwrap());
+                let mut metadata = [0; 16];
+                metadata[..4].copy_from_slice(&x.to_be_bytes());
+                nodes.push((u64::from(hash) << 6 | u64::from(x >> 26), metadata));
+            }
+            for table in 2..=5 {
+                nodes = nodes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| {
+                        let (left, right) = if pair[0].0 < pair[1].0 {
+                            (&pair[0], &pair[1])
+                        } else {
+                            (&pair[1], &pair[0])
+                        };
+                        let bucket = left.0 / K_BC as u64;
+                        assert_eq!(
+                            right.0 / K_BC as u64,
+                            bucket + 1,
+                            "invalid F{table} ancestry buckets"
+                        );
+                        assert!(
+                            L_TARGETS[(bucket & 1) as usize][left.0 as usize % K_BC]
+                                .contains(&((right.0 % K_BC as u64) as u16)),
+                            "invalid F{table} ancestry match"
+                        );
+                        evaluate(table, left.0, &left.1, &right.1)
+                    })
+                    .collect();
+            }
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(nodes[0].0, stored_y);
+            for word in 0..3 {
+                assert_eq!(
+                    u32::from_be_bytes(nodes[0].1[word * 4..word * 4 + 4].try_into().unwrap()),
+                    u32::from_le_bytes(record[8 + word * 4..12 + word * 4].try_into().unwrap())
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires C30_CUDA_VECTORS produced by dgx-c30-cuda vectors"]
+    fn c30_plotting_cuda_hash_vectors() {
+        let directory = std::path::PathBuf::from(std::env::var_os("C30_CUDA_VECTORS").unwrap());
+        let bytes = std::fs::read(directory.join("fx-vectors.bin")).unwrap();
+        assert_eq!(bytes.len(), 6 * 128 * 24);
+        for table in 2..=7 {
+            for sample in 0..128_u32 {
+                let value = (u64::from(sample) * 0x9e3779b9) & ((1_u64 << 38) - 1);
+                let mut left = [0; 16];
+                let mut right = [0; 16];
+                for j in 0..4_u32 {
+                    left[j as usize * 4..j as usize * 4 + 4].copy_from_slice(
+                        &(0x01234567_u32 + sample * 97 + j * 0x1020304).to_be_bytes(),
+                    );
+                    right[j as usize * 4..j as usize * 4 + 4].copy_from_slice(
+                        &(0xfedcba98_u32 - sample * 101 - j * 0x1020304).to_be_bytes(),
+                    );
+                }
+                let (expected_y, expected_meta) = evaluate(table, value, &left, &right);
+                let offset = ((table - 2) * 128 + sample as usize) * 24;
+                let actual = &bytes[offset..offset + 24];
+                assert_eq!(
+                    u64::from_le_bytes(actual[..8].try_into().unwrap()),
+                    expected_y,
+                    "F{table} sample {sample}"
+                );
+                for word in 0..4 {
+                    assert_eq!(
+                        u32::from_le_bytes(actual[8 + word * 4..12 + word * 4].try_into().unwrap()),
+                        u32::from_be_bytes(
+                            expected_meta[word * 4..word * 4 + 4].try_into().unwrap()
+                        ),
+                        "F{table} sample {sample} metadata {word}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires C30_CUDA_VECTORS produced by dgx-c30-cuda vectors"]
+    fn c30_plotting_cuda_matching_vectors() {
+        let directory = std::path::PathBuf::from(std::env::var_os("C30_CUDA_VECTORS").unwrap());
+        let strides = [0, 4, 6, 10, 14, 21, 12, 4];
+        for table in 2..=6 {
+            let load = |kind: &str| {
+                std::fs::read(directory.join(format!("match-{kind}-{table}.bin")))
+                    .unwrap()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| u32::from_le_bytes(*word))
+                    .collect::<Vec<_>>()
+            };
+            let input = load("input");
+            let output = load("output");
+            let mut actual: Vec<Vec<u32>> = output
+                .chunks_exact(strides[table])
+                .map(<[u32]>::to_vec)
+                .collect();
+            let mut expected = Vec::new();
+            let entries: Vec<_> = input.chunks_exact(strides[table - 1]).collect();
+            for left in 0..2 {
+                for right in 2..5 {
+                    let a = entries[left];
+                    let b = entries[right];
+                    assert!(L_TARGETS[0][17].contains(&((b[0] as usize % K_BC) as u16)));
+                    let meta = |row: &[u32]| {
+                        let mut out = [0; 16];
+                        let words = if table == 2 {
+                            1
+                        } else if table == 3 {
+                            2
+                        } else if table == 6 {
+                            3
+                        } else {
+                            4
+                        };
+                        for j in 0..words {
+                            out[j * 4..j * 4 + 4].copy_from_slice(&row[2 + j].to_be_bytes());
+                        }
+                        out
+                    };
+                    let (y, m) = evaluate(table, u64::from(a[0]), &meta(a), &meta(b));
+                    let mut row = vec![y as u32, (y >> 32) as u32];
+                    let words = [0, 0, 2, 4, 4, 3, 2][table];
+                    for word in m[..words * 4].as_chunks::<4>().0 {
+                        row.push(u32::from_be_bytes(*word));
+                    }
+                    let start = if table == 2 {
+                        3
+                    } else if table == 3 {
+                        4
+                    } else if table == 6 {
+                        5
+                    } else {
+                        6
+                    };
+                    let ax = &a[start..];
+                    let bx = &b[start..];
+                    let swap = ax.iter().rev().cmp(bx.iter().rev()).is_gt();
+                    if table < 6 {
+                        row.extend_from_slice(if swap { bx } else { ax });
+                        row.extend_from_slice(if swap { ax } else { bx });
+                    } else {
+                        row.extend_from_slice(&[
+                            100 + if swap { right } else { left } as u32,
+                            0,
+                            100 + if swap { left } else { right } as u32,
+                            0,
+                            0,
+                            *ax.last().unwrap().max(bx.last().unwrap()),
+                            0,
+                            0,
+                        ]);
+                    }
+                    expected.push(row);
+                }
+            }
+            actual.sort();
+            expected.sort();
+            assert_eq!(actual, expected, "F{table} matching or ancestry mismatch");
+        }
+    }
 
     fn quality_filter_pair() -> Vec<C30Table5Entry> {
         vec![
@@ -857,5 +1129,50 @@ mod tests {
     #[test]
     fn handles_empty_proof_candidates() {
         assert!(finish_c30_proofs(Vec::new(), &[0; 32]).is_empty());
+    }
+
+    #[test]
+    fn cancelled_proof_finishing_returns_the_cancellation_error() {
+        let error = finish_c30_proofs_checked(Vec::new(), &[0; 32], &|| {
+            Err(Error::new(ErrorKind::TimedOut, "signage deadline exceeded"))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn proof_finishing_observes_cancellation_after_starting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let checks = AtomicUsize::new(0);
+        let entries = quality_filter_pair();
+        let error = finish_c30_proofs_checked(entries, &[0; 32], &|| {
+            if checks.fetch_add(1, Ordering::Relaxed) >= 5 {
+                Err(Error::new(ErrorKind::Interrupted, "farmer stopped"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Interrupted);
+    }
+    #[test]
+    fn generic_bitmap_preflight_handles_dense_levels_without_scanning_f1() {
+        let mut bitmap = vec![0; 8192];
+        assert_eq!(gh3_cpu_memory_estimate(&bitmap).unwrap(), 0);
+        assert!(
+            reconstruct_gh3_table5_checked(&[0; 32], &bitmap, 0, &|| Ok(()))
+                .unwrap()
+                .is_empty()
+        );
+        bitmap[..1024].fill(u64::MAX); // More than the old C30 limit.
+        let required = gh3_cpu_memory_estimate(&bitmap).unwrap();
+        assert!(required > 0);
+        assert!(
+            reconstruct_gh3_table5_checked(&[0; 32], &bitmap, required - 1, &|| Ok(())).is_err()
+        );
+        assert!(reconstruct_c30_table5_checked(&[0; 32], &bitmap, &|| Ok(())).is_err());
+        assert!(gh3_cpu_memory_estimate(&[0; 1]).is_err());
+        bitmap.fill(u64::MAX);
+        assert!(gh3_cpu_memory_estimate(&bitmap).is_err());
     }
 }

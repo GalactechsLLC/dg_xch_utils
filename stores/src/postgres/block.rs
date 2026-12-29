@@ -181,6 +181,24 @@ async fn extend_peak_on(
 
 #[async_trait]
 impl BlockStore for PostgresStore {
+    async fn get_mmr_checkpoint(&self, hash: &Bytes32) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(
+            sqlx::query_scalar("SELECT peaks FROM header_mmr_checkpoint WHERE header_hash = $1")
+                .bind(*hash)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+    async fn put_mmr_checkpoint_in(
+        &self,
+        batch: &mut BatchHandle,
+        hash: &Bytes32,
+        peaks: &[u8],
+    ) -> Result<(), StoreError> {
+        sqlx::query("INSERT INTO header_mmr_checkpoint (header_hash, peaks) VALUES ($1, $2) ON CONFLICT(header_hash) DO NOTHING")
+           .bind(*hash).bind(peaks.to_vec()).execute(batch.pg_conn()?).await?;
+        Ok(())
+    }
     async fn get_block_record(&self, hh: &Bytes32) -> Result<Option<BlockRecord>, StoreError> {
         let row = sqlx::query("SELECT record FROM block_record WHERE header_hash = $1")
             .bind(*hh)
@@ -262,7 +280,9 @@ impl BlockStore for PostgresStore {
                 let body: Vec<u8> = r.try_get("body")?;
                 let raw = zstd::decode_all(&body[..])?;
                 let block = FullBlock::from_bytes(&mut Cursor::new(&raw[..]), VERSION)?;
-                Ok(block.transactions_generator)
+                Ok(block
+                    .transactions_generator
+                    .or(block.transactions_generator_buffer))
             }
             None => Ok(None),
         }
@@ -498,7 +518,10 @@ impl BlockStore for PostgresStore {
         // Fresh planner statistics over the fully-synced tables close the build out.
         sql.push_str("ANALYZE coin_record; ANALYZE block_record;");
         for stmt in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-            sqlx::query(stmt).execute(&self.pool).await?;
+            // Only embedded migration files and the fixed ANALYZE/CREATE clauses above.
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&self.pool)
+                .await?;
         }
         Ok(())
     }
@@ -523,6 +546,9 @@ impl BlockStore for PostgresStore {
         // which the `IF NOT EXISTS` rebuild handles.
         for stmt in [
             "DROP INDEX IF EXISTS coin_record_puzzle_hash",
+            "DROP INDEX IF EXISTS coin_record_history_page",
+            "DROP INDEX IF EXISTS coin_record_parent_page",
+            "DROP INDEX IF EXISTS coin_record_summary_cursor",
             "DROP INDEX IF EXISTS coin_record_coin_parent",
             "DROP INDEX IF EXISTS coin_record_unspent_by_ph",
             "DROP INDEX IF EXISTS coin_record_spent_index",
@@ -574,7 +600,8 @@ async fn convert_confirmed_index_to_brin(pool: &sqlx::PgPool) -> Result<(), Stor
         "../../migrations/postgres/0009_confirmed_index_brin.sql"
     ));
     for stmt in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-        sqlx::query(stmt).execute(pool).await?;
+        // Statements come solely from the embedded BRIN migration, with comments removed.
+        sqlx::query(sqlx::AssertSqlSafe(stmt)).execute(pool).await?;
     }
     // The transactional swap: drop the stale index and take over its name as one atomic catalog
     // change (momentary ACCESS EXCLUSIVE — no heap work). A crash before COMMIT rolls back to

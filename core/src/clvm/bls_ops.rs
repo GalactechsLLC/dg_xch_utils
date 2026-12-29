@@ -423,7 +423,7 @@ pub fn op_bls_g1_multiply<D: Dialect>(
     dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     let [point, scalar] = get_args::<2>(arena, args, "g1_multiply")?;
-    let mut cost = BLS_G1_MULTIPLY_BASE_COST;
+    let mut cost = dialect.cost(BLS_G1_MULTIPLY_BASE_COST, 1900000);
     check_cost(cost, max_cost)?;
     let mut total = g1_projective(&g1_arg(arena, point, "g1_multiply")?);
     let (scalar, scalar_len) = {
@@ -435,7 +435,7 @@ pub fn op_bls_g1_multiply<D: Dialect>(
             "g1_multiply scalar longer than 1024 bytes".to_string(),
         ));
     }
-    cost += scalar_len as u64 * BLS_G1_MULTIPLY_COST_PER_BYTE;
+    cost += scalar_len as u64 * dialect.cost(BLS_G1_MULTIPLY_COST_PER_BYTE, 24);
     check_cost(cost, max_cost)?;
     let scalar = mod_group_order(&scalar);
     g1_scalar_multiply(&mut total, scalar.to_bytes_be().1.as_slice());
@@ -537,7 +537,7 @@ pub fn op_bls_g2_multiply<D: Dialect>(
     dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     let [point, scalar] = get_args::<2>(arena, args, "g2_multiply")?;
-    let mut cost = BLS_G2_MULTIPLY_BASE_COST;
+    let mut cost = dialect.cost(BLS_G2_MULTIPLY_BASE_COST, 3000000);
     check_cost(cost, max_cost)?;
     let mut total = g2_arg(arena, point, "g2_multiply")?;
     let (scalar, scalar_len) = {
@@ -549,7 +549,7 @@ pub fn op_bls_g2_multiply<D: Dialect>(
             "g2_multiply scalar longer than 1024 bytes".to_string(),
         ));
     }
-    cost += scalar_len as u64 * BLS_G2_MULTIPLY_COST_PER_BYTE;
+    cost += scalar_len as u64 * dialect.cost(BLS_G2_MULTIPLY_COST_PER_BYTE, 23);
     check_cost(cost, max_cost)?;
     let scalar = mod_group_order(&scalar);
     bls_g2::scalar_multiply(&mut total, scalar.to_bytes_be().1.as_slice());
@@ -596,7 +596,7 @@ pub fn op_bls_map_to_g1<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     let ([msg, dst], argc) = get_varargs::<2>(arena, args, "g1_map")?;
     if !(1..=2).contains(&argc) {
@@ -604,17 +604,17 @@ pub fn op_bls_map_to_g1<D: Dialect>(
             "g1_map takes exactly 1 or 2 arguments, got {argc}"
         )));
     }
-    let mut cost = BLS_MAP_TO_G1_BASE_COST;
+    let mut cost = dialect.cost(BLS_MAP_TO_G1_BASE_COST, 700000);
     check_cost(cost, max_cost)?;
     let msg = atom(arena, msg, "g1_map")?.as_ref().to_vec();
-    cost += msg.len() as u64 * BLS_MAP_TO_G1_COST_PER_BYTE;
+    cost += msg.len() as u64 * dialect.cost(BLS_MAP_TO_G1_COST_PER_BYTE, 3);
     check_cost(cost, max_cost)?;
     let dst = if argc == 2 {
         atom(arena, dst, "g1_map")?.as_ref().to_vec()
     } else {
         DST_G1.to_vec()
     };
-    cost += dst.len() as u64 * BLS_MAP_TO_G1_COST_PER_DST_BYTE;
+    cost += dst.len() as u64 * dialect.cost(BLS_MAP_TO_G1_COST_PER_DST_BYTE, 2);
     check_cost(cost, max_cost)?;
     let point = g1_hash_to_g1(&msg, &dst);
     new_atom_and_cost(cost, &bls_g1::to_compressed(&point))
@@ -627,7 +627,7 @@ pub fn op_bls_map_to_g2<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
     let ([msg, dst], argc) = get_varargs::<2>(arena, args, "g2_map")?;
     if !(1..=2).contains(&argc) {
@@ -635,16 +635,16 @@ pub fn op_bls_map_to_g2<D: Dialect>(
             "g2_map takes exactly 1 or 2 arguments, got {argc}"
         )));
     }
-    let mut cost = BLS_MAP_TO_G2_BASE_COST;
+    let mut cost = dialect.cost(BLS_MAP_TO_G2_BASE_COST, 2700000);
     check_cost(cost, max_cost)?;
     let msg = atom(arena, msg, "g2_map")?.as_ref().to_vec();
-    cost += msg.len() as u64 * BLS_MAP_TO_G2_COST_PER_BYTE;
+    cost += msg.len() as u64 * dialect.cost(BLS_MAP_TO_G2_COST_PER_BYTE, 3);
     let dst = if argc == 2 {
         atom(arena, dst, "g2_map")?.as_ref().to_vec()
     } else {
         DST_G2.to_vec()
     };
-    cost += dst.len() as u64 * BLS_MAP_TO_G2_COST_PER_DST_BYTE;
+    cost += dst.len() as u64 * dialect.cost(BLS_MAP_TO_G2_COST_PER_DST_BYTE, 2);
     check_cost(cost, max_cost)?;
     let point = bls_g2::hash_to_g2(&msg, &dst);
     new_atom_and_cost(cost, &bls_g2::to_compressed(&point))
@@ -657,14 +657,14 @@ pub fn op_bls_pairing_identity<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
-    let mut cost = BLS_PAIRING_BASE_COST;
+    let mut cost = dialect.cost(BLS_PAIRING_BASE_COST, 1000000);
     check_cost(cost, max_cost)?;
     let mut items = Vec::<(blst::blst_p1, blst::blst_p2)>::new();
     let mut rest = args;
     while !arena.nullp(rest) {
-        cost += BLS_PAIRING_COST_PER_ARG;
+        cost += dialect.cost(BLS_PAIRING_COST_PER_ARG, 5000000);
         check_cost(cost, max_cost)?;
         let (g1_node, r) = split(arena, rest)?;
         let g1 = g1_projective(&g1_arg(arena, g1_node, "bls_pairing_identity")?);
@@ -689,9 +689,9 @@ pub fn op_bls_verify<D: Dialect>(
     arena: &Arena,
     args: NodePtr,
     max_cost: u64,
-    _dialect: &D,
+    dialect: &D,
 ) -> Result<(u64, OpOut), ClvmError> {
-    let mut cost = BLS_PAIRING_BASE_COST;
+    let mut cost = dialect.cost(BLS_PAIRING_BASE_COST, 1000000);
     check_cost(cost, max_cost)?;
     let (sig_node, mut rest) = split(arena, args)?;
     let signature = g2_arg(arena, sig_node, "bls_verify")?;
@@ -704,9 +704,9 @@ pub fn op_bls_verify<D: Dialect>(
             .as_ref()
             .to_vec();
         rest = r;
-        cost += BLS_PAIRING_COST_PER_ARG;
-        cost += msg.len() as u64 * BLS_MAP_TO_G2_COST_PER_BYTE;
-        cost += DST_G2.len() as u64 * BLS_MAP_TO_G2_COST_PER_DST_BYTE;
+        cost += dialect.cost(BLS_PAIRING_COST_PER_ARG, 5000000);
+        cost += msg.len() as u64 * dialect.cost(BLS_MAP_TO_G2_COST_PER_BYTE, 3);
+        cost += DST_G2.len() as u64 * dialect.cost(BLS_MAP_TO_G2_COST_PER_DST_BYTE, 2);
         check_cost(cost, max_cost)?;
         items.push((pk, msg));
     }

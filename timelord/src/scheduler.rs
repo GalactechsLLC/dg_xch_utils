@@ -4,14 +4,15 @@ use dg_xch_core::blockchain::challenge_chain_subslot::ChallengeChainSubSlot;
 use dg_xch_core::blockchain::class_group_element::ClassgroupElement;
 use dg_xch_core::blockchain::end_of_subslot_bundle::EndOfSubSlotBundle;
 use dg_xch_core::blockchain::infused_challenge_chain_subslot::InfusedChallengeChainSubSlot;
+use dg_xch_core::blockchain::proof_of_space::plot_filter_bits_v2;
 use dg_xch_core::blockchain::reward_chain_subslot::RewardChainSubSlot;
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::blockchain::sub_epoch_summary::SubEpochSummary;
 use dg_xch_core::blockchain::subslot_proofs::SubSlotProofs;
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::consensus::pot_iterations::{
-    calculate_ip_iters, calculate_iterations_quality_for_proof, calculate_sp_interval_iters,
-    calculate_sp_iters, is_overflow_block,
+    calculate_ip_iters, calculate_iterations_quality_for_proof_at_height,
+    calculate_sp_interval_iters, calculate_sp_iters, is_overflow_block,
 };
 use dg_xch_core::consensus::producer::verify_plot_signature;
 use dg_xch_core::protocols::timelord::{
@@ -86,6 +87,12 @@ pub enum Event {
     EndOfSubSlot,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnfinishedDisposition {
+    Accepted,
+    Ignored(&'static str),
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkPlan {
     pub generation: u64,
@@ -119,6 +126,7 @@ struct Candidate {
     slot_start: u128,
     rc_prev: Bytes32,
     signage_total_iters: u128,
+    genesis_prefarm: bool,
 }
 
 pub struct Scheduler {
@@ -128,7 +136,7 @@ pub struct Scheduler {
     state: Option<State>,
     generation: u64,
     last_peak: Option<Bytes32>,
-    transaction_height: Option<u32>,
+    transaction_history: VecDeque<(u128, u32)>,
     rewards: VecDeque<(Bytes32, u128)>,
     candidates: BTreeMap<[u8; 32], Candidate>,
     signage: HashSet<u8>,
@@ -166,7 +174,7 @@ impl Scheduler {
             state: None,
             generation: 0,
             last_peak: None,
-            transaction_height: None,
+            transaction_history: VecDeque::new(),
             rewards: VecDeque::new(),
             candidates: BTreeMap::new(),
             signage: HashSet::new(),
@@ -213,6 +221,10 @@ impl Scheduler {
             .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
+    pub(crate) fn resync_deadline(&self) -> Option<Instant> {
+        self.awaiting_peak
+    }
+
     pub fn set_genesis(&mut self, message: NewGenesisTimelord) -> Result<bool, Error> {
         if !self.allows_bootstrap
             || message.genesis_challenge != self.constants.genesis_challenge
@@ -226,7 +238,7 @@ impl Scheduler {
             return Ok(false);
         }
         self.reset_generation()?;
-        self.transaction_height = Some(0);
+        self.transaction_history.push_back((0, 0));
         self.rewards.push_back((message.genesis_challenge, 0));
         self.state = Some(State {
             total_iters: 0,
@@ -252,7 +264,29 @@ impl Scheduler {
     pub fn set_peak(&mut self, message: NewPeakTimelord) -> Result<bool, Error> {
         Self::validate_timing(&self.constants, message.difficulty, message.sub_slot_iters)?;
         let block = &message.reward_chain_block;
-        let hash = block.hash()?;
+        // NewPeakTimelord has no pre-SP height. The proof's challenge identifies
+        // the group or member used before a scheduled private-network transition.
+        let mut rules = self.constants.proof_rules_at_height(block.height);
+        if self.constants.chia_hf2_activation_height.is_some() && block.proof_of_space.version == 1
+        {
+            let proof = &block.proof_of_space;
+            let signage = block
+                .challenge_chain_sp_vdf
+                .map(|vdf| vdf.output.hash())
+                .transpose()?
+                .unwrap_or(block.pos_ss_cc_challenge_hash);
+            if let Some(member) = proof.get_plot_id()
+                && proof.challenge
+                    == dg_xch_core::blockchain::proof_of_space::calculate_pos_challenge(
+                        member,
+                        block.pos_ss_cc_challenge_hash,
+                        signage,
+                    )
+            {
+                rules.filter_window_size = 0;
+            }
+        }
+        let hash = block.hash_for_constants(&rules)?;
         if self.last_peak == Some(hash)
             || self
                 .state
@@ -320,7 +354,7 @@ impl Scheduler {
                     challenge_chain_sp_signature: block.challenge_chain_sp_signature,
                     challenge_chain_ip_vdf: block.challenge_chain_ip_vdf,
                 }
-                .hash()?,
+                .hash_for_constants(&rules)?,
             ))
         } else {
             None
@@ -339,10 +373,15 @@ impl Scheduler {
             .state
             .as_ref()
             .is_some_and(|state| state.new_epoch && state.slot_start == slot_start);
+        if !contiguous {
+            self.transaction_history.clear();
+        }
         if block.is_transaction_block {
-            self.transaction_height = Some(block.height);
-        } else if !contiguous {
-            self.transaction_height = None;
+            self.transaction_history
+                .push_back((block.total_iters, block.height));
+            while self.transaction_history.len() > self.reward_limit() {
+                self.transaction_history.pop_front();
+            }
         }
         self.reset_generation()?;
         self.last_peak = Some(hash);
@@ -400,6 +439,7 @@ impl Scheduler {
             let rewards = &self.rewards;
             self.candidates.retain(|_, candidate| {
                 candidate.total_iters > state.total_iters
+                    && (!candidate.genesis_prefarm || state.height.is_none())
                     && candidate.slot_start >= state.slot_start
                     && (!state.new_epoch
                         || !candidate.overflow
@@ -414,35 +454,95 @@ impl Scheduler {
     }
 
     pub fn add_unfinished(&mut self, message: NewUnfinishedBlockTimelord) -> Result<bool, Error> {
+        self.add_unfinished_with_disposition(message)
+            .map(|result| result == UnfinishedDisposition::Accepted)
+    }
+
+    pub fn add_unfinished_with_disposition(
+        &mut self,
+        message: NewUnfinishedBlockTimelord,
+    ) -> Result<UnfinishedDisposition, Error> {
         let Some(state) = &self.state else {
-            return Ok(false);
+            return Ok(UnfinishedDisposition::Ignored("chain_not_initialized"));
         };
+        if self.constants.signature_profile.is_bls() && !message.authorization.is_none() {
+            return Err(invalid("unexpected Falcon authorization on BLS timelord"));
+        }
         let block = &message.reward_chain_block;
-        let hash = block.hash()?;
-        if self.candidates.contains_key(&hash.const_bytes()) || self.infused.contains(&hash) {
-            return Ok(false);
-        }
-        if self.candidates.len() >= self.reward_limit()
-            || message.difficulty != state.difficulty
-            || message.sub_slot_iters != state.sub_slot_iters
-        {
-            return Ok(false);
-        }
         let height = match state.height {
             Some(height) => height
                 .checked_add(1)
                 .ok_or_else(|| invalid("chain height overflow"))?,
             None => 0,
         };
+        let signage_offset = calculate_sp_iters(
+            &self.constants,
+            message.sub_slot_iters,
+            block.signage_point_index,
+        )?;
+        let overflow = is_overflow_block(&self.constants, block.signage_point_index)?;
+        let is_previous_slot =
+            overflow && block.pos_ss_cc_challenge_hash != state.challenge.challenge;
+        let sp_total = state
+            .slot_start
+            .checked_add(u128::from(signage_offset))
+            .and_then(|sp| {
+                sp.checked_sub(if is_previous_slot {
+                    u128::from(message.sub_slot_iters)
+                } else {
+                    0
+                })
+            });
+        let previous_tx = sp_total.and_then(|sp| {
+            self.transaction_history
+                .iter()
+                .rev()
+                .find(|(total, _)| *total < sp || *total == 0)
+                .map(|(_, height)| *height)
+        });
+        let mut rule_height = previous_tx.unwrap_or(height.saturating_sub(1));
+        if let Some(at) = self.constants.chia_hf2_activation_height {
+            // On reconnect, the full node supplies the wire format it selected using its validated pre-SP history.
+            let post = matches!(
+                message.header_mmr_root,
+                dg_xch_core::protocols::timelord::TimelordMmrRoot::Chia(_)
+            );
+            if previous_tx.is_some() && post != (rule_height >= at) {
+                return Ok(UnfinishedDisposition::Ignored(
+                    "pre_signage_point_protocol_mismatch",
+                ));
+            }
+            rule_height = if post {
+                rule_height.max(at)
+            } else {
+                rule_height.min(at.saturating_sub(1))
+            };
+        }
+        let rules = self.constants.proof_rules_at_height(rule_height);
+        let hash = block.hash_for_constants(&rules)?;
+        if self.candidates.contains_key(&hash.const_bytes()) || self.infused.contains(&hash) {
+            return Ok(UnfinishedDisposition::Ignored(
+                "duplicate_or_already_infused",
+            ));
+        }
+        if self.candidates.len() >= self.reward_limit() {
+            return Ok(UnfinishedDisposition::Ignored("candidate_limit"));
+        }
+        if message.difficulty != state.difficulty || message.sub_slot_iters != state.sub_slot_iters
+        {
+            return Ok(UnfinishedDisposition::Ignored(
+                "difficulty_or_slot_iters_mismatch",
+            ));
+        }
         let signage_hash = match block.challenge_chain_sp_vdf {
             Some(info) if block.signage_point_index != 0 => info.output.hash()?,
             None if block.signage_point_index == 0 => block.pos_ss_cc_challenge_hash,
             _ => return Err(invalid("invalid unfinished signage-point fields")),
         };
-        let quality = match self.transaction_height {
+        let quality = match previous_tx.filter(|_| !rules.uses_chia_hf2()) {
             Some(transaction_height) => dg_xch_pos::verify_and_get_quality_string_with_context(
                 &block.proof_of_space,
-                &self.constants,
+                &rules,
                 block.pos_ss_cc_challenge_hash,
                 signage_hash,
                 height,
@@ -450,38 +550,39 @@ impl Scheduler {
             ),
             None => dg_xch_pos::verify_and_get_quality_string_without_activation(
                 &block.proof_of_space,
-                &self.constants,
+                &rules,
                 block.pos_ss_cc_challenge_hash,
                 signage_hash,
                 height,
             ),
         }
         .ok_or_else(|| invalid("unfinished block proof of space is invalid"))?;
-        if !verify_plot_signature(
-            &block.proof_of_space.plot_public_key,
-            signage_hash,
-            &block.challenge_chain_sp_signature,
-        ) {
+        if self.constants.signature_profile.is_bls()
+            && !verify_plot_signature(
+                &block.proof_of_space.plot_public_key,
+                signage_hash,
+                &block.challenge_chain_sp_signature,
+            )
+        {
             return Err(invalid("unfinished block signage signature is invalid"));
         }
-        let required = calculate_iterations_quality_for_proof(
-            &self.constants,
-            &block.proof_of_space,
-            quality,
-            message.difficulty,
-            signage_hash,
-        );
-        let offset = calculate_ip_iters(
-            &self.constants,
-            message.sub_slot_iters,
-            block.signage_point_index,
-            required,
-        )?;
-        let signage_offset = calculate_sp_iters(
-            &self.constants,
-            message.sub_slot_iters,
-            block.signage_point_index,
-        )?;
+        let offset_at = |height| {
+            let required = calculate_iterations_quality_for_proof_at_height(
+                &self.constants,
+                &block.proof_of_space,
+                quality,
+                message.difficulty,
+                signage_hash,
+                height,
+            );
+            calculate_ip_iters(
+                &self.constants,
+                message.sub_slot_iters,
+                block.signage_point_index,
+                required,
+            )
+        };
+        let offset = offset_at(rule_height)?;
         if block.challenge_chain_sp_vdf.is_some_and(|info| {
             info.challenge != block.pos_ss_cc_challenge_hash
                 || info.number_of_iterations != signage_offset
@@ -497,29 +598,91 @@ impl Scheduler {
             None if block.signage_point_index == 0 => message.rc_prev,
             _ => return Err(invalid("invalid unfinished reward signage-point fields")),
         };
-        if !verify_plot_signature(
-            &block.proof_of_space.plot_public_key,
-            reward_signage_hash,
-            &block.reward_chain_sp_signature,
-        ) {
+        let authorized = if self.constants.signature_profile.is_bls() {
+            verify_plot_signature(
+                &block.proof_of_space.plot_public_key,
+                reward_signage_hash,
+                &block.reward_chain_sp_signature,
+            )
+        } else {
+            message.authorization.as_ref().is_some_and(|auth| {
+                auth.verify_messages(
+                    self.constants.genesis_challenge,
+                    &[
+                        (
+                            block.proof_of_space.plot_public_key,
+                            signage_hash.const_bytes().to_vec(),
+                            block.challenge_chain_sp_signature,
+                        ),
+                        (
+                            block.proof_of_space.plot_public_key,
+                            reward_signage_hash.const_bytes().to_vec(),
+                            block.reward_chain_sp_signature,
+                        ),
+                    ],
+                )
+            })
+        };
+        if !authorized {
             return Err(invalid("unfinished reward signage signature is invalid"));
         }
-        let overflow = is_overflow_block(&self.constants, block.signage_point_index)?;
-        let slot_start = block
+        let mut slot_start = block
             .total_iters
             .checked_sub(u128::from(offset))
             .ok_or_else(|| invalid("unfinished block iteration underflow"))?;
         let next_slot = state.end()?;
+        // On reconnect the peak may already be past a filter reduction while the
+        // transaction preceding this SP is still in the previous era. Only retry
+        // within the sub-epoch transition window, using the signed total_iters.
+        let expected_start = if overflow && !is_previous_slot {
+            next_slot
+        } else {
+            state.slot_start
+        };
+        if slot_start != expected_start
+            && previous_tx.is_none()
+            && block.proof_of_space.version == 1
+            && rules.uses_chia_hf2()
+            && rules.signature_profile.is_bls()
+        {
+            let earlier_eras = rules
+                .plot_filter_v2_relative_height
+                .iter()
+                .filter_map(|&delta| rules.chia_hf2_height().checked_add(delta.max(1)))
+                .filter(|&change| {
+                    change <= rule_height && rule_height - change < rules.sub_epoch_blocks
+                })
+                .map(|change| change - 1);
+            for height in earlier_eras {
+                if plot_filter_bits_v2(&rules, height, block.proof_of_space.strength).is_some()
+                    && let Ok(earlier) = offset_at(height)
+                    && block.total_iters.checked_sub(u128::from(earlier)) == Some(expected_start)
+                {
+                    let data = &message.foliage.foliage_block_data;
+                    if data.unfinished_reward_block_hash != hash
+                        || !verify_plot_signature(
+                            &block.proof_of_space.plot_public_key,
+                            data.hash()?,
+                            &message.foliage.foliage_block_data_signature,
+                        )
+                    {
+                        return Err(invalid("unfinished block iteration commitment is invalid"));
+                    }
+                    slot_start = expected_start;
+                    break;
+                }
+            }
+        }
         if block.total_iters <= state.total_iters
             || (slot_start != state.slot_start && !(overflow && slot_start == next_slot))
             || (overflow && state.new_epoch && slot_start == state.slot_start)
         {
-            return Ok(false);
+            return Ok(UnfinishedDisposition::Ignored("stale_or_wrong_slot"));
         }
         if (!overflow || slot_start == next_slot)
             && block.pos_ss_cc_challenge_hash != state.challenge.challenge
         {
-            return Ok(false);
+            return Ok(UnfinishedDisposition::Ignored("challenge_mismatch"));
         }
         let signage_total_iters = slot_start
             .checked_add(u128::from(signage_offset))
@@ -532,7 +695,7 @@ impl Scheduler {
             })
             .ok_or_else(|| invalid("unfinished signage iteration overflow"))?;
         if !self.reward_matches(message.rc_prev, signage_total_iters) {
-            return Ok(false);
+            return Ok(UnfinishedDisposition::Ignored("reward_history_mismatch"));
         }
         self.candidates.insert(
             hash.const_bytes(),
@@ -543,9 +706,11 @@ impl Scheduler {
                 slot_start,
                 rc_prev: message.rc_prev,
                 signage_total_iters,
+                genesis_prefarm: message.foliage.prev_block_hash
+                    == self.constants.genesis_challenge,
             },
         );
-        Ok(true)
+        Ok(UnfinishedDisposition::Accepted)
     }
 
     pub fn next_plan(&self) -> Result<Option<WorkPlan>, Error> {
@@ -570,6 +735,8 @@ impl Scheduler {
             if total > state.total_iters && !self.signage.contains(&index) && total < total_iters {
                 total_iters = total;
                 event = Event::SignagePoint(index);
+                // Signage offsets increase with the index, so this is the earliest one.
+                break;
             }
         }
         let blocks = self
@@ -903,6 +1070,7 @@ mod tests {
                 slot_start,
                 rc_prev: state.reward.challenge,
                 signage_total_iters: state.total_iters,
+                genesis_prefarm: false,
             },
         );
         hash
@@ -913,6 +1081,7 @@ mod tests {
         let height = state.height.map_or(0, |height| height + 1);
         NewPeakTimelord {
             reward_chain_block: RewardChainBlock {
+                header_mmr_root: None,
                 weight: state.weight + u128::from(state.difficulty),
                 height,
                 total_iters: state.slot_start
@@ -957,6 +1126,116 @@ mod tests {
     }
 
     #[test]
+    fn streaming_workers_produce_verified_signage_infusions_and_slot_ends_across_peak_changes() {
+        use crate::worker::StreamingRegularWorker;
+        let mut scheduler = scheduler();
+        let mut cc = StreamingRegularWorker::default();
+        let mut rc = StreamingRegularWorker::default();
+        let mut icc = StreamingRegularWorker::default();
+        candidate(&mut scheduler, 25, false);
+        let mut signage = 0;
+        let mut infusions = 0;
+        let mut slots = 0;
+        for _ in 0..40 {
+            let plan = scheduler.next_plan().unwrap().unwrap();
+            let prove = |worker: &mut StreamingRegularWorker, request: &ProofRequest| {
+                worker
+                    .prove_with_threads(
+                        &RegularProofRequest {
+                            request: request.clone(),
+                            memory_bytes: 256 * 1024,
+                        },
+                        4,
+                    )
+                    .unwrap()
+                    .result
+            };
+            let result = WorkResult {
+                challenge: prove(&mut cc, &plan.challenge),
+                reward: prove(&mut rc, &plan.reward),
+                infused: plan
+                    .infused
+                    .as_ref()
+                    .map(|request| prove(&mut icc, request)),
+            };
+            let expected = prove_plan(&plan);
+            assert_eq!(result.challenge.info, expected.challenge.info);
+            assert_eq!(result.challenge.proof, expected.challenge.proof);
+            assert_eq!(result.reward.info, expected.reward.info);
+            assert_eq!(result.reward.proof, expected.reward.proof);
+            if let Some(proof) = &result.infused {
+                assert_eq!(proof.proof, expected.infused.as_ref().unwrap().proof);
+            }
+            match scheduler.finish(plan, result).unwrap().unwrap() {
+                Output::SignagePoint(_) => signage += 1,
+                Output::InfusionPoint(point) => {
+                    infusions += 1;
+                    let next = peak(&scheduler, &point, 15);
+                    assert!(scheduler.set_peak(next).unwrap());
+                }
+                Output::EndOfSubSlot(_) => slots += 1,
+            }
+        }
+        assert!(signage > 8);
+        assert_eq!(infusions, 1);
+        assert!(slots >= 2);
+    }
+
+    #[test]
+    fn late_candidate_can_reuse_history_after_a_superseded_signage_job() {
+        use crate::worker::StreamingRegularWorker;
+        let mut scheduler = scheduler();
+        let mut cc = StreamingRegularWorker::default();
+        let mut rc = StreamingRegularWorker::default();
+        let prove = |worker: &mut StreamingRegularWorker, request: &ProofRequest| {
+            worker
+                .prove_with_threads(
+                    &RegularProofRequest {
+                        request: request.clone(),
+                        memory_bytes: 128 * 1024,
+                    },
+                    4,
+                )
+                .unwrap()
+        };
+        for _ in 0..3 {
+            let plan = scheduler.next_plan().unwrap().unwrap();
+            let result = WorkResult {
+                challenge: prove(&mut cc, &plan.challenge).result,
+                reward: prove(&mut rc, &plan.reward).result,
+                infused: None,
+            };
+            assert!(matches!(
+                scheduler.finish(plan, result).unwrap(),
+                Some(Output::SignagePoint(_))
+            ));
+        }
+        let obsolete = scheduler.next_plan().unwrap().unwrap();
+        assert_eq!(obsolete.total_iters, 32);
+        let result = WorkResult {
+            challenge: prove(&mut cc, &obsolete.challenge).result,
+            reward: prove(&mut rc, &obsolete.reward).result,
+            infused: None,
+        };
+        candidate(&mut scheduler, 25, false);
+        assert!(scheduler.finish(obsolete, result).unwrap().is_none());
+        let plan = scheduler.next_plan().unwrap().unwrap();
+        let challenge = prove(&mut cc, &plan.challenge);
+        assert!(challenge.new_squarings < 25);
+        assert!(challenge.reused_squarings > 0);
+        let reward = prove(&mut rc, &plan.reward);
+        let result = WorkResult {
+            challenge: challenge.result,
+            reward: reward.result,
+            infused: None,
+        };
+        assert!(matches!(
+            scheduler.finish(plan, result).unwrap(),
+            Some(Output::InfusionPoint(_))
+        ));
+    }
+
+    #[test]
     fn genesis_requires_explicit_matching_authorization() {
         let constants = constants();
         let mut public = Scheduler::new(constants, false, None).unwrap();
@@ -969,6 +1248,50 @@ mod tests {
         assert!(custom.set_genesis(genesis(&constants)).unwrap());
         assert!(!custom.set_genesis(genesis(&constants)).unwrap());
         assert_eq!(custom.next_plan().unwrap().unwrap().challenge.iterations, 8);
+    }
+
+    #[test]
+    fn next_plan_keeps_signage_order_and_infusion_priority() {
+        for num_sps_sub_slot in [8, 64, 256] {
+            let constants = ConsensusConstants {
+                num_sps_sub_slot,
+                sub_slot_iters_starting: u64::from(num_sps_sub_slot) * 8,
+                ..constants()
+            };
+            let mut scheduler = Scheduler::new(constants, true, None).unwrap();
+            scheduler.set_genesis(genesis(&constants)).unwrap();
+            for current in 0..num_sps_sub_slot {
+                scheduler.state.as_mut().unwrap().total_iters = u128::from(current * 8 + 3);
+                scheduler.signage = (1..num_sps_sub_slot)
+                    .filter(|index| index.is_multiple_of(3))
+                    .map(|index| index as u8)
+                    .collect();
+                scheduler.candidates.clear();
+                let expected = (1..num_sps_sub_slot)
+                    .filter(|index| *index > current && !index.is_multiple_of(3))
+                    .map(|index| (u128::from(index * 8), Event::SignagePoint(index as u8)))
+                    .min_by_key(|(total, _)| *total)
+                    .unwrap_or((
+                        u128::from(constants.sub_slot_iters_starting),
+                        Event::EndOfSubSlot,
+                    ));
+                let plan = scheduler.next_plan().unwrap().unwrap();
+                assert_eq!((plan.total_iters, plan.event), expected);
+
+                if expected.0 < u128::from(constants.sub_slot_iters_starting) {
+                    let hash = candidate(&mut scheduler, expected.0, false);
+                    assert_eq!(
+                        scheduler.next_plan().unwrap().unwrap().event,
+                        Event::InfusionPoint(hash)
+                    );
+                }
+                let earlier = u128::from(current * 8 + 4);
+                let hash = candidate(&mut scheduler, earlier, false);
+                let plan = scheduler.next_plan().unwrap().unwrap();
+                assert_eq!(plan.total_iters, earlier);
+                assert_eq!(plan.event, Event::InfusionPoint(hash));
+            }
+        }
     }
 
     #[test]
@@ -1022,8 +1345,10 @@ mod tests {
         };
         assert_eq!(point.challenge_chain_ip_vdf.number_of_iterations, 25);
         assert!(scheduler.next_plan().unwrap().is_none());
+        assert!(scheduler.resync_deadline().is_some());
         let peak = peak(&scheduler, &point, 15);
         assert!(scheduler.set_peak(peak.clone()).unwrap());
+        assert!(scheduler.resync_deadline().is_none());
         let plan = scheduler.next_plan().unwrap().unwrap();
         assert_eq!(plan.challenge.iterations, 7);
         assert_eq!(plan.challenge.input, point.challenge_chain_ip_vdf.output);
@@ -1100,6 +1425,110 @@ mod tests {
     }
 
     #[test]
+    fn genesis_peak_expires_prefarm_candidates_but_preserves_reparentable_candidates() {
+        let mut scheduler = scheduler();
+        candidate(&mut scheduler, 5, false);
+        let prefarm = candidate(&mut scheduler, 9, false);
+        scheduler
+            .candidates
+            .get_mut(&prefarm.const_bytes())
+            .unwrap()
+            .genesis_prefarm = true;
+        let regular = candidate(&mut scheduler, 10, false);
+        let Output::InfusionPoint(point) = advance(&mut scheduler) else {
+            panic!("expected first candidate infusion")
+        };
+        scheduler.set_peak(peak(&scheduler, &point, 15)).unwrap();
+        assert!(!scheduler.candidates.contains_key(&prefarm.const_bytes()));
+        assert!(scheduler.candidates.contains_key(&regular.const_bytes()));
+        assert!(matches!(advance(&mut scheduler), Output::SignagePoint(_)));
+        let Output::InfusionPoint(point) = advance(&mut scheduler) else {
+            panic!("expected reparented candidate infusion")
+        };
+        assert_eq!(point.unfinished_reward_hash, regular);
+    }
+
+    #[test]
+    fn reconnect_recovers_signed_v2_infusion_across_a_filter_reduction() {
+        use dg_xch_core::blockchain::full_block::FullBlock;
+        use dg_xch_core::protocols::timelord::TimelordMmrRoot;
+        use dg_xch_servers::transport::decode_exact;
+
+        // Chia's signed k20 strength-3 blocks. A one-bit cap and half the
+        // original difficulty factor preserve their pre-reduction offsets.
+        let blocks: Vec<FullBlock> = decode_exact(include_bytes!(
+            "../../node/tests/fixtures/chia_3_beta_grouped_genesis.bin"
+        ))
+        .unwrap();
+        let rules = ConsensusConstants {
+            num_sps_sub_slot: 16,
+            sub_slot_iters_starting: 1024,
+            difficulty_constant_factor: 16_777_216,
+            difficulty_starting: 1024,
+            number_zero_bits_plot_filter_v2: 1,
+            max_effective_plot_filter_bits: 1,
+            plot_size_v2: 20,
+            hard_fork2_height: 0,
+            plot_filter_v2_relative_height: [9000, 8000, 7000, 6000, 5000, 4000, 3000, 2000, 1000],
+            ..MAINNET
+        };
+        // Exercise both a regular IP and an overflow arriving after its slot boundary.
+        for block in &blocks[1..=2] {
+            let rb = &block.reward_chain_block;
+            let rc_prev = rb.reward_chain_sp_vdf.unwrap().challenge;
+            let message = NewUnfinishedBlockTimelord {
+                reward_chain_block: rb.get_unfinished(),
+                difficulty: rules.difficulty_starting,
+                sub_slot_iters: rules.sub_slot_iters_starting,
+                foliage: block.foliage,
+                sub_epoch_summary: None,
+                rc_prev,
+                header_mmr_root: TimelordMmrRoot::Chia(rb.header_mmr_root),
+                authorization: Default::default(),
+            };
+            let slot_start =
+                rb.total_iters - u128::from(rb.challenge_chain_ip_vdf.number_of_iterations);
+            let mut scheduler = Scheduler::new(rules, true, None).unwrap();
+            scheduler.set_genesis(genesis(&rules)).unwrap();
+            let state = scheduler.state.as_mut().unwrap();
+            state.slot_start = slot_start;
+            state.total_iters = rb.total_iters - 1;
+            state.height = Some(1000);
+            state.challenge.challenge = rb.challenge_chain_ip_vdf.challenge;
+            scheduler.rewards = VecDeque::from([(rc_prev, slot_start - 1024)]);
+            scheduler.transaction_history.clear();
+
+            // An explicit pre-SP height takes precedence over the signed fallback.
+            scheduler
+                .transaction_history
+                .push_back((slot_start - 1024, 1000));
+            assert!(!scheduler.add_unfinished(message.clone()).unwrap());
+            scheduler.transaction_history.clear();
+            let mut tampered = message.clone();
+            tampered.foliage.foliage_block_data_signature = Bytes96::default();
+            assert!(scheduler.add_unfinished(tampered).is_err());
+            let mut tampered = message.clone();
+            tampered.reward_chain_block.total_iters += 1;
+            assert!(!scheduler.add_unfinished(tampered).unwrap());
+            scheduler.state.as_mut().unwrap().height = Some(1000 + rules.sub_epoch_blocks);
+            assert!(!scheduler.add_unfinished(message.clone()).unwrap());
+            scheduler.state.as_mut().unwrap().height = Some(1000);
+            assert!(scheduler.add_unfinished(message).unwrap());
+            let plan = scheduler.next_plan().unwrap().unwrap();
+            assert_eq!(plan.total_iters, rb.total_iters);
+            assert_eq!(
+                plan.event,
+                Event::InfusionPoint(
+                    block
+                        .foliage
+                        .foliage_block_data
+                        .unfinished_reward_block_hash
+                )
+            );
+        }
+    }
+
+    #[test]
     fn overflow_survives_slot_boundary_but_not_epoch_transition() {
         let mut scheduler = scheduler();
         let hash = candidate(&mut scheduler, 65, true);
@@ -1164,6 +1593,7 @@ mod tests {
         state.deficit = 0;
         state.passed_summary_height = true;
         state.summary = Some(SubEpochSummary {
+            challenge_merkle_root: None,
             prev_subepoch_summary_hash: Bytes32::from([1; 32]),
             reward_chain_hash: Bytes32::from([2; 32]),
             num_blocks_overflow: 0,

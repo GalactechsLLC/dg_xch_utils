@@ -25,3 +25,5 @@ CREATE TABLE IF NOT EXISTS current_peak (
     header_hash BLOB    NOT NULL,
     height      INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS header_mmr_checkpoint (header_hash BLOB PRIMARY KEY, peaks BLOB NOT NULL);

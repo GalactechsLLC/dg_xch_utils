@@ -58,14 +58,14 @@ pub fn render_metrics(s: &MetricsSnapshot) -> String {
     g(
         &mut out,
         "fullnode_claimed_peak_height",
-        "Highest peer-announced peak height.",
+        "Height of the heaviest peer claim eligible for forward sync, or 0 without a target.",
         "gauge",
         s.claimed_peak,
     );
     g(
         &mut out,
         "fullnode_tip_lag",
-        "Blocks behind the best peer-announced tip (claimed - confirmed, floored at 0; also 0 before any peer announces - read with the peer gauges).",
+        "Blocks behind the forward sync target, or 0 without a target.",
         "gauge",
         s.tip_lag,
     );
@@ -531,10 +531,26 @@ pub fn render_metrics(s: &MetricsSnapshot) -> String {
     g(
         &mut out,
         "fullnode_producer_full_blocks_total",
-        "Full blocks confirmed from OUR farmed unfinished blocks (terminal success).",
+        "Full blocks confirmed from unfinished blocks OUR farmers signed (terminal success).",
         "counter",
         s.producer_full_blocks,
     );
+    g(
+        &mut out,
+        "fullnode_producer_full_blocks_orphaned_total",
+        "Confirmations of OUR farmed blocks that a reorg took back.",
+        "counter",
+        s.producer_full_blocks_orphaned,
+    );
+    out.push_str(
+        "# HELP fullnode_producer_timelord_delivery_total Unfinished blocks handed to directly connected timelords, by origin (local = our farmer signed it, relayed = another farmer's) and result. no_timelord_peer loses nothing: the block still reaches the network's timelords through full-node peers.\n",
+    );
+    out.push_str("# TYPE fullnode_producer_timelord_delivery_total counter\n");
+    for (origin, result, n) in &s.producer_timelord_delivery {
+        out.push_str(&format!(
+            "fullnode_producer_timelord_delivery_total{{origin=\"{origin}\",result=\"{result}\"}} {n}\n"
+        ));
+    }
     out.push_str(
         "# HELP fullnode_producer_declares_validated_total Declares validated, by result.\n",
     );

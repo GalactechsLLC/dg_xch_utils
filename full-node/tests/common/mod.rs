@@ -88,7 +88,9 @@ pub async fn spawn_portfu_rpc(
 
 // Seed a store to the real mainnet block 5000000: candidate record + cold body + confirmed peak + the
 // block's real addition coins (unspent). The RPC/wallet read paths then run against real data.
-pub async fn seed_peak(store: &SqliteStore) -> (BlockRecord, FullBlock, Vec<CoinRecord>) {
+pub async fn seed_peak<S: BlockStore + CoinStore + Sync>(
+    store: &S,
+) -> (BlockRecord, FullBlock, Vec<CoinRecord>) {
     let rec = peak_record();
     let block = full_block();
     assert_eq!(
@@ -124,6 +126,7 @@ fn h(tag: u8) -> Bytes32 {
 #[must_use]
 pub fn bundle(sig_tag: u8) -> SpendBundle {
     SpendBundle {
+        authorization: Default::default(),
         coin_spends: vec![],
         aggregated_signature: Bytes96::from([sig_tag; 96]),
     }
@@ -181,6 +184,7 @@ pub fn conditioned_bundle(coin: &Coin, conditions: &[ConditionWithArgs]) -> Spen
     let mut infinity = [0_u8; 96];
     infinity[0] = 0xc0;
     SpendBundle {
+        authorization: Default::default(),
         coin_spends: vec![CoinSpend {
             coin: *coin,
             puzzle_reveal: puzzle.serialized().expect("puzzle serializes"),

@@ -5,13 +5,50 @@ use rayon::prelude::*;
 use std::io::{Error, ErrorKind};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Native wgpu backend selected on this target when GPU support is built.
+pub const GPU_BACKEND: &str = if cfg!(target_vendor = "apple") {
+    "metal"
+} else {
+    "vulkan"
+};
+
 pub const BATCH_SIZE: usize = 65_536;
 pub const GPU_BATCH_SIZE: usize = 262_144;
 pub const SCRATCH_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Receive consecutive batches of the standard full generation scan. Each
+/// `[right, info]` pair passed the same bitmap check as the CPU solver. The
+/// engine remains available for bounded pairing batches between transfers.
+pub type GenerationSink<'a, T> =
+    dyn FnMut(&mut T, std::ops::Range<u64>, &[[u32; 2]]) -> Result<(), Error> + 'a;
+
 pub trait HashEngine: Send {
+    /// Expose the CPU kernel so recovery can fuse hashing and matching per worker.
+    fn cpu_hasher(&self) -> Option<&CpuHasher> {
+        None
+    }
+
     fn is_accelerated(&self) -> bool {
         false
+    }
+
+    /// Optionally filter the ordinary generation output before transferring
+    /// it. Emit every covered range once in order, even with zero hits, and
+    /// its matching entries in strictly increasing input order. Return false
+    /// only before starting. The solver reserves the given scratch allowance
+    /// independently of its pairing batches and charges every generated row.
+    fn scan_generation(
+        &mut self,
+        _params: &ProofParams,
+        _bitmap: &[u8],
+        _memory_bytes: u64,
+        _cancelled: &AtomicBool,
+        _emit: &mut GenerationSink<'_, Self>,
+    ) -> Result<bool, Error>
+    where
+        Self: Sized,
+    {
+        Ok(false)
     }
 
     fn build_compact(
@@ -32,6 +69,10 @@ pub trait HashEngine: Send {
 }
 
 impl<Engine: HashEngine + ?Sized> HashEngine for Box<Engine> {
+    fn cpu_hasher(&self) -> Option<&CpuHasher> {
+        (**self).cpu_hasher()
+    }
+
     fn is_accelerated(&self) -> bool {
         (**self).is_accelerated()
     }
@@ -85,6 +126,10 @@ impl CpuHasher {
 }
 
 impl HashEngine for CpuHasher {
+    fn cpu_hasher(&self) -> Option<&CpuHasher> {
+        Some(self)
+    }
+
     fn hash(
         &mut self,
         inputs: &[[u32; 4]],
@@ -116,11 +161,22 @@ impl HashEngine for CpuHasher {
 }
 
 pub fn config(params: &ProofParams) -> Config {
+    let k = u32::from(params.k());
+    let cipher = if params.group_id().is_some() {
+        crate::FeistelCipher::for_group_plot(params.plot_id(), k)
+    } else {
+        crate::FeistelCipher::new(params.plot_id(), k)
+    }
+    .expect("ProofParams validates the cipher size");
     Config {
         plot_id: *AsRef::<[u8; 32]>::as_ref(&params.plot_id()),
         k: u32::from(params.k()),
         strength: u32::from(params.strength()),
         testnet: u32::from(params.is_testnet()),
+        fragment_keys: std::array::from_fn(|i| {
+            let [b, c, d] = cipher.round_key(i);
+            [b as u32, c as u32, d as u32, 0]
+        }),
     }
 }
 

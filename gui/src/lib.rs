@@ -11,6 +11,7 @@
 pub mod app;
 pub mod backend;
 pub mod config;
+pub mod plotting;
 pub mod runner;
 pub mod theme;
 

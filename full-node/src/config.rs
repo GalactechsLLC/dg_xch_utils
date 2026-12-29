@@ -1,26 +1,34 @@
+use dg_xch_core::consensus::block_brand::BlockBrand;
 use dg_xch_core::consensus::chain_definition::{ChainDefinition, ChainSelection, ResolvedChain};
 use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_p2p::P2pSettings;
-use std::net::SocketAddr;
-use std::path::PathBuf;
+pub use dg_xch_stores::sqlite::SqliteIndexes;
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-// Which storage backend the `--db` URL selects. SQLite is the embedded Pi-floor backend (the only one built
-// today); Postgres is the industrial scale-out backend, whose sqlx implementation is a dg_xch_stores concern
-// not yet landed — a `postgres://` URL is accepted here but rejected at open with a clear error.
+// Storage backend selected by --db; optional backends require their Cargo feature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Backend {
     Sqlite(PathBuf),
     Postgres(String),
     Mmap(PathBuf),
+    Rocksdb(PathBuf),
 }
 
 impl Backend {
-    /// Parse a `--db` value: `sqlite://<path>` / `sqlite:<path>` → SQLite, `postgres://…` /
-    /// `postgresql://…` → Postgres, a bare path → SQLite.
+    /// Parse a `--db` value: RocksDB/mmap directories, SQLite files, or PostgreSQL URLs.
+    /// A bare path selects RocksDB, unless it names a SQLite file: an existing regular file, or
+    /// a path ending in `.db`, `.sqlite` or `.sqlite3`.
     #[must_use]
     pub fn parse(db: &str) -> Self {
-        if let Some(rest) = db.strip_prefix("mmap://") {
+        if let Some(rest) = db
+            .strip_prefix("rocksdb://")
+            .or_else(|| db.strip_prefix("rocksdb:"))
+        {
+            Backend::Rocksdb(PathBuf::from(rest))
+        } else if let Some(rest) = db.strip_prefix("mmap://") {
             Backend::Mmap(PathBuf::from(rest))
         } else if let Some(rest) = db.strip_prefix("sqlite://") {
             Backend::Sqlite(PathBuf::from(rest))
@@ -28,10 +36,59 @@ impl Backend {
             Backend::Sqlite(PathBuf::from(rest))
         } else if db.starts_with("postgres://") || db.starts_with("postgresql://") {
             Backend::Postgres(db.to_string())
-        } else {
+        } else if Path::new(db).is_file()
+            || Path::new(db).extension().is_some_and(|extension| {
+                ["db", "sqlite", "sqlite3"]
+                    .iter()
+                    .any(|known| extension.eq_ignore_ascii_case(known))
+            })
+        {
             Backend::Sqlite(PathBuf::from(db))
+        } else {
+            Backend::Rocksdb(PathBuf::from(db))
         }
     }
+
+    /// The store a node opens when none is named: RocksDB in `<data_dir>/rocks`. A data
+    /// directory that holds a legacy SQLite `chain.db` and no RocksDB store keeps running on
+    /// the SQLite file, so an upgraded node never starts over from genesis on its own.
+    #[must_use]
+    pub fn default_url(data_dir: &Path) -> String {
+        let rocks = data_dir.join(DEFAULT_ROCKSDB_DIR);
+        let legacy = data_dir.join(LEGACY_SQLITE_FILE);
+        if legacy.is_file() && !rocks.join("CURRENT").exists() {
+            format!("sqlite://{}", legacy.display())
+        } else {
+            format!("rocksdb://{}", rocks.display())
+        }
+    }
+
+    /// A legacy SQLite database this node is running on, or one left beside its RocksDB store.
+    /// Either way the node does not convert it; the caller reports it.
+    #[must_use]
+    pub fn legacy_sqlite(&self) -> Option<LegacySqlite> {
+        match self {
+            Backend::Sqlite(path) => Some(LegacySqlite::InUse(path.clone())),
+            Backend::Rocksdb(directory) => {
+                let beside = directory.parent()?.join(LEGACY_SQLITE_FILE);
+                beside.is_file().then_some(LegacySqlite::Unused(beside))
+            }
+            Backend::Postgres(_) | Backend::Mmap(_) => None,
+        }
+    }
+}
+
+/// Directory name of the default RocksDB store inside a data directory.
+pub const DEFAULT_ROCKSDB_DIR: &str = "rocks";
+/// File name of the SQLite store that was the default before RocksDB.
+pub const LEGACY_SQLITE_FILE: &str = "chain.db";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LegacySqlite {
+    /// The node is running on this SQLite file.
+    InUse(PathBuf),
+    /// The node runs on RocksDB and this SQLite file beside it is not read.
+    Unused(PathBuf),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -71,6 +128,10 @@ pub struct Config {
     pub rpc: SocketAddr,
     pub rpc_tls: RpcTlsMode,
     pub debug_endpoints: bool,
+    /// `--block-brand`: the brand written into the blocks this node produces for its farmers.
+    /// [`Config::build`] sets the standard brand; `None` leaves blocks unbranded. Blocks from other
+    /// nodes are never touched.
+    pub block_brand: Option<BlockBrand>,
     pub introducer: Option<(String, u16)>,
     pub manual_peers: Vec<(String, u16)>,
     pub advertise: Option<SocketAddr>,
@@ -80,9 +141,8 @@ pub struct Config {
     // (`weight_proof_<tip_height>.bin`) and every downloaded block range (`blocks_<start>_<end>.bin`).
     // Lets the whole fast-sync pipeline be validated + profiled offline with no live peer.
     pub capture_dir: Option<PathBuf>,
-    // `--genesis-sync`: validate the historical chain block by block from height 0. Disables the
-    // weight-proof fast sync entirely — the long-sync acceptance path and the discovery
-    // harness for old-regime divergences.
+    // Legacy --genesis-sync diagnostic: skip weight-proof fork anchoring during catch-up.
+    // Ordinary empty stores already validate from genesis without this flag.
     pub genesis_sync: bool,
     // `--sync-from <height>`: anchor mid-chain and validate forward from there. 0 = off.
     // Composes the weight-proof summaries (whole-chain epoch schedule) with a headers-first pass
@@ -130,7 +190,7 @@ impl Config {
                 };
                 (PathBuf::from(marker), occupied)
             }
-            Backend::Mmap(path) => {
+            Backend::Mmap(path) | Backend::Rocksdb(path) => {
                 let occupied = match std::fs::read_dir(path) {
                     Ok(mut entries) => entries.next().transpose()?.is_some(),
                     Err(error) if error.kind() == ErrorKind::NotFound => false,
@@ -141,7 +201,7 @@ impl Config {
             Backend::Postgres(_) if custom => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
-                    "custom chains currently require SQLite or mmap storage for persisted chain identity",
+                    "custom chains currently require SQLite, RocksDB or mmap storage for persisted chain identity",
                 ));
             }
             Backend::Postgres(_) => return Ok(()),
@@ -186,11 +246,61 @@ impl Config {
             .is_ok_and(|chain| chain.allows_bootstrap)
     }
 
+    // Manual slots are reserved for the life of the node. Count each remote endpoint once,
+    // including when a caller constructs Config directly instead of going through the CLI.
+    pub(crate) fn normalize_manual_peers(&mut self) -> Result<(), String> {
+        self.p2p.validate()?;
+        let mut unique = HashSet::new();
+        let mut peers = Vec::new();
+        for (host, port) in &self.manual_peers {
+            let host = host.trim();
+            if host.is_empty() || *port == 0 {
+                return Err("--peer requires a host and a nonzero port".into());
+            }
+            let ip = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host)
+                .parse::<IpAddr>()
+                .ok()
+                .map(|ip| ip.to_canonical());
+            let host = match ip {
+                Some(IpAddr::V6(addr)) => format!("[{addr}]"),
+                Some(addr) => addr.to_string(),
+                None => host.to_ascii_lowercase(),
+            };
+            let local = [Some(self.listen), self.advertise]
+                .into_iter()
+                .flatten()
+                .any(|addr| {
+                    let own = addr.ip().to_canonical();
+                    addr.port() == *port
+                        && (ip == Some(own)
+                            || (own.is_unspecified() && ip.is_some_and(|ip| ip.is_loopback()))
+                            || (host == "localhost" && (own.is_loopback() || own.is_unspecified())))
+                });
+            if local {
+                log::warn!("ignoring local --peer {host}:{port}");
+            } else if unique.insert((host.clone(), *port)) {
+                peers.push((host, *port));
+            }
+        }
+        if peers.len() > self.p2p.target_outbound {
+            return Err(format!(
+                "{} distinct --peer endpoints exceed --target-outbound {}",
+                peers.len(),
+                self.p2p.target_outbound
+            ));
+        }
+        self.manual_peers = peers;
+        Ok(())
+    }
+
     /// Build a config from the parsed CLI strings.
     ///
     /// # Errors
     /// Returns an error string if `--listen`, `--rpc`, `--introducer`, `--peer`, or `--advertise` fail to
-    /// parse.
+    /// parse, or if the configured peers exceed the outbound target.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         listen: &str,
@@ -220,8 +330,7 @@ impl Config {
         let advertise = advertise
             .map(|a| SocketAddr::from_str(a).map_err(|e| format!("bad --advertise: {e}")))
             .transpose()?;
-        p2p.validate()?;
-        Ok(Self {
+        let mut config = Self {
             chain_definition: None,
             performance: PerformanceConfig::default(),
             listen,
@@ -242,7 +351,10 @@ impl Config {
             trusted_cidrs: trusted_cidrs.to_vec(),
             rpc_tls: RpcTlsMode::default(),
             debug_endpoints: false,
-        })
+            block_brand: Some(BlockBrand::standard()),
+        };
+        config.normalize_manual_peers()?;
+        Ok(config)
     }
 }
 
@@ -255,6 +367,9 @@ pub struct PerformanceConfig {
     pub confirm_transaction_coin_changes: Option<usize>,
     pub confirm_transaction_coin_mb: Option<u64>,
     pub sqlite_writer_cache_mb: Option<u64>,
+    pub rocksdb_cache_mb: Option<u64>,
+    pub sqlite_indexes: SqliteIndexes,
+    pub sqlite_shed_indexes: bool,
     pub coalesce_coin_writes: bool,
 }
 
@@ -268,13 +383,19 @@ impl Default for PerformanceConfig {
             confirm_transaction_coin_changes: None,
             confirm_transaction_coin_mb: None,
             sqlite_writer_cache_mb: None,
-            coalesce_coin_writes: false,
+            rocksdb_cache_mb: None,
+            sqlite_indexes: SqliteIndexes::Full,
+            sqlite_shed_indexes: false,
+            coalesce_coin_writes: true,
         }
     }
 }
 
 impl PerformanceConfig {
     pub fn validate(&self) -> Result<(), String> {
+        if self.sqlite_shed_indexes && self.sqlite_indexes == SqliteIndexes::Off {
+            return Err("--sqlite-shed-indexes requires automatic SQLite index building".into());
+        }
         if self
             .confirm_transaction_coin_changes
             .is_some_and(|value| !(1..=100_000_000).contains(&value))
@@ -315,6 +436,12 @@ impl PerformanceConfig {
             .is_some_and(|size| !(1..=1048576).contains(&size))
         {
             return Err("--sqlite-writer-cache-mb must be between 1 and 1048576".into());
+        }
+        if self
+            .rocksdb_cache_mb
+            .is_some_and(|size| !(64..=1048576).contains(&size))
+        {
+            return Err("--rocksdb-cache-mb must be between 64 and 1048576".into());
         }
         Ok(())
     }

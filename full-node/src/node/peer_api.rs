@@ -20,6 +20,7 @@ pub(super) struct StoreApi<S> {
     pub(super) new_peak_signal: Arc<Notify>,
     // Live outbound peers as TimestampedPeerInfo — the RequestPeers gossip answer, refreshed by the driver.
     pub(super) known_peers: Arc<RwLock<Vec<TimestampedPeerInfo>>>,
+    pub(super) peer_addresses: Arc<Mutex<dg_xch_p2p::AddressBook>>,
     pub(super) tx_requested: Arc<Mutex<HashMap<Bytes32, PendingTx>>>,
     // The slot state machine — handlers read it to answer/filter SP gossip; only the
     // driver writes it (validation needs the record ancestry + next-SSI context).
@@ -49,7 +50,7 @@ pub(super) struct StoreApi<S> {
     pub(super) tx_announce: Arc<Mutex<Vec<NewTransaction>>>,
     // txid -> (origin identity, when recorded): the peer a gossiped bundle arrived FROM, recorded at
     // receipt (`on_respond_transaction`) with its remote host so the announce drain can exclude an
-    // OUTBOUND origin — whose dispatch id is our shared client-cert hash.
+    // outbound origin using the registry's dialed endpoint.
     // The SAME Arc the FullNode holds, so the drain sees receipt-time records. Bounded — record_tx_origin.
     pub(super) tx_origin: Arc<Mutex<HashMap<Bytes32, (TxOrigin, Instant)>>>,
     // RequestProofOfWeight requests awaiting the weight-proof worker (built off the read path).
@@ -67,10 +68,11 @@ pub(super) struct StoreApi<S> {
     // Block-producer pipeline counters (the first-block funnel) — shared with FullNode + the
     // driver broadcasts + the /metrics scrape.
     pub(super) producer: Arc<ProducerMetrics>,
-    // Header hashes of unfinished blocks WE farmed (= FullBlock.header_hash = hash of the spliced
-    // foliage), recorded at signed_values splice time so the follow driver can recognise our own block
-    // when it confirms (S8). Bounded FIFO; a farmed block that never confirms just ages out.
-    pub(super) farmed_headers: Arc<Mutex<VecDeque<Bytes32>>>,
+    // The unfinished blocks our farmers signed, recorded at signed_values splice time so the follow
+    // driver can recognise our own block when it confirms (S8). See `farmed`.
+    pub(super) farmed: Arc<Mutex<FarmedBlocks>>,
+    // The operator's brand for the blocks this node produces. See `Config::block_brand`.
+    pub(super) block_brand: Option<BlockBrand>,
     // The wallet coin-state subscription registry (shared with the server's confirm path, which pushes
     // CoinStateUpdate deltas into it). RegisterForPh/CoinUpdates register here and get the delivery
     // receiver the dispatch layer bridges to the socket.
@@ -136,10 +138,6 @@ pub(super) const MAX_DUPLICATE_UNFINISHED_BLOCKS: usize = 3;
 pub(super) const TX_INBOX_CAP: usize = 256;
 pub(super) const TX_INBOX_PER_PEER: usize = 32;
 
-// How many of OUR farmed unfinished-block header hashes to remember for the S8 confirm match. A few
-// slots of candidates is ample; a farmed block that never confirms just ages out of this FIFO.
-pub(super) const FARMED_HEADER_CAP: usize = 256;
-
 // The wall-clock budget for assembling a block generator from the mempool on a winning declare —
 // `block_creation_timeout` config default (2.0s).
 pub(super) const BLOCK_CREATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -180,14 +178,15 @@ mod protocol;
 pub(super) async fn on_connect_new_peak<S: BlockStore + Send + Sync>(store: &S) -> Option<NewPeak> {
     let (hash, height) = store.get_peak().await.ok().flatten()?;
     let block = store.get_block(&hash).await.ok().flatten()?;
-    let unfinished = block.reward_chain_block.get_unfinished();
-    let bytes = unfinished.to_bytes(ChiaProtocolVersion::default()).ok()?;
     Some(NewPeak {
         header_hash: hash,
         height,
         weight: block.reward_chain_block.weight,
         fork_point_with_previous_peak: height,
-        unfinished_reward_block_hash: dg_xch_core::utils::hash_256(&bytes).into(),
+        unfinished_reward_block_hash: block
+            .foliage
+            .foliage_block_data
+            .unfinished_reward_block_hash,
     })
 }
 

@@ -38,12 +38,7 @@ fn device_hashes_targets_and_fragments_match_native_cpu() {
                 let plot_id = std::array::from_fn(|index| (index * 7) as u8);
                 let params = ProofParams::new(plot_id.into(), k, strength, testnet).unwrap();
                 let core = ProofCore::new(params).unwrap();
-                let config = device::Config {
-                    plot_id,
-                    k: k.into(),
-                    strength: strength.into(),
-                    testnet: u32::from(testnet),
-                };
+                let config = dg_xch_pos2::compute::config(core.params());
                 for value in [0, 1, 255, 65537, ((1u64 << k) - 1) as u32] {
                     let entry = device::generate(config, value);
                     assert_eq!(entry.info, core.hashing.g(value));

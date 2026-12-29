@@ -78,7 +78,30 @@ pub struct NewSignagePoint {
     pub peak_height: u32,                               //Min Version 0.0.35
     pub last_tx_height: u32,                            //Min Version 0.0.37
     pub sp_source_data: Option<SignagePointSourceData>, //Min Version 0.0.36
+    #[serde(default)]
+    pub filter_challenge: Option<Bytes32>, //Min Version 0.0.39
 }
+impl NewSignagePoint {
+    /// Full nodes advertise their own node-role version. Older releases can send a
+    /// complete 0.0.37 announcement to a farmer advertising 0.0.39.
+    pub fn from_peer_bytes(bytes: &[u8], version: ChiaProtocolVersion) -> Result<Self, Error> {
+        use dg_xch_serialize::ChiaSerialize;
+        let mut cursor = std::io::Cursor::new(bytes);
+        let prefix_version = version.min(ChiaProtocolVersion::Chia0_0_37);
+        let mut point = Self::from_bytes(&mut cursor, prefix_version)?;
+        if version >= ChiaProtocolVersion::Chia0_0_39 && cursor.position() < bytes.len() as u64 {
+            point.filter_challenge = Option::from_bytes(&mut cursor, version)?;
+        }
+        if cursor.position() != bytes.len() as u64 {
+            return Err(Error::new(
+                std::io::ErrorKind::InvalidData,
+                "trailing signage point bytes",
+            ));
+        }
+        Ok(point)
+    }
+}
+
 impl dg_xch_serialize::ChiaSerialize for NewSignagePoint {
     fn to_bytes(&self, version: ChiaProtocolVersion) -> Result<Vec<u8>, Error> {
         let mut bytes = vec![];
@@ -124,6 +147,9 @@ impl dg_xch_serialize::ChiaSerialize for NewSignagePoint {
                 version,
             )?);
         }
+        if version >= ChiaProtocolVersion::Chia0_0_39 {
+            self.filter_challenge.append_bytes(&mut bytes, version)?;
+        }
         Ok(bytes)
     }
     fn from_bytes(
@@ -154,6 +180,11 @@ impl dg_xch_serialize::ChiaSerialize for NewSignagePoint {
         } else {
             None
         };
+        let filter_challenge = if version >= ChiaProtocolVersion::Chia0_0_39 {
+            dg_xch_serialize::ChiaSerialize::from_bytes(bytes, version)?
+        } else {
+            None
+        };
         Ok(Self {
             challenge_hash,
             challenge_chain_sp,
@@ -164,6 +195,7 @@ impl dg_xch_serialize::ChiaSerialize for NewSignagePoint {
             peak_height,
             last_tx_height,
             sp_source_data,
+            filter_challenge,
         })
     }
 }
@@ -181,6 +213,11 @@ pub struct DeclareProofOfSpace {
     pub pool_target: Option<PoolTarget>,       //Min Version 0.0.34
     pub pool_signature: Option<Bytes96>,       //Min Version 0.0.34
     pub include_signature_source_data: bool,   //Min Version 0.0.36
+    #[serde(
+        default,
+        skip_serializing_if = "crate::signatures::extension::AuthorizationExtension::is_none"
+    )]
+    pub authorization: crate::signatures::extension::AuthorizationExtension,
 }
 
 impl dg_xch_serialize::ChiaSerialize for DeclareProofOfSpace {
@@ -232,6 +269,7 @@ impl dg_xch_serialize::ChiaSerialize for DeclareProofOfSpace {
                 version,
             )?);
         }
+        dg_xch_serialize::ChiaSerialize::append_bytes(&self.authorization, &mut bytes, version)?;
         Ok(bytes)
     }
     fn from_bytes(
@@ -258,7 +296,9 @@ impl dg_xch_serialize::ChiaSerialize for DeclareProofOfSpace {
         } else {
             false
         };
+        let authorization = dg_xch_serialize::ChiaSerialize::from_bytes(bytes, version)?;
         Ok(Self {
+            authorization,
             challenge_hash,
             challenge_chain_sp,
             signage_point_index,
@@ -367,6 +407,12 @@ pub struct SignedValues {
     pub quality_string: Bytes32,                      //Min Version 0.0.34
     pub foliage_block_data_signature: Bytes96,        //Min Version 0.0.34
     pub foliage_transaction_block_signature: Bytes96, //Min Version 0.0.34
+    #[serde(
+        default,
+        skip_serializing_if = "crate::signatures::extension::AuthorizationExtension::is_none"
+    )]
+    #[chia_skip_sexp]
+    pub authorization: crate::signatures::extension::AuthorizationExtension,
 }
 
 pub type ProofsMap = Arc<RwLock<HashMap<Bytes32, Vec<(String, ProofOfSpace)>>>>;
@@ -601,6 +647,7 @@ pub struct FarmerSharedState<T> {
     pub proofs_of_space: ProofsMap,
     pub cache_time: Arc<RwLock<HashMap<Bytes32, Instant>>>,
     pub pool_states: Arc<RwLock<HashMap<Bytes32, FarmerPoolState>>>,
+    pub falcon_pool_states: Arc<RwLock<HashMap<Bytes32, super::pool_falcon::FarmerInfo>>>,
     pub farmer_private_keys: Arc<HashMap<Bytes48, SecretKey>>,
     pub owner_secret_keys: Arc<HashMap<Bytes48, SecretKey>>,
     pub owner_public_keys_to_auth_secret_keys: Arc<HashMap<Bytes48, SecretKey>>,
@@ -635,6 +682,7 @@ impl<T: Default> Default for FarmerSharedState<T> {
             proofs_of_space: Arc::new(Default::default()),
             cache_time: Arc::new(Default::default()),
             pool_states: Arc::new(Default::default()),
+            falcon_pool_states: Arc::new(Default::default()),
             farmer_private_keys: Arc::new(Default::default()),
             owner_secret_keys: Arc::new(Default::default()),
             owner_public_keys_to_auth_secret_keys: Arc::new(Default::default()),

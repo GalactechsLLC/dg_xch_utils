@@ -17,6 +17,7 @@ pub struct Config {
     pub k: u32,
     pub strength: u32,
     pub testnet: u32,
+    pub fragment_keys: [[u32; 4]; 4],
 }
 
 const fn multiply(mut left: u8, mut right: u8) -> u8 {
@@ -192,39 +193,6 @@ fn rotate(value: u32, shift: u32, bits: u32) -> u32 {
 }
 
 #[inline]
-fn fragment_round_key(config: Config, round: u32) -> [u32; 4] {
-    let start = round * (256 - 3 * config.k) / 3;
-    let offset = start % 8;
-    let bytes = (offset + 3 * config.k).div_ceil(8);
-    let mut segment = 0u64;
-    for index in 0..bytes {
-        segment = (segment << 8) | u64::from(config.plot_id[(start / 8 + index) as usize]);
-    }
-    let key = (segment >> (bytes * 8 - offset - 3 * config.k))
-        & if config.k * 3 >= 64 {
-            u64::MAX
-        } else {
-            mask(config.k * 3)
-        };
-    [
-        (key & mask(config.k)) as u32,
-        (key.wrapping_shr(config.k) & mask(config.k)) as u32,
-        (key.wrapping_shr(2 * config.k) & mask(config.k)) as u32,
-        0,
-    ]
-}
-
-#[inline]
-pub fn fragment_round_keys(config: Config) -> [[u32; 4]; 4] {
-    [
-        fragment_round_key(config, 0),
-        fragment_round_key(config, 1),
-        fragment_round_key(config, 2),
-        fragment_round_key(config, 3),
-    ]
-}
-
-#[inline]
 pub fn fragment_round_halves(bits: u32, left: u32, right: u32, key: [u32; 4]) -> (u32, u32) {
     let bitmask = mask(bits) as u32;
     let mut first = right;
@@ -247,8 +215,7 @@ pub fn fragment(config: Config, input: u64) -> u64 {
     let mut left = (input >> config.k) as u32;
     let mut right = (input & mask(config.k)) as u32;
     for round in 0..4 {
-        (left, right) =
-            fragment_round_halves(config.k, left, right, fragment_round_key(config, round));
+        (left, right) = fragment_round_halves(config.k, left, right, config.fragment_keys[round]);
     }
     (u64::from(left) << config.k) | u64::from(right)
 }

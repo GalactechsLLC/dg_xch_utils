@@ -1,7 +1,7 @@
 use crate::address_manager::Endpoint;
 use crate::config::P2pSettings;
 use dg_xch_clients::ClientSSLConfig;
-use dg_xch_clients::websocket::{WsClient, WsClientConfig};
+use dg_xch_clients::websocket::{ClientIdentity, WsClient, WsClientConfig, WsClientOptions};
 use dg_xch_core::constants::{CHIA_CA_CRT, CHIA_CA_KEY};
 use dg_xch_core::protocols::{ChiaMessageHandler, NodeType};
 use dg_xch_serialize::ChiaProtocolVersion;
@@ -218,21 +218,25 @@ pub async fn dial_with_identity(
         rate_limited: true,
     });
     let timeout = settings.connect_timeout.as_secs();
-    let runtime = tokio::runtime::Handle::current();
-    let client = tokio::task::spawn_blocking(move || {
-        runtime.block_on(WsClient::with_ca(
-            config,
-            NodeType::FullNode,
-            handlers,
-            run,
-            CHIA_CA_CRT.as_bytes(),
-            CHIA_CA_KEY.as_bytes(),
-            timeout,
-        ))
+    // Keep only RSA generation on the blocking pool. A cancelled session must drop the
+    // socket and handshake future, which cannot happen inside a detached blocking task.
+    let identity = tokio::task::spawn_blocking(|| {
+        ClientIdentity::signed_by(CHIA_CA_CRT.as_bytes(), CHIA_CA_KEY.as_bytes())
     })
     .await
-    .map_err(|error| Error::other(format!("connection task failed: {error}")))??;
-    Ok(client)
+    .map_err(|error| Error::other(format!("TLS identity task failed: {error}")))??;
+    WsClient::connect(
+        config,
+        NodeType::FullNode,
+        handlers,
+        run,
+        timeout,
+        WsClientOptions {
+            identity: Some(identity),
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 impl dg_xch_core::errors::ErrorCode for AdmitError {

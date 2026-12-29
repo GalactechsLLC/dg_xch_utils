@@ -14,6 +14,79 @@ use dg_xch_core::protocols::wallet::CoinStateFilters;
 /// streamed range delete/update returning a count, never a materialized changed-coin set.
 #[async_trait]
 pub trait CoinStore {
+    /// Whether this backend implements the complete indexed explorer query surface.
+    fn supports_explorer_queries(&self) -> bool {
+        false
+    }
+
+    /// Whether this backend supports bounded, complete puzzle-hash and hint history pages.
+    fn supports_wallet_sync(&self) -> bool {
+        false
+    }
+
+    /// Whether this backend keeps chain-wide coin totals and can page every coin.
+    fn supports_coin_browse(&self) -> bool {
+        false
+    }
+
+    /// Chain-wide `(total, spent)` coin counts at the committed peak, kept with every write.
+    async fn coin_counts(&self) -> Result<(u64, u64), StoreError> {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Backend does not keep chain-wide coin counts",
+        )))
+    }
+
+    /// One page of every coin with the filtered total. Bounded work; no partial results.
+    #[cfg(feature = "coin-index")]
+    async fn coin_list(
+        &self,
+        _request: &dg_xch_core::protocols::explorer::CoinListRequest,
+        _height: u32,
+    ) -> Result<(u64, Vec<CoinRecord>), StoreError> {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Backend does not support chain-wide coin browsing",
+        )))
+    }
+
+    /// Return a unique coin-ID-ordered page, including spent coins, at the pinned height.
+    async fn wallet_coin_records(
+        &self,
+        _request: &dg_xch_core::protocols::wallet_sync::WalletCoinRecordsRequest,
+        _height: u32,
+    ) -> Result<dg_xch_core::protocols::wallet_sync::WalletCoinRecordsResponse, StoreError> {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Backend does not support indexed wallet sync queries",
+        )))
+    }
+
+    /// Service-tier bounded history. Backends without query indexes fail explicitly.
+    #[cfg(feature = "coin-index")]
+    async fn coin_page(
+        &self,
+        _request: &dg_xch_core::protocols::explorer::CoinPageRequest,
+        _height: u32,
+    ) -> Result<Vec<CoinRecord>, StoreError> {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Backend does not support indexed explorer queries",
+        )))
+    }
+    /// Exact aggregates; never return a truncated balance when a work limit is reached.
+    #[cfg(feature = "coin-index")]
+    async fn coin_summary(
+        &self,
+        _ph: &Bytes32,
+        _height: u32,
+    ) -> Result<dg_xch_core::protocols::explorer::CoinSummary, StoreError> {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Backend does not support indexed explorer queries",
+        )))
+    }
+
     async fn prepare_coin_window(
         &self,
         changes: Vec<crate::types::OwnedCoinChanges>,
@@ -133,9 +206,9 @@ pub trait CoinStore {
     /// sync->tip transition (they are pure write-amplification during forward-only bulk sync, which
     /// never reads them). But a reorg can land BELOW tip — a node stuck on a minority equal-weight
     /// tie-break branch MUST reorg to rejoin the heavier chain, and that reorg happens long before
-    /// `build_indexes` would fire — so the reorg path ensures them here, idempotently. Rollback
-    /// therefore works at any sync depth without paying the write-amp on the forward path. Called
-    /// once at the top of the engine's reorg; a cheap catalog check once the index exists.
+    /// `build_indexes` would fire. The engine requests them here before a rollback. If SQLite
+    /// cannot verify sufficient disk space, it can fall back to scans. The existing-index path
+    /// only needs a catalog check.
     ///
     /// Default: no-op — a backend with its own by-height structures (the mmap store) needs nothing.
     ///
@@ -469,7 +542,9 @@ pub(crate) fn merge_coin_states_bounded(
             .iter()
             .map(|(name, cs)| (coin_state_height(cs), name.bytes(), *name))
             .collect();
-        keys.sort_unstable_by_key(|k| (k.0, k.1));
+        // Only membership in the smallest cap matters here; ordering the
+        // discarded suffix after every probe would add O(n log n) work.
+        keys.select_nth_unstable_by_key(cap, |k| (k.0, k.1));
         for (_, _, name) in keys.drain(cap..) {
             merged.remove(&name);
         }
@@ -488,9 +563,12 @@ pub(crate) fn page_coin_states(
     max_items: usize,
 ) -> (Vec<CoinState>, Option<u32>) {
     use dg_xch_core::traits::SizedBytes;
-    let mut states: Vec<CoinState> = merged.into_values().collect();
-    states.sort_unstable_by_key(|cs| (coin_state_height(cs), cs.coin.name().bytes()));
-    states.truncate(max_items + 1);
+    // The dedup map already holds each coin's hash. Keep it through sorting
+    // instead of hashing the coin again for every comparator invocation.
+    let mut named: Vec<_> = merged.into_iter().collect();
+    named.sort_unstable_by_key(|(name, cs)| (coin_state_height(cs), name.bytes()));
+    named.truncate(max_items.saturating_add(1));
+    let mut states: Vec<CoinState> = named.into_iter().map(|(_, state)| state).collect();
     if states.len() <= max_items {
         return (states, None);
     }
@@ -521,6 +599,29 @@ pub(crate) fn coin_state_from_record(cr: &CoinRecord) -> CoinState {
 /// confirmation-pointer flip. Point reads are lock-free during an open write batch (WAL snapshot).
 #[async_trait]
 pub trait BlockStore {
+    /// Main-chain blocks by VDF proof form, and the number of stored hints.
+    async fn block_count_metrics(
+        &self,
+    ) -> Result<dg_xch_core::protocols::full_node::BlockCountMetrics, StoreError> {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Backend does not keep block and hint counts",
+        )))
+    }
+
+    /// Optional durable MMR peaks. A backend without checkpoints can rebuild from its archive.
+    async fn get_mmr_checkpoint(&self, _hash: &Bytes32) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(None)
+    }
+    async fn put_mmr_checkpoint_in(
+        &self,
+        _batch: &mut BatchHandle,
+        _hash: &Bytes32,
+        _peaks: &[u8],
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     async fn prepare_archive(
         &self,
         records: Vec<(BlockRecord, BlockStatus)>,
@@ -639,9 +740,9 @@ pub trait BlockStore {
     /// Returns [`StoreError::Backend`] if the commit fails.
     async fn commit(&self, batch: BatchHandle) -> Result<(), StoreError>;
 
-    /// Whether SQLite uses per-block commits and WAL reclamation near tip instead of
-    /// per-window commits and reusable WAL allocation during catch-up. Defaults to false;
-    /// PostgreSQL and mmap ignore this setting.
+    /// Whether the engine uses per-block commits near tip instead of per-window commits
+    /// during catch-up. SQLite also changes its cache and WAL reclamation policy;
+    /// RocksDB v1 changes commit granularity only. Defaults to false.
     fn near_tip(&self) -> bool {
         false
     }
@@ -790,11 +891,25 @@ pub trait BlockStore {
         bytes: &[u8],
     ) -> Result<(), StoreError>;
 
-    /// Deferred bulk secondary-index build, run once after the sync firehose (not per-insert).
+    /// Build the entire deferred index set. The full node uses [`Self::build_index_step`]
+    /// so SQLite can yield between statements and apply an operator's selection.
     ///
     /// # Errors
-    /// Returns [`StoreError::Backend`] if index creation fails.
+    /// Returns a store error if capacity checks or index creation fail.
     async fn build_indexes(&self) -> Result<(), StoreError>;
+
+    /// Give the node a chance to catch up between expensive SQLite index statements.
+    /// Returns true when all selected indexes exist. Other backends keep their usual build.
+    ///
+    /// # Errors
+    /// Returns a store error if an index cannot be built.
+    async fn build_index_step(
+        &self,
+        _indexes: crate::sqlite::SqliteIndexes,
+    ) -> Result<bool, StoreError> {
+        self.build_indexes().await?;
+        Ok(true)
+    }
 
     /// Drop the deferred secondary `coin_record` indexes for a deep re-catch-up — the falling
     /// edge of the [`Self::build_indexes`] rising edge.
@@ -807,9 +922,8 @@ pub trait BlockStore {
     /// the service tier (`puzzle_hash`, `coin_parent`, `unspent_by_ph`, the `coin_hint`
     /// secondary) AND the `spent_index` reorg btree are all safe to shed: shedding
     /// `spent_index` is what re-enables HOT spend-updates. If a reorg is nonetheless requested
-    /// while shed, [`CoinStore::ensure_reorg_indexes`] rebuilds the reorg tier on demand before
-    /// the rollback runs (slower, correct). The rising edge (`build_indexes`) restores
-    /// everything before the node re-enters the reorg-exposed tip zone.
+    /// while shed, [`CoinStore::ensure_reorg_indexes`] requests the reorg tier on demand.
+    /// At tip the node restores the selected indexes. SQLite requires opt-in for shedding.
     ///
     /// Idempotent (`DROP INDEX IF EXISTS`); a shed interrupted mid-way leaves a subset absent,
     /// which the `IF NOT EXISTS` rebuild handles. Consensus indexes (the `coin_record` pkey,
@@ -823,3 +937,7 @@ pub trait BlockStore {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "coin-index"))]
+#[path = "../tests/unit/coin_state_paging.rs"]
+mod coin_state_paging_tests;

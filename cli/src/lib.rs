@@ -4,7 +4,7 @@ use crate::wallet_commands::{
 };
 use crate::wallets::plotnft_utils::{get_plotnft_by_launcher_id, scrounge_for_plotnfts};
 use blst::min_pk::SecretKey;
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use cli::{Cli, RootCommands, WalletAction, prompt_for_mnemonic};
 use dg_logger::DruidGardenLogger;
 use dg_xch_clients::ClientSSLConfig;
@@ -29,7 +29,7 @@ use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
 use hex::{decode, encode};
 use log::{Level, error, info};
 use std::env;
-use std::io::{Cursor, Error, ErrorKind};
+use std::io::{Cursor, Error, ErrorKind, IsTerminal};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -37,8 +37,10 @@ use std::sync::Arc;
 pub mod chain;
 pub mod cli;
 pub mod commands;
+pub mod crawler;
 #[cfg(feature = "full-node")]
 pub mod full_node;
+pub mod offers;
 pub mod services;
 pub mod setup;
 pub mod simulator;
@@ -63,7 +65,9 @@ fn inherit_network(network: &mut Option<String>, root_network: Option<&str>) -> 
 
 fn apply_network(cli: &mut Cli) -> Result<(), Error> {
     match &mut cli.action {
+        RootCommands::Offers(_) => Ok(()), // The account profile can select a custom chain.
         RootCommands::Chain(args) => args.inherit_network(cli.network.as_deref()),
+        RootCommands::Crawler(args) => args.inherit_network(cli.network.as_deref()),
         #[cfg(feature = "full-node")]
         RootCommands::FullNode(args) => args.inherit_network(cli.network.as_deref()),
         _ => {
@@ -84,15 +88,34 @@ fn selected_constants(
         .map_err(|error| Error::new(ErrorKind::InvalidInput, error))
 }
 
+/// Parse CLI options while retaining explicit full-node flags for configuration precedence.
+pub fn parse_cli() -> Result<Cli, Error> {
+    let matches = Cli::command().get_matches();
+    #[allow(unused_mut)]
+    let mut cli =
+        Cli::from_arg_matches(&matches).map_err(|error| Error::other(error.to_string()))?;
+    #[cfg(feature = "full-node")]
+    if let RootCommands::FullNode(args) = &mut cli.action
+        && let Some((_, subcommand)) = matches.subcommand()
+    {
+        args.record_overrides(subcommand);
+    }
+    Ok(cli)
+}
+
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::cast_sign_loss)]
 pub async fn run_cli() -> Result<(), Error> {
-    run_cli_with(Cli::parse()).await
+    run_cli_with(parse_cli()?).await
 }
 
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::cast_sign_loss)]
 pub async fn run_cli_with(mut cli: Cli) -> Result<(), Error> {
+    #[cfg(feature = "full-node")]
+    if let RootCommands::FullNode(args) = &mut cli.action {
+        args.load_document()?;
+    }
     apply_network(&mut cli)?;
     let config_root = dg_xch_servers::app_config::config_dir(cli.config_dir.as_deref())?;
     if cli.network.is_some()
@@ -113,6 +136,7 @@ pub async fn run_cli_with(mut cli: Cli) -> Result<(), Error> {
         ));
     }
     match &cli.action {
+        RootCommands::Offers(args) => return offers::run(args, &config_root, &cli).await,
         RootCommands::Init(args) => {
             if cli
                 .network
@@ -132,21 +156,14 @@ pub async fn run_cli_with(mut cli: Cli) -> Result<(), Error> {
             ));
         }
         RootCommands::Farmer(args) => {
-            dg_xch_servers::app_config::AppConfig::load(&config_root)?;
             return services::farmer::run(&args.arguments).await;
         }
         RootCommands::Plotter(args) => {
-            dg_xch_servers::app_config::AppConfig::load(&config_root)?;
             return services::plotter::run(&args.arguments);
         }
         RootCommands::Timelord(args) => {
-            let worker = args
-                .arguments
-                .first()
-                .is_some_and(|argument| argument == "worker" || argument == "regular-worker");
-            if !worker {
-                dg_xch_servers::app_config::AppConfig::load(&config_root)?;
-            }
+            #[cfg(not(feature = "timelord"))]
+            let _ = args;
             #[cfg(feature = "timelord")]
             return services::timelord::run(&args.arguments).await;
             #[cfg(not(feature = "timelord"))]
@@ -155,11 +172,9 @@ pub async fn run_cli_with(mut cli: Cli) -> Result<(), Error> {
             ));
         }
         RootCommands::Introducer(args) => {
-            dg_xch_servers::app_config::AppConfig::load(&config_root)?;
             return services::introducer::run(&args.arguments).await;
         }
         RootCommands::Pool(args) => {
-            dg_xch_servers::app_config::AppConfig::load(&config_root)?;
             return services::pool::run(&args.arguments).await;
         }
         RootCommands::Simulator(args) => {
@@ -176,10 +191,13 @@ pub async fn run_cli_with(mut cli: Cli) -> Result<(), Error> {
         .and_then(|value| value.parse::<Level>().ok())
         .unwrap_or(Level::Info);
     let _logger = DruidGardenLogger::build()
-        .use_colors(true)
+        .use_colors(std::io::stdout().is_terminal())
         .current_level(level)
         .init()
         .map_err(|e| Error::other(format!("{e:?}")))?;
+    if let RootCommands::Crawler(args) = &cli.action {
+        return crawler::run(args).await;
+    }
     let host = cli
         .fullnode_host
         .unwrap_or(env::var("FULLNODE_HOST").unwrap_or("localhost".to_string()));
@@ -203,7 +221,8 @@ pub async fn run_cli_with(mut cli: Cli) -> Result<(), Error> {
             ssl_ca_crt_path: format!("{}/{}", v, "ca/private_ca.crt"),
         });
     match cli.action {
-        RootCommands::Init(_)
+        RootCommands::Offers(_)
+        | RootCommands::Init(_)
         | RootCommands::Gui(_)
         | RootCommands::Farmer(_)
         | RootCommands::Plotter(_)
@@ -211,6 +230,7 @@ pub async fn run_cli_with(mut cli: Cli) -> Result<(), Error> {
         | RootCommands::Introducer(_)
         | RootCommands::Pool(_)
         | RootCommands::Simulator(_) => {}
+        RootCommands::Crawler(_) => {}
         RootCommands::Chain(args) => chain::run(args)?,
         #[cfg(feature = "full-node")]
         RootCommands::FullNode(args) => full_node::run(*args, _logger).await?,
@@ -407,8 +427,9 @@ pub async fn run_cli_with(mut cli: Cli) -> Result<(), Error> {
         } => {
             let client = FullnodeClient::new(&host, port, timeout, ssl, &None)?;
             let results = client
-                .get_network_space(&older_block_header_hash, &newer_block_header_hash)
-                .await?;
+                .get_network_space_estimate(&older_block_header_hash, &newer_block_header_hash)
+                .await?
+                .space;
             match serde_json::to_string_pretty(&results) {
                 Ok(json) => {
                     info!("{json}");
@@ -420,7 +441,12 @@ pub async fn run_cli_with(mut cli: Cli) -> Result<(), Error> {
         }
         RootCommands::GetNetworkSpaceaByHeight { start, end } => {
             let client = FullnodeClient::new(&host, port, timeout, ssl, &None)?;
-            let results = client.get_network_space_by_height(start, end).await?;
+            let older = client.get_block_record_by_height(start).await?;
+            let newer = client.get_block_record_by_height(end).await?;
+            let results = client
+                .get_network_space_estimate(&older.header_hash, &newer.header_hash)
+                .await?
+                .space;
             match serde_json::to_string_pretty(&results) {
                 Ok(json) => {
                     info!("{json}");
@@ -962,6 +988,7 @@ pub async fn run_cli_with(mut cli: Cli) -> Result<(), Error> {
 #[cfg(test)]
 mod network_tests {
     use super::*;
+    use clap::Parser;
 
     #[test]
     fn inherited_network_must_agree_with_an_explicit_subcommand_network() {

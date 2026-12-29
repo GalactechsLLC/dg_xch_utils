@@ -1,6 +1,7 @@
 use crate::compute::check_cancelled;
 use crate::vulkan_full::Context;
 use std::io::{Error, ErrorKind};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -11,6 +12,26 @@ const SHARDS: usize = 5;
 const SHARD_ENTRIES: usize = 1 << 26;
 const PASSES: usize = 7;
 const CONFIGURATION_BYTES: u64 = 32;
+
+const WIDE_SHADER: &str = concat!(
+    include_str!("vulkan_radix_wide.wgsl"),
+    "\n",
+    include_str!("vulkan_radix.wgsl"),
+    "\n",
+    include_str!("vulkan_radix_finish.wgsl")
+);
+const PAIR_SHADER: &str = concat!(
+    include_str!("vulkan_radix_pair.wgsl"),
+    "\n",
+    include_str!("vulkan_radix.wgsl")
+);
+
+// wgpu reports a conservative 4..64 range on Metal. The Metal kernels
+// validate the actual SIMD width before indexing the eight histograms.
+pub(crate) fn supports_subgroups(info: &wgpu::AdapterInfo) -> bool {
+    (32..=128).contains(&info.subgroup_max_size)
+        && (info.subgroup_min_size >= 32 || info.backend == wgpu::Backend::Metal)
+}
 
 fn dimensions(capacity: usize) -> Result<(usize, usize), Error> {
     if capacity > SHARDS * SHARD_ENTRIES {
@@ -23,10 +44,19 @@ fn dimensions(capacity: usize) -> Result<(usize, usize), Error> {
     Ok((blocks, blocks.div_ceil(PREFIX_ITEMS)))
 }
 
+// At k28 a dense row is exactly 1 MiB. Skew successive bins so that
+// neighboring lanes do not all hit the same memory partition.
+fn histogram_stride(blocks: usize) -> usize {
+    if blocks < 256 {
+        blocks.max(1)
+    } else {
+        blocks.next_multiple_of(512) + 257
+    }
+}
+
 pub(crate) fn scratch_bytes(capacity: usize) -> Result<u64, Error> {
     let (blocks, chunks) = dimensions(capacity)?;
-    let words = blocks
-        .max(1)
+    let words = histogram_stride(blocks)
         .checked_add(chunks.max(1))
         .and_then(|count| count.checked_add(1))
         .and_then(|count| count.checked_mul(BINS))
@@ -39,10 +69,20 @@ pub(crate) fn scratch_bytes(capacity: usize) -> Result<u64, Error> {
         .ok_or_else(|| Error::other("Vulkan radix metadata size overflow"))
 }
 
+#[derive(Clone, Copy)]
+struct SortFormat {
+    final_table: bool,
+    pairs: bool,
+    first_bit: u32,
+}
+
 pub(crate) struct Sorter {
     gpu: Arc<Context>,
     layout: wgpu::BindGroupLayout,
+    finish_keys: Option<wgpu::ComputePipeline>,
     histogram_pipeline: wgpu::ComputePipeline,
+    pair_histogram_pipeline: wgpu::ComputePipeline,
+    pair_scatter_pipeline: wgpu::ComputePipeline,
     chunks_pipeline: wgpu::ComputePipeline,
     totals_pipeline: wgpu::ComputePipeline,
     bins_pipeline: wgpu::ComputePipeline,
@@ -72,7 +112,7 @@ impl Sorter {
         }
         gpu.check()?;
         let (blocks, chunks) = dimensions(capacity)?;
-        let histogram_bytes = (blocks.max(1) * BINS * size_of::<u32>()) as u64;
+        let histogram_bytes = (histogram_stride(blocks) * BINS * size_of::<u32>()) as u64;
         if histogram_bytes > limits.max_storage_buffer_binding_size
             || histogram_bytes > limits.max_buffer_size
         {
@@ -113,28 +153,46 @@ impl Sorter {
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-        let shader = gpu
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("PoS2 subgroup radix shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("vulkan_radix.wgsl").into()),
-            });
-        let pipeline = |entry_point| {
+        let module = |source: &'static str| {
+            gpu.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("PoS2 subgroup radix shader"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                })
+        };
+        let shader = module(WIDE_SHADER);
+        let pairs = module(PAIR_SHADER);
+        let metal = gpu.device.adapter_info().backend == wgpu::Backend::Metal;
+        let pipeline = |module: &wgpu::ShaderModule, entry_point| {
             gpu.device
                 .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some(entry_point),
                     layout: Some(&pipeline_layout),
-                    module: &shader,
+                    module,
                     entry_point: Some(entry_point),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: if metal { &[("metal", 1.0)] } else { &[] },
+                        // Metal's implicit clear runs on a single lane. These
+                        // kernels initialize the shape flag and fill every
+                        // live histogram, scan and scatter slot cooperatively.
+                        zero_initialize_workgroup_memory: !metal,
+                    },
                     cache: None,
                 })
         };
-        let histogram_pipeline = pipeline("radix_histogram");
-        let chunks_pipeline = pipeline("radix_prefix_chunks");
-        let totals_pipeline = pipeline("radix_prefix_totals");
-        let bins_pipeline = pipeline("radix_prefix_bins");
-        let scatter_pipeline = pipeline("radix_scatter");
+        let finish_keys = metal.then(|| pipeline(&shader, "finish_keys"));
+        let histogram_pipeline = pipeline(&shader, "radix_histogram");
+        let chunks_pipeline = pipeline(&shader, "radix_prefix_chunks");
+        let totals_pipeline = pipeline(&shader, "radix_prefix_totals");
+        let bins_pipeline = pipeline(&shader, "radix_prefix_bins");
+        let scatter = if metal {
+            "radix_scatter_direct"
+        } else {
+            "radix_scatter"
+        };
+        let scatter_pipeline = pipeline(&shader, scatter);
+        let pair_histogram_pipeline = pipeline(&pairs, "radix_histogram");
+        let pair_scatter_pipeline = pipeline(&pairs, scatter);
         if let Some(error) = pollster::block_on(scope.pop()) {
             return Err(Error::other(format!("Vulkan radix shader: {error}")));
         }
@@ -168,7 +226,7 @@ impl Sorter {
         let bins = buffer(
             "PoS2 radix bucket prefixes",
             (BINS * 4) as u64,
-            wgpu::BufferUsages::STORAGE,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         );
         let errors = buffer(
             "PoS2 radix errors",
@@ -181,7 +239,10 @@ impl Sorter {
         Ok(Self {
             gpu,
             layout,
+            finish_keys,
             histogram_pipeline,
+            pair_histogram_pipeline,
+            pair_scatter_pipeline,
             chunks_pipeline,
             totals_pipeline,
             bins_pipeline,
@@ -223,11 +284,12 @@ impl Sorter {
         configuration: &wgpu::Buffer,
         input: &[wgpu::Buffer],
         output: &[wgpu::Buffer],
+        histogram: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         let entries: Vec<_> = std::iter::once(configuration)
             .chain(input)
             .chain(output)
-            .chain([&self.histogram, &self.sums, &self.bins, &self.errors])
+            .chain([histogram, &self.sums, &self.bins, &self.errors])
             .enumerate()
             .map(|(binding, buffer)| wgpu::BindGroupEntry {
                 binding: binding as u32,
@@ -265,7 +327,8 @@ impl Sorter {
         input: &mut Vec<wgpu::Buffer>,
         scratch: &mut Vec<wgpu::Buffer>,
         count: usize,
-        final_table: bool,
+        table: u32,
+        tile: Option<&wgpu::Buffer>,
         cancelled: &AtomicBool,
     ) -> Result<(), Error> {
         check_cancelled(cancelled)?;
@@ -280,19 +343,180 @@ impl Sorter {
         if count == 0 {
             return Ok(());
         }
+        let final_table = table == 3;
+        // Only generation and final fragments fit in two words. Partitioned
+        // sorts also need a full stride for tile copies and nonzero offsets.
+        let format = SortFormat {
+            final_table,
+            pairs: tile.is_none() && matches!(table, 0 | 3),
+            first_bit: 0,
+        };
+        let passes = if final_table { 7 } else { 4 };
+        let Some(tile) = tile else {
+            return self.passes(input, scratch, 0..count, format, 0..passes, cancelled);
+        };
+
+        // Distribute the host-visible table by the most significant digit.
+        // The match index is idle during sorting, so reuse its storage for
+        // one device-local partition at a time.
+        self.passes(
+            input,
+            scratch,
+            0..count,
+            format,
+            passes - 1..passes,
+            cancelled,
+        )?;
+        let bytes = self.gpu.read(&self.bins, 0, (BINS * 4) as u64, cancelled)?;
+        const PARTITIONS: usize = 16;
+        let mut starts = [0usize; PARTITIONS + 1];
+        starts[PARTITIONS] = count;
+        // Keys are 28 or 56 bits wide. For the latter, merge adjacent bins
+        // by their high nibble and include the low nibble in the local sort.
+        let step = if final_table { BINS / PARTITIONS } else { 1 };
+        let (prefixes, _) = bytes.as_chunks::<4>();
+        for (i, start) in starts[..PARTITIONS].iter_mut().enumerate() {
+            *start = u32::from_le_bytes(prefixes[i * step]) as usize;
+        }
+        if starts[0] != 0 || !starts.is_sorted() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "Vulkan radix partition bounds are invalid",
+            ));
+        }
+        let capacity = SHARD_ENTRIES.min((tile.size() / 16) as usize);
+        if starts.windows(2).any(|w| w[1] - w[0] > capacity) {
+            // A skewed table still fits the two original allocations.
+            return self.passes(input, scratch, 0..count, format, 0..passes, cancelled);
+        }
+        let mut temporary = scratch.clone();
+        temporary[0] = tile.clone();
+        for bounds in starts.windows(2) {
+            let [mut start, end] = [bounds[0], bounds[1]];
+            if start == end {
+                continue;
+            }
+            let digits = if final_table { 7 } else { 3 };
+            self.passes(
+                input,
+                &mut temporary,
+                start..end,
+                format,
+                0..digits,
+                cancelled,
+            )?;
+            // Both local sorts finish in the index buffer after an odd
+            // number of passes. A partition can straddle two input shards.
+            std::mem::swap(input, &mut temporary);
+            let mut encoder = self.gpu.encoder("PoS2 restore sorted partition");
+            while start < end {
+                let offset = start % SHARD_ENTRIES;
+                let len = (end - start).min(SHARD_ENTRIES - offset);
+                encoder.copy_buffer_to_buffer(
+                    tile,
+                    ((start - bounds[0]) * 16) as u64,
+                    &input[start / SHARD_ENTRIES],
+                    (offset * 16) as u64,
+                    (len * 16) as u64,
+                );
+                start += len;
+            }
+            self.gpu.queue.submit([encoder.finish()]);
+        }
+        self.gpu.check()
+    }
+
+    /// Group the three intermediate k28 tables by their full 28-bit match
+    /// keys. Equal keys may be permuted since matching visits every hit.
+    /// A false result leaves all rows in input for the regular stable sort.
+    pub(crate) fn try_sort_and_index(
+        &self,
+        input: &mut Vec<wgpu::Buffer>,
+        scratch: &mut Vec<wgpu::Buffer>,
+        count: usize,
+        table: u32,
+        index: &wgpu::Buffer,
+        cancelled: &AtomicBool,
+    ) -> Result<bool, Error> {
+        let Some(finish) = &self.finish_keys else {
+            return Ok(false);
+        };
+        if count == 0
+            || table >= 3
+            || self
+                .gpu
+                .device
+                .features()
+                .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+        {
+            return Ok(false);
+        }
+        check_cancelled(cancelled)?;
+        if count > self.capacity
+            || index.size() < crate::compact::resident::INDEX_BYTES
+            || !index.usage().contains(wgpu::BufferUsages::STORAGE)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Metal match table exceeds allocation",
+            ));
+        }
+        self.validate_shards(input, count)?;
+        self.validate_shards(scratch, count)?;
+
+        // Two stable passes on bits 12..28 put all rows for each local
+        // histogram together. The second pass restores the full row stride.
+        let format = SortFormat {
+            final_table: false,
+            pairs: table == 0,
+            first_bit: 12,
+        };
+        self.passes(input, scratch, 0..count, format, 0..2, cancelled)?;
+        // The second pass has the right count and zero source/destination
+        // offsets. The finishing kernel doesn't use its digit shift.
+        let bindings = self.bindings(&self.configurations[1], input, scratch, index);
+        let mut encoder = self.gpu.encoder("PoS2 local counting sort and match index");
+        self.dispatch(&mut encoder, finish, &bindings, 256, 256);
+        let flags = self.submit_sort(encoder, cancelled)?;
+        if flags == 16 {
+            // A very skewed partition exceeded the bounded per-group work.
+            // Scratch and the partial index are discarded by the fallback.
+            return Ok(false);
+        }
+        Self::check_flags(flags)?;
+        std::mem::swap(input, scratch);
+        Ok(true)
+    }
+
+    fn passes(
+        &self,
+        input: &mut Vec<wgpu::Buffer>,
+        scratch: &mut Vec<wgpu::Buffer>,
+        range: Range<usize>,
+        format: SortFormat,
+        digits: Range<usize>,
+        cancelled: &AtomicBool,
+    ) -> Result<(), Error> {
+        let (histogram, scatter) = if format.pairs {
+            (&self.pair_histogram_pipeline, &self.pair_scatter_pipeline)
+        } else {
+            (&self.histogram_pipeline, &self.scatter_pipeline)
+        };
+        let count = range.len();
         self.gpu.check()?;
         self.gpu.queue.write_buffer(&self.errors, 0, &[0; 4]);
         let (blocks, chunks) = dimensions(count)?;
         let height = (blocks as u32).div_ceil(65_535).max(1);
         let width = (blocks as u32).div_ceil(height);
-        let passes = if final_table { 7 } else { 4 };
         let mut encoder = self
             .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("PoS2 GPU-only radix sort"),
             });
-        for pass in 0..passes {
+        let mut source_start = range.start as u32;
+        let mut target_start = 0;
+        for pass in digits {
             check_cancelled(cancelled)?;
             let configuration = self
                 .configurations
@@ -302,23 +526,17 @@ impl Sorter {
                 count as u32,
                 blocks as u32,
                 chunks as u32,
-                pass as u32 * 8,
-                u32::from(final_table),
-                0,
-                0,
-                0,
+                format.first_bit + pass as u32 * 8,
+                u32::from(format.final_table),
+                source_start,
+                target_start,
+                histogram_stride(blocks) as u32,
             ];
             self.gpu
                 .queue
                 .write_buffer(configuration, 0, bytemuck::cast_slice(&values));
-            let bindings = self.bindings(configuration, input, scratch);
-            self.dispatch(
-                &mut encoder,
-                &self.histogram_pipeline,
-                &bindings,
-                width,
-                height,
-            );
+            let bindings = self.bindings(configuration, input, scratch, &self.histogram);
+            self.dispatch(&mut encoder, histogram, &bindings, width, height);
             self.dispatch(
                 &mut encoder,
                 &self.chunks_pipeline,
@@ -334,15 +552,18 @@ impl Sorter {
                 1,
             );
             self.dispatch(&mut encoder, &self.bins_pipeline, &bindings, 1, 1);
-            self.dispatch(
-                &mut encoder,
-                &self.scatter_pipeline,
-                &bindings,
-                width,
-                height,
-            );
+            self.dispatch(&mut encoder, scatter, &bindings, width, height);
             std::mem::swap(input, scratch);
+            std::mem::swap(&mut source_start, &mut target_start);
         }
+        Self::check_flags(self.submit_sort(encoder, cancelled)?)
+    }
+
+    fn submit_sort(
+        &self,
+        encoder: wgpu::CommandEncoder,
+        cancelled: &AtomicBool,
+    ) -> Result<u32, Error> {
         let submission = self.gpu.queue.submit([encoder.finish()]);
         self.gpu.wait(submission, cancelled)?;
         let bytes = self.gpu.read(&self.errors, 0, 4, cancelled)?;
@@ -351,13 +572,24 @@ impl Sorter {
             .and_then(|bytes| bytes.try_into().ok())
             .map(u32::from_le_bytes)
             .ok_or_else(|| Error::other("Vulkan radix status is truncated"))?;
+        check_cancelled(cancelled)?;
+        Ok(flags)
+    }
+
+    fn check_flags(flags: u32) -> Result<(), Error> {
+        if flags & 8 != 0 {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "GPU radix sort requires complete subgroups of 32, 64 or 128 lanes",
+            ));
+        }
         if flags != 0 {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 format!("Vulkan radix rejected data: flags={flags:#x}"),
             ));
         }
-        check_cancelled(cancelled)
+        Ok(())
     }
 }
 
@@ -368,7 +600,30 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     #[test]
+    fn only_metal_defers_the_minimum_subgroup_width_to_the_kernel() {
+        let mut info =
+            wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Metal);
+        info.subgroup_min_size = 4;
+        info.subgroup_max_size = 16;
+        assert!(!supports_subgroups(&info));
+        info.subgroup_max_size = 64;
+        assert!(supports_subgroups(&info));
+        info.backend = wgpu::Backend::Vulkan;
+        assert!(!supports_subgroups(&info));
+        info.subgroup_min_size = 32;
+        assert!(supports_subgroups(&info));
+        info.subgroup_max_size = 256;
+        assert!(!supports_subgroups(&info));
+    }
+
+    #[test]
     fn vulkan_radix_metadata_budget_is_bounded() {
+        let k28_blocks = (1 << 28) / ITEMS;
+        assert_eq!(histogram_stride(k28_blocks), k28_blocks + 257);
+        for blocks in [255, 256, 512, 513, k28_blocks, k28_blocks + 1] {
+            assert!(histogram_stride(blocks) >= blocks);
+            assert!(histogram_stride(blocks) <= histogram_stride(blocks + 1));
+        }
         assert_eq!(scratch_bytes(0).unwrap(), 3300);
         assert_eq!(scratch_bytes(1).unwrap(), scratch_bytes(1024).unwrap());
         assert_eq!(scratch_bytes(1025).unwrap(), 4324);
@@ -448,7 +703,7 @@ mod tests {
                     0,
                 ]),
             );
-            let bindings = sorter.bindings(configuration, &input, &scratch);
+            let bindings = sorter.bindings(configuration, &input, &scratch, &sorter.histogram);
             let mut encoder = gpu.encoder("radix bounded metadata carry test");
             sorter.dispatch(
                 &mut encoder,
@@ -477,6 +732,85 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires DGX_VULKAN_TEST_DEVICE on Metal and a 1 GiB match index"]
+    fn vulkan_radix_metal_groups_and_indexes_duplicate_keys() {
+        let ordinal = std::env::var("DGX_VULKAN_TEST_DEVICE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let gpu = Context::new(ordinal).unwrap().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let index = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Metal test index"),
+            size: crate::compact::resident::INDEX_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let capacity = 16_385;
+        let mut sorter = Sorter::new(gpu.clone(), capacity).unwrap();
+        let mut input = allocate_entries(&gpu, capacity, "grouping input").unwrap();
+        let mut scratch = allocate_entries(&gpu, capacity, "grouping scratch").unwrap();
+        let last = (1u32 << 28) - 1;
+        for table in [0, 1, 2] {
+            let keys = [last, 4096, 0, 4095, 3 << 22, 4096, last - 1, last, 0];
+            let mut rows: Vec<[u32; 4]> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, &key)| [i as u32, table * 13, key, if table == 2 { 17 } else { 0 }])
+                .collect();
+            gpu.queue
+                .write_buffer(&input[0], 0, bytemuck::cast_slice(&rows));
+            assert!(
+                sorter
+                    .try_sort_and_index(
+                        &mut input,
+                        &mut scratch,
+                        rows.len(),
+                        table,
+                        &index,
+                        &cancelled
+                    )
+                    .unwrap()
+            );
+            let bytes = gpu
+                .read(&input[0], 0, (rows.len() * 16) as u64, &cancelled)
+                .unwrap();
+            let mut actual = bytemuck::cast_slice::<_, [u32; 4]>(&bytes).to_vec();
+            assert!(actual.is_sorted_by_key(|r| r[2]));
+            rows.sort_unstable();
+            actual.sort_unstable();
+            assert_eq!(actual, rows);
+            // Check empty intervals, both ends of each run and the sentinel.
+            for key in keys.into_iter().chain([1 << 20, last - 10]) {
+                let bytes = gpu.read(&index, u64::from(key) * 4, 8, &cancelled).unwrap();
+                let expected = [
+                    keys.iter().filter(|&&k| k < key).count() as u32,
+                    keys.iter().filter(|&&k| k <= key).count() as u32,
+                ];
+                assert_eq!(bytemuck::cast_slice::<_, u32>(&bytes), expected);
+            }
+        }
+        // The skew guard must leave the source usable by the standard path.
+        let mut skewed: Vec<_> = (0..capacity as u32).map(|i| [i, 0, i % 97, 0]).collect();
+        gpu.queue
+            .write_buffer(&input[0], 0, bytemuck::cast_slice(&skewed));
+        assert!(
+            !sorter
+                .try_sort_and_index(&mut input, &mut scratch, capacity, 1, &index, &cancelled)
+                .unwrap()
+        );
+        sorter
+            .sort(&mut input, &mut scratch, capacity, 1, None, &cancelled)
+            .unwrap();
+        skewed.sort_by_key(|row| row[2]);
+        let bytes = gpu
+            .read(&input[0], 0, (capacity * 16) as u64, &cancelled)
+            .unwrap();
+        assert_eq!(bytemuck::cast_slice::<_, [u32; 4]>(&bytes), skewed);
+    }
+
     #[test]
     #[ignore = "requires an explicit DGX_VULKAN_TEST_DEVICE with subgroup plotting support"]
     fn vulkan_radix_matches_stable_cpu_sort_and_validates_inputs() {
@@ -490,10 +824,13 @@ mod tests {
         let maximum = 1_048_593;
         let mut sorter = Sorter::new(gpu.clone(), maximum).unwrap();
         let cancelled = AtomicBool::new(false);
+        let tile = allocate_entries(&gpu, maximum, "radix partition scratch").unwrap();
+        let small_tile = allocate_entries(&gpu, 1, "radix skew fallback").unwrap();
         for count in [
             0, 1, 31, 33, 63, 65, 127, 129, 257, 1023, 1024, 1025, 65_537, maximum,
         ] {
-            for final_table in [false, true] {
+            for table in [0, 1, 3] {
+                let final_table = table == 3;
                 let values: Vec<[u32; 4]> = (0..count)
                     .map(|index| {
                         let state = (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -517,22 +854,37 @@ mod tests {
                 } else {
                     expected.sort_by_key(|entry| entry[2]);
                 }
-                let mut input = allocate_entries(&gpu, count, "radix test input").unwrap();
-                let mut scratch = allocate_entries(&gpu, count, "radix test scratch").unwrap();
-                if count != 0 {
-                    gpu.queue
-                        .write_buffer(&input[0], 0, bytemuck::cast_slice(&values));
-                }
-                sorter
-                    .sort(&mut input, &mut scratch, count, final_table, &cancelled)
-                    .unwrap();
-                if count != 0 {
-                    let bytes = gpu
-                        .read(&input[0], 0, (count * 16) as u64, &cancelled)
+                for scratch_tile in [Some(&tile[0]), Some(&small_tile[0]), None] {
+                    if scratch_tile.is_none() && final_table {
+                        // Only the fragment survives compact final sorting.
+                        for row in &mut expected {
+                            row[2] = 0;
+                        }
+                    }
+                    let mut input = allocate_entries(&gpu, count, "radix test input").unwrap();
+                    let mut scratch = allocate_entries(&gpu, count, "radix test scratch").unwrap();
+                    if count != 0 {
+                        gpu.queue
+                            .write_buffer(&input[0], 0, bytemuck::cast_slice(&values));
+                    }
+                    sorter
+                        .sort(
+                            &mut input,
+                            &mut scratch,
+                            count,
+                            table,
+                            scratch_tile,
+                            &cancelled,
+                        )
                         .unwrap();
-                    let actual: Vec<[u32; 4]> =
-                        bytemuck::cast_slice::<u8, [u32; 4]>(&bytes).to_vec();
-                    assert_eq!(actual, expected, "count={count}, final={final_table}");
+                    if count != 0 {
+                        let bytes = gpu
+                            .read(&input[0], 0, (count * 16) as u64, &cancelled)
+                            .unwrap();
+                        let actual: Vec<[u32; 4]> =
+                            bytemuck::cast_slice::<u8, [u32; 4]>(&bytes).to_vec();
+                        assert_eq!(actual, expected, "count={count}, table={table}");
+                    }
                 }
             }
         }
@@ -540,7 +892,7 @@ mod tests {
         let mut scratch = allocate_entries(&gpu, 2, "radix invalid scratch").unwrap();
         assert_eq!(
             sorter
-                .sort(&mut input, &mut scratch, 3, false, &cancelled)
+                .sort(&mut input, &mut scratch, 3, 1, None, &cancelled)
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidInput
@@ -548,7 +900,7 @@ mod tests {
         let mut small = Sorter::new(gpu.clone(), 1).unwrap();
         assert_eq!(
             small
-                .sort(&mut input, &mut scratch, 2, false, &cancelled)
+                .sort(&mut input, &mut scratch, 2, 1, None, &cancelled)
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidInput
@@ -556,18 +908,22 @@ mod tests {
         cancelled.store(true, Ordering::Relaxed);
         assert_eq!(
             sorter
-                .sort(&mut input, &mut scratch, 2, false, &cancelled)
+                .sort(&mut input, &mut scratch, 2, 1, None, &cancelled)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Interrupted
         );
         cancelled.store(false, Ordering::Relaxed);
-        for (invalid, final_table) in [([0u32, 0, 1 << 28, 0], false), ([0, 1 << 24, 0, 0], true)] {
+        for (invalid, table) in [
+            ([0u32, 0, 1 << 28, 0], 0),
+            ([0u32, 0, 1 << 28, 0], 1),
+            ([0, 1 << 24, 0, 0], 3),
+        ] {
             gpu.queue
                 .write_buffer(&input[0], 0, bytemuck::cast_slice(&[invalid; 2]));
             assert_eq!(
                 sorter
-                    .sort(&mut input, &mut scratch, 2, final_table, &cancelled)
+                    .sort(&mut input, &mut scratch, 2, table, None, &cancelled)
                     .unwrap_err()
                     .kind(),
                 ErrorKind::InvalidData

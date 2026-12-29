@@ -9,12 +9,15 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
+default = ["aws-lc"]
+aws-lc = ["dg_xch_pos1/aws-lc"]
+ring = ["dg_xch_pos1/ring"]
 cuda = ["dg_xch_pos1/cuda"]
 vulkan = ["dg_xch_pos1/vulkan"]
 
 [dependencies]
 dg_xch_core = { workspace = true }
-dg_xch_pos1 = { path = "pos1", version = "3.0.0" }
+dg_xch_pos1 = { path = "pos1", version = "3.0.0", default-features = false }
 dg_xch_pos2 = { path = "pos2", version = "3.0.0" }
 dg_xch_pos_common = { path = "pos_common", version = "3.0.0" }
 log = "0.4.29"

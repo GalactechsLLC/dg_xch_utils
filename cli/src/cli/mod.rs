@@ -42,17 +42,24 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum RootCommands {
+    #[command(about = "Create, inspect, accept or cancel XCH/CAT2/NFT1 offers")]
+    Offers(crate::offers::OfferArgs),
     #[command(about = "Set up local configuration, storage and TLS before starting services")]
     Init(crate::setup::InitArgs),
     #[command(about = "Open the native desktop")]
     Gui(crate::setup::ServiceArgs),
     #[command(about = "Run the integrated farmer and harvester")]
+    #[command(disable_help_flag = true)]
     Farmer(crate::setup::ServiceArgs),
     #[command(about = "Run the plotter independently of node sync")]
+    #[command(disable_help_flag = true)]
     Plotter(crate::setup::ServiceArgs),
+    #[command(disable_help_flag = true)]
     Timelord(crate::setup::ServiceArgs),
+    #[command(disable_help_flag = true)]
     Introducer(crate::setup::ServiceArgs),
     #[command(about = "Run the reference pool (pooling v2 requires explicit experimental opt-in)")]
+    #[command(disable_help_flag = true)]
     Pool(crate::setup::ServiceArgs),
     Simulator(crate::setup::ServiceArgs),
     #[command(about = "Initialize or inspect a chain without creating blocks")]
@@ -64,6 +71,8 @@ pub enum RootCommands {
     )]
     #[cfg(feature = "full-node")]
     FullNode(Box<FullNodeArgs>),
+    #[command(about = "Continuously crawl Chia peers and serve a dashboard and Prometheus metrics")]
+    Crawler(Box<crate::crawler::CrawlerArgs>),
     //START OF FULLNODE API
     #[command(about = "Get the current BlockchainState", long_about = None)]
     PrintPlottingInfo {

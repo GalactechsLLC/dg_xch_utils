@@ -55,18 +55,27 @@ pub trait PoolClient {
     async fn get_pool_info(&self, pool_url: &str) -> Result<GetPoolInfoResponse, PoolError>;
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct DefaultPoolClient {
     pub client: Client,
     pub(super) v2_accounts: HashMap<Bytes32, super::pool_v2::V2Account>,
 }
+impl Default for DefaultPoolClient {
+    fn default() -> Self {
+        Self {
+            client: crate::http::default_client(),
+            v2_accounts: HashMap::new(),
+        }
+    }
+}
+
 impl DefaultPoolClient {
     pub fn new() -> Result<Self, Error> {
         Self::with_ca_certificates(&[])
     }
 
     pub fn with_ca_certificates(certificates: &[Vec<u8>]) -> Result<Self, Error> {
-        let mut builder = Client::builder()
+        let mut builder = crate::http::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(30));
         for certificate in certificates {
@@ -399,5 +408,40 @@ pub async fn create_pool_login_parts(
             auth_token: current_auth_token,
             aggregate_signature: hex::encode(aggregate_signature.to_signature().to_bytes()),
         })
+    }
+}
+
+/// Validate signed pool requests before transmitting them to a remote origin.
+pub fn validate_pool_url(base: &str) -> Result<reqwest::Url, Error> {
+    let url = reqwest::Url::parse(base).map_err(|_| Error::other("invalid pool URL"))?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::other(
+            "pool requires an HTTPS URL without credentials, query or fragment",
+        ));
+    }
+    Ok(url)
+}
+
+impl DefaultPoolClient {
+    pub async fn browser_login<T: Serialize + Debug>(
+        &self,
+        base: &str,
+        request: T,
+    ) -> Result<dg_xch_core::protocols::pool_web::BrowserTicket, PoolError> {
+        validate_pool_url(base)?;
+        send_request(
+            self.client
+                .post(format!("{}/web/login", base.trim_end_matches('/'))),
+            "web/login",
+            &None::<HashMap<String, String>>,
+            RequestMode::Json(request),
+        )
+        .await
     }
 }

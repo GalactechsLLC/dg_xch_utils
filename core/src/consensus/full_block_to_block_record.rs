@@ -20,6 +20,20 @@ pub fn header_block_to_sub_block_record(
     ses: Option<SubEpochSummary>,
 ) -> Result<BlockRecord, Error> {
     let rcb = &block.reward_chain_block;
+    let mut proof_rules = constants.proof_rules_at_height(rcb.height);
+    if let Some(activation) = constants.chia_hf2_activation_height {
+        // Only around the migration can the inclusion height cross the fork before its SP.
+        // The validated foliage retains the exact reward digest even on a sparse header chain.
+        if rcb.proof_of_space.version == 1
+            && rcb.header_mmr_root.is_none()
+            && rcb.height >= activation
+            && rcb.height < activation.saturating_add(constants.sub_epoch_blocks)
+            && activation != 0
+            && rcb.hash()? == block.foliage.reward_block_hash
+        {
+            proof_rules = constants.proof_rules_at_height(activation - 1);
+        }
+    }
     let cbi = ChallengeBlockInfo {
         proof_of_space: rcb.proof_of_space.clone(),
         challenge_chain_sp_vdf: rcb.challenge_chain_sp_vdf,
@@ -72,8 +86,8 @@ pub fn header_block_to_sub_block_record(
         signage_point_index: rcb.signage_point_index,
         challenge_vdf_output: rcb.challenge_chain_ip_vdf.output,
         infused_challenge_vdf_output: icc_output,
-        reward_infusion_new_challenge: rcb.hash()?,
-        challenge_block_info_hash: cbi.hash()?,
+        reward_infusion_new_challenge: rcb.hash_for_constants(&proof_rules)?,
+        challenge_block_info_hash: cbi.hash_for_constants(&proof_rules)?,
         sub_slot_iters,
         pool_puzzle_hash: block.foliage.foliage_block_data.pool_target.puzzle_hash,
         farmer_puzzle_hash: block.foliage.foliage_block_data.farmer_reward_puzzle_hash,

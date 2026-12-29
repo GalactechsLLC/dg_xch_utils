@@ -1,4 +1,4 @@
-use crate::plots::PlotKeys;
+use crate::plots::{PlotKeys, PlotSigning};
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::traits::SizedBytes;
 use dg_xch_plotter::reader::PlotReader;
@@ -16,34 +16,38 @@ use std::sync::atomic::AtomicBool;
 /// later runs. The id and the filename both come from `(campaign_seed, plot_index)`, so a second
 /// run of the same campaign finds its plots already on disk.
 #[derive(Debug, Clone)]
-pub struct PlotSet {
+pub struct PlotSet<K = PlotKeys> {
     pub dir: PathBuf,
     pub k: u8,
     pub strength: u8,
     pub testnet: bool,
-    pub plots: Vec<Plot>,
+    pub plots: Vec<Plot<K>>,
 }
 
 #[derive(Debug, Clone)]
-pub struct Plot {
+pub struct Plot<K = PlotKeys> {
     pub path: PathBuf,
     pub plot_id: Bytes32,
-    pub keys: PlotKeys,
+    pub keys: K,
     /// False when the plot was already on disk and was reused.
     pub created: bool,
 }
 
-/// The 128 byte pool-public-key memo a plot carries: pool key, farmer key, then the master secret
-/// the local key derives from.
-fn memo(keys: &PlotKeys) -> Vec<u8> {
-    let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(&keys.pool_public_key.bytes());
-    out.extend_from_slice(&keys.farmer.sk_to_pk().to_bytes());
-    out.extend_from_slice(&keys.master.to_bytes());
-    out
-}
-
 impl PlotSet {
+    /// Use the same plot identity and format as the chain being simulated.
+    pub fn setup_for_constants(
+        dir: &Path,
+        campaign_seed: u64,
+        count: u32,
+        strength: u8,
+        constants: &dg_xch_core::consensus::constants::ConsensusConstants,
+    ) -> Result<Self, Error> {
+        let keys = (0..count)
+            .map(|index| PlotKeys::derive(campaign_seed, index))
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::setup_keys_for_constants(dir, keys, strength, constants)
+    }
+
     /// Create or reuse `count` plots under `dir`.
     pub fn setup(
         dir: &Path,
@@ -53,19 +57,77 @@ impl PlotSet {
         strength: u8,
         testnet: bool,
     ) -> Result<Self, Error> {
+        let keys = (0..count)
+            .map(|index| PlotKeys::derive(campaign_seed, index))
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::setup_keys(dir, keys, k, strength, testnet)
+    }
+}
+
+impl<K: PlotSigning> PlotSet<K> {
+    pub fn setup_keys_for_constants(
+        dir: &Path,
+        keys: Vec<K>,
+        strength: u8,
+        constants: &dg_xch_core::consensus::constants::ConsensusConstants,
+    ) -> Result<Self, Error> {
+        let create = |keys| {
+            Self::setup_keys(
+                dir,
+                keys,
+                constants.plot_size_v2,
+                strength,
+                constants.is_testnet,
+            )
+        };
+        if !constants.uses_chia_hf2() {
+            return create(keys);
+        }
+        let grouped_keys = keys
+            .iter()
+            .cloned()
+            .map(PlotSigning::with_group_format)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut grouped = create(grouped_keys)?;
+        if constants.uses_chia_pos2_at(0) {
+            return Ok(grouped);
+        }
+        let mut legacy = create(keys)?;
+        legacy.plots.append(&mut grouped.plots);
+        Ok(legacy)
+    }
+
+    pub fn setup_keys(
+        dir: &Path,
+        keys: Vec<K>,
+        k: u8,
+        strength: u8,
+        testnet: bool,
+    ) -> Result<Self, Error> {
         std::fs::create_dir_all(dir)?;
-        let mut plots = Vec::with_capacity(count as usize);
-        for index in 0..count {
-            let keys = PlotKeys::derive(campaign_seed, index)?;
-            let plot_index = u16::try_from(index).unwrap_or(u16::MAX);
+        let mut plots = Vec::with_capacity(keys.len());
+        for (index, keys) in keys.into_iter().enumerate() {
+            let group = keys.group_id(strength);
+            let plot_index = if group.is_some() {
+                0
+            } else {
+                u16::try_from(index).map_err(|_| Error::other("plot index exceeds u16"))?
+            };
             // The id a v2 proof will derive from its fields; created under anything else, the plot
             // would farm proofs no verifier accepts.
             let plot_id = keys.plot_id(strength, plot_index, 0);
-            let path = dir.join(Self::file_name(k, strength, testnet, plot_id));
+            let mut path = dir.join(Self::file_name(k, strength, testnet, plot_id));
+            if group.is_some() {
+                path.set_extension("gplot");
+            }
             let existed = path.exists();
             if !existed {
                 let cancelled = AtomicBool::new(false);
-                let params = ProofParams::new(plot_id, k, strength, testnet)?;
+                let params = if let Some(group) = group {
+                    ProofParams::for_group(group, plot_index, 0, k, strength)?
+                } else {
+                    ProofParams::new(plot_id, k, strength, testnet)?
+                };
                 let native = CompactPlot::build(params, PlotLimits::default(), &cancelled)?;
                 let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
                 dg_xch_plotter::format::write_compact(
@@ -73,7 +135,7 @@ impl PlotSet {
                     &native,
                     plot_index,
                     0,
-                    &memo(&keys),
+                    &keys.memo(),
                     &cancelled,
                 )?;
                 temporary.as_file().sync_all()?;
@@ -111,21 +173,35 @@ impl PlotSet {
         challenge: Bytes32,
     ) -> Result<Vec<(usize, Chain)>, Error> {
         let mut found = Vec::new();
-        for (index, plot) in self.plots.iter().enumerate() {
-            let mut prover =
-                PlotReader::open(&plot.path, self.testnet, PlotLimits::default().memory_bytes)?;
-            for quality in prover.qualities(
-                challenge,
-                SearchLimits {
-                    max_hashes: 1_000_000_000,
-                    max_results: 4096,
-                },
-                &AtomicBool::new(false),
-            )? {
+        for index in 0..self.plots.len() {
+            for quality in self.qualities_for_plot(index, challenge)? {
                 found.push((index, quality));
             }
         }
         Ok(found)
+    }
+
+    /// Search only the selected plot. A signage point derives a different challenge for each plot,
+    /// so farming that challenge does not require reading the rest of the plot set.
+    pub fn qualities_for_plot(
+        &self,
+        plot_index: usize,
+        challenge: Bytes32,
+    ) -> Result<Vec<Chain>, Error> {
+        let plot = self
+            .plots
+            .get(plot_index)
+            .ok_or_else(|| Error::other("invalid plot index"))?;
+        let mut prover =
+            PlotReader::open(&plot.path, self.testnet, PlotLimits::default().memory_bytes)?;
+        prover.qualities(
+            challenge,
+            SearchLimits {
+                max_hashes: 1_000_000_000,
+                max_results: 4096,
+            },
+            &AtomicBool::new(false),
+        )
     }
 
     /// Expand a quality chain into a full proof, in the packed form a block carries.

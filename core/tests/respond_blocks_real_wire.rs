@@ -99,3 +99,38 @@ fn appended_real_wire_preserves_prefix_and_protocol_versions() {
         assert_eq!(&bytes[17..], RAW);
     }
 }
+
+#[test]
+fn beta_block_generator_and_mmr_fields_match_chia_rs_0_56_1() {
+    use dg_xch_core::blockchain::sized_bytes::Bytes32;
+    use dg_xch_core::clvm::program::SerializedProgram;
+    let mut block = decode().blocks.remove(0);
+    block.reward_chain_block.header_mmr_root = Some(Bytes32::const_new([77; 32]));
+    block.transactions_generator = None;
+    block.transactions_generator_ref_list.clear();
+    block.version = 1;
+    let protocol = ChiaProtocolVersion::default();
+    // sha256(bytes(chia_rs_block.replace(...))) from the tagged beta's Rust wheel.
+    for (payload, expected) in [
+        (
+            None,
+            "918576c0ea6bc47ee744bc71720cdc16007cf829908c8757eaa417f6bcbcbbe8",
+        ),
+        (
+            Some(&[0x80][..]),
+            "7c0aab60f0fbe8f7c8441fe047bda226f9b00de2aa4fc1536c04e4431688d910",
+        ),
+        (
+            Some(&[0xfe, 1, 2][..]),
+            "253b71767be6cd3d7947389e41d9aafa42e9a162e7e779e429322f7d25737378",
+        ),
+    ] {
+        block.transactions_generator_buffer = payload.map(SerializedProgram::from_bytes);
+        let bytes = block.to_bytes(protocol).unwrap();
+        assert_eq!(hex::encode(dg_xch_core::utils::hash_256(&bytes)), expected);
+        assert_eq!(
+            FullBlock::from_bytes_exact(&bytes, protocol).unwrap(),
+            block
+        );
+    }
+}

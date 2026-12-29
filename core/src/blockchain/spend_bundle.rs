@@ -2,12 +2,16 @@ use crate::blockchain::coin::Coin;
 use crate::blockchain::coin_spend::CoinSpend;
 use crate::blockchain::condition_with_args::ConditionWithArgs;
 #[cfg(feature = "bls")]
+use crate::blockchain::condition_with_args::conditions_without_remark_arguments;
+#[cfg(feature = "bls")]
 use crate::blockchain::condition_with_args::{Message, MessageArgs};
 #[cfg(feature = "bls")]
 use crate::blockchain::sized_bytes::Bytes48;
 use crate::blockchain::sized_bytes::{Bytes32, Bytes96};
 #[cfg(feature = "bls")]
-use crate::blockchain::utils::{pkm_pairs_for_conditions, verify_agg_sig_unsafe_message};
+use crate::blockchain::utils::{
+    AggSigAmountEncoding, pkm_pairs_for_conditions_with_encoding, verify_agg_sig_unsafe_message,
+};
 #[cfg(feature = "bls")]
 use crate::clvm::bls_bindings;
 #[cfg(feature = "bls")]
@@ -26,8 +30,6 @@ use crate::consensus::constants::{ConsensusConstants, MAINNET};
 use crate::consensus::{AGG_SIG_COST, CREATE_COIN_COST};
 #[cfg(feature = "bls")]
 use crate::errors::ClvmError;
-#[cfg(feature = "bls")]
-use crate::formatting::u64_to_bytes;
 #[cfg(feature = "bls")]
 use crate::traits::SizedBytes;
 use crate::utils::hash_256;
@@ -96,6 +98,12 @@ struct ValidationState {
 pub struct SpendBundle {
     pub coin_spends: Vec<CoinSpend>,
     pub aggregated_signature: Bytes96,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::signatures::extension::AuthorizationExtension::is_none"
+    )]
+    #[chia_skip_sexp]
+    pub authorization: crate::signatures::extension::AuthorizationExtension,
 }
 
 impl Default for SpendBundle {
@@ -113,6 +121,11 @@ impl SpendBundle {
         let mut coin_spends = vec![];
         let mut signatures = vec![];
         for bundle in bundles {
+            if !bundle.authorization.is_none() {
+                return Err(Error::other(
+                    "Falcon witnesses require occurrence-aware block assembly",
+                ));
+            }
             coin_spends.extend(bundle.coin_spends);
             signatures.push(bundle.aggregated_signature.try_into()?);
         }
@@ -125,6 +138,7 @@ impl SpendBundle {
                 .into()
         };
         Ok(SpendBundle {
+            authorization: Default::default(),
             coin_spends,
             aggregated_signature,
         })
@@ -135,6 +149,7 @@ impl SpendBundle {
         let mut sig = [0u8; 96];
         sig[0] = 0xc0; // compressed + infinity flag
         SpendBundle {
+            authorization: Default::default(),
             coin_spends: vec![],
             aggregated_signature: sig.into(),
         }
@@ -152,7 +167,18 @@ impl SpendBundle {
 
     pub fn additions(&self) -> Result<Vec<Coin>, Error> {
         self.coin_spends.iter().try_fold(vec![], |mut prev, cur| {
-            prev.extend(cur.additions()?);
+            let flags = if !self.authorization.is_none() {
+                crate::clvm::falcon_ops::ENABLE_FALCON_OPS
+            } else {
+                0
+            };
+            prev.extend(crate::blockchain::utils::additions_for_solution_with_flags(
+                cur.coin.name(),
+                &cur.puzzle_reveal.to_program()?,
+                &cur.solution.to_program()?,
+                INFINITE_COST,
+                flags,
+            )?);
             Ok(prev)
         })
     }
@@ -195,9 +221,22 @@ impl SpendBundle {
 
     #[cfg(feature = "bls")]
     pub async fn sign<F, Fut>(
+        self,
+        key_function: F,
+        constants: Option<&ConsensusConstants>,
+    ) -> Result<Self, ClvmError>
+    where
+        F: Fn(&Bytes48) -> Fut,
+        Fut: Future<Output = Result<SecretKey, ClvmError>>,
+    {
+        self.sign_at_height(key_function, constants, 0).await
+    }
+    #[cfg(feature = "bls")]
+    pub async fn sign_at_height<F, Fut>(
         mut self,
         key_function: F,
         constants: Option<&ConsensusConstants>,
+        height: u32,
     ) -> Result<Self, ClvmError>
     where
         F: Fn(&Bytes48) -> Fut,
@@ -220,10 +259,11 @@ impl SpendBundle {
             //Get AGG_SIG conditions
             let conditions = conditions_for_solution(&reveal, &solution, max_cost)?.0;
             //Create signature
-            for (code, pk_bytes, msg) in pkm_pairs_for_conditions(
+            for (code, pk_bytes, msg) in pkm_pairs_for_conditions_with_encoding(
                 &conditions,
                 coin_spend.coin,
                 constants.agg_sig_me_additional_data.as_ref(),
+                AggSigAmountEncoding::at_height(constants, height),
             )? {
                 let pk = PublicKey::from_bytes(pk_bytes.as_ref()).map_err(|e| {
                     error!("Failed to Parse PublicKey: {:?}", e);
@@ -258,9 +298,22 @@ impl SpendBundle {
 
     #[cfg(feature = "bls")]
     pub async fn vault_sign<F, Fut>(
+        self,
+        sign_function: F,
+        constants: Option<&ConsensusConstants>,
+    ) -> Result<Self, ClvmError>
+    where
+        F: Fn(&Bytes48, &[u8]) -> Fut,
+        Fut: Future<Output = Result<Signature, ClvmError>>,
+    {
+        self.vault_sign_at_height(sign_function, constants, 0).await
+    }
+    #[cfg(feature = "bls")]
+    pub async fn vault_sign_at_height<F, Fut>(
         mut self,
         sign_function: F,
         constants: Option<&ConsensusConstants>,
+        height: u32,
     ) -> Result<Self, ClvmError>
     where
         F: Fn(&Bytes48, &[u8]) -> Fut,
@@ -283,10 +336,11 @@ impl SpendBundle {
             //Get AGG_SIG conditions
             let conditions = conditions_for_solution(&reveal, &solution, max_cost)?.0;
             //Create signature
-            for (code, pk_bytes, msg) in pkm_pairs_for_conditions(
+            for (code, pk_bytes, msg) in pkm_pairs_for_conditions_with_encoding(
                 &conditions,
                 coin_spend.coin,
                 constants.agg_sig_me_additional_data.as_ref(),
+                AggSigAmountEncoding::at_height(constants, height),
             )? {
                 let pk = PublicKey::from_bytes(pk_bytes.as_ref()).map_err(|e| {
                     error!("Failed to Parse PublicKey: {:?}", e);
@@ -324,7 +378,62 @@ impl SpendBundle {
         consensus_constants: &ConsensusConstants,
         print: bool,
     ) -> Result<Vec<ConditionWithArgs>, ClvmError> {
+        self.validate_at_height(max_cost, flags, consensus_constants, print, 0)
+    }
+    #[cfg(feature = "bls")]
+    pub fn validate_at_height(
+        &self,
+        max_cost: Option<u64>,
+        flags: u32,
+        consensus_constants: &ConsensusConstants,
+        print: bool,
+        height: u32,
+    ) -> Result<Vec<ConditionWithArgs>, ClvmError> {
         let mut max_cost = max_cost.unwrap_or(INFINITE_COST);
+        let falcon = !consensus_constants.signature_profile.is_bls();
+        let amount_encoding = AggSigAmountEncoding::at_height(consensus_constants, height);
+        if falcon {
+            use crate::consensus::block_generator::{
+                conditions_from_spend_bundle, validate_block_authorization,
+            };
+            use crate::signatures::falcon_condition::transaction_reference;
+            // Do not let caller-selected dialect flags change the conditions
+            // after the native authorization statement has been checked.
+            let allowed =
+                DISABLE_SIGNATURE_VALIDATION | NO_UNKNOWN_OPS | crate::clvm::utils::DISABLE_PRINTS;
+            if flags & !allowed != 0 {
+                return Err(ClvmError::InvalidSpendbundle(
+                    "unsupported Falcon offline validation flags".into(),
+                ));
+            }
+            let invalid = |error: String| ClvmError::InvalidSpendbundle(error);
+            let conditions = conditions_from_spend_bundle(self, height, consensus_constants)
+                .map_err(|e| invalid(format!("{e:?}")))?;
+            if conditions.cost > max_cost {
+                return Err(ClvmError::CostExceeded(max_cost, conditions.cost));
+            }
+            let auth = self
+                .authorization
+                .as_ref()
+                .ok_or_else(|| invalid("missing Falcon authorization".into()))?;
+            if auth.genesis != consensus_constants.genesis_challenge
+                || !auth.header.is_empty()
+                || self.aggregated_signature
+                    != transaction_reference(auth.genesis, &conditions.falcon_signatures)
+            {
+                return Err(invalid("Falcon authorization does not match bundle".into()));
+            }
+            if flags & DISABLE_SIGNATURE_VALIDATION == 0 {
+                validate_block_authorization(
+                    &conditions,
+                    &auth
+                        .transaction_witness()
+                        .map_err(|e| invalid(e.to_string()))?,
+                    consensus_constants,
+                )
+                .map_err(|e| invalid(format!("{e:?}")))?;
+            }
+        }
         let mut create_conditions = vec![];
         let mut state = ValidationState::default();
         let additional_data =
@@ -337,8 +446,17 @@ impl SpendBundle {
                     "Puzzle Hash does not match Puzzle Reveal for Spend".to_string(),
                 ))?;
             }
-            let (cost, output_conditions_program) =
-                reveal.run(max_cost, NO_UNKNOWN_OPS | flags, &solution)?;
+            let (cost, output_conditions_program) = reveal.run(
+                max_cost,
+                NO_UNKNOWN_OPS
+                    | flags
+                    | if falcon {
+                        crate::clvm::falcon_ops::ENABLE_FALCON_OPS
+                    } else {
+                        0
+                    },
+                &solution,
+            )?;
             state.total_cost += cost;
             state.total_removed += spend.coin.amount;
             if state.total_cost > max_cost {
@@ -347,8 +465,28 @@ impl SpendBundle {
             if !state.coins_spent.insert(spend.coin) {
                 Err(ClvmError::DoubleSpend(format!("{}", spend.coin.coin_id())))?;
             }
-            let conditions_with_args: Vec<ConditionWithArgs> =
-                output_conditions_program.sexp().try_into()?;
+            let conditions_with_args: Vec<ConditionWithArgs> = if falcon {
+                // Falcon signature conditions were parsed, costed and verified
+                // above. The remaining common conditions retain this helper's
+                // announcement, amount, fee and duplicate-output checks.
+                let common = output_conditions_program
+                    .sexp()
+                    .ref_list()
+                    .into_iter()
+                    .filter(|condition| {
+                        condition.ref_list().first().is_none_or(|op| {
+                            let code =
+                                crate::blockchain::condition_opcode::ConditionOpcode::from(*op)
+                                    as u8;
+                            !(43..=50).contains(&code)
+                        })
+                    })
+                    .map(|condition| condition.to_owned())
+                    .collect::<Vec<_>>();
+                conditions_without_remark_arguments(&crate::clvm::sexp::SExp::from(common))?
+            } else {
+                conditions_without_remark_arguments(output_conditions_program.sexp())?
+            };
             if print {
                 info!("Validating Spend of: {:?}", spend.coin);
                 info!("Reveal: {reveal}");
@@ -426,7 +564,7 @@ impl SpendBundle {
                         state.agg_sig_amounts.push((*public_key, *message));
                         if (flags & DISABLE_SIGNATURE_VALIDATION) == 0 {
                             let mut msg = message.data().to_vec();
-                            msg.extend(u64_to_bytes(spend.coin.amount));
+                            msg.extend(amount_encoding.encode(spend.coin.amount));
                             msg.extend(agg_sig_additional_data.bytes().as_ref());
                             state.pkm_pairs.push((*public_key, Message::new(msg)?));
                         }
@@ -439,7 +577,7 @@ impl SpendBundle {
                         if (flags & DISABLE_SIGNATURE_VALIDATION) == 0 {
                             let mut msg = message.data().to_vec();
                             msg.extend(spend.coin.puzzle_hash);
-                            msg.extend(u64_to_bytes(spend.coin.amount));
+                            msg.extend(amount_encoding.encode(spend.coin.amount));
                             msg.extend(agg_sig_additional_data.bytes().as_ref());
                             state.pkm_pairs.push((*public_key, Message::new(msg)?));
                         }
@@ -452,7 +590,7 @@ impl SpendBundle {
                         if (flags & DISABLE_SIGNATURE_VALIDATION) == 0 {
                             let mut msg = message.data().to_vec();
                             msg.extend(spend.coin.parent_coin_info);
-                            msg.extend(u64_to_bytes(spend.coin.amount));
+                            msg.extend(amount_encoding.encode(spend.coin.amount));
                             msg.extend(agg_sig_additional_data.bytes().as_ref());
                             state.pkm_pairs.push((*public_key, Message::new(msg)?));
                         }
@@ -705,7 +843,7 @@ impl SpendBundle {
                 state.output_conditions.push(condition_with_args);
             }
         }
-        if (flags & DISABLE_SIGNATURE_VALIDATION) == 0 {
+        if !falcon && (flags & DISABLE_SIGNATURE_VALIDATION) == 0 {
             let (keys, messages) = state.pkm_pairs.iter().fold(
                 (vec![], vec![]),
                 |(mut keys, mut messages), (key, msg)| {

@@ -4,13 +4,12 @@ use blst::BLST_ERROR;
 use blst::min_pk::{AggregateSignature, PublicKey, SecretKey, Signature};
 use dg_xch_clients::api::pool::PoolClient;
 use dg_xch_clients::websocket::oneshot;
-use dg_xch_core::blockchain::proof_of_space::{generate_plot_public_key, generate_taproot_sk};
 use dg_xch_core::blockchain::sized_bytes::{Bytes32, Bytes48};
 use dg_xch_core::clvm::bls_bindings::{sign, sign_prepend};
 use dg_xch_core::consensus::constants::ChiaNetwork::Mainnet;
 use dg_xch_core::consensus::constants::{CONSENSUS_CONSTANTS, ChiaNetwork, ConsensusConstants};
 use dg_xch_core::consensus::pot_iterations::{
-    calculate_iterations_quality_for_proof, calculate_sp_interval_iters,
+    calculate_iterations_quality_for_proof_at_height, calculate_sp_interval_iters,
 };
 use dg_xch_core::constants::AUG_SCHEME_DST;
 #[cfg(feature = "metrics")]
@@ -23,12 +22,13 @@ use dg_xch_core::protocols::harvester::{
     SigningDataKind,
 };
 use dg_xch_core::protocols::pool::{
-    PoolErrorCode, PostPartialPayload, PostPartialRequest, get_current_authentication_token,
+    PoolError, PoolErrorCode, PostPartialPayload, PostPartialRequest, PostPartialResponse,
+    get_current_authentication_token,
 };
 use dg_xch_core::protocols::{ChiaMessage, MessageHandler, PeerMap, ProtocolMessageTypes};
 use dg_xch_core::traits::SizedBytes;
 use dg_xch_core::utils::hash_256;
-use dg_xch_pos::verify_and_get_quality_string;
+use dg_xch_pos::verify_at_signage_point;
 use dg_xch_serialize::ChiaProtocolVersion;
 use dg_xch_serialize::ChiaSerialize;
 use hyper_tungstenite::tungstenite::Message;
@@ -70,60 +70,8 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> MessageHandler for NewProofO
             let protocol_version = *peer.protocol_version.read().await;
             let mut cursor = Cursor::new(msg.data.as_slice());
             let new_pos = NewProofOfSpace::from_bytes(&mut cursor, protocol_version)?;
-            if let Some(sps) = self.signage_points.read().await.get(&new_pos.sp_hash) {
-                let constants = CONSENSUS_CONSTANTS
-                    [ChiaNetwork::from_str(&self.config.network).unwrap_or(Mainnet) as usize];
-                for sp in sps {
-                    if let Some(qs) = verify_and_get_quality_string(
-                        &new_pos.proof,
-                        &constants,
-                        new_pos.challenge_hash,
-                        new_pos.sp_hash,
-                        sp.peak_height,
-                    ) {
-                        let required_iters = calculate_iterations_quality_for_proof(
-                            &constants,
-                            &new_pos.proof,
-                            qs,
-                            sp.difficulty,
-                            new_pos.sp_hash,
-                        );
-                        if required_iters
-                            < calculate_sp_interval_iters(&constants, sp.sub_slot_iters)?
-                        {
-                            self._handle_proof(
-                                sp,
-                                &qs,
-                                &new_pos,
-                                protocol_version,
-                                peer_id.clone(),
-                                peers.clone(),
-                            )
-                            .await?;
-                        }
-                        if new_pos.proof.pool_contract_puzzle_hash.is_some() {
-                            self.handle_partial(
-                                qs,
-                                &new_pos,
-                                &constants,
-                                protocol_version,
-                                peer_id.clone(),
-                                peers.clone(),
-                            )
-                            .await?;
-                        } else {
-                            debug!("Not a pooling proof of space");
-                        }
-                    } else {
-                        warn!("Invalid proof of space {new_pos:?}");
-                    }
-                }
-            } else {
-                warn!(
-                    "Received response for a signage point that we do not have {}",
-                    new_pos.sp_hash
-                );
-            }
+            self.handle_proof(&new_pos, protocol_version, peer_id, peers)
+                .await?;
         } else {
             warn!("Peer Not Found {peer_id:?}");
         }
@@ -132,6 +80,75 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> MessageHandler for NewProofO
 }
 
 impl<T: PoolClient + Sized + Sync + Send + 'static> NewProofOfSpaceHandle<T> {
+    pub(super) async fn handle_proof(
+        &self,
+        new_pos: &NewProofOfSpace,
+        protocol_version: ChiaProtocolVersion,
+        peer_id: Arc<Bytes32>,
+        peers: PeerMap,
+    ) -> Result<(), Error> {
+        // Network/signature work below must not retain the global signage-point guard.
+        let signage_points = self
+            .signage_points
+            .read()
+            .await
+            .get(&new_pos.sp_hash)
+            .cloned();
+        if let Some(sps) = signage_points {
+            let constants = CONSENSUS_CONSTANTS
+                [ChiaNetwork::from_str(&self.config.network).unwrap_or(Mainnet) as usize];
+            for sp in sps.iter().filter(|sp| {
+                sp.challenge_hash == new_pos.challenge_hash
+                    && sp.signage_point_index == new_pos.signage_point_index
+            }) {
+                if let Some(qs) = verify_at_signage_point(&new_pos.proof, &constants, sp) {
+                    let required_iters = calculate_iterations_quality_for_proof_at_height(
+                        &constants,
+                        &new_pos.proof,
+                        qs,
+                        sp.difficulty,
+                        new_pos.sp_hash,
+                        sp.last_tx_height,
+                    );
+                    if required_iters < calculate_sp_interval_iters(&constants, sp.sub_slot_iters)?
+                    {
+                        self._handle_proof(
+                            sp,
+                            &qs,
+                            new_pos,
+                            protocol_version,
+                            peer_id.clone(),
+                            peers.clone(),
+                        )
+                        .await?;
+                    }
+                    if new_pos.proof.pool_contract_puzzle_hash.is_some() {
+                        self.handle_partial(
+                            qs,
+                            new_pos,
+                            sp.last_tx_height,
+                            &constants,
+                            protocol_version,
+                            peer_id.clone(),
+                            peers.clone(),
+                        )
+                        .await?;
+                    } else {
+                        debug!("Not a pooling proof of space");
+                    }
+                } else {
+                    warn!("Invalid proof of space {new_pos:?}");
+                }
+            }
+        } else {
+            warn!(
+                "Received response for a signage point that we do not have {}",
+                new_pos.sp_hash
+            );
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn _handle_proof(
         &self,
@@ -194,23 +211,11 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> NewProofOfSpaceHandle<T> {
             message_data: sp_src_data,
             rc_block_unfinished: None,
         };
-        if self
-            .proofs_of_space
-            .read()
-            .await
-            .get(&new_pos.sp_hash)
-            .is_none()
-        {
-            self.proofs_of_space
-                .write()
-                .await
-                .insert(new_pos.sp_hash, vec![]);
-        }
         self.proofs_of_space
             .write()
             .await
-            .get_mut(&new_pos.sp_hash)
-            .expect("Should not happen, item created above")
+            .entry(new_pos.sp_hash)
+            .or_default()
             .push((new_pos.plot_identifier.clone(), new_pos.proof.clone()));
         self.cache_time
             .write()
@@ -226,7 +231,8 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> NewProofOfSpaceHandle<T> {
             },
         );
         self.cache_time.write().await.insert(*qs, Instant::now());
-        if let Some(p) = peers.read().await.get(&peer_id).cloned() {
+        let peer = peers.read().await.get(&peer_id).cloned();
+        if let Some(p) = peer {
             let _ = p
                 .websocket
                 .write()
@@ -246,11 +252,12 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> NewProofOfSpaceHandle<T> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn handle_partial(
         &self,
         qs: Bytes32,
         new_pos: &NewProofOfSpace,
+        last_tx_height: u32,
         constants: &ConsensusConstants,
         protocol_version: ChiaProtocolVersion,
         peer_id: Arc<Bytes32>,
@@ -294,12 +301,13 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> NewProofOfSpaceHandle<T> {
             .map(|v| v.current_difficulty)
         {
             (
-                calculate_iterations_quality_for_proof(
+                calculate_iterations_quality_for_proof_at_height(
                     constants,
                     &new_pos.proof,
                     qs,
                     pool_dif,
                     new_pos.sp_hash,
+                    last_tx_height,
                 ),
                 pool_dif,
             )
@@ -356,7 +364,8 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> NewProofOfSpaceHandle<T> {
             message_data: sp_src_data,
             rc_block_unfinished: None,
         };
-        if let Some(peer) = peers.read().await.get(&peer_id).cloned() {
+        let peer = peers.read().await.get(&peer_id).cloned();
+        if let Some(peer) = peer {
             let msg_id = Some(ONE_SHOT_COUNTER.fetch_add(1, Ordering::SeqCst));
             let respond_sigs: RespondSignatures = oneshot(
                 peer.websocket.clone(),
@@ -387,12 +396,17 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> NewProofOfSpaceHandle<T> {
             for sk in self.farmer_private_keys.values() {
                 let pk = sk.sk_to_pk();
                 if pk.to_bytes() == respond_sigs.farmer_pk.bytes() {
-                    let agg_pk = generate_plot_public_key(&local_pk, &pk, true)?;
+                    let (agg_pk, taproot) = new_pos.proof.signing_plot_keys(
+                        &constants.proof_rules_at_height(last_tx_height),
+                        &local_pk,
+                        &pk,
+                    )?;
                     if agg_pk.to_bytes() != new_pos.proof.plot_public_key.bytes() {
                         return Err(Error::new(ErrorKind::InvalidInput, "Key Mismatch"));
                     }
                     let sig_farmer = sign_prepend(sk, &to_sign, &agg_pk);
-                    let taproot_sk = generate_taproot_sk(&local_pk, &pk)?;
+                    let taproot_sk = taproot
+                        .ok_or_else(|| Error::other("pool partial requires a taproot key"))?;
                     let taproot_sig = sign_prepend(&taproot_sk, &to_sign, &agg_pk);
 
                     let p_sig = AggregateSignature::aggregate(
@@ -453,30 +467,31 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> NewProofOfSpaceHandle<T> {
                         .await
                         .get_mut(p2_singleton_puzzle_hash)
                     {
-                        v.points_found_since_start += pool_dif;
+                        v.points_found_since_start =
+                            v.points_found_since_start.saturating_add(pool_dif);
                         v.points_found_24h.push((Instant::now(), pool_dif));
                     }
                     debug!("POST /partial request {:?}", post_request);
-                    match self
+                    let response = self
                         .pool_client
                         .post_partial(
                             pool_url.as_str(),
                             post_request,
                             &Some(self.headers.as_ref().clone()),
                         )
-                        .await
-                    {
+                        .await;
+                    let result = {
+                        let mut pools = self.pool_state.write().await;
+                        response.and_then(|resp| {
+                            acknowledge_partial(
+                                pools.get_mut(p2_singleton_puzzle_hash),
+                                pool_dif,
+                                resp,
+                            )
+                        })
+                    };
+                    match result {
                         Ok(resp) => {
-                            if let Some(v) = self
-                                .pool_state
-                                .write()
-                                .await
-                                .get_mut(p2_singleton_puzzle_hash)
-                            {
-                                v.points_acknowledged_since_start += resp.new_difficulty;
-                                v.current_points += resp.new_difficulty;
-                                v.points_acknowledged_24h.push((Instant::now(), pool_dif));
-                            }
                             #[cfg(feature = "metrics")]
                             if let Some(r) = self.metrics.write().await.as_mut() {
                                 use std::time::Duration;
@@ -500,21 +515,13 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> NewProofOfSpaceHandle<T> {
                                                         < Duration::from_secs(60 * 60 * 24)
                                                 })
                                                 .map(|v| v.1)
-                                                .sum(),
+                                                .fold(0, u64::saturating_add),
                                         )
                                     }
                                 }
                             }
                             if pool_dif != resp.new_difficulty {
                                 info!("New Pool Difficulty: {:?} ", resp.new_difficulty);
-                                if let Some(v) = self
-                                    .pool_state
-                                    .write()
-                                    .await
-                                    .get_mut(p2_singleton_puzzle_hash)
-                                {
-                                    v.current_difficulty = Some(resp.new_difficulty);
-                                }
                             }
                             #[cfg(feature = "metrics")]
                             if let Some(r) = self.metrics.write().await.as_mut() {
@@ -543,10 +550,10 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> NewProofOfSpaceHandle<T> {
                             {
                                 v.pool_errors_24h.push((Instant::now(), format!("{e:?}")));
                             }
-                            if e.error_code == PoolErrorCode::ProofNotGoodEnough as u8 {
-                                error!(
-                                    "Partial not good enough, forcing pool farmer update to get our current difficulty."
-                                );
+                            if e.error_code == PoolErrorCode::ProofNotGoodEnough as u8
+                                || e.error_code == PoolErrorCode::InvalidDifficulty as u8
+                            {
+                                error!("Refreshing the current pool difficulty.");
                                 let _ = update_pool_farmer_info(
                                     self.pool_state.clone(),
                                     p2_singleton_puzzle_hash,
@@ -580,5 +587,56 @@ impl<T: PoolClient + Sized + Sync + Send + 'static> NewProofOfSpaceHandle<T> {
             warn!("No peer to sign partial");
         }
         Ok(())
+    }
+}
+
+fn acknowledge_partial(
+    pool: Option<&mut FarmerPoolState>,
+    submitted_difficulty: u64,
+    response: PostPartialResponse,
+) -> Result<PostPartialResponse, PoolError> {
+    if response.new_difficulty == 0 {
+        return Err(PoolError {
+            error_code: PoolErrorCode::InvalidDifficulty as u8,
+            error_message: "Pool returned zero difficulty".into(),
+        });
+    }
+    if let Some(pool) = pool {
+        pool.points_acknowledged_since_start = pool
+            .points_acknowledged_since_start
+            .saturating_add(submitted_difficulty);
+        pool.current_points = pool.current_points.saturating_add(submitted_difficulty);
+        pool.points_acknowledged_24h
+            .push((Instant::now(), submitted_difficulty));
+        pool.current_difficulty = Some(response.new_difficulty);
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_credits_submitted_difficulty_and_rejects_zero_without_changing_state() {
+        let mut pool = FarmerPoolState::default();
+        acknowledge_partial(
+            Some(&mut pool),
+            5,
+            PostPartialResponse { new_difficulty: 9 },
+        )
+        .unwrap();
+        let error = acknowledge_partial(
+            Some(&mut pool),
+            9,
+            PostPartialResponse { new_difficulty: 0 },
+        )
+        .unwrap_err();
+        assert_eq!(error.error_code, PoolErrorCode::InvalidDifficulty as u8);
+        assert_eq!(pool.current_difficulty, Some(9));
+        assert_eq!(pool.current_points, 5);
+        assert_eq!(pool.points_acknowledged_since_start, 5);
+        assert_eq!(pool.points_acknowledged_24h.len(), 1);
+        assert_eq!(pool.points_acknowledged_24h[0].1, 5);
     }
 }

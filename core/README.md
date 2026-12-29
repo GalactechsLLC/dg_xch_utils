@@ -11,7 +11,11 @@ From a neighboring workspace package:
 dg_xch_core = { path = "../core", default-features = false, features = ["bls"] }
 ```
 
-Use `blockchain` for chain types, `protocols` for wire messages, and `consensus::chain_definition::ChainSelection` for network selection. `ChainSelection::default()` selects Chia mainnet. Default Cargo features include BLS and PostgreSQL types; neither starts a service.
+This configuration provides CLVM, BLS and chain types without pulling in an async runtime or TLS. Use `blockchain` for chain types and `consensus::chain_definition::ChainSelection` for network selection. `ChainSelection::default()` selects Chia mainnet.
+
+The default features also enable PostgreSQL types and `network`. The latter provides wire protocols, async file and signal helpers, plot I/O, compute pools and TLS. Defaults use the AWS-LC provider. To use an existing TLS identity with ring, select `["bls", "network", "ring"]` with defaults disabled. Generating fresh RSA certificates requires `aws-lc`. If Cargo unifies both provider features, core's explicit provider selection uses AWS-LC.
+
+The optional `sqlx`, `postgres`, `mysql` and `sqlite` features retain SQLx's AWS-LC TLS backend, including when core defaults are disabled. Adding a SQL profile to `network,ring` brings both providers into the dependency graph. Applications using rustls's implicit config builders in that combination should install their chosen process-wide provider at startup.
 
 `ChiaNetwork::genesis_header_hash()` provides pinned wallet trust anchors for mainnet and testnet11. These are block header hashes, **not** the genesis challenge. The GUI uses them without trusting a hash supplied by its node.
 

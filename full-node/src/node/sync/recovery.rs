@@ -5,13 +5,19 @@ use super::*;
 mod tests;
 
 // The confirmed head the queue should rebase to = engine peak + 1, or the follow base when no peak yet.
-pub(super) async fn follow_head<S: BlockStore + CoinStore + Send + Sync + 'static>(
+// `None` when the peak could not be read: rebasing to the follow base then would restart the
+// queue from genesis under a populated chain.
+pub(in crate::node) async fn follow_head<S: BlockStore + CoinStore + Send + Sync + 'static>(
     node: &Arc<FullNode<S>>,
-) -> u32 {
-    match node.store.get_peak().await.ok().flatten() {
-        Some((_, h)) => h.saturating_add(1),
-        None if node.config.sync_from > 0 => node.config.sync_from.saturating_sub(63),
-        None => 0,
+) -> Option<u32> {
+    match node.store.get_peak().await {
+        Ok(Some((_, h))) => Some(h.saturating_add(1)),
+        Ok(None) if node.config.sync_from > 0 => Some(node.config.sync_from.saturating_sub(63)),
+        Ok(None) => Some(0),
+        Err(e) => {
+            warn!("could not read the chain peak; leaving the block queue where it is error={e}");
+            None
+        }
     }
 }
 
@@ -33,11 +39,12 @@ async fn recovery_source(
 }
 
 fn verified_seed_generator(
+    constants: &dg_xch_core::consensus::constants::ConsensusConstants,
     block: &FullBlock,
     height: u32,
 ) -> Option<(Bytes32, dg_xch_core::clvm::program::SerializedProgram)> {
     use dg_xch_core::consensus::block_generator::{
-        transactions_generator_root, transactions_info_hash,
+        BlockGeneratorFlags, transactions_generator_root_for_flags, transactions_info_hash,
     };
     use dg_xch_core::utils::hash_256;
     use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
@@ -47,13 +54,22 @@ fn verified_seed_generator(
     }
     let info = block.transactions_info.as_ref()?;
     let foliage = block.foliage_transaction_block.as_ref()?;
-    let generator = block.transactions_generator.as_ref()?;
+    let generator = block.generator_program()?;
     let version = ChiaProtocolVersion::default();
-    if transactions_generator_root(generator) != info.generator_root
+    if transactions_generator_root_for_flags(
+        generator,
+        &BlockGeneratorFlags::for_block_version(constants, height, block.version),
+        constants,
+    )
+    .ok()?
+        != info.generator_root
         || transactions_info_hash(info).ok()? != foliage.transactions_info_hash
         || Some(Bytes32::from(hash_256(foliage.to_bytes(version).ok()?)))
             != block.foliage.foliage_transaction_block_hash
-        || Bytes32::from(hash_256(block.reward_chain_block.to_bytes(version).ok()?))
+        || block
+            .reward_chain_block
+            .hash_for_constants(&constants.proof_rules_for_block_version(block.version))
+            .ok()?
             != block.foliage.reward_block_hash
     {
         return None;
@@ -87,7 +103,7 @@ async fn fetch_seed_refs<S: BlockStore + CoinStore + Send + Sync + 'static>(
                 };
                 let Some((header_hash, generator)) = fetched
                     .iter()
-                    .find_map(|block| verified_seed_generator(block, h))
+                    .find_map(|block| verified_seed_generator(&node.constants, block, h))
                 else {
                     warn!(
                         "recovery peer served no generator for ref block height={}",
@@ -112,7 +128,9 @@ async fn fetch_seed_refs<S: BlockStore + CoinStore + Send + Sync + 'static>(
                             witness.fetch_range(h, h).await.ok().is_some_and(|blocks| {
                                 blocks
                                     .iter()
-                                    .filter_map(|block| verified_seed_generator(block, h))
+                                    .filter_map(|block| {
+                                        verified_seed_generator(&node.constants, block, h)
+                                    })
                                     .any(|(hash, bytes)| hash == header_hash && bytes == generator)
                             });
                         if !corroborated {
@@ -125,7 +143,7 @@ async fn fetch_seed_refs<S: BlockStore + CoinStore + Send + Sync + 'static>(
                         continue;
                     }
                 }
-                info!(
+                debug!(
                     "fetched out-of-span generator ref for the consumer height={}",
                     h
                 );
@@ -150,8 +168,9 @@ async fn rebase_to_peak<S: BlockStore + CoinStore + Send + Sync + 'static>(
     queue: &Arc<BlockQueue>,
 ) {
     node.seed_ref_cache.lock().await.clear();
-    let head = follow_head(node).await;
-    queue.rebase(head);
+    if let Some(head) = follow_head(node).await {
+        queue.rebase(head);
+    }
 }
 
 // Service one consumer recovery request with the driver's peer (the peer-mediated half of recovery). Runs the
@@ -196,11 +215,12 @@ pub(super) async fn handle_recovery<S: BlockStore + CoinStore + Send + Sync + 's
                             "fork deeper than the backtrack cap; driving long sync base={} floor={}",
                             base, floor
                         );
-                        match node.bulk_sync(registry).await {
-                            Ok(Some((_, h))) => {
-                                info!("long sync landed after deep fork height={}", h)
-                            }
-                            Ok(None) => {}
+                        // Re-resolve the fork against confirmed state; never replace a full
+                        // chain with an unrelated recent-chain checkpoint during recovery.
+                        *node.long_sync_anchor.write().await = None;
+                        match node.ensure_long_sync_anchor(registry).await {
+                            Ok(true) => info!("long-sync fork anchor established after deep fork"),
+                            Ok(false) => {}
                             Err(e) => {
                                 warn!("deep-fork long sync failed, retry next window error={}", e)
                             }

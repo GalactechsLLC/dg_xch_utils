@@ -139,9 +139,7 @@ impl TxQueue {
         // Stable fpc-desc insert: after every entry with fpc >= the new one.
         let pos = lane
             .queue
-            .iter()
-            .position(|e| fee_per_cost_desc(e, &entry) == Ordering::Greater)
-            .unwrap_or(lane.queue.len());
+            .partition_point(|e| fee_per_cost_desc(e, &entry) != Ordering::Greater);
         lane.queue.insert(pos, entry);
         self.total_untrusted += 1;
         true

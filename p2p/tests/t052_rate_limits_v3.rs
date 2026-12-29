@@ -98,6 +98,7 @@ async fn responder_mirrors_v3_and_activates_after_configure_exchange() {
     let version = ChiaProtocolVersion::default();
 
     let reply = negotiate_v3(&client, version).await;
+    assert!(reply.capabilities.contains(&(6, "1".to_owned())));
     assert!(
         reply
             .capabilities
@@ -134,6 +135,93 @@ async fn responder_mirrors_v3_and_activates_after_configure_exchange() {
     .await;
     assert!(active, "the configure exchange completes v3 activation");
     assert_eq!(server.peers.read().await.len(), 1, "peer stays connected");
+}
+
+#[tokio::test]
+async fn post_fork_inbound_handshake_requires_enabled_hf2() {
+    struct PostFork;
+    #[async_trait]
+    impl FullNodeApi for PostFork {
+        async fn block_by_height(&self, _: u32) -> Option<Box<FullBlock>> {
+            None
+        }
+        async fn gossip_peers(&self) -> Vec<TimestampedPeerInfo> {
+            Vec::new()
+        }
+        async fn requires_hard_fork_2(&self) -> bool {
+            true
+        }
+    }
+
+    // The client completes a standard handshake before it exposes the stream.
+    // Put the server end back into its initial state to test admission.
+    let server = spawn_full_node(Arc::new(PostFork)).await;
+    let version = ChiaProtocolVersion::default();
+    for state in [None, Some("0"), Some("1")] {
+        let client = connect(server.port).await;
+        let peer = server.peers.read().await.values().next().cloned().unwrap();
+        *peer.node_type.write().await = NodeType::Unknown;
+        peer.capabilities.write().await.clear();
+        let mut capabilities = vec![(1, "1".to_owned())];
+        if let Some(value) = state {
+            capabilities.push((6, value.to_owned()));
+        }
+        let hello = Handshake {
+            network_id: "mainnet".to_owned(),
+            protocol_version: version.to_string(),
+            software_version: "test".to_owned(),
+            server_port: 0,
+            node_type: NodeType::FullNode as u8,
+            capabilities,
+        };
+        send_plain(
+            &client,
+            ChiaMessage::new(ProtocolMessageTypes::Handshake, version, &hello, None).unwrap(),
+        )
+        .await;
+        assert!(
+            wait_until(
+                || async {
+                    if state == Some("1") {
+                        *peer.node_type.read().await == NodeType::FullNode
+                    } else {
+                        server.peers.read().await.is_empty()
+                    }
+                },
+                common::network::NETWORK_TIMEOUT
+            )
+            .await
+        );
+    }
+}
+
+#[tokio::test]
+async fn requests_require_an_admitted_inbound_peer() {
+    let server = spawn_full_node(blind_api()).await;
+    let client = connect(server.port).await;
+    let peer = server.peers.read().await.values().next().cloned().unwrap();
+    *peer.node_type.write().await = NodeType::Unknown;
+    send_plain(
+        &client,
+        ChiaMessage::new(
+            ProtocolMessageTypes::RequestBlock,
+            ChiaProtocolVersion::default(),
+            &RequestBlock {
+                height: 1,
+                include_transaction_block: true,
+            },
+            Some(14),
+        )
+        .unwrap(),
+    )
+    .await;
+    assert!(
+        wait_until(
+            || async { server.peers.read().await.is_empty() },
+            common::network::NETWORK_TIMEOUT
+        )
+        .await
+    );
 }
 
 // A configure that bounds one of OUR unlimited (response) types is an invalid handshake; the

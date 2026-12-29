@@ -54,6 +54,11 @@ pub struct ConsensusOverrides {
     pub min_plot_strength: Option<u8>,
     pub max_plot_strength: Option<u8>,
     pub plot_v1_phase_out_epoch_bits: Option<u8>,
+    pub plot_filter_v2_relative_height: Option<[u32; 9]>,
+    pub filter_window_size: Option<u8>,
+    pub max_effective_plot_filter_bits: Option<u8>,
+    pub soft_fork8_height: Option<u32>,
+    pub soft_fork9_height: Option<u32>,
     pub plot_filter_v2_first_adjustment_height: Option<u32>,
     pub plot_filter_v2_second_adjustment_height: Option<u32>,
     pub plot_filter_v2_third_adjustment_height: Option<u32>,
@@ -212,6 +217,21 @@ pub fn apply_overrides(mut c: ConsensusConstants, o: &ConsensusOverrides) -> Con
     }
     if let Some(v) = o.plot_v1_phase_out_epoch_bits {
         c.plot_v1_phase_out_epoch_bits = v;
+    }
+    if let Some(value) = o.plot_filter_v2_relative_height {
+        c.plot_filter_v2_relative_height = value;
+    }
+    if let Some(value) = o.filter_window_size {
+        c.filter_window_size = value;
+    }
+    if let Some(value) = o.max_effective_plot_filter_bits {
+        c.max_effective_plot_filter_bits = value;
+    }
+    if let Some(value) = o.soft_fork8_height {
+        c.soft_fork8_height = value;
+    }
+    if let Some(value) = o.soft_fork9_height {
+        c.soft_fork9_height = value;
     }
     if let Some(v) = o.plot_filter_v2_first_adjustment_height {
         c.plot_filter_v2_first_adjustment_height = v;

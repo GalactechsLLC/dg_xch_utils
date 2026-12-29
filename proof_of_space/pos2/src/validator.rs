@@ -126,8 +126,9 @@ impl ProofValidator {
         if proof.len() != TOTAL_XS_IN_PROOF * usize::from(self.core.params().k()) / 8 {
             return None;
         }
-        let values = crate::bits::expand_bits(proof, self.core.params().k())?;
-        self.validate_full_proof(&values.try_into().ok()?, challenge)
+        let mut values = [0; TOTAL_XS_IN_PROOF];
+        crate::bits::expand_bits_into(proof, self.core.params().k(), &mut values)?;
+        self.validate_full_proof(&values, challenge)
     }
 }
 

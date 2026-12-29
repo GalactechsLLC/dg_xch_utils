@@ -1,3 +1,5 @@
+//! Native wgpu compute using Metal on Apple platforms and Vulkan elsewhere.
+
 use crate::device::{self, Config, Record};
 use crate::params::ProofParams;
 use crate::plotting::{NativePlot, PlotLimits, Witness};
@@ -5,6 +7,15 @@ use std::io::{Error, ErrorKind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+
+mod scan;
+
+pub use crate::compute::GPU_BACKEND as BACKEND_NAME;
+
+#[cfg(target_vendor = "apple")]
+const BACKEND: wgpu::Backends = wgpu::Backends::METAL;
+#[cfg(not(target_vendor = "apple"))]
+const BACKEND: wgpu::Backends = wgpu::Backends::VULKAN;
 
 const BATCH_SIZE: usize = crate::compute::BATCH_SIZE;
 const GPU_BATCH_SIZE: usize = crate::compute::GPU_BATCH_SIZE;
@@ -21,18 +32,18 @@ pub struct AdapterInfo {
     pub device: u32,
 }
 
-pub(crate) fn instance() -> Option<wgpu::Instance> {
-    if !wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::VULKAN) {
+fn instance() -> Option<wgpu::Instance> {
+    if !wgpu::Instance::enabled_backend_features().contains(BACKEND) {
         return None;
     }
     Some(wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
+        backends: BACKEND,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     }))
 }
 
-pub(crate) fn hardware_adapters(instance: &wgpu::Instance) -> Vec<wgpu::Adapter> {
-    pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+fn hardware_adapters(instance: &wgpu::Instance) -> Vec<wgpu::Adapter> {
+    pollster::block_on(instance.enumerate_adapters(BACKEND))
         .into_iter()
         .filter(|adapter| {
             matches!(
@@ -41,6 +52,24 @@ pub(crate) fn hardware_adapters(instance: &wgpu::Instance) -> Vec<wgpu::Adapter>
             )
         })
         .collect()
+}
+
+pub(crate) fn adapter(ordinal: usize) -> Result<wgpu::Adapter, Error> {
+    let instance = instance().ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unsupported,
+            format!("{BACKEND_NAME} backend is unavailable on this target"),
+        )
+    })?;
+    hardware_adapters(&instance)
+        .into_iter()
+        .nth(ordinal)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::NotFound,
+                format!("hardware {BACKEND_NAME} adapter {ordinal} unavailable"),
+            )
+        })
 }
 
 pub fn adapters() -> Vec<AdapterInfo> {
@@ -73,7 +102,7 @@ fn cancelled_check(cancelled: &AtomicBool) -> Result<(), Error> {
 }
 
 fn gpu_error(error: impl std::fmt::Display) -> Error {
-    Error::other(format!("Vulkan compute: {error}"))
+    Error::other(format!("{BACKEND_NAME} compute: {error}"))
 }
 
 fn allocation<T>(capacity: usize) -> Result<Vec<T>, Error> {
@@ -109,6 +138,8 @@ pub struct Hasher {
     ordinal: usize,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    shader: wgpu::ShaderModule,
+    aes_table: wgpu::Buffer,
     pipeline: wgpu::ComputePipeline,
     bindings: wgpu::BindGroup,
     configuration: wgpu::Buffer,
@@ -125,23 +156,9 @@ impl Hasher {
     }
 
     fn new(config: Config, ordinal: usize) -> Result<Self, Error> {
-        let instance = instance().ok_or_else(|| {
-            Error::new(
-                ErrorKind::Unsupported,
-                "Vulkan backend is not supported on this target",
-            )
-        })?;
-        let adapter = hardware_adapters(&instance)
-            .into_iter()
-            .nth(ordinal)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::NotFound,
-                    "requested hardware Vulkan adapter unavailable; CPU/software fallback is disabled",
-                )
-            })?;
+        let adapter = adapter(ordinal)?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("PoS2 Vulkan hashing"),
+            label: Some("PoS2 GPU hashing"),
             required_limits: wgpu::Limits::downlevel_defaults(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
@@ -200,7 +217,9 @@ impl Hasher {
         );
         let outputs = buffer(
             "PoS2 hash output",
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
         );
         let readback = buffer(
             "PoS2 hash readback",
@@ -253,6 +272,8 @@ impl Hasher {
             ordinal,
             device,
             queue,
+            shader,
+            aes_table,
             pipeline,
             bindings,
             configuration,
@@ -340,6 +361,29 @@ impl Hasher {
             pass.dispatch_workgroups((inputs.len() as u32).div_ceil(64), 1, 1);
         }
         let byte_count = std::mem::size_of_val(inputs) as u64;
+        self.read_output(encoder, byte_count, cancelled, |output| {
+            for bytes in output.as_chunks::<16>().0 {
+                values.push(std::array::from_fn(|index| {
+                    let offset = index * 4;
+                    u32::from_le_bytes([
+                        bytes[offset],
+                        bytes[offset + 1],
+                        bytes[offset + 2],
+                        bytes[offset + 3],
+                    ])
+                }));
+            }
+            Ok(values)
+        })
+    }
+
+    fn read_output<T>(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        byte_count: u64,
+        cancelled: &AtomicBool,
+        read: impl FnOnce(&[u8]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         encoder.copy_buffer_to_buffer(&self.outputs, 0, &self.readback, 0, byte_count);
         let submission_index = self.queue.submit([encoder.finish()]);
         self.check_error()?;
@@ -385,25 +429,26 @@ impl Hasher {
                 return Err(gpu_error(error));
             }
         };
-        for bytes in output.as_chunks::<16>().0 {
-            values.push(std::array::from_fn(|index| {
-                let offset = index * 4;
-                u32::from_le_bytes([
-                    bytes[offset],
-                    bytes[offset + 1],
-                    bytes[offset + 2],
-                    bytes[offset + 3],
-                ])
-            }));
-        }
+        let result = read(&output);
         drop(output);
         self.readback.unmap();
         self.check_error()?;
-        Ok(values)
+        result
     }
 }
 
 impl crate::compute::HashEngine for Hasher {
+    fn scan_generation(
+        &mut self,
+        params: &ProofParams,
+        bitmap: &[u8],
+        memory_bytes: u64,
+        cancelled: &AtomicBool,
+        emit: &mut crate::compute::GenerationSink<'_, Self>,
+    ) -> Result<bool, Error> {
+        scan::run(self, params, bitmap, memory_bytes, cancelled, emit)
+    }
+
     fn build_compact(
         &mut self,
         params: &ProofParams,
@@ -557,12 +602,7 @@ pub fn build(
 ) -> Result<NativePlot, Error> {
     cancelled_check(cancelled)?;
     let capacity = capacity(&params, limits)?;
-    let config = Config {
-        plot_id: *AsRef::<[u8; 32]>::as_ref(&params.plot_id()),
-        k: u32::from(params.k()),
-        strength: u32::from(params.strength()),
-        testnet: u32::from(params.is_testnet()),
-    };
+    let config = crate::compute::config(&params);
     let mut builder = Builder {
         config,
         hasher: Hasher::new(config, ordinal)?,
@@ -632,18 +672,22 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a real hardware Vulkan GPU; never falls back to a software adapter"]
+    #[ignore = "requires a hardware Metal or Vulkan GPU"]
     fn vulkan_hashes_match_native_for_all_supported_rounds() {
         let config = Config {
             plot_id: std::array::from_fn(|index| (index * 7) as u8),
             k: 18,
             strength: 2,
             testnet: 0,
+            fragment_keys: [[0; 4]; 4],
         };
         let ordinal = std::env::var("DGX_VULKAN_TEST_DEVICE")
             .map(|value| value.parse::<usize>().expect("device ordinal"))
             .unwrap_or(0);
-        eprintln!("Vulkan test device: {:?}", adapters().get(ordinal).unwrap());
+        eprintln!(
+            "{BACKEND_NAME} test device: {:?}",
+            adapters().get(ordinal).unwrap()
+        );
         let hasher = Hasher::new(config, ordinal).unwrap();
         let inputs = [
             [0; 4],

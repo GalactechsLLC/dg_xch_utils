@@ -35,6 +35,7 @@ impl HarvesterClient {
         let network = ChiaNetwork::from_str(&client_config.network_id)
             .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
         let constants = CONSENSUS_CONSTANTS[network as usize];
+        let client_config = WsClientConfig::with_farming_protocol(client_config, &constants);
         let handles = Arc::new(RwLock::new(handles(
             constants,
             plot_manager.clone(),

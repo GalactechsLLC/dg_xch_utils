@@ -28,21 +28,17 @@ pub(in crate::node) async fn follow_fill_claimed<
 >(
     node: &Arc<FullNode<S>>,
 ) -> Option<u32> {
-    // The weight-gated heaviest claim (`sync_store.get_heaviest_peak` behind the new_peak weight
-    // drop): `None` = caught up or nothing heavier claimed — a longer-but-lighter fork never
-    // becomes the FOLLOW fill target.
+    // Fill toward the same forward target used by the driver and tip follower.
     let target = node.sync_target().await?;
     let claimed = target.height;
-    let peak = node.store.get_peak().await.ok().flatten();
+    // An unreadable peak is not an empty chain: fill nothing this round.
+    let peak = node.store.get_peak().await.ok()?;
     let local = peak.map_or(0, |(_, h)| h);
     let has_peak = peak.is_some();
     if node.config.sync_from > 0 && !has_peak && !node.sync_from_anchored().await {
         return None; // the driver's anchor_at establishes the mid-chain span first
     }
-    if !node.config.genesis_sync && node.config.sync_from == 0 && wants_long_sync(local, claimed) {
-        if wants_fast_sync(local, claimed) {
-            return None; // the driver's from-zero weight-proof fast-sync owns the band
-        }
+    if needs_long_sync_anchor(&node.config, peak.map(|(_, h)| h), claimed) {
         // Mid-chain deep gap: fill only once the driver has anchored the landing (weight proof
         // validated + fork point resolved); an unanchored fill would batch-download toward an
         // unproven heavy claim.
@@ -63,6 +59,14 @@ pub(in crate::node) async fn follow_fill_claimed<
 
 fn fetch_retry_delay(failures: u32) -> Duration {
     Duration::from_millis(250 << failures.saturating_sub(1).min(3))
+}
+
+fn fetch_retry_after_failure(failures: u32, alternative_available: bool) -> Duration {
+    if alternative_available {
+        Duration::ZERO
+    } else {
+        fetch_retry_delay(failures)
+    }
 }
 
 async fn wait_fetch_retry(queue: &BlockQueue, generation: u64, delay: Duration) {
@@ -169,12 +173,7 @@ pub(super) async fn fetch_scheduler<S: BlockStore + CoinStore + Send + Sync + 's
         let fetched = match prefetched {
             Some(blocks) => Some(blocks),
             None => {
-                let selected = dg_xch_node::sync::source::select_fetch_source(
-                    &peer_sources,
-                    rotation,
-                    to,
-                    |source| Some(usize::from(readahead.busy_peer(source.peer_id()))),
-                );
+                let selected = readahead.select_source(&peer_sources, rotation, to);
                 let Some(index) = selected else {
                     wait_fetch_retry(&queue, dispatch_gen, DRIVER_TICK).await;
                     continue;
@@ -185,12 +184,7 @@ pub(super) async fn fetch_scheduler<S: BlockStore + CoinStore + Send + Sync + 's
                 // Bound the whole operation, including websocket-lock acquisition and send. The
                 // guarded request ticket makes cancelling this future release correlation/V3 state.
                 let direct = tokio::select! {
-                    result = tokio::time::timeout(REQUEST_TIMEOUT, source.fetch_range(from, to)) => {
-                        match result {
-                            Ok(result) => result,
-                            Err(_) => Err(SyncError::PeerStalled(source.peer_id())),
-                        }
-                    }
+                    result = readahead.fetch_from(source.as_ref(), from, to) => result,
                     () = queue.wait_replan(dispatch_gen) => {
                         readahead.abort_all();
                         continue;
@@ -207,7 +201,14 @@ pub(super) async fn fetch_scheduler<S: BlockStore + CoinStore + Send + Sync + 's
                     }
                     Err(e) => {
                         failures = failures.saturating_add(1);
-                        let delay = fetch_retry_delay(failures);
+                        // A failed source is now cooling down. Rotate immediately when another
+                        // source can serve this range; only pace retries when all are unavailable.
+                        let delay = fetch_retry_after_failure(
+                            failures,
+                            readahead
+                                .select_source(&peer_sources, rotation, to)
+                                .is_some(),
+                        );
                         let tip_wait =
                             to == claimed && matches!(e, SyncError::RangeRejected { .. });
                         log::log!(
@@ -227,7 +228,9 @@ pub(super) async fn fetch_scheduler<S: BlockStore + CoinStore + Send + Sync + 's
                             queue.len(),
                             e
                         );
-                        wait_fetch_retry(&queue, dispatch_gen, delay).await;
+                        if !delay.is_zero() {
+                            wait_fetch_retry(&queue, dispatch_gen, delay).await;
+                        }
                         None
                     }
                 }

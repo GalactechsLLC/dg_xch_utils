@@ -18,8 +18,8 @@ use dg_xch_core::consensus::constants::ConsensusConstants;
 use dg_xch_core::consensus::pot_iterations::{
     calculate_iterations_quality, calculate_sp_interval_iters,
 };
-use dg_xch_core::plots::PlotHeader;
-use dg_xch_core::protocols::farmer::{FarmerMetrics, FarmerSharedState, PlotPassCounts};
+use dg_xch_core::plots::{PlotFile, PlotHeader};
+use dg_xch_core::protocols::farmer::{FarmerSharedState, PlotPassCounts};
 use dg_xch_core::protocols::harvester::{
     NewProofOfSpace, NewSignagePointHarvester, RequestSignatures, RespondSignatures,
 };
@@ -62,6 +62,40 @@ impl<T> Drop for AbortTask<T> {
     }
 }
 
+// Reject plots before allocating a task, timeout and cloned path for them.
+// Counts still include every plot and retain the legacy OG/compressed precedence.
+fn select_classic_plot(
+    header: &PlotHeader,
+    is_og: bool,
+    point: &NewSignagePointHarvester,
+    counts: &PlotPassCounts,
+) -> bool {
+    let (plot_id, compression) = match header {
+        PlotHeader::V1(header) => (header.id, 0),
+        PlotHeader::V2(header) => (header.id, header.compression_level),
+        // Keep the existing worker error for accidentally routed GH plots.
+        PlotHeader::GHv2_5(_) => return true,
+    };
+    let (total, passed) = if is_og {
+        (&counts.og_total, &counts.og_passed)
+    } else if compression > 0 {
+        (&counts.compressed_total, &counts.compressed_passed)
+    } else {
+        (&counts.pool_total, &counts.pool_passed)
+    };
+    total.fetch_add(1, Ordering::Relaxed);
+    let selected = passes_plot_filter(
+        point.filter_prefix_bits,
+        plot_id,
+        point.challenge_hash,
+        point.sp_hash,
+    );
+    if selected {
+        passed.fetch_add(1, Ordering::Relaxed);
+    }
+    selected
+}
+
 pub struct UnifiedHarvester<T: Send + Sync + 'static> {
     pub plots: Arc<Mutex<HashMap<PathInfo, Arc<PlotInfo>>>>,
     pub plot_dirs: Arc<Vec<PathBuf>>,
@@ -101,6 +135,8 @@ impl<T: Send + Sync + 'static, C: Send + Sync + Clone + 'static>
             .map(|w| w.p2_singleton_puzzle_hash)
             .collect::<Vec<Bytes32>>();
         let farming_keys = Arc::new(FarmingKeys {
+            #[cfg(feature = "falcon")]
+            falcon: config.falcon_keys()?,
             farmer_public_keys,
             pool_public_keys,
             pool_contract_hashes,
@@ -195,12 +231,13 @@ impl<T: Send + Sync + 'static, C: Send + Sync + Clone + 'static>
         let harvester_point = Arc::new(signage_point);
         let constants = Arc::new(self.constants);
         let mut jobs = FuturesUnordered::new();
-        self.plots.lock().await.iter().map(|(path_info, plot_info)|{
+        self.plots.lock().await.iter().filter(|(_, plot_info)| {
+            select_classic_plot(plot_info.reader.header(), plot_info.pool_public_key.is_some(), &harvester_point, &plot_counts)
+        }).map(|(path_info, plot_info)| {
             (path_info.clone(), plot_info.clone())
         }).for_each(|(path, plot_info)| {
             let data_arc = harvester_point.clone();
             let constants_arc = constants.clone();
-            let plot_counts = plot_counts.clone();
             let metrics = self.shared_state.metrics.clone();
             let mut responses = vec![];
             let plot_handle = timeout(Duration::from_secs(20), AbortTask(tokio::spawn(async move {
@@ -214,136 +251,115 @@ impl<T: Send + Sync + 'static, C: Send + Sync + Clone + 'static>
                         ));
                     }
                 };
-                if plot_info.pool_public_key.is_some(){
-                    plot_counts.og_total.fetch_add(1, Ordering::Relaxed);
-                } else if c_level > 0 {
-                    plot_counts.compressed_total.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    plot_counts.pool_total.fetch_add(1, Ordering::Relaxed);
-                }
-                if passes_plot_filter(
-                    data_arc.filter_prefix_bits,
+                let sp_challenge_hash = calculate_pos_challenge(
                     plot_id,
                     data_arc.challenge_hash,
                     data_arc.sp_hash,
-                ) {
-                    if plot_info.pool_public_key.is_some() {
-                        plot_counts.og_passed.fetch_add(1, Ordering::Relaxed);
-                    } else if c_level > 0 {
-                        plot_counts.compressed_passed.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        plot_counts.pool_passed.fetch_add(1, Ordering::Relaxed);
+                );
+                debug!("Starting Search for challenge {sp_challenge_hash} in plot {}", path.file_name);
+                let qualities = match plot_info
+                    .reader
+                    .fetch_qualities_for_challenge(sp_challenge_hash.as_ref()).await {
+                    Ok(qualities) => {
+                        qualities
                     }
-                    let sp_challenge_hash = calculate_pos_challenge(
-                        plot_id,
-                        data_arc.challenge_hash,
-                        data_arc.sp_hash,
-                    );
-                    debug!("Starting Search for challenge {sp_challenge_hash} in plot {}", path.file_name);
-                    let qualities = match plot_info
-                        .reader
-                        .fetch_qualities_for_challenge(sp_challenge_hash.as_ref()).await {
-                        Ok(qualities) => {
-                            qualities
+                    Err(e) => {
+                        debug!("Plot({:?}) - Error for Hash: {}", path.file_name, sp_challenge_hash);
+                        return Err(e);
+                    }
+                };
+                if !qualities.is_empty() {
+                    debug!("Plot: {} Qualities Found: {}", path.file_name, qualities.len());
+                    let mut dif = data_arc.difficulty;
+                    let mut sub_slot_iters = data_arc.sub_slot_iters;
+                    let mut is_partial = false;
+                    if let Some(pool_contract_puzzle_hash) =
+                        &memo.pool_contract_puzzle_hash
+                    {
+                        if let Some(p_dif) = data_arc.pool_difficulties.iter().find(|p| {
+                            p.pool_contract_puzzle_hash == *pool_contract_puzzle_hash
+                        }) {
+                            debug!("Setting Difficulty for pool: {dif}");
+                            dif = p_dif.difficulty;
+                            sub_slot_iters = p_dif.sub_slot_iters;
+                            is_partial = true;
+                        } else if memo.pool_contract_puzzle_hash.is_some() {
+                            warn!("Failed to find Pool Contract Difficulties for PH: {pool_contract_puzzle_hash} ");
                         }
-                        Err(e) => {
-                            debug!("Plot({:?}) - Error for Hash: {}", path.file_name, sp_challenge_hash);
-                            return Err(e);
+                    }
+                    for (index, quality) in qualities.into_iter() {
+                        let start = metrics
+                            .read()
+                            .await
+                            .as_ref()
+                            .map(|m| m.qualities_latency
+                                .start_timer());
+                        let required_iters = calculate_iterations_quality(
+                            constants_arc.difficulty_constant_factor,
+                            quality,
+                            k,
+                            dif,
+                            data_arc.sp_hash,
+                        );
+                        if let Some(start) = start {
+                            start.stop_and_record();
                         }
-                    };
-                    if !qualities.is_empty() {
-                        debug!("Plot: {} Qualities Found: {}", path.file_name, qualities.len());
-                        let mut dif = data_arc.difficulty;
-                        let mut sub_slot_iters = data_arc.sub_slot_iters;
-                        let mut is_partial = false;
-                        if let Some(pool_contract_puzzle_hash) =
-                            &memo.pool_contract_puzzle_hash
+                        if let Ok(sp_interval_iters) =
+                            calculate_sp_interval_iters(&constants_arc, sub_slot_iters)
                         {
-                            if let Some(p_dif) = data_arc.pool_difficulties.iter().find(|p| {
-                                p.pool_contract_puzzle_hash == *pool_contract_puzzle_hash
-                            }) {
-                                debug!("Setting Difficulty for pool: {dif}");
-                                dif = p_dif.difficulty;
-                                sub_slot_iters = p_dif.sub_slot_iters;
-                                is_partial = true;
-                            } else if memo.pool_contract_puzzle_hash.is_some() {
-                                warn!("Failed to find Pool Contract Difficulties for PH: {pool_contract_puzzle_hash} ");
-                            }
-                        }
-                        for (index, quality) in qualities.into_iter() {
-                            let start = metrics
-                                .read()
-                                .await
-                                .as_ref()
-                                .map(|m| m.qualities_latency
-                                    .start_timer());
-                            let required_iters = calculate_iterations_quality(
-                                constants_arc.difficulty_constant_factor,
-                                quality,
-                                k,
-                                dif,
-                                data_arc.sp_hash,
-                            );
-                            if let Some(start) = start {
-                                start.stop_and_record();
-                            }
-                            if let Ok(sp_interval_iters) =
-                                calculate_sp_interval_iters(&constants_arc, sub_slot_iters)
-                            {
-                                if required_iters < sp_interval_iters {
-                                    let start = metrics
-                                        .read()
-                                        .await
-                                        .as_ref()
-                                        .map(|m| m.proof_latency
-                                            .start_timer());
-                                    match plot_info.reader.fetch_ordered_proof(index).await {
-                                        Ok(proof) => {
-                                            let proof_bytes = proof_to_bytes(&proof);
-                                            debug!(
-                                                "File: {:?} Plot ID: {}, challenge: {sp_challenge_hash}, Quality Str: {}, proof_xs: {}",
-                                                path,
-                                                plot_id,
-                                                encode(quality.to_bytes(PROTOCOL_VERSION)?),
-                                                encode(&proof_bytes)
-                                            );
-                                            responses.push((
-                                                quality,
-                                                ProofOfSpace {
-                                                    challenge: sp_challenge_hash,
-                                                    pool_contract_puzzle_hash: plot_info
-                                                        .pool_contract_puzzle_hash,
-                                                    plot_public_key: plot_info
-                                                        .plot_public_key,
-                                                    pool_public_key: plot_info
-                                                        .pool_public_key,
-                                                    proof: ProofBytes::from(proof_bytes),
-                                                    size: k,
-                                                    version: 0,
-                                                    plot_index: 0,
-                                                    meta_group: 0,
-                                                    strength: 0,
-                                                },
-                                                (is_partial, c_level)
-                                            ));
-                                        }
-                                        Err(e) => {
-                                            error!("Failed to read Proof: {e:?}");
-                                        }
+                            if required_iters < sp_interval_iters {
+                                let start = metrics
+                                    .read()
+                                    .await
+                                    .as_ref()
+                                    .map(|m| m.proof_latency
+                                        .start_timer());
+                                match plot_info.reader.fetch_ordered_proof(index).await {
+                                    Ok(proof) => {
+                                        let proof_bytes = proof_to_bytes(&proof);
+                                        debug!(
+                                            "File: {:?} Plot ID: {}, challenge: {sp_challenge_hash}, Quality Str: {}, proof_xs: {}",
+                                            path,
+                                            plot_id,
+                                            encode(quality.to_bytes(PROTOCOL_VERSION)?),
+                                            encode(&proof_bytes)
+                                        );
+                                        responses.push((
+                                            quality,
+                                            ProofOfSpace {
+                                                challenge: sp_challenge_hash,
+                                                pool_contract_puzzle_hash: plot_info
+                                                    .pool_contract_puzzle_hash,
+                                                plot_public_key: plot_info
+                                                    .plot_public_key,
+                                                pool_public_key: plot_info
+                                                    .pool_public_key,
+                                                proof: ProofBytes::from(proof_bytes),
+                                                size: k,
+                                                version: 0,
+                                                plot_index: 0,
+                                                meta_group: 0,
+                                                strength: 0,
+                                            },
+                                            (is_partial, c_level)
+                                        ));
                                     }
-                                    if let Some(start) = start {
-                                        start.stop_and_record();
+                                    Err(e) => {
+                                        error!("Failed to read Proof: {e:?}");
                                     }
-                                } else {
-                                    debug!(
-                                        "Not Enough Iterations: {required_iters} > {sp_interval_iters}"
-                                    );
                                 }
+                                if let Some(start) = start {
+                                    start.stop_and_record();
+                                }
+                            } else {
+                                debug!(
+                                    "Not Enough Iterations: {required_iters} > {sp_interval_iters}"
+                                );
                             }
                         }
                     }
                 }
-                Ok((path.clone(), responses))
+                Ok((path, responses))
             })));
             jobs.push(plot_handle);
         });
@@ -486,7 +502,9 @@ impl<T: Send + Sync + 'static, C: Send + Sync + Clone + 'static>
         if let Some(backend) = &self.gigahorse
             && let Some(response) = backend.sign(&request_signatures).await?
         {
-            return response_handle.handle_signature(response).await;
+            return response_handle
+                .handle_gigahorse_signature(response, backend.counters())
+                .await;
         }
         let file_name = request_signatures
             .plot_identifier
@@ -531,6 +549,7 @@ impl<T: Send + Sync + 'static, C: Send + Sync + Clone + 'static>
         }
         response_handle
             .handle_signature(RespondSignatures {
+                authorization: Default::default(),
                 plot_identifier: request_signatures.plot_identifier,
                 challenge_hash: request_signatures.challenge_hash,
                 sp_hash: request_signatures.sp_hash,
@@ -632,18 +651,15 @@ impl<T: Send + Sync + 'static> UnifiedHarvester<T> {
             available_parallelism().map(|u| u.get()).unwrap_or(4) as u8,
         ));
         let plot_dirs = Arc::new(plot_dirs);
-        let plots = Arc::new(Mutex::new(
-            load_plots(
-                inventory.classic_paths(),
-                &farming_keys.farmer_public_keys,
-                &farming_keys.pool_public_keys,
-                &farming_keys.pool_contract_hashes,
-                Vec::new(),
-                decompressor_pool.clone(),
-                shared_state.metrics.clone(),
-            )
-            .await?,
-        ));
+        let plots = Arc::new(Mutex::new(HashMap::new()));
+        load_plots(
+            inventory.classic_paths(),
+            &farming_keys,
+            &plots,
+            decompressor_pool.clone(),
+            &shared_state,
+        )
+        .await?;
         let plot_sync_mutex = plots.clone();
         let plot_sync_dirs = plot_dirs.clone();
         let plot_sync_farming_keys = farming_keys.clone();
@@ -680,36 +696,16 @@ impl<T: Send + Sync + 'static> UnifiedHarvester<T> {
                     {
                         warn!("Failed to refresh GigaHorse plots: {error}");
                     }
-                    let classic_paths = inventory.classic_paths();
-                    let available: HashSet<_> = classic_paths.iter().cloned().collect();
-                    plot_sync_mutex
-                        .lock()
-                        .await
-                        .retain(|info, _| available.contains(&info.path));
-                    let mut known_paths = Vec::new();
-                    known_paths.extend(
-                        plot_sync_mutex
-                            .lock()
-                            .await
-                            .keys()
-                            .map(|info| info.path.clone()),
-                    );
-                    let existing_plot_paths: Arc<Vec<PathBuf>> = Arc::new(known_paths);
                     match load_plots(
-                        classic_paths,
-                        &plot_sync_farming_keys.farmer_public_keys,
-                        &plot_sync_farming_keys.pool_public_keys,
-                        &plot_sync_farming_keys.pool_contract_hashes,
-                        existing_plot_paths.as_ref().clone(),
+                        inventory.classic_paths(),
+                        &plot_sync_farming_keys,
+                        &plot_sync_mutex,
                         plot_sync_decompressor_pool.clone(),
-                        plot_sync_shared_state.metrics.clone(),
+                        &plot_sync_shared_state,
                     )
                     .await
                     {
-                        Ok(plots) => {
-                            plot_sync_mutex.lock().await.extend(plots);
-                            last_sync = Instant::now();
-                        }
+                        Ok(()) => last_sync = Instant::now(),
                         Err(e) => {
                             error!("Failed to load plots: {e:?}");
                         }
@@ -734,51 +730,51 @@ impl<T: Send + Sync + 'static> UnifiedHarvester<T> {
     }
 }
 
-async fn load_plots(
+async fn load_plots<T>(
     plot_paths: Vec<PathBuf>,
-    farmer_public_keys: &[Bytes48],
-    pool_public_keys: &[Bytes48],
-    pool_contract_hashes: &[Bytes32],
-    existing_plot_paths: Vec<PathBuf>,
+    keys: &FarmingKeys,
+    plots: &Mutex<HashMap<PathInfo, Arc<PlotInfo>>>,
     decompressor_pool: Arc<DecompressorPool>,
-    metrics: Arc<RwLock<Option<FarmerMetrics>>>,
-) -> Result<HashMap<PathInfo, Arc<PlotInfo>>, Error> {
-    debug!("Started Loading Plots");
-    if farmer_public_keys.is_empty() {
-        error!("No Public Keys Available");
+    state: &FarmerSharedState<T>,
+) -> Result<(), Error> {
+    if !plot_paths.is_empty() && keys.farmer_public_keys.is_empty() {
         return Err(Error::new(
             ErrorKind::NotFound,
-            format!("Keys not available: {farmer_public_keys:?}, {pool_public_keys:?}"),
+            "No classic farmer keys available",
         ));
     }
-    let farmer_public_keys = Arc::new(farmer_public_keys.to_vec());
-    let pool_public_keys = Arc::new(pool_public_keys.to_vec());
-    let pool_contract_hashes = Arc::new(pool_contract_hashes.to_vec());
-    let existing_paths: Arc<Vec<PathBuf>> = Arc::new(existing_plot_paths);
+    let farmer_public_keys = Arc::new(keys.farmer_public_keys.clone());
+    let pool_public_keys = Arc::new(keys.pool_public_keys.clone());
+    let pool_contract_hashes = Arc::new(keys.pool_contract_hashes.clone());
+    let available: HashSet<_> = plot_paths.into_iter().collect();
+    let existing_paths: HashSet<_> = plots
+        .lock()
+        .await
+        .keys()
+        .map(|info| info.path.clone())
+        .collect();
     let futures = FuturesUnordered::new();
     let mut directories: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-    for path in plot_paths {
+    for path in available.difference(&existing_paths) {
         if let Some(parent) = path.parent() {
             directories
                 .entry(parent.to_path_buf())
                 .or_default()
-                .push(path);
+                .push(path.clone());
         }
     }
     for (dir, paths) in directories {
         let farmer_public_keys = farmer_public_keys.clone();
         let pool_public_keys = pool_public_keys.clone();
         let pool_contract_hashes = pool_contract_hashes.clone();
-        let existing_paths = existing_paths.clone();
         let decompressor_pool = decompressor_pool.clone();
-        let metrics = metrics.clone();
-        let dir = dir.clone();
+        let metrics = state.metrics.clone();
         debug!("Validating Plot Directory: {:?}", dir);
         futures.push(timeout(
             Duration::from_secs(30),
             tokio::spawn(async move {
-                match read_classic_headers(&paths, &existing_paths).await {
-                    Ok((headers, failed)) => {
+                match read_classic_headers(&paths, &[]).await {
+                    Ok((headers, mut failed)) => {
                         debug!(
                             "Plot Headers Processed: {}, Failed: {}",
                             headers.len(),
@@ -803,7 +799,11 @@ async fn load_plots(
                                 Ok(headers) => headers,
                                 Err(e) => {
                                     error!("Error for Plot: {path:?}, {e:?}");
-                                    missing_keys.insert(path);
+                                    if e.kind() == ErrorKind::NotFound {
+                                        missing_keys.insert(path);
+                                    } else {
+                                        failed.insert(path);
+                                    }
                                     continue;
                                 }
                             };
@@ -830,13 +830,18 @@ async fn load_plots(
                             };
                             match reader {
                                 Ok(reader) => {
-                                    let local_master_secret = local_master_secret_key.into();
-                                    let (size, modified) = tokio::fs::metadata(&path)
+                                    let Ok(local_master_secret) =
+                                        SecretKey::from_bytes(local_master_secret_key.as_ref())
+                                    else {
+                                        error!("Invalid local master key in plot {path:?}");
+                                        results.push(Err(path));
+                                        continue;
+                                    };
+                                    let size = *reader.plot_file().plot_size();
+                                    let modified = tokio::fs::metadata(&path)
                                         .await
-                                        .map(|me| {
-                                            (me.len(), me.modified().unwrap_or(SystemTime::now()))
-                                        })
-                                        .unwrap_or_else(|_| (0, SystemTime::now()));
+                                        .and_then(|metadata| metadata.modified())
+                                        .unwrap_or_else(|_| SystemTime::now());
                                     let local_sk = match master_sk_to_local_sk(&local_master_secret)
                                     {
                                         Ok(key) => key,
@@ -905,7 +910,7 @@ async fn load_plots(
         ));
     }
     let mut stream = futures.into_stream();
-    let mut plots = HashMap::new();
+    let mut new_plots = HashMap::new();
     let mut failed_count = 0;
     let mut missing_keys_count = 0;
     while let Some(join_handle) = stream.next().await {
@@ -917,9 +922,10 @@ async fn load_plots(
                     for result in results {
                         match result {
                             Ok((k, v)) => {
-                                plots.insert(k, Arc::new(v));
+                                new_plots.insert(k, Arc::new(v));
                             }
                             Err(e) => {
+                                failed_count += 1;
                                 error!("Failed to read plot: {e:?}");
                             }
                         }
@@ -934,22 +940,43 @@ async fn load_plots(
             }
         }
     }
+    // Publish the full inventory after each scan, including retained plots.
+    let mut plots = plots.lock().await;
+    plots.retain(|info, _| available.contains(&info.path));
+    plots.extend(new_plots);
     let mut og_count = 0;
     let mut pool_count = 0;
     let mut compressed_count = 0;
+    let mut total_bytes = 0_u64;
     for info in plots.values() {
-        if info.reader.compression_level() > 0 {
-            compressed_count += 1;
-        } else if info.pool_contract_puzzle_hash.is_some() {
-            pool_count += 1;
-        } else if info.pool_public_key.is_some() {
+        total_bytes = total_bytes.saturating_add(info.file_size);
+        if info.pool_public_key.is_some() {
             og_count += 1;
+        } else if info.reader.compression_level() > 0 {
+            compressed_count += 1;
+        } else {
+            pool_count += 1;
         }
     }
-    info!(
-        "Loaded {og_count} og plots, {pool_count} pooling plots and {compressed_count} compressed plots, failed to load {failed_count}, missing keys for {missing_keys_count}"
+    let counts = &state.plot_counts;
+    counts.og_plot_count.store(og_count, Ordering::Relaxed);
+    counts.nft_plot_count.store(pool_count, Ordering::Relaxed);
+    counts
+        .compressed_plot_count
+        .store(compressed_count, Ordering::Relaxed);
+    counts.invalid_plot_count.store(
+        i64::try_from(failed_count).unwrap_or(i64::MAX),
+        Ordering::Relaxed,
     );
-    Ok(plots)
+    counts.total_plot_space.store(
+        i64::try_from(total_bytes).unwrap_or(i64::MAX),
+        Ordering::Relaxed,
+    );
+    drop(plots);
+    info!(
+        "Classic PoS1 inventory: {og_count} OG, {pool_count} pooling, {compressed_count} compressed, {total_bytes} bytes, {failed_count} invalid, {missing_keys_count} missing keys"
+    );
+    Ok(())
 }
 
 async fn load_headers(
@@ -995,4 +1022,168 @@ async fn load_headers(
         memo.pool_contract_puzzle_hash,
         memo.pool_public_key,
     ))
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn classic_prefilter_preserves_eligibility_and_all_format_counts() {
+        use dg_xch_core::plots::{PlotHeaderV1, PlotHeaderV2};
+        let counts = PlotPassCounts {
+            og_passed: Arc::new(Default::default()),
+            og_total: Arc::new(Default::default()),
+            pool_total: Arc::new(Default::default()),
+            pool_passed: Arc::new(Default::default()),
+            compressed_passed: Arc::new(Default::default()),
+            compressed_total: Arc::new(Default::default()),
+            proofs_found: Arc::new(Default::default()),
+            timestamp: OffsetDateTime::now_utc(),
+        };
+        let point = NewSignagePointHarvester {
+            peak_height: 0,
+            filter_challenge: None,
+            challenge_hash: [1; 32].into(),
+            sp_hash: [2; 32].into(),
+            difficulty: 1,
+            sub_slot_iters: 64,
+            signage_point_index: 0,
+            pool_difficulties: Vec::new(),
+            filter_prefix_bits: 8,
+            last_tx_height: 0,
+        };
+        let mut expected_passed = 0;
+        for index in 0..10_000_u32 {
+            let id = dg_xch_core::utils::hash_256(index.to_le_bytes()).into();
+            let expected = passes_plot_filter(
+                point.filter_prefix_bits,
+                id,
+                point.challenge_hash,
+                point.sp_hash,
+            );
+            expected_passed += i64::from(expected);
+            let plain = PlotHeader::V1(PlotHeaderV1 {
+                id,
+                ..Default::default()
+            });
+            let compressed = PlotHeader::V2(PlotHeaderV2 {
+                id,
+                compression_level: 7,
+                ..Default::default()
+            });
+            assert_eq!(select_classic_plot(&plain, true, &point, &counts), expected);
+            assert_eq!(
+                select_classic_plot(&plain, false, &point, &counts),
+                expected
+            );
+            assert_eq!(
+                select_classic_plot(&compressed, false, &point, &counts),
+                expected
+            );
+            // Compressed OG plots count as OG, matching the existing precedence.
+            assert_eq!(
+                select_classic_plot(&compressed, true, &point, &counts),
+                expected
+            );
+        }
+        assert!(expected_passed > 0 && expected_passed < 100);
+        assert_eq!(counts.og_total.load(Ordering::Relaxed), 20_000);
+        assert_eq!(counts.pool_total.load(Ordering::Relaxed), 10_000);
+        assert_eq!(counts.compressed_total.load(Ordering::Relaxed), 10_000);
+        assert_eq!(
+            counts.og_passed.load(Ordering::Relaxed),
+            expected_passed * 2
+        );
+        assert_eq!(counts.pool_passed.load(Ordering::Relaxed), expected_passed);
+        assert_eq!(
+            counts.compressed_passed.load(Ordering::Relaxed),
+            expected_passed
+        );
+    }
+
+    fn empty_keys() -> FarmingKeys {
+        FarmingKeys {
+            #[cfg(feature = "falcon")]
+            falcon: None,
+            farmer_public_keys: Vec::new(),
+            pool_public_keys: Vec::new(),
+            pool_contract_hashes: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn pos2_only_harvester_does_not_require_classic_bls_keys() {
+        let keys = empty_keys();
+        let plots = Mutex::new(HashMap::new());
+        let state = FarmerSharedState::<()>::default();
+        let pool = Arc::new(DecompressorPool::new(1, 1));
+        load_plots(Vec::new(), &keys, &plots, pool.clone(), &state)
+            .await
+            .unwrap();
+        assert!(plots.lock().await.is_empty());
+        let result = load_plots(
+            vec![PathBuf::from("classic.plot")],
+            &keys,
+            &plots,
+            pool,
+            &state,
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn classic_inventory_refresh_counts_retained_plots_and_separates_missing_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let farmer = SecretKey::key_gen(&[1; 32], &[]).unwrap().sk_to_pk();
+        let master = SecretKey::key_gen(&[2; 32], &[]).unwrap();
+        let keys = FarmingKeys {
+            farmer_public_keys: vec![farmer.to_bytes().into()],
+            pool_contract_hashes: vec![[3; 32].into(), [4; 32].into()],
+            ..empty_keys()
+        };
+        // Header and checkpoint data are sufficient for discovery.
+        let fixture = |name: &str, contract: u8, secret: [u8; 32], size: usize| {
+            let path = directory.path().join(name);
+            let mut bytes = b"Proof of Space Plot".to_vec();
+            bytes.extend_from_slice(&[contract; 32]);
+            bytes.extend_from_slice(b"\x12\x00\x04v1.0");
+            bytes.extend_from_slice(&112_u16.to_be_bytes());
+            bytes.extend_from_slice(&[contract; 32]);
+            bytes.extend_from_slice(&farmer.to_bytes());
+            bytes.extend_from_slice(&secret);
+            for i in 0..10_u64 {
+                bytes.extend_from_slice(&(512 + i * 64).to_be_bytes());
+            }
+            bytes.resize(size, 0);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let first = fixture("first.plot", 3, master.to_bytes(), 1152);
+        let second = fixture("second.plot", 4, master.to_bytes(), 1280);
+        let foreign = fixture("foreign.plot", 5, master.to_bytes(), 1152);
+        let invalid = fixture("invalid.plot", 3, [0; 32], 1152);
+        let truncated = fixture("truncated.plot", 3, master.to_bytes(), 64);
+        let plots = Mutex::new(HashMap::new());
+        let state = FarmerSharedState::<()>::default();
+        let pool = Arc::new(DecompressorPool::new(1, 1));
+        let refresh = |paths| load_plots(paths, &keys, &plots, pool.clone(), &state);
+        let counts = &state.plot_counts;
+        refresh(vec![first.clone(), foreign.clone(), invalid, truncated])
+            .await
+            .unwrap();
+        assert_eq!(counts.invalid_plot_count.load(Ordering::Relaxed), 2);
+        assert_eq!(counts.nft_plot_count.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.total_plot_space.load(Ordering::Relaxed), 1152);
+        refresh(vec![first, second.clone(), foreign]).await.unwrap();
+        assert_eq!(counts.invalid_plot_count.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.nft_plot_count.load(Ordering::Relaxed), 2);
+        assert_eq!(counts.total_plot_space.load(Ordering::Relaxed), 1152 + 1280);
+        refresh(vec![second]).await.unwrap();
+        assert_eq!(counts.total_plot_space.load(Ordering::Relaxed), 1280);
+        refresh(Vec::new()).await.unwrap();
+        assert_eq!(counts.nft_plot_count.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.total_plot_space.load(Ordering::Relaxed), 0);
+    }
 }
