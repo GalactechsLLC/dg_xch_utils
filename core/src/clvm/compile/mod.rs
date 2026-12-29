@@ -2,6 +2,7 @@ mod classic;
 mod compat;
 pub mod conditions;
 mod defmac;
+mod environment;
 mod fold;
 mod functions;
 mod lowering;
@@ -28,7 +29,7 @@ use std::fmt::{Debug, Formatter};
 use std::io::{Error, ErrorKind};
 use std::mem::take;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::vec::IntoIter;
 
 pub struct UnparsedCondition<'a> {
@@ -106,6 +107,9 @@ pub struct Compiler<'a> {
     /// The names each constant's definition mentions, by constant.
     #[allow(clippy::type_complexity)]
     constant_sources: Mutex<Vec<(Cow<'a, [u8]>, Vec<Cow<'a, [u8]>>)>>,
+    /// How many `com` forms enclose the expression being compiled. Code quoted by `com` keeps
+    /// nil as `(q)`, because the Chia compiler does not optimize it.
+    com_depth: AtomicUsize,
     inline_scope: Mutex<Vec<(Token<'static>, SExp<'static>)>>,
     compile_depth: usize,
 }
@@ -245,14 +249,17 @@ impl<'a> Compiler<'a> {
         *self.constant_sources.lock() = constant_sources;
         let pending = self.constants.read().len();
         for index in 0..pending {
-            let value = {
+            let (name, value) = {
                 let constants = self.constants.read();
                 if constants[index].evaluated {
                     continue;
                 }
-                constants[index].value.clone()
+                (
+                    constants[index].name.bytes.clone(),
+                    constants[index].value.clone(),
+                )
             };
-            let value = defmac::evaluate(self, value).map_err(|error| {
+            let value = defmac::evaluate(self, &name, value).map_err(|error| {
                 Error::new(
                     error.kind(),
                     format!(
@@ -416,15 +423,21 @@ impl<'a> Compiler<'a> {
         } else {
             body
         };
-        Ok(Program::new(if empty_environment {
-            body
-        } else {
-            self.create_pair_sexp(vec![
-                APPLY_SEXP.clone(),
-                QUOTE_SEXP.clone().cons(body),
-                self.get_program_args_sexp()?,
-            ])?
-        }))
+        if empty_environment {
+            return Ok(Program::new(body));
+        }
+        let arguments = self.get_program_args_sexp()?;
+        if self.chia_dialect()
+            && self.compiler_version.load(Ordering::Relaxed) >= 23
+            && let Some(program) = environment::without_table(&body, &arguments)
+        {
+            return Ok(Program::new(program));
+        }
+        Ok(Program::new(self.create_pair_sexp(vec![
+            APPLY_SEXP.clone(),
+            QUOTE_SEXP.clone().cons(body),
+            arguments,
+        ])?))
     }
 
     fn byte_atom(&self, bytes: Vec<u8>) -> SExp<'static> {
@@ -528,6 +541,36 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Whether the program names one of the Chia dialects, `*standard-cl-21*` and later.
+    fn chia_dialect(&self) -> bool {
+        self.flags & COMPAT_CHIA != 0 && self.compiler_version.load(Ordering::Relaxed) >= 21
+    }
+
+    /// `(com expression)` is the compiled code of `expression` in the current environment, as
+    /// data: running it with `(a (com expression) @)` gives what `expression` gives.
+    fn process_com(
+        &'a self,
+        token_stream: &mut IntoIter<Token<'a>>,
+        function_args: &[Token<'a>],
+        mapped_args: &[SExp<'a>],
+        env_depth: usize,
+    ) -> Result<SExp<'a>, Error> {
+        self.com_depth.fetch_add(1, Ordering::Relaxed);
+        let code = self.process_expression(token_stream, function_args, mapped_args, env_depth);
+        self.com_depth.fetch_sub(1, Ordering::Relaxed);
+        let code = code?;
+        if token_stream
+            .find(|token| token.t_type != TokenType::Comment)
+            .is_none_or(|token| token.t_type != TokenType::EndCons)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Expected exactly one argument for com",
+            ));
+        }
+        Ok(QUOTE_SEXP.clone().cons(code))
+    }
+
     fn process_quoted(
         &'a self,
         token_stream: &mut IntoIter<Token<'a>>,
@@ -614,11 +657,15 @@ impl<'a> Compiler<'a> {
             .find(|v| v.t_type != TokenType::Comment)
             .ok_or(Error::new(ErrorKind::UnexpectedEof, "Expected Expression"))?;
         if operator.t_type == TokenType::EndCons {
-            return Ok(if self.compiler_version.load(Ordering::Relaxed) == 21 {
-                QUOTE_SEXP.clone().cons(NULL_SEXP)
-            } else {
-                NULL_SEXP.clone()
-            });
+            return Ok(
+                if self.compiler_version.load(Ordering::Relaxed) == 21
+                    || self.com_depth.load(Ordering::Relaxed) > 0
+                {
+                    QUOTE_SEXP.clone().cons(NULL_SEXP)
+                } else {
+                    NULL_SEXP.clone()
+                },
+            );
         }
         if self.compiler_version.load(Ordering::Relaxed) >= 21
             && ((operator.t_type == TokenType::StartCons
@@ -718,7 +765,7 @@ impl<'a> Compiler<'a> {
             return Ok(value);
         }
         if matches!(operator.bytes.as_ref(), b"q" | b"quote")
-            || (self.compiler_version.load(Ordering::Relaxed) == 0
+            || ((self.compiler_version.load(Ordering::Relaxed) == 0 || self.chia_dialect())
                 && parse_value(operator.bytes.as_ref())? == QUOTE_SEXP)
         {
             let is_list = operator.bytes.as_ref() != b"quote"
@@ -753,6 +800,27 @@ impl<'a> Compiler<'a> {
             } else {
                 QUOTE_SEXP.clone().cons(value)
             });
+        }
+        if operator.bytes.as_ref() == b"@" && self.chia_dialect() {
+            // `(@ n)` is the path `n` from the root of the environment.
+            let path = token_stream
+                .find(|token| token.t_type != TokenType::Comment)
+                .filter(|token| token.t_type == TokenType::Expression)
+                .and_then(|token| crate::clvm::assemble::handle_int(&token.bytes))
+                .filter(|path| path.sign() == num_bigint::Sign::Plus);
+            let closed = token_stream
+                .find(|token| token.t_type != TokenType::Comment)
+                .is_some_and(|token| token.t_type == TokenType::EndCons);
+            return match path {
+                Some(path) if closed => Ok(self.get_path(&(path << env_depth))),
+                _ => Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "Expected one positive path for @",
+                )),
+            };
+        }
+        if operator.bytes.as_ref() == b"com" && self.chia_dialect() {
+            return self.process_com(token_stream, function_args, mapped_args, env_depth);
         }
         if is_assign(operator.bytes.as_ref()) {
             return self.process_assign(token_stream, function_args, mapped_args, env_depth);
@@ -1246,7 +1314,9 @@ impl<'a> Compiler<'a> {
         mapped_args: &[SExp<'a>],
         env_depth: usize,
     ) -> Result<SExp<'a>, Error> {
-        if token.bytes.as_ref() == b"@" && self.compiler_version.load(Ordering::Relaxed) == 0 {
+        if token.bytes.as_ref() == b"@"
+            && (self.compiler_version.load(Ordering::Relaxed) == 0 || self.chia_dialect())
+        {
             return Ok(self.get_path(&(num_bigint::BigInt::from(1u8) << env_depth)));
         }
         if let Some(index) = function_args.iter().position(|v| v.bytes == token.bytes) {
@@ -1330,6 +1400,7 @@ impl<'a> Compiler<'a> {
                 value = self.byte_atom(atom.as_ref().to_vec());
             }
             if value == NULL_SEXP
+                && self.com_depth.load(Ordering::Relaxed) == 0
                 && (self.compiler_version.load(Ordering::Relaxed) == 0
                     || (self.compiler_version.load(Ordering::Relaxed) != 21
                         && self.flags & NESTED_ASSIGN == 0))

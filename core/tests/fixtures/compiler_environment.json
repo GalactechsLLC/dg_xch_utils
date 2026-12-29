@@ -1,0 +1,422 @@
+[
+  {
+    "source": "(mod (X) (include *standard-cl-23.1*) (defun g (A) (* A K)) (defconst K 100) (defconst M (* 5 K)) (defconst UNUSED 7) (c (g X) M))",
+    "hex": "ff02ffff01ff04ffff02ff04ffff04ff02ffff04ff05ff80808080ff0e80ffff04ffff01ffff12ff05ff0a80ff648201f4ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-23.1*) (defun g (A) (* A 2)) (defconst M 500) (c (g X) M))",
+    "hex": "ff02ffff01ff04ffff02ff04ffff04ff02ffff04ff05ff80808080ff0680ffff04ffff01ffff12ff05ffff0102808201f4ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defun g (A) (* A 2)) (defconst M 500) (c (g X) M))",
+    "hex": "ff02ffff01ff04ffff02ff04ffff04ff02ffff04ff05ff80808080ff0680ffff04ffff01ffff12ff05ffff0102808201f4ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-23*) (defun g (A) (* A 2)) (defconst M 500) (c (g X) M))",
+    "hex": "ff02ffff01ff04ffff02ff04ffff04ff02ffff04ff05ff80808080ff0680ffff04ffff01ffff12ff05ffff0102808201f4ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-23.1*) (defconst C 10) (+ X C))",
+    "hex": "ff10ff02ffff010a80"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-23.1*) (defconst C 10) (+ X C C))",
+    "hex": "ff10ff02ffff010affff010a80"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst C 10) (+ X C C))",
+    "hex": "ff10ff02ffff010affff010a80"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst C 10) (defconst D 11) (+ X C D))",
+    "hex": "ff10ff02ffff010affff010b80"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst C 10) (defconst D 11) (+ X C D D))",
+    "hex": "ff10ff02ffff010affff010bffff010b80"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defun g (A) (* A 2)) (defun h (A) (* A 3)) (defconst M 500) (c (g (h X)) M))",
+    "hex": "ff02ffff01ff04ffff02ff04ffff04ff02ffff04ffff02ff0affff04ff02ffff04ff05ff80808080ff80808080ff0e80ffff04ffff01ffff12ff05ffff010280ffff12ff05ffff0103808201f4ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defun-inline g (A) (* A M)) (defconst M 500) (c (g X) 1))",
+    "hex": "ff02ffff01ff04ffff12ff05ff0280ffff010180ffff04ffff018201f4ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defun-inline g (A) (* A M)) (defconst M 500) (c (g X) (g X)))",
+    "hex": "ff02ffff01ff04ffff12ff05ff0280ffff12ff05ff028080ffff04ffff018201f4ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defun g (A) (* A 2)) (c (g X) 5))",
+    "hex": "ff02ffff01ff04ffff02ff02ffff04ff02ffff04ff05ff80808080ffff010580ffff04ffff01ff12ff05ffff010280ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defun g (A) (* A 2)) (defconst M 500) (c (g X) (g M)))",
+    "hex": "ff02ffff01ff04ffff02ff04ffff04ff02ffff04ff05ff80808080ffff02ff04ffff04ff02ffff04ff06ff8080808080ffff04ffff01ffff12ff05ffff0102808201f4ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defun-inline g (A) (* A M)) (defconst M 500) (c (g X) M))",
+    "hex": "ff02ffff01ff04ffff12ff05ff0280ff0280ffff04ffff018201f4ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defun g (A) (* A 2)) (defconst C 10) (+ X C))",
+    "hex": "ff10ff02ffff010a80"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defun-inline g (A) (* A 2)) (defconst C 10) (+ (g X) C))",
+    "hex": "ff02ffff01ff10ffff12ff05ffff010280ff0280ffff04ffff010aff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (a (i X (com K) (com X)) @))",
+    "hex": "ff02ffff01ff02ffff03ff05ffff0102ffff010580ff0180ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (if X K (+ K 1)))",
+    "hex": "ff02ffff01ff02ffff03ff05ffff0102ffff01ff10ff02ffff01018080ff0180ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (if X 1 (+ X 1)))",
+    "hex": "ff02ffff03ff02ffff01ff0101ffff01ff10ff02ffff01018080ff0180"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst C 10) (defconst UNUSED 3) (+ X C))",
+    "hex": "ff10ff02ffff010a80"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (let ((Y (+ X K))) (* Y Y)))",
+    "hex": "ff02ffff01ff12ffff10ff05ff0280ffff10ff05ff028080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (assign Y (+ X K) (* Y Y)))",
+    "hex": "ff02ffff01ff12ffff10ff05ff0280ffff10ff05ff028080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (list K X))",
+    "hex": "ff02ffff01ff04ff02ffff04ff05ff808080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K (c 1 2)) (f K))",
+    "hex": "ff0101"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (+ K 1))",
+    "hex": "ff0106"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (defconstant J 6) (+ K J X))",
+    "hex": "ff10ffff0105ffff0106ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (+ X (* K 2)))",
+    "hex": "ff10ff02ffff010a80"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (defun-inline g (A) (* A 2)) (g K))",
+    "hex": "ff010a"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (defun-inline g (A) (* A 2)) (+ K (g X)))",
+    "hex": "ff02ffff01ff10ff02ffff12ff05ffff01028080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (defun g (A) (* A 2)) (+ K K X))",
+    "hex": "ff10ffff0105ffff0105ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (+ K (a (i X (com K) (com X)) @)))",
+    "hex": "ff02ffff01ff10ff02ffff02ffff03ff05ffff0102ffff010580ff018080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c K @))",
+    "hex": "ff02ffff01ff04ff02ff0180ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c K (@ 5)))",
+    "hex": "ff04ffff0105ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (defconstant J (+ 1 2)) (+ K J X))",
+    "hex": "ff10ffff0105ffff01ff2bff01ff0280ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c K (lambda (Z) (+ Z 1))))",
+    "hex": "ff02ffff01ff04ff04ffff04ffff0102ffff04ffff04ffff0101ffff04ffff0102ffff04ffff04ffff0101ff0680ffff04ffff04ffff0104ffff04ffff04ffff0101ff0280ffff04ffff0101ff80808080ff8080808080ffff04ffff04ffff0104ffff04ffff04ffff0101ff8080ffff04ffff0101ff80808080ff8080808080ffff04ffff01ff05ff10ff0bffff010180ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c K ()))",
+    "hex": "ff02ffff01ff04ff02ff8080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c K (x)))",
+    "hex": "ff02ffff01ff04ff02ffff088080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c K \"hello\"))",
+    "hex": "ff01ff058568656c6c6f"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c K (q . (1 2))))",
+    "hex": "ff01ff05ff01ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c K (quote (1 2))))",
+    "hex": "ff01ff05ff01ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c K (com (+ X 1))))",
+    "hex": "ff01ff05ff10ff05ffff010180"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c K (com (+ K 1))))",
+    "hex": "ff01ff05ff10ff02ffff010180"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (sha256 K X (concat K K)))",
+    "hex": "ff0bffff0105ff02ffff0182050580"
+  },
+  {
+    "source": "(mod (X Y) (include *standard-cl-26*) (defconst K 5) (c K (c X Y)))",
+    "hex": "ff02ffff01ff04ff02ffff04ff05ff0b8080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod ((X . Y) Z) (include *standard-cl-26*) (defconst K 5) (c K (c Y Z)))",
+    "hex": "ff02ffff01ff04ff02ffff04ff0dff0b8080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (defun g (A) (* A 2)) (g K))",
+    "hex": "ff02ffff01ff02ff06ffff04ff02ffff04ff04ff80808080ffff04ffff01ff05ff12ff05ffff010280ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-23*) (defconst K 5) (c K (a (i X (com (+ X 1)) (com 0)) @)))",
+    "hex": "ff02ffff01ff04ff02ffff02ffff03ff05ffff01ff10ff05ffff010180ffff01ff018080ff018080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c K (if X 1 2)))",
+    "hex": "ff02ffff01ff04ff02ffff02ffff03ff05ffff01ff0101ffff01ff010280ff018080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c K (i X 1 2)))",
+    "hex": "ff02ffff01ff04ff02ffff03ff05ffff0101ffff01028080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) K)",
+    "hex": "ff0105"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c K (c K (c K X))))",
+    "hex": "ff02ffff01ff04ff02ffff04ff02ffff04ff02ff05808080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K (1 2 3)) (c K X))",
+    "hex": "ff04ffff01ff02ff0380ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K (q 1 2 3)) (f (r K)))",
+    "hex": "ff0102"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (defmac m (A) (qq (+ (unquote A) 1))) (c K (m X)))",
+    "hex": "ff02ffff01ff04ff02ffff10ff05ffff01018080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c K (+ X &rest X)))",
+    "hex": "ff02ffff01ff04ff02ffff10ff058080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c K (1 . X)))",
+    "hex": "ff01ff0558"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-23*) (defconst K 5) (c K X))",
+    "hex": "ff04ffff0105ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-23.1*) (defconst K 5) (c K X))",
+    "hex": "ff04ffff0105ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-25*) (defconst K 5) (c K X))",
+    "hex": "ff04ffff0105ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-21*) (defconst K 5) (c K X))",
+    "hex": "ff04ffff0105ff0280"
+  },
+  {
+    "source": "(mod (X Y) (include *standard-cl-26*) (defconst K 5) (c K Y))",
+    "hex": "ff04ffff0105ff0580"
+  },
+  {
+    "source": "(mod (X Y Z) (include *standard-cl-26*) (defconst K 5) (list K Z))",
+    "hex": "ff02ffff01ff04ff02ffff04ff17ff808080ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X Y Z) (include *standard-cl-26*) (defconst K 5) (+ K Z Y X))",
+    "hex": "ff10ffff0105ff0bff05ff0280"
+  },
+  {
+    "source": "(mod ((X Y) Z) (include *standard-cl-26*) (defconst K 5) (+ K Y Z))",
+    "hex": "ff10ffff0105ff0aff0580"
+  },
+  {
+    "source": "(mod X (include *standard-cl-26*) (defconst K 5) (c K X))",
+    "hex": "ff04ffff0105ff0180"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 0) (c K X))",
+    "hex": "ff04ff80ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K ()) (c K X))",
+    "hex": "ff04ff80ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K (q . (1 2 (3 4)))) (c (f (r K)) X))",
+    "hex": "ff04ffff0102ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K (q . (1 2 (3 4)))) (c (f (r (r K))) X))",
+    "hex": "ff04ffff01ff03ff0480ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K (q . (1 2 (3 4)))) (r (r (r K))))",
+    "hex": "80"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K \"abc\") (defconst L 0x1234) (sha256 K L X))",
+    "hex": "ff0bffff0183616263ffff01821234ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (- X K))",
+    "hex": "ff11ff02ffff010580"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (- (+ K 1) X))",
+    "hex": "ff11ffff0106ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (= (+ K X) 7))",
+    "hex": "ff02ffff01ff09ffff10ff02ff0580ffff010780ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (not K))",
+    "hex": "80"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (x K))",
+    "hex": "ff08ffff010580"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (x K X))",
+    "hex": "ff08ffff0105ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (a (i X (com (x K)) (com K)) @))",
+    "hex": "ff02ffff01ff02ffff03ff05ffff01ff08ff0280ffff010280ff0180ffff04ffff0105ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (a (i X (com X) (com ())) @))",
+    "hex": "ff02ffff03ff02ffff0102ffff01ff018080ff0180"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defun f (A) (a (i A (com (f (r A))) (com ())) @)) (f X))",
+    "hex": "ff02ffff01ff02ff02ffff04ff02ffff04ff05ff80808080ffff04ffff01ff02ffff03ff05ffff01ff02ff02ffff04ff02ffff04ff0dff80808080ffff01ff018080ff0180ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defun-inline g (A) (a (i A (com (+ A 1)) (com 0)) @)) (g X))",
+    "hex": "ff02ffff03ff02ffff01ff10ff02ffff010180ffff01ff018080ff0180"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (c (com X) (com (c X X))))",
+    "hex": "ff01ff02ff04ff02ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (c @ X))",
+    "hex": "ff04ff01ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defun g (A) (c @ A)) (g X))",
+    "hex": "ff02ffff01ff02ff02ffff04ff02ffff04ff05ff80808080ffff04ffff01ff04ff01ff0580ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (1 . X))",
+    "hex": "ff0158"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (c (1 2 3) X))",
+    "hex": "ff04ffff01ff02ff0380ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-23*) (c (1 2 3) X))",
+    "hex": "ff04ffff01ff02ff0380ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-21*) (c (1 2 3) X))",
+    "hex": "ff04ffff01ff02ff0380ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defun g (A) (c (1 . 7) A)) (g X))",
+    "hex": "ff02ffff01ff02ff02ffff04ff02ffff04ff05ff80808080ffff04ffff01ff04ffff0107ff0580ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K (1 . 7)) (defun g (A) (c K A)) (g X))",
+    "hex": "ff02ffff01ff02ff06ffff04ff02ffff04ff05ff80808080ffff04ffff01ff07ff04ff04ff0580ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst A (c 1 B)) (defconst B (q . 9)) (c A X))",
+    "hex": "ff04ffff01ff0109ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defmac m (A) (qq (c (unquote A) (1 . 3)))) (m X))",
+    "hex": "ff04ff02ffff010380"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (defun g (A) (if A (c K (g (r A))) ())) (g X))",
+    "hex": "ff02ffff01ff02ff06ffff04ff02ffff04ff05ff80808080ffff04ffff01ff05ff02ffff03ff05ffff01ff04ff04ffff02ff06ffff04ff02ffff04ff0dff8080808080ffff01ff018080ff0180ff018080"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (if X (+ X 1) 0))",
+    "hex": "ff02ffff03ff02ffff01ff10ff02ffff010180ffff01ff018080ff0180"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (i X K 2))",
+    "hex": "ff03ff02ffff0105ffff010280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (a X K))",
+    "hex": "ff02ff02ffff010580"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c (c K K) X))",
+    "hex": "ff04ffff01ff0505ff0280"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c (q . 3) (c K K)))",
+    "hex": "ff01ff03ff0505"
+  },
+  {
+    "source": "(mod (X) (include *standard-cl-26*) (defconst K 5) (c X (- K K)))",
+    "hex": "ff04ff02ff8080"
+  },
+  {
+    "source": "(mod (X Y) (include *standard-cl-26*) (c (@ 5) (@ 11)))",
+    "hex": "ff04ff05ff0b80"
+  },
+  {
+    "source": "(mod (X Y) (include *standard-cl-26*) (defun g (A B) (c (@ 5) (@ 11))) (g Y X))",
+    "hex": "ff02ffff01ff02ff02ffff04ff02ffff04ff0bffff04ff05ff8080808080ffff04ffff01ff04ff05ff0b80ff018080"
+  },
+  {
+    "source": "(mod (X Y) (include *standard-cl-26*) (defun-inline g (A B) (c (@ 5) (@ 11))) (g Y X))",
+    "hex": "ff04ff05ff0b80"
+  },
+  {
+    "source": "(mod (X Y) (include *standard-cl-26*) (defun-inline g (A B) (c @ A)) (g Y X))",
+    "hex": "ff04ff01ff0580"
+  },
+  {
+    "source": "(mod (X Y) (include *standard-cl-26*) (defun g (A B) (c (@ 2) A)) (g Y X))",
+    "hex": "ff02ffff01ff02ff02ffff04ff02ffff04ff0bffff04ff05ff8080808080ffff04ffff01ff04ff02ff0580ff018080"
+  }
+]
