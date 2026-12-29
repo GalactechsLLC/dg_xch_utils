@@ -17,7 +17,7 @@ fn msg() -> Message {
 
 fn every_condition() -> Vec<ConditionWithArgs> {
     vec![
-        ConditionWithArgs::Remark(msg()),
+        ConditionWithArgs::Remark(vec![vec![1, 2, 3]]),
         ConditionWithArgs::AggSigParent(b48(), msg()),
         ConditionWithArgs::AggSigPuzzle(b48(), msg()),
         ConditionWithArgs::AggSigAmount(b48(), msg()),

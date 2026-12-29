@@ -1,6 +1,6 @@
 use crate::blockchain::condition_opcode::ConditionOpcode;
 use crate::blockchain::sized_bytes::{Bytes32, Bytes48};
-use crate::clvm::parser::{sexp_from_bytes, sexp_to_bytes};
+use crate::clvm::parser::{sexp_from_bytes, sexp_to_bytes, sexp_to_bytes_limited};
 use crate::clvm::program::Program;
 use crate::clvm::sexp::{AtomBuf, SExp};
 use crate::constants::NULL_SEXP;
@@ -147,7 +147,10 @@ impl ChiaSerialize for Message {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum ConditionWithArgs {
     Unknown,
-    Remark(Message),
+    /// REMARK is always true and has no effect on consensus, but its arguments are what the puzzle
+    /// chose to publish, so they are kept for readers of the conditions: any number of arguments,
+    /// of any size, in order. A pair argument is held as its serialized CLVM bytes.
+    Remark(Vec<Vec<u8>>),
     AggSigParent(Bytes48, Message),
     AggSigPuzzle(Bytes48, Message),
     AggSigAmount(Bytes48, Message),
@@ -216,7 +219,12 @@ impl ConditionWithArgs {
     pub fn op_code_with_args(&self) -> (ConditionOpcode, Vec<SExp<'static>>) {
         match self {
             ConditionWithArgs::Unknown => (ConditionOpcode::Unknown, vec![]),
-            ConditionWithArgs::Remark(msg) => (ConditionOpcode::Remark, vec![msg.into()]),
+            ConditionWithArgs::Remark(args) => (
+                ConditionOpcode::Remark,
+                args.iter()
+                    .map(|arg| SExp::Atom(AtomBuf::new(arg.clone())))
+                    .collect(),
+            ),
             ConditionWithArgs::AggSigParent(key, msg) => {
                 (ConditionOpcode::AggSigParent, vec![key.into(), msg.into()])
             }
@@ -425,11 +433,11 @@ impl ChiaSerialize for ConditionWithArgs {
                 bytes.extend(ChiaSerialize::to_bytes(&ConditionOpcode::Unknown, version)?);
                 Ok(bytes)
             }
-            ConditionWithArgs::Remark(msg) => {
+            ConditionWithArgs::Remark(args) => {
                 let mut bytes = vec![];
                 bytes.extend(ChiaSerialize::to_bytes(&ConditionOpcode::Remark, version)?);
-                let vars = vec![ChiaSerialize::to_bytes(msg, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
+                //written as `from_bytes` reads them back: the list of arguments, each as given
+                bytes.extend(ChiaSerialize::to_bytes(args, version)?);
                 Ok(bytes)
             }
             ConditionWithArgs::AggSigParent(key, msg) => {
@@ -830,8 +838,9 @@ fn from_opcode_with_args(
     Ok(match op_code {
         ConditionOpcode::Unknown => ConditionWithArgs::Unknown,
         ConditionOpcode::Remark => {
-            //REMARK is always true and ignores all of its arguments, so they are discarded
-            ConditionWithArgs::Remark(Message::new(Vec::new())?)
+            //REMARK is always true whatever its arguments, so no count or size is enforced;
+            //the arguments are kept as given for readers of the conditions
+            ConditionWithArgs::Remark(args)
         }
         ConditionOpcode::AggSigParent => {
             if args.len() != 2 {
@@ -1474,6 +1483,77 @@ impl TryFrom<&SExp<'_>> for Vec<ConditionWithArgs> {
     }
 }
 
+/// The most bytes one pair argument may serialize to: an argument of a REMARK, or the memo list of
+/// a CREATE_COIN. A pair is written out without back-references, so a tree that shares its
+/// subtrees can be cheap to build and enormous to write: thirty doublings of one node are a
+/// billion leaves. Atoms are not limited.
+pub const MAX_PAIR_ARGUMENT_BYTES: usize = 1 << 20;
+
+fn pair_argument_bytes(opcode: ConditionOpcode, argument: &SExp) -> Result<Vec<u8>, Error> {
+    let bytes = sexp_to_bytes_limited(argument, MAX_PAIR_ARGUMENT_BYTES).map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "{opcode} pair argument serializes to more than {MAX_PAIR_ARGUMENT_BYTES} bytes"
+            ),
+        )
+    })?;
+    Ok(bytes.as_ref().to_vec())
+}
+
+/// Decode the conditions a puzzle returned for validation, which reads neither a REMARK's
+/// arguments nor more of a CREATE_COIN's memos than the hint.
+///
+/// A REMARK is recognized by its opcode and returned with no arguments, so they are never
+/// decoded. A CREATE_COIN whose memo list is too large to write out keeps only its hint: the first
+/// memo, when that is an atom of at most 32 bytes. Neither can fail a spend here. Every other
+/// condition is decoded as usual, and the order is kept.
+pub fn conditions_without_remark_arguments(
+    output: &SExp,
+) -> Result<Vec<ConditionWithArgs>, ClvmError> {
+    let mut conditions = Vec::new();
+    for condition in output.iter() {
+        let opcode = match condition.iter().next() {
+            Some(SExp::Atom(op)) if op.as_ref().len() == 1 => ConditionOpcode::from(op.as_ref()[0]),
+            _ => ConditionOpcode::Unknown,
+        };
+        conditions.push(match opcode {
+            ConditionOpcode::Remark => ConditionWithArgs::Remark(Vec::new()),
+            ConditionOpcode::CreateCoin => match oversized_memos(condition) {
+                Some(memos) => create_coin_with_hint_only(condition, memos)?,
+                None => ConditionWithArgs::try_from(condition)?,
+            },
+            _ => ConditionWithArgs::try_from(condition)?,
+        });
+    }
+    Ok(conditions)
+}
+
+// The memo list of a CREATE_COIN, when it is a pair too large to write out.
+fn oversized_memos<'a>(condition: &'a SExp<'a>) -> Option<&'a SExp<'a>> {
+    let memos = condition.iter().nth(3)?;
+    (matches!(memos, SExp::Pair(_))
+        && sexp_to_bytes_limited(memos, MAX_PAIR_ARGUMENT_BYTES).is_err())
+    .then_some(memos)
+}
+
+// The coin as the usual decoder reads it without memos, plus the hint, read the way the reference
+// node reads it: the first memo, only when it is an atom of at most 32 bytes.
+fn create_coin_with_hint_only(
+    condition: &SExp,
+    memos: &SExp,
+) -> Result<ConditionWithArgs, ClvmError> {
+    let coin = SExp::from(condition.iter().take(3).cloned().collect::<Vec<_>>());
+    let mut decoded = ConditionWithArgs::try_from(&coin)?;
+    if let ConditionWithArgs::CreateCoin(_, _, kept) = &mut decoded
+        && let Some(SExp::Atom(hint)) = memos.iter().next()
+        && hint.as_ref().len() <= 32
+    {
+        kept.push(hint.as_ref().to_vec());
+    }
+    Ok(decoded)
+}
+
 pub fn op_code_with_args_from_sexp(sexp: &SExp) -> Result<(ConditionOpcode, Vec<Vec<u8>>), Error> {
     let mut opcode = ConditionOpcode::Unknown;
     let mut vars = vec![];
@@ -1498,7 +1578,7 @@ pub fn op_code_with_args_from_sexp(sexp: &SExp) -> Result<(ConditionOpcode, Vec<
                 if opcode == ConditionOpcode::Remark
                     || (index == 3 && opcode == ConditionOpcode::CreateCoin)
                 {
-                    vars.push(sexp_to_bytes(arg)?.as_ref().to_vec());
+                    vars.push(pair_argument_bytes(opcode, arg)?);
                 } else {
                     warn!("Got pair in opcode({opcode}) args: {arg:?}");
                     break;

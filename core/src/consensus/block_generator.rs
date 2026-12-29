@@ -1,7 +1,9 @@
 use crate::blockchain::coin::Coin;
 use crate::blockchain::coin_spend::CoinSpend;
 use crate::blockchain::condition_opcode::ConditionOpcode;
-use crate::blockchain::condition_with_args::{ConditionWithArgs, Message, MessageArgs};
+use crate::blockchain::condition_with_args::{
+    ConditionWithArgs, Message, MessageArgs, conditions_without_remark_arguments,
+};
 use crate::blockchain::foliage_transaction_block::FoliageTransactionBlock;
 use crate::blockchain::npc_result::NPCResult;
 use crate::blockchain::sized_bytes::{Bytes32, Bytes48, Bytes96};
@@ -1496,9 +1498,7 @@ pub fn conditions_from_spend_bundle(
             .checked_add(puzzle_cost)
             .ok_or(ChiaError::BlockCostExceedsMax)?;
         let mut spend = if constants.signature_profile.is_bls() && !flags.interned_spend_list {
-            let conditions = puzzle_output
-                .sexp()
-                .try_into()
+            let conditions = conditions_without_remark_arguments(puzzle_output.sexp())
                 .map_err(map_condition_error)?;
             spend_from_conditions(
                 coin_spend.coin,
@@ -1729,7 +1729,7 @@ fn conditions_from_processed_generator_output(
         if !spent.insert(coin.name()) {
             return Err(ClvmError::DoubleSpend(format!("{}", coin.name())));
         }
-        let conditions = spend_parts[3].try_into()?;
+        let conditions = conditions_without_remark_arguments(spend_parts[3])?;
         let spend = spend_from_conditions(
             coin,
             conditions,
@@ -1988,9 +1988,10 @@ fn arena_condition(
             // REMARK ignores all of its arguments, and an
             // unknown opcode is a no-op in consensus mode — neither reads its args, so an oversized
             // argument atom is harmless. Return the no-op condition WITHOUT touching the args (the
-            // generic path would otherwise reject/copy them).
+            // generic path would otherwise reject/copy them). A REMARK from this path therefore has
+            // no arguments; `ConditionWithArgs::try_from` is the decoder that keeps them.
             ConditionOpcode::Remark => {
-                return Ok(Some(ConditionWithArgs::Remark(Message::new(Vec::new())?)));
+                return Ok(Some(ConditionWithArgs::Remark(Vec::new())));
             }
             ConditionOpcode::Unknown => return Ok(Some(ConditionWithArgs::Unknown)),
             _ => {}
@@ -3023,3 +3024,7 @@ mod agg_sig_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/consensus/block_generator/producer_tests.rs"]
 mod producer_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/consensus/block_generator/remark_tests.rs"]
+mod remark_tests;
