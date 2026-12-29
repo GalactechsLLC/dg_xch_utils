@@ -1,6 +1,8 @@
 use crate::blockchain::coin::Coin;
 use crate::blockchain::coin_spend::CoinSpend;
-use crate::blockchain::condition_with_args::ConditionWithArgs;
+use crate::blockchain::condition_with_args::{
+    ConditionWithArgs, conditions_without_remark_arguments,
+};
 #[cfg(feature = "bls")]
 use crate::blockchain::condition_with_args::{Message, MessageArgs};
 #[cfg(feature = "bls")]
@@ -481,9 +483,9 @@ impl SpendBundle {
                     })
                     .map(|condition| condition.to_owned())
                     .collect::<Vec<_>>();
-                (&crate::clvm::sexp::SExp::from(common)).try_into()?
+                conditions_without_remark_arguments(&crate::clvm::sexp::SExp::from(common))?
             } else {
-                output_conditions_program.sexp().try_into()?
+                conditions_without_remark_arguments(output_conditions_program.sexp())?
             };
             if print {
                 info!("Validating Spend of: {:?}", spend.coin);

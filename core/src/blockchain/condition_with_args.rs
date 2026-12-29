@@ -1,6 +1,6 @@
 use crate::blockchain::condition_opcode::ConditionOpcode;
 use crate::blockchain::sized_bytes::{Bytes32, Bytes48};
-use crate::clvm::parser::{sexp_from_bytes, sexp_to_bytes};
+use crate::clvm::parser::{sexp_from_bytes, sexp_to_bytes, sexp_to_bytes_limited};
 use crate::clvm::program::Program;
 use crate::clvm::sexp::{AtomBuf, SExp};
 use crate::constants::NULL_SEXP;
@@ -1483,6 +1483,33 @@ impl TryFrom<&SExp<'_>> for Vec<ConditionWithArgs> {
     }
 }
 
+/// The most bytes one pair argument of a REMARK may serialize to. A pair is written out without
+/// back-references, so a tree that shares its subtrees can be cheap to build and enormous to
+/// write: thirty doublings of one node are a billion leaves. Atoms are not limited.
+pub const MAX_REMARK_PAIR_BYTES: usize = 1 << 20;
+
+/// Decode the conditions a puzzle returned for validation. Nothing in validation reads a REMARK's
+/// arguments, so they are never decoded: the condition is recognized by its opcode and returned
+/// with none. Every other condition is decoded as usual, and the order is kept.
+pub fn conditions_without_remark_arguments(
+    output: &SExp,
+) -> Result<Vec<ConditionWithArgs>, ClvmError> {
+    let mut conditions = Vec::new();
+    for condition in output.iter() {
+        let is_remark = matches!(
+            condition.iter().next(),
+            Some(SExp::Atom(op)) if op.as_ref().len() == 1
+                && ConditionOpcode::from(op.as_ref()[0]) == ConditionOpcode::Remark
+        );
+        conditions.push(if is_remark {
+            ConditionWithArgs::Remark(Vec::new())
+        } else {
+            ConditionWithArgs::try_from(condition)?
+        });
+    }
+    Ok(conditions)
+}
+
 pub fn op_code_with_args_from_sexp(sexp: &SExp) -> Result<(ConditionOpcode, Vec<Vec<u8>>), Error> {
     let mut opcode = ConditionOpcode::Unknown;
     let mut vars = vec![];
@@ -1504,9 +1531,17 @@ pub fn op_code_with_args_from_sexp(sexp: &SExp) -> Result<(ConditionOpcode, Vec<
                 }
             }
             SExp::Pair(_pairbuf) => {
-                if opcode == ConditionOpcode::Remark
-                    || (index == 3 && opcode == ConditionOpcode::CreateCoin)
-                {
+                if opcode == ConditionOpcode::Remark {
+                    let bytes = sexp_to_bytes_limited(arg, MAX_REMARK_PAIR_BYTES).map_err(|_| {
+                        Error::new(
+                            ErrorKind::InvalidData,
+                            format!(
+                                "REMARK pair argument serializes to more than {MAX_REMARK_PAIR_BYTES} bytes"
+                            ),
+                        )
+                    })?;
+                    vars.push(bytes.as_ref().to_vec());
+                } else if index == 3 && opcode == ConditionOpcode::CreateCoin {
                     vars.push(sexp_to_bytes(arg)?.as_ref().to_vec());
                 } else {
                     warn!("Got pair in opcode({opcode}) args: {arg:?}");

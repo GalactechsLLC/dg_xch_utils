@@ -1,7 +1,9 @@
 use crate::blockchain::coin::Coin;
 use crate::blockchain::coin_spend::CoinSpend;
 use crate::blockchain::condition_opcode::ConditionOpcode;
-use crate::blockchain::condition_with_args::{ConditionWithArgs, Message, MessageArgs};
+use crate::blockchain::condition_with_args::{
+    ConditionWithArgs, Message, MessageArgs, conditions_without_remark_arguments,
+};
 use crate::blockchain::foliage_transaction_block::FoliageTransactionBlock;
 use crate::blockchain::npc_result::NPCResult;
 use crate::blockchain::sized_bytes::{Bytes32, Bytes48, Bytes96};
@@ -1756,20 +1758,6 @@ fn conditions_from_processed_generator_output(
         return Err(ClvmError::CostExceeded(max_cost, conds.cost));
     }
     Ok(conds)
-}
-
-// Validation never reads a REMARK's arguments, so they are dropped as each condition is decoded
-// rather than held for the whole list: many REMARKs can share one large atom, and each kept copy
-// would be a separate allocation.
-fn conditions_without_remark_arguments(output: &SExp) -> Result<Vec<ConditionWithArgs>, ClvmError> {
-    let mut conditions = Vec::new();
-    for condition in output.iter() {
-        conditions.push(match ConditionWithArgs::try_from(condition)? {
-            ConditionWithArgs::Remark(_) => ConditionWithArgs::Remark(Vec::new()),
-            other => other,
-        });
-    }
-    Ok(conditions)
 }
 
 // Per-condition eligibility clearing: given a parsed condition and its position in the
