@@ -27,6 +27,14 @@ def counters():
     return usage.ru_inblock, usage.ru_oublock, int(vm["pswpin"]), int(vm["pswpout"])
 
 
+def match_threads(value):
+    if value == "auto":
+        return value
+    if not value.isascii() or not value.isdecimal():
+        raise argparse.ArgumentTypeError("expected auto or a nonnegative worker count")
+    return int(value)
+
+
 def dgx_options(args):
     # Keep ambient tuning out of both processes. Only forward explicit choices.
     options = {}
@@ -36,42 +44,79 @@ def dgx_options(args):
         options["DGX_CUDA_CUB"] = "1" if args.dgx_cub == "on" else "0"
     if args.dgx_cub_t0:
         options["DGX_CUDA_CUB_T0"] = "1"
+        options["DGX_CUDA_BUCKET_T0"] = "0"
     if args.dgx_early_slot:
         options["DGX_CUDA_EARLY_SLOT"] = "1"
     if args.dgx_early_release:
         options["DGX_CUDA_EARLY_RELEASE"] = "1"
+    if args.dgx_match_threads:
+        options["DGX_CUDA_MATCH_THREADS"] = str(args.dgx_match_threads)
     return options
 
 
 def check_dgx_options(args, stdout, count):
-    layouts = Counter(re.findall(r"^benchmark_layout mode=(\w+ carry=\w+)$", stdout, re.M))
-    tables = re.findall(r"^benchmark_cub_sort table=(\d+)$", stdout, re.M)
-    if not layouts and not dgx_options(args):
+    plots = re.split(r"^benchmark_layout mode=(\w+ carry=\w+)$", stdout, flags=re.M)
+    layouts = Counter(plots[1::2])
+    sort_marker = r"^benchmark_(cub_sort|t\d+_buckets) table=(\d+)$"
+    if not layouts and not dgx_options(args) and not re.search(sort_marker, stdout, re.M):
         # Preserve default comparisons against older helpers.
         print("DGX layout and sorter unreported")
         return
+    if re.search(sort_marker, plots[0], re.M):
+        raise SystemExit("DGX sort reported before the first layout marker")
     if sum(layouts.values()) != count:
         raise SystemExit("Missing DGX layout markers. Rebuild the CUDA helper.")
-    print(f"DGX layouts {dict(layouts)}  CUB sort counts {dict(Counter(tables))}")
+    tables = Counter()
+    buckets = Counter()
+    for layout, plot in zip(plots[1::2], plots[2::2]):
+        sorts = re.findall(sort_marker, plot, re.M)
+        if args.dgx_cub == "off" and sorts:
+            raise SystemExit("CUB or bucket sorting ran despite --dgx-cub off")
+        # In auto mode a fallback may omit any CUB marker. Each reported
+        # table must still appear once, in order, within its own plot.
+        indices = [table for _, table in sorts]
+        if indices != [table for table in "0123" if table in indices]:
+            raise SystemExit("Invalid, repeated or out-of-order DGX sort marker")
+        for method, table in sorts:
+            if method == "cub_sort":
+                tables[table] += 1
+                continue
+            if (method != f"t{table}_buckets" or table not in ("0", "1", "2")
+                    or layout not in ("Packed carry=true", "Full carry=true")):
+                raise SystemExit("Unexpected bucket marker for this layout or table")
+            if layout == "Full carry=true" and "0" not in indices:
+                raise SystemExit("Full table buckets require a packed T0 sort in the same plot")
+            if table == "2" and ("t1_buckets", "1") not in sorts:
+                raise SystemExit("T2 buckets require T1 buckets in the same plot")
+            buckets[table] += 1
+        if args.dgx_cub_t0 and ("cub_sort", "0") not in sorts:
+            raise SystemExit("Requested CUB T0 sort did not run on every plot")
+        if args.dgx_cub == "on" or args.dgx_cub_t0:
+            required = "0123" if args.dgx_cub_t0 else "123"
+            if not set(required).issubset(indices):
+                raise SystemExit("Requested CUB or bucket sorts did not run on every plot. "
+                                 "Check the cub feature, table layout and scratch capacity.")
+    print(f"DGX layouts {dict(layouts)}  CUB sort counts {dict(tables)}  "
+          f"T0 buckets {buckets['0']}  T1 buckets {buckets['1']}  T2 buckets {buckets['2']}")
     scans = re.findall(r"^benchmark_group_scan device=(true|false)$", stdout, re.M)
     print(f"DGX device directory scan counts {dict(Counter(scans))}")
     if args.dgx_group_scan != "auto":
         expected = "true" if args.dgx_group_scan == "on" else "false"
         if scans != [expected] * count:
             raise SystemExit("Requested directory scan did not run on every plot")
-    if args.dgx_cub == "on" or args.dgx_cub_t0:
-        # Split tables try T0 by default. Full tables require an explicit
-        # opt-in. Both can fall back before queuing a sort.
-        sequence = r"0 1 2 3 " if args.dgx_cub_t0 else r"(?:0 )?1 2 3 "
-        if not re.fullmatch(rf"(?:{sequence}){{{count}}}", " ".join(tables) + " "):
-            raise SystemExit("Requested CUB sorts did not run on every plot. "
-                             "Check the cub feature, table layout and scratch capacity.")
-    if args.dgx_cub == "off" and tables:
-        raise SystemExit("CUB ran despite --dgx-cub off")
     if args.dgx_early_slot and "benchmark_early_slot allocated=true" not in stdout.splitlines():
         raise SystemExit("The requested early pinned slot was unavailable")
     if args.dgx_early_release and "benchmark_early_release publisher=true" not in stdout.splitlines():
         raise SystemExit("No publisher remained for the requested early release")
+    if args.dgx_match_threads:
+        workers = re.findall(r"^benchmark_match_threads count=(\d+)$", stdout, re.M)
+        if args.dgx_match_threads == "auto":
+            if len(workers) != count or len(set(workers)) != 1 or int(workers[0]) == 0:
+                raise SystemExit("Automatic CPU matching did not run consistently on every plot")
+            print(f"DGX automatic matching used {workers[0]} CPU workers")
+        elif workers != [str(args.dgx_match_threads)] * count:
+            raise SystemExit("Requested CPU matching threads unavailable. Check the packed "
+                             "layout, AES-NI, SSSE3, CPU count and staging memory.")
 
 
 def run(args, tool, work):
@@ -167,13 +212,17 @@ def main():
     parser.add_argument("--xch-device", type=int,
                         help="xchplot2 GPU ordinal (defaults to --dgx-device)")
     parser.add_argument("--dgx-cub", choices=("auto", "off", "on"), default="auto",
-                        help="use helper defaults, disable CUB, or require CUB T1-T3 on every plot")
-    parser.add_argument("--dgx-cub-t0", action="store_true", help="require CUB T0-T3 on every plot")
+                        help="use helper defaults, disable CUB and buckets, or require CUB T1-T3 "
+                             "on every plot (bucket sorts allowed for T1 and T2)")
+    parser.add_argument("--dgx-cub-t0", action="store_true",
+                        help="require CUB on T0 in addition to --dgx-cub on")
     parser.add_argument("--dgx-group-scan", choices=("auto", "off", "on"), default="auto",
                         help="use helper defaults or require a host (off) or GPU (on) directory scan")
     parser.add_argument("--dgx-early-slot", action="store_true", help="require a preallocated host slot")
     parser.add_argument("--dgx-early-release", action="store_true",
                         help="release the workspace before joining the last publisher")
+    parser.add_argument("--dgx-match-threads", type=match_threads, default=0,
+                        help="require auto or a CPU worker count for packed matching (default off)")
     parser.add_argument("--dgx-memory-mib", type=int, default=12288,
                         help="DGX managed memory budget in MiB")
     parser.add_argument("--dgx-max-entries", type=int,

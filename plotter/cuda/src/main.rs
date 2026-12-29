@@ -28,6 +28,8 @@ mod rectangle_kernels;
 mod resident;
 mod resident_kernels;
 mod sections;
+mod targets;
+mod utilization;
 
 // Shared CPU/device helpers include functions unused by this backend.
 #[allow(dead_code)]
@@ -596,7 +598,9 @@ impl PlotOutput {
 }
 
 #[derive(Parser)]
-#[command(about = "Experimental PoS2 plotter requiring CUDA. Encoding can fall back to the CPU.")]
+#[command(
+    about = "Create PoS2 plots. Batches share all visible CUDA GPUs and available CPU cores by default."
+)]
 struct Arguments {
     /// Interpret ownership fields as Falcon public key IDs instead of BLS keys.
     #[arg(long)]
@@ -612,6 +616,8 @@ struct Arguments {
     /// Produce multiple independent BLS k28 strength-2 groups in an existing directory.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..), conflicts_with_all = ["probe_device", "prove_plot"])]
     count: u32,
+    #[command(flatten)]
+    parallel: utilization::Options,
     /// Members in one DGXP v1 file. Multiple members require --count 1 and .dgplot output.
     #[arg(
         long,
@@ -640,7 +646,7 @@ struct Arguments {
     pool_key: Option<String>,
     #[arg(env = "DGX_PLOTTER_CONTRACT", long)]
     contract: Option<String>,
-    #[arg(env = "DGX_PLOTTER_K", long, default_value_t = 18)]
+    #[arg(env = "DGX_PLOTTER_K", long, default_value_t = 28)]
     k: u8,
     #[arg(env = "DGX_PLOTTER_STRENGTH", long, default_value_t = 2)]
     strength: u8,
@@ -648,8 +654,9 @@ struct Arguments {
     index: u16,
     #[arg(env = "DGX_PLOTTER_META_GROUP", long, default_value_t = 0)]
     meta_group: u8,
-    #[arg(env = "DGX_PLOTTER_DEVICE", long, default_value_t = 0)]
-    device: usize,
+    /// Run directly on one visible GPU. Probing, proving and single plots default to GPU 0.
+    #[arg(env = "DGX_PLOTTER_DEVICE", long, value_name = "N")]
+    device: Option<usize>,
     #[arg(env = "DGX_PLOTTER_TESTNET", long)]
     testnet: bool,
     #[arg(env = "DGX_PLOTTER_FULL_GPU_TABLES", long)]
@@ -666,6 +673,10 @@ struct Arguments {
 }
 
 impl Arguments {
+    fn device(&self) -> usize {
+        self.device.unwrap_or(0)
+    }
+
     fn compact_k28(&self) -> bool {
         self.k == 28
             && self.strength == 2
@@ -708,6 +719,7 @@ impl Arguments {
     }
 
     fn validate_batch(&self) -> Result<(), Error> {
+        self.parallel.validate(self.count)?;
         if self.count == 1 {
             let packed_name = self
                 .output
@@ -762,11 +774,33 @@ fn decode<const SIZE: usize>(value: &str) -> Result<[u8; SIZE], Error> {
 }
 
 fn main() -> Result<(), Error> {
+    if std::env::args_os()
+        .skip(1)
+        .take(2)
+        .eq(["plotter", "cpu-worker"])
+    {
+        return utilization::run_cpu_worker();
+    }
     let args = Arguments::parse();
     args.validate_batch()?;
+    if !args.parallel.worker_cpus.is_empty() {
+        dg_xch_plotter::cpu::pin(&args.parallel.worker_cpus)?;
+    }
+    let mode = args.execution_mode()?;
+    // Keep direct clients (including desktop probes and proofs) on one PID.
+    #[cfg(unix)]
+    if mode == utilization::Mode::Direct
+        && !args.parallel.batch_worker
+        && let Some(helper) = utilization::companion(&std::env::current_exe()?, args.device())?
+    {
+        use std::os::unix::process::CommandExt;
+        return Err(std::process::Command::new(helper)
+            .args(std::env::args_os().skip(1))
+            .exec());
+    }
     if args.probe_device {
         let params = ProofParams::new([0; 32].into(), 18, 2, false)?;
-        let mut engine = CudaHasher::new(&params, args.device)?;
+        let mut engine = CudaHasher::new(&params, args.device())?;
         let cancelled = AtomicBool::new(false);
         let input = [[0; 4]];
         if engine.hash(&input, 16, &cancelled)?
@@ -777,7 +811,11 @@ fn main() -> Result<(), Error> {
             ));
         }
         let name = engine.context.device_name().map_err(gpu_error)?;
-        println!("DGX_CUDA_DEVICE_V1\t{}\t{}", args.device, hex::encode(name));
+        println!(
+            "DGX_CUDA_DEVICE_V1\t{}\t{}",
+            args.device(),
+            hex::encode(name)
+        );
         return Ok(());
     }
     let limits = args.limits()?;
@@ -791,7 +829,7 @@ fn main() -> Result<(), Error> {
         if plot.info.group_id.is_some() {
             plot.select_group_member(args.index)?;
         }
-        let mut engine = CudaHasher::new(plot.params(), args.device)?;
+        let mut engine = CudaHasher::new(plot.params(), args.device())?;
         let challenge = decode::<32>(
             args.challenge
                 .as_deref()
@@ -867,6 +905,15 @@ fn main() -> Result<(), Error> {
         .as_deref()
         .ok_or_else(|| Error::other("output required"))?;
     let cancelled = AtomicBool::new(false);
+    match mode {
+        utilization::Mode::Cpu => {
+            return utilization::cpu_plots(&args, &request, output, limits, &cancelled);
+        }
+        utilization::Mode::Shared(devices) => {
+            return utilization::create(&args, &request, output, limits, devices);
+        }
+        utilization::Mode::Direct => {}
+    }
     if args.count > 1 {
         return batch::create(&args, &request, output, limits, &cancelled);
     }
@@ -885,7 +932,7 @@ fn main() -> Result<(), Error> {
         &cancelled,
         |params, output, memo| {
             if args.full_gpu_tables {
-                let plot = build(params, limits, &cancelled, args.device)?;
+                let plot = build(params, limits, &cancelled, args.device())?;
                 return dg_xch_plotter::format::write_plot(
                     output,
                     &plot,
@@ -895,13 +942,14 @@ fn main() -> Result<(), Error> {
                     &cancelled,
                 );
             }
-            let mut engine = CudaHasher::new(&params, args.device)?;
+            let mut engine = CudaHasher::new(&params, args.device())?;
             let pack =
                 args.compact_k28() && params.group_id().is_some() && packing::group_pack_enabled();
             let limits = args.device_limits(&engine.context, limits, pack)?;
             let device = if pack {
                 // Single files can reuse the same sort and index buffers as a batch.
-                let mut batch = full_resident::Batch::new(engine.context.clone(), limits);
+                let mut batch =
+                    full_resident::Batch::new(engine.context.clone(), limits, args.match_threads());
                 match batch.try_build(&params, true, &cancelled)? {
                     Some(full_resident::BatchPlot::Packed(encoded)) => {
                         drop(batch);
@@ -1236,7 +1284,20 @@ mod tests {
         let arguments =
             Arguments::try_parse_from(["plotter", "--probe-device", "--device", "2"]).unwrap();
         assert!(arguments.probe_device);
-        assert_eq!(arguments.device, 2);
+        assert_eq!(arguments.device(), 2);
+        assert_eq!(
+            arguments.execution_mode().unwrap(),
+            utilization::Mode::Direct
+        );
+        let proof = Arguments::try_parse_from([
+            "plotter",
+            "--prove-plot",
+            "file.gplot",
+            "--challenge",
+            "unused",
+        ])
+        .unwrap();
+        assert_eq!(proof.execution_mode().unwrap(), utilization::Mode::Direct);
         assert!(
             Arguments::try_parse_from(["plotter", "--probe-device", "--output", "plot"]).is_err()
         );
@@ -1260,7 +1321,8 @@ mod tests {
             )
             .unwrap()
         };
-        let args = parse(&["--k", "28"]);
+        let args = parse(&[]);
+        assert_eq!((args.k, args.strength), (28, 2));
         assert!(args.compact_k28());
         assert!(args.max_entries.is_none());
         let limits = args.limits().unwrap();

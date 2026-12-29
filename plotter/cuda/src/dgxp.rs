@@ -122,7 +122,7 @@ pub(super) fn create(
     } else {
         SignatureProfile::Bls12381Aug
     };
-    let context = CudaContext::new(args.device).map_err(gpu_error)?;
+    let context = CudaContext::new(args.device()).map_err(gpu_error)?;
     let encoder = Encoder {
         limits: args.device_limits(&context, limits, false)?,
         context,

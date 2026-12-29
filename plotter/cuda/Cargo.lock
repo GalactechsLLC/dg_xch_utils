@@ -828,6 +828,7 @@ dependencies = [
  "hex",
  "rand 0.10.3",
  "rayon",
+ "rustix 1.1.6",
  "tempfile",
  "zeroize",
 ]
@@ -844,6 +845,7 @@ dependencies = [
  "dg_xch_plotter",
  "dg_xch_pos2",
  "hex",
+ "libc",
  "rayon",
  "tempfile",
 ]

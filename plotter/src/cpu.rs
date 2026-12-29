@@ -5,7 +5,8 @@ mod topology;
 mod worker;
 
 pub use memory::batch_limits;
-pub use worker::Worker;
+pub use topology::pin;
+pub use worker::{Placement, Worker};
 
 use crate::{PlotInfo, PlotRequest, PreparedGroup, SignatureProfile, format};
 use dg_xch_pos2::{compact::CompactPlot, compute::check_cancelled, plotting::PlotLimits};
@@ -19,6 +20,167 @@ const MAX_THREADS: usize = 32;
 // On EPYC 7542, eight cores per plot matched the throughput of four
 // while using half as many independent table allocations.
 const TARGET_THREADS: usize = 8;
+
+fn available_threads() -> usize {
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<std::num::NonZeroUsize>().ok())
+        .map_or(available, |limit| available.min(limit.get()))
+}
+
+/// CPU allocation for a batch with independent CPU and GPU plot workers.
+#[derive(Debug, Default)]
+pub struct HybridPlan {
+    /// Each entry needs 12 GiB of managed RAM.
+    pub cpu: Vec<Placement>,
+    /// Affinity per GPU process. An empty list means inherit affinity.
+    pub gpu_cpus: Vec<Vec<usize>>,
+    /// Suggested CPU matching threads per GPU, zero to disable assistance.
+    pub match_threads: usize,
+}
+
+// Linux <linux/magic.h>. rustix 1.1 exposes statfs without these IDs.
+#[cfg(target_os = "linux")]
+pub(crate) const TMPFS_MAGIC: u32 = 0x0102_1994;
+
+/// Reserve 1 GiB for each k28 strength-2 plot on a RAM filesystem.
+/// A consumer moving completed plots off tmpfs can keep a much longer
+/// batch running. Even then the mount bounds the resident file data.
+/// If filesystem detection fails, assume the output consumes host RAM.
+pub fn ram_output_reserve(directory: &Path, count: u32) -> u64 {
+    let requested = u64::from(count) << 30;
+    #[cfg(target_os = "linux")]
+    {
+        const RAMFS_MAGIC: u32 = 0x8584_58f6;
+        if let Ok(stats) = rustix::fs::statfs(directory) {
+            match stats.f_type as u32 {
+                TMPFS_MAGIC => {
+                    // Use total capacity. Other files can disappear during the batch.
+                    let block = u64::try_from(stats.f_bsize).unwrap_or_default();
+                    return tmpfs_reserve(requested, stats.f_blocks, block);
+                }
+                0 | RAMFS_MAGIC => {}
+                _ => return 0,
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = directory;
+    requested
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn tmpfs_reserve(requested: u64, blocks: u64, block_size: u64) -> u64 {
+    match blocks.saturating_mul(block_size) {
+        0 => requested, // unlimited tmpfs or unknown capacity
+        capacity => requested.min(capacity),
+    }
+}
+
+/// Leave two cores per GPU plus four more for submission, matching and
+/// publication. Reserve `output_reserve` bytes for future RAM-backed
+/// output and 2 GiB per GPU for host buffers before admitting CPU workers.
+/// Unknown topology or RAM availability disables independent CPU workers.
+pub fn hybrid_plan(gpus: usize, max_workers: usize, output_reserve: u64) -> HybridPlan {
+    hybrid_layout(
+        topology::detect(),
+        available_threads(),
+        memory::available_bytes().unwrap_or_default(),
+        gpus,
+        max_workers,
+        output_reserve,
+    )
+}
+
+fn hybrid_layout(
+    topology: topology::Topology,
+    available: usize,
+    memory_bytes: u64,
+    gpus: usize,
+    max_workers: usize,
+    output_reserve: u64,
+) -> HybridPlan {
+    if gpus == 0 {
+        return HybridPlan::default();
+    }
+    let topology::Topology {
+        mut nodes,
+        siblings,
+    } = topology;
+    let cores: Vec<_> = nodes.iter().flatten().flatten().copied().collect();
+    let physical = if cores.is_empty() {
+        available.div_ceil(2)
+    } else {
+        cores.len().min(available)
+    };
+    let publishers = gpus.saturating_mul(2);
+    let free = memory_bytes
+        .saturating_sub(output_reserve)
+        .saturating_sub((gpus as u64).saturating_mul(2 << 30));
+    let slots = (physical.saturating_sub(publishers.saturating_add(4)) / TARGET_THREADS)
+        .min(max_workers)
+        .min((memory::budget(free, u32::MAX) / WORKER_BYTES) as usize);
+    // Only assign full local groups. Smaller NUMA nodes remain available to
+    // GPU workers, as do cores excluded by the memory and worker limits.
+    nodes.retain(|node| node.iter().map(Vec::len).sum::<usize>() >= TARGET_THREADS);
+    let masks = plan(nodes, slots * TARGET_THREADS, slots, Some(TARGET_THREADS));
+    let assigned: std::collections::BTreeSet<_> = masks.iter().flatten().copied().collect();
+    let gpu_cores = physical - assigned.len();
+    let cpu = placements(masks, &siblings, available - gpu_cores, None);
+    let cpu_threads: usize = cpu
+        .iter()
+        .map(|p| p.matching.as_ref().unwrap_or(&p.cpus).len())
+        .sum();
+    let gpu_threads = available - cpu_threads;
+    let mut gpu_cpus = Vec::new();
+    let mut match_threads = if gpus == 1 {
+        gpu_cores.min(gpu_threads.saturating_sub(publishers))
+    } else {
+        0
+    };
+    // Short batches can still use CPU matching when each GPU has enough
+    // dedicated cores. Without a topology, inherit the launcher's affinity.
+    let separate_gpus = gpus > 1 && !cores.is_empty() && gpu_cores / gpus >= 4;
+    if !cpu.is_empty() || (separate_gpus && free > 0) {
+        // Keep neighboring cores together and each SMT sibling with its
+        // primary. A packed GPU's matching pool must not compete for the
+        // same cores as a faster GPU's publisher.
+        let remaining: Vec<_> = cores
+            .into_iter()
+            .filter(|id| !assigned.contains(id))
+            .take(gpu_cores)
+            .collect();
+        let mut threads_left = gpu_threads - gpu_cores;
+        let mut start = 0;
+        let mut per_device = gpu_cores / gpus;
+        for devices_left in (1..=gpus).rev() {
+            let end = start + (gpu_cores - start).div_ceil(devices_left);
+            let primary = &remaining[start..end];
+            let mut mask = primary.to_vec();
+            mask.extend(
+                primary
+                    .iter()
+                    .filter_map(|cpu| siblings.get(cpu).copied())
+                    .take(threads_left / devices_left),
+            );
+            threads_left -= mask.len() - primary.len();
+            per_device = per_device.min(mask.len().saturating_sub(2));
+            gpu_cpus.push(mask);
+            start = end;
+        }
+        // Keep two threads for submission and publication on every GPU.
+        // Limit concurrent host transfers on machines with many spare cores.
+        if separate_gpus {
+            match_threads = per_device.min(4);
+        }
+    }
+    HybridPlan {
+        cpu,
+        gpu_cpus,
+        match_threads,
+    }
+}
 
 fn plan(
     nodes: Vec<Vec<Vec<usize>>>,
@@ -163,13 +325,7 @@ pub fn create_batch(
         ));
     }
     let slots = u64::from(count).min((limits.memory_bytes / WORKER_BYTES).max(1)) as usize;
-    let mut available = std::thread::available_parallelism().map_or(1, usize::from);
-    if let Some(limit) = std::env::var("RAYON_NUM_THREADS")
-        .ok()
-        .and_then(|s| s.parse::<std::num::NonZeroUsize>().ok())
-    {
-        available = available.min(limit.get());
-    }
+    let available = available_threads();
     let topology = topology::detect();
     let masks = plan(topology.nodes, available, slots, threads_per_worker);
     if masks.is_empty() {
@@ -246,6 +402,126 @@ mod tests {
 
     fn epyc() -> Vec<Vec<Vec<usize>>> {
         vec![(0..8).map(|i| (i * 4..i * 4 + 4).collect()).collect()]
+    }
+
+    fn hybrid_epyc() -> topology::Topology {
+        topology::Topology {
+            nodes: epyc(),
+            siblings: (0..32).map(|i| (i, i + 32)).collect(),
+        }
+    }
+
+    #[test]
+    fn unknown_output_filesystem_reserves_one_gib_per_plot() {
+        assert_eq!(ram_output_reserve(Path::new(""), 100), 100 << 30);
+    }
+
+    #[test]
+    fn a_bounded_tmpfs_can_feed_a_long_batch() {
+        let blocks = 110 << 18;
+        let reserve = tmpfs_reserve(400 << 30, blocks, 4096);
+        assert_eq!(reserve, 110 << 30);
+        assert_eq!(
+            hybrid_layout(hybrid_epyc(), 64, 208 << 30, 2, 8, reserve)
+                .cpu
+                .len(),
+            3
+        );
+        assert_eq!(tmpfs_reserve(5 << 30, blocks, 4096), 5 << 30);
+        for (n, size) in [(0, 4096), (blocks, 0), (u64::MAX, 4096)] {
+            assert_eq!(tmpfs_reserve(400 << 30, n, size), 400 << 30);
+        }
+    }
+
+    #[test]
+    fn hybrid_workers_share_no_cores_or_siblings_with_gpu_processes() {
+        let layout = hybrid_layout(hybrid_epyc(), 64, 224 << 30, 2, 8, 100 << 30);
+        assert_eq!(layout.cpu.len(), 3);
+        assert_eq!(layout.match_threads, 4);
+        let mut used = HashSet::new();
+        for worker in layout.cpu {
+            assert_eq!(worker.cpus.len(), 8);
+            let matching = worker.matching.unwrap();
+            assert_eq!(matching.len(), 16);
+            assert!(matching.into_iter().all(|id| used.insert(id)));
+        }
+        assert_eq!(
+            layout.gpu_cpus,
+            vec![
+                vec![24, 25, 26, 27, 56, 57, 58, 59],
+                vec![28, 29, 30, 31, 60, 61, 62, 63]
+            ]
+        );
+        assert!(
+            layout
+                .gpu_cpus
+                .into_iter()
+                .flatten()
+                .all(|id| used.insert(id))
+        );
+        assert_eq!(used, (0..64).collect());
+    }
+
+    #[test]
+    fn hybrid_does_not_compete_with_gpu_submission_on_small_hosts() {
+        let desktop = hybrid_layout(hybrid_epyc(), 6, 32 << 30, 1, 3, 0);
+        assert!(desktop.cpu.is_empty());
+        assert!(desktop.gpu_cpus.is_empty());
+        assert_eq!(desktop.match_threads, 4);
+        let mixed = hybrid_layout(hybrid_epyc(), 19, 128 << 30, 3, 3, 0);
+        assert_eq!(mixed.cpu.len(), 1);
+        assert_eq!(
+            mixed.gpu_cpus.iter().map(Vec::len).collect::<Vec<_>>(),
+            [4, 4, 3]
+        );
+        assert_eq!(mixed.match_threads, 0);
+    }
+
+    #[test]
+    fn hybrid_reserves_output_and_gpu_ram_before_admitting_workers() {
+        let layout = |mem, cap| hybrid_layout(hybrid_epyc(), 64, mem, 2, cap, 100 << 30);
+        assert_eq!(layout(134 << 30, 8).cpu.len(), 2);
+        assert_eq!(layout(134 << 30, 1).cpu.len(), 1);
+        assert!(layout(118 << 30, 8).cpu.is_empty());
+        assert!(layout(0, 8).cpu.is_empty());
+        assert_eq!(
+            hybrid_layout(hybrid_epyc(), 64, 224 << 30, 1, 0, 0).match_threads,
+            32
+        );
+    }
+
+    #[test]
+    fn short_batches_keep_disjoint_gpu_matching_pools() {
+        let short = hybrid_layout(hybrid_epyc(), 64, 224 << 30, 2, 0, 32 << 30);
+        assert!(short.cpu.is_empty());
+        assert_eq!(short.gpu_cpus.len(), 2);
+        assert_eq!(short.match_threads, 4);
+        let assigned: HashSet<_> = short.gpu_cpus.iter().flatten().copied().collect();
+        assert_eq!(assigned.len(), 64);
+        for (topology, threads) in [(hybrid_epyc(), 6), (topology::Topology::default(), 64)] {
+            let limited = hybrid_layout(topology, threads, 128 << 30, 2, 0, 0);
+            assert!(limited.gpu_cpus.is_empty());
+            assert_eq!(limited.match_threads, 0);
+        }
+    }
+
+    #[test]
+    fn hybrid_honors_thread_quota_and_missing_topology() {
+        let layout = hybrid_layout(hybrid_epyc(), 16, 128 << 30, 2, 8, 0);
+        assert_eq!(layout.cpu.len(), 1);
+        assert!(layout.cpu[0].matching.is_none());
+        assert_eq!(
+            layout.gpu_cpus,
+            vec![vec![8, 9, 10, 11], vec![12, 13, 14, 15]]
+        );
+        assert_eq!(layout.match_threads, 2);
+        let fallback = hybrid_layout(topology::Topology::default(), 12, 64 << 30, 1, 4, 0);
+        assert!(fallback.cpu.is_empty());
+        assert!(fallback.gpu_cpus.is_empty());
+        assert_eq!(fallback.match_threads, 6);
+        let small = hybrid_layout(hybrid_epyc(), 2, 128 << 30, 1, 8, 0);
+        assert!(small.cpu.is_empty());
+        assert_eq!(small.match_threads, 0);
     }
 
     #[test]

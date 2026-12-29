@@ -6,6 +6,9 @@ use cuda_device::{cuda_module, kernel, thread};
 pub(super) const REGIONS: usize = 1 << 22;
 const SLOT_WORDS: usize = 128;
 pub(super) const SLOT_BYTES: usize = SLOT_WORDS * size_of::<u32>();
+// Interleave neighboring slots so lanes writing the same word index
+// can coalesce their stores even when slot sizes differ.
+pub(super) const SLOT_STRIDE: usize = 32;
 // radix_prefix_chunks scans four words per thread in each 256-thread block.
 pub(super) const SCAN_CHUNK: usize = crate::radix_kernels::PREFIX_ITEMS;
 const _: () = assert!(REGIONS * SLOT_BYTES <= u32::MAX as usize);
@@ -13,6 +16,13 @@ const SPAN_BITS: u32 = 34;
 const LOW_BITS: u32 = 20;
 const SYMBOLS: u32 = 178;
 const TABLE_SIZE: u32 = 1 << 11;
+
+// Each stripe holds STRIDE complete slots. A lane owns one column within
+// it, with STRIDE words between successive writes to the same slot.
+#[inline(always)]
+fn slot_base<const STRIDE: usize>(local: usize) -> usize {
+    (local / STRIDE) * (SLOT_WORDS * STRIDE) + local % STRIDE
+}
 
 #[inline(always)]
 fn fragment<const WORDS: usize>(entry: [u32; WORDS]) -> u64 {
@@ -64,14 +74,14 @@ fn bounds<const WORDS: usize>(
     (lo, lo)
 }
 
-struct Stream {
+struct Stream<const STRIDE: usize> {
     slot: *mut u32,
     bits: u32,
     first: u32,
     pending: u32,
 }
 
-impl Stream {
+impl<const STRIDE: usize> Stream<STRIDE> {
     // The caller supplies at most 32 bits with all higher bits clear. Keep
     // the first word in a register until the ANS byte count is known.
     #[inline(always)]
@@ -87,7 +97,7 @@ impl Stream {
             if word == 0 {
                 self.first = packed as u32;
             } else {
-                unsafe { self.slot.add(word).write(packed as u32) };
+                unsafe { self.slot.add(word * STRIDE).write(packed as u32) };
             }
             self.pending = (packed >> 32) as u32;
         } else {
@@ -117,7 +127,7 @@ impl Stream {
 }
 
 #[inline]
-fn encode<const WORDS: usize>(
+fn encode<const WORDS: usize, const STRIDE: usize>(
     entries: &[[u32; WORDS]],
     count: usize,
     region: usize,
@@ -130,7 +140,7 @@ fn encode<const WORDS: usize>(
         return 0;
     }
     let base = (region as u64) << SPAN_BITS;
-    let mut stream = Stream {
+    let mut stream = Stream::<STRIDE> {
         slot,
         bits: 8,
         first: 0,
@@ -214,14 +224,20 @@ fn encode<const WORDS: usize>(
         if word >= SLOT_WORDS {
             return 0;
         }
-        unsafe { slot.add(word).write(stream.pending) };
+        unsafe { slot.add(word * STRIDE).write(stream.pending) };
     }
     stream.bits.div_ceil(8)
 }
 
 // One warp per region, with disjoint output ranges derived from verified sizes.
 #[inline(always)]
-fn compact(idx: usize, slots: *const u8, offsets: &[u32], output: *mut u8, capacity: u32) {
+fn compact<const STRIDE: usize>(
+    idx: usize,
+    slots: *const u8,
+    offsets: &[u32],
+    output: *mut u8,
+    capacity: u32,
+) {
     let region = idx / 32;
     if region >= REGIONS || region + 1 >= offsets.len() {
         return;
@@ -231,12 +247,14 @@ fn compact(idx: usize, slots: *const u8, offsets: &[u32], output: *mut u8, capac
     if end > capacity || end < start || end - start > SLOT_BYTES as u32 {
         return;
     }
+    let base = slot_base::<STRIDE>(region);
     let mut i = idx % 32;
     while i < (end - start) as usize {
+        let word = base + (i / 4) * STRIDE;
         unsafe {
             output
                 .add(start as usize + i)
-                .write(slots.add(region * SLOT_BYTES + i).read());
+                .write(slots.add(word * 4 + i % 4).read());
         }
         i += 32;
     }
@@ -266,7 +284,7 @@ pub mod kernels {
 
     #[kernel]
     pub fn group_compact(slots: *const u8, offsets: &[u32], output: *mut u8, capacity: u32) {
-        compact(thread::index_1d().get(), slots, offsets, output, capacity);
+        compact::<SLOT_STRIDE>(thread::index_1d().get(), slots, offsets, output, capacity);
     }
 
     #[kernel]
@@ -340,14 +358,17 @@ pub mod kernels {
         }
         let region = window[0] as usize + local;
         let size = if region >= REGIONS
+            || window[1] as usize % SLOT_STRIDE != 0
             || count as usize > entries.len()
             || transforms.len() < SYMBOLS as usize
             || states.len() < TABLE_SIZE as usize
         {
             0
         } else {
-            let slot = unsafe { output.add(local * SLOT_WORDS) };
-            encode(entries, count as usize, region, transforms, states, slot)
+            // The full stripe fits because each window holds an integral
+            // number of stripes. Slot positions are local to this window.
+            let slot = unsafe { output.add(slot_base::<SLOT_STRIDE>(local)) };
+            encode::<WORDS, SLOT_STRIDE>(entries, count as usize, region, transforms, states, slot)
         };
         if size == 0 || size > SLOT_BYTES as u32 {
             // A failed lane still participates in the on-device scan before
@@ -384,7 +405,7 @@ mod tests {
         states: &[u32],
     ) -> Vec<u8> {
         let mut slot = [GUARD; SLOT_WORDS + 2];
-        let size = encode(
+        let size = encode::<WORDS, 1>(
             input,
             input.len(),
             region,
@@ -416,13 +437,21 @@ mod tests {
         let context = CudaContext::new(ordinal).map_err(gpu_error)?;
         let stream = context.default_stream();
         let base = 1u64 << SPAN_BITS;
-        let fragments = [0, 1, 1, 5, 8, base, base + 1, base + 12, base + 17];
+        // Cross at least one stripe boundary. Vary region lengths, include
+        // duplicates, and keep the fragment prefix only u64-aligned.
+        const COUNT: usize = 64;
+        let mut fragments = vec![0, 1, 1, 5, 8, base, base + 1, base + 12, base + 17];
+        for region in 2..COUNT as u64 {
+            for i in 0..2 * (region % 31 + 2) {
+                fragments.push(region * base + i * 8_718_391);
+            }
+        }
         let prefix = fragments.len() * 2;
-        let mut words = vec![GUARD; prefix + 2 * SLOT_WORDS + 1];
+        let mut words = vec![GUARD; prefix + COUNT * SLOT_WORDS + 1];
         words[..prefix].copy_from_slice(bytemuck::cast_slice(&fragments));
         let input = DeviceBuffer::from_host(&stream, &words).map_err(gpu_error)?;
-        let slots = input.cu_deviceptr() + size_of_val(&fragments) as u64;
-        let sizes = DeviceBuffer::<u32>::zeroed(&stream, 2).map_err(gpu_error)?;
+        let slots = input.cu_deviceptr() + size_of_val(fragments.as_slice()) as u64;
+        let sizes = DeviceBuffer::<u32>::zeroed(&stream, COUNT).map_err(gpu_error)?;
         let errors = DeviceBuffer::<u32>::zeroed(&stream, 1).map_err(gpu_error)?;
         let (transforms, states) = group_encoding_tables()?;
         let tables = DeviceBuffer::from_host(&stream, &transforms).map_err(gpu_error)?;
@@ -431,10 +460,10 @@ mod tests {
         unsafe {
             encoder.group_encode_packed(
                 &stream,
-                LaunchConfig::for_num_elems(2),
+                LaunchConfig::for_num_elems(COUNT as u32),
                 input.cu_deviceptr() as *const [u32; 2],
                 fragments.len() as u32,
-                [0, 2],
+                [0, COUNT as u32],
                 &tables,
                 &transitions,
                 slots as *mut u32,
@@ -449,19 +478,75 @@ mod tests {
         assert_eq!(actual[..prefix], words[..prefix]);
         assert_eq!(actual.last(), Some(&GUARD));
         let expanded = entries(&fragments);
+        let mut directory = vec![0u32];
+        let mut payload = Vec::new();
         for (region, &size) in sizes.iter().enumerate() {
             let expected = region_bytes(&expanded, region, &transforms, &states);
             assert!(!expected.is_empty());
             assert_eq!(size as usize, expected.len());
-            let start = prefix + region * SLOT_WORDS;
-            let slot = &actual[start..start + SLOT_WORDS];
-            assert_eq!(
-                &bytemuck::cast_slice::<_, u8>(slot)[..expected.len()],
-                expected
-            );
-            assert_eq!(slot.last(), Some(&GUARD));
+            payload.extend_from_slice(&expected);
+            directory.push(payload.len() as u32);
+            let last = slot_base::<SLOT_STRIDE>(region) + (SLOT_WORDS - 1) * SLOT_STRIDE;
+            assert_eq!(actual[prefix + last], GUARD);
         }
+        let offsets = DeviceBuffer::from_host(&stream, &directory).map_err(gpu_error)?;
+        let output = DeviceBuffer::from_host(&stream, &vec![0xa5u8; payload.len() + 2])
+            .map_err(gpu_error)?;
+        unsafe {
+            encoder.group_compact(
+                &stream,
+                LaunchConfig::for_num_elems((COUNT * 32) as u32),
+                slots as *const u8,
+                &offsets,
+                (output.cu_deviceptr() + 1) as *mut u8,
+                payload.len() as u32,
+            )
+        }
+        .map_err(gpu_error)?;
+        let actual = output.to_host_vec(&stream).map_err(gpu_error)?;
+        assert_eq!(actual.first(), Some(&0xa5));
+        assert_eq!(actual.last(), Some(&0xa5));
+        assert_eq!(actual[1..=payload.len()], payload);
         context.check_err().map_err(gpu_error)
+    }
+
+    #[test]
+    fn interleaved_slot_bytes_round_trip_across_stripes() {
+        let count = 2 * SLOT_STRIDE;
+        let mut slots = vec![0u32; count * SLOT_WORDS];
+        let mut offsets = vec![0u32];
+        let mut expected = Vec::new();
+        for region in 0..count {
+            let size = SLOT_BYTES - region % 4;
+            let base = slot_base::<SLOT_STRIDE>(region);
+            let mut stream = Stream::<SLOT_STRIDE> {
+                slot: slots.as_mut_ptr().wrapping_add(base),
+                bits: 0,
+                first: 0,
+                pending: 0,
+            };
+            for i in 0..SLOT_WORDS {
+                let value = (region * SLOT_WORDS + i) as u32;
+                assert!(stream.put(value, 32));
+                expected.extend_from_slice(&value.to_le_bytes());
+            }
+            assert!(!stream.put(1, 1));
+            slots[base] = stream.first;
+            expected.truncate(expected.len() - (SLOT_BYTES - size));
+            offsets.push(expected.len() as u32);
+        }
+        let mut actual = vec![0x5a; expected.len() + 1];
+        for idx in 0..count * 32 {
+            compact::<SLOT_STRIDE>(
+                idx,
+                slots.as_ptr().cast(),
+                &offsets,
+                actual.as_mut_ptr(),
+                expected.len() as u32,
+            );
+        }
+        assert_eq!(actual.pop(), Some(0x5a));
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -471,7 +556,7 @@ mod tests {
         slots[SLOT_BYTES..SLOT_BYTES + 3].copy_from_slice(&[3, 4, 5]);
         let mut output = [0xaa; 10];
         for index in 0..64 {
-            compact(index, slots.as_ptr(), &[4, 6, 9], output.as_mut_ptr(), 9);
+            compact::<1>(index, slots.as_ptr(), &[4, 6, 9], output.as_mut_ptr(), 9);
         }
         assert_eq!(output, [0xaa, 0xaa, 0xaa, 0xaa, 1, 2, 3, 4, 5, 0xaa]);
     }
@@ -484,7 +569,7 @@ mod tests {
         let mut output = vec![0x33; bytes + 2];
         let offsets = [0, 7, bytes as u32];
         for idx in 0..64 {
-            compact(
+            compact::<1>(
                 idx,
                 slots.as_ptr(),
                 &offsets,
@@ -497,7 +582,7 @@ mod tests {
         assert_eq!(&output[1..8], &[0x11; 7]);
         assert!(output[8..=bytes].iter().all(|v| *v == 0x22));
         for invalid in [[0, SLOT_BYTES as u32 + 1], [2, 1], [0, 7]] {
-            compact(0, slots.as_ptr(), &invalid, output.as_mut_ptr(), 6);
+            compact::<1>(0, slots.as_ptr(), &invalid, output.as_mut_ptr(), 6);
             assert_eq!(output[0], 0x33);
         }
     }
@@ -609,7 +694,7 @@ mod tests {
     #[test]
     fn k28_group_slot_accepts_last_bit_and_rejects_overrun() {
         let mut slot = [GUARD; SLOT_WORDS + 1];
-        let mut stream = Stream {
+        let mut stream = Stream::<1> {
             slot: slot.as_mut_ptr(),
             bits: 4095,
             first: 0,

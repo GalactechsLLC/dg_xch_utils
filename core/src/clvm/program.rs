@@ -27,6 +27,7 @@ use std::hash::Hasher;
 use std::io::{Cursor, Error, ErrorKind};
 #[cfg(feature = "network")]
 use std::path::Path;
+use std::str::FromStr;
 
 pub struct Program<'a> {
     sexp: SExpSource<'a>,
@@ -656,6 +657,15 @@ impl TryFrom<&str> for SerializedProgram {
         SerializedProgram::from_hex(hex)
     }
 }
+
+impl FromStr for SerializedProgram {
+    type Err = ClvmError;
+
+    fn from_str(hex: &str) -> Result<Self, Self::Err> {
+        hex.try_into()
+    }
+}
+
 struct SerializedProgramVisitor;
 
 impl Visitor<'_> for SerializedProgramVisitor {
