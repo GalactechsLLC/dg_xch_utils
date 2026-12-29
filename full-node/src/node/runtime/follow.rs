@@ -177,6 +177,8 @@ where
         deltas: &[ConfirmedDelta],
     ) -> Result<Option<(Bytes32, u32)>, SyncError> {
         let started = std::time::Instant::now();
+        // Bulk catch-up confirms hundreds of blocks a second and has its own progress line.
+        let at_tip = self.synced.load(Ordering::Relaxed);
         for cd in deltas {
             let d = &cd.delta;
             // S8 — terminal PASS: a confirmed block whose header hash matches one WE farmed. The farmed
@@ -197,6 +199,9 @@ where
             self.notify_new_peak(d, cd.reorg.as_ref())
                 .await
                 .map_err(SyncError::Io)?;
+            if at_tip {
+                self.log_block_added(d, cd.reorg.is_some()).await;
+            }
         }
         if peak.is_some() {
             self.update_synced().await;
@@ -208,7 +213,15 @@ where
     }
 
     pub async fn update_synced(&self) {
-        let peak = self.store.get_peak().await.ok().flatten();
+        // On a failed read keep the last known state: reporting "not synced" would close the
+        // gossip gates and could start index maintenance decisions from a peak of zero.
+        let peak = match self.store.get_peak().await {
+            Ok(peak) => peak,
+            Err(e) => {
+                warn!("could not read the chain peak; keeping the synced state error={e}");
+                return;
+            }
+        };
         let synced = match peak {
             Some((hash, _)) => self.chain_is_current(&hash).await,
             None => false,

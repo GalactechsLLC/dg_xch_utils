@@ -70,7 +70,8 @@ farmer-cuda = ["dg_xch_farmer/cuda", "dg_xch_plotter/cuda-verify"]
 cuda = ["farmer-cuda", "dg_xch_plotter/cuda"]
 timelord = ["dep:dg_xch_timelord", "dep:dg_xch_vdf"]
 # Wallet and RPC consumers can omit the validating node and its native dependencies.
-full-node = ["dep:dg_full_node", "dep:dg_xch_p2p", "dep:tikv-jemallocator"]
+# RocksDB is the default store, so every node build carries it.
+full-node = ["dep:dg_full_node", "dep:dg_xch_p2p", "dep:tikv-jemallocator", "dg_full_node/rocksdb"]
 sqlite = ["full-node", "dg_full_node/sqlite"]
 coin-index = ["full-node", "dg_full_node/coin-index"]
 hint = ["coin-index", "dg_full_node/hint"]

@@ -226,6 +226,18 @@ pub async fn run(
         Backend::Mmap(path) => log::info!("storage backend=mmap path={path:?}"),
         Backend::Postgres(_) => log::info!("storage backend=postgres"),
     }
+    match config.backend.legacy_sqlite() {
+        Some(crate::config::LegacySqlite::InUse(path)) => log::warn!(
+            "this node is running on the legacy SQLite store; RocksDB is the default store and \
+             SQLite will not receive further work. Nothing is converted automatically: to move, \
+             start the node with --db rocksdb://<directory> and let it sync path={path:?}"
+        ),
+        Some(crate::config::LegacySqlite::Unused(path)) => log::warn!(
+            "a legacy SQLite database sits beside the RocksDB store; this node does not read \
+             or convert it, and it can be deleted once it is no longer wanted path={path:?}"
+        ),
+        None => {}
+    }
     let introducer = config.introducer.as_ref().map_or_else(
         || "disabled".to_string(),
         |(host, port)| format!("{host}:{port}"),
@@ -306,11 +318,17 @@ pub async fn run(
         #[cfg(feature = "rocksdb")]
         Backend::Rocksdb(directory) => {
             let store = Arc::new(
-                dg_xch_stores::RocksDbStore::open(&directory)
-                    .await
-                    .map_err(|error| {
-                        std::io::Error::other(format!("open rocksdb store: {error}"))
-                    })?,
+                dg_xch_stores::RocksDbStore::open_with(
+                    &directory,
+                    config.performance.rocksdb_cache_mb.map_or_else(
+                        dg_xch_stores::rocksdb::RocksDbConfig::default,
+                        |mebibytes| dg_xch_stores::rocksdb::RocksDbConfig {
+                            block_cache_bytes: (mebibytes as usize) << 20,
+                        },
+                    ),
+                )
+                .await
+                .map_err(|error| std::io::Error::other(format!("open rocksdb store: {error}")))?,
             );
             activate!(Rocksdb, Arc::new(FullNode::boot_with_store(config, store)?))
         }

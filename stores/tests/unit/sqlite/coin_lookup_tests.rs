@@ -74,6 +74,15 @@ async fn rollback_states_match_before_and_after_index_creation() {
             ..old
         },
     ];
+    // A new database has both rollback indexes. Drop them to stand in for an older one.
+    {
+        use sqlx::ConnectOptions;
+        let mut connection = store.maintenance_options.connect().await.unwrap();
+        sqlx::raw_sql("DROP INDEX coin_record_confirmed_index; DROP INDEX coin_record_spent_index")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+    }
     for indexed in [false, true] {
         if indexed {
             store.ensure_reorg_indexes().await.unwrap();
@@ -244,5 +253,62 @@ async fn sqlite_connections_use_memory_temp_storage_and_keep_wal_normal() {
             .await
             .unwrap();
         assert_eq!(synchronous, 1);
+    }
+}
+
+// A reorg two blocks deep stalled mainnet nodes for hours: the spent index was entered at its
+// first entry and walked to the fork height. Both statements must seek with the bound height.
+#[tokio::test]
+async fn rollback_statements_seek_the_spent_index_at_the_fork_height() {
+    use sqlx::ConnectOptions;
+    let directory = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&directory.path().join("seek.sqlite"))
+        .await
+        .unwrap();
+    let mut connection = store.maintenance_options.connect().await.unwrap();
+    #[cfg(feature = "coin-index")]
+    let statements = [super::ROLLED_BACK_COINS, super::UNSPEND_ABOVE];
+    #[cfg(not(feature = "coin-index"))]
+    let statements = [super::UNSPEND_ABOVE];
+    for sql in statements {
+        let program = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN {sql}")))
+            .fetch_all(&mut connection)
+            .await
+            .unwrap();
+        let step = |row: &sqlx::sqlite::SqliteRow| {
+            (
+                row.get::<String, _>("opcode"),
+                row.get::<i64, _>("p1"),
+                row.get::<i64, _>("p2"),
+                row.get::<i64, _>("p3"),
+            )
+        };
+        let steps: Vec<_> = program.iter().map(step).collect();
+        let root: i64 = sqlx::query_scalar(
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'coin_record_spent_index'",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+        // One cursor can be reopened on several indexes, so follow what each is open on and
+        // what last wrote each register.
+        let mut open = std::collections::HashMap::new();
+        let mut written = std::collections::HashMap::new();
+        let mut seeks = 0;
+        for (opcode, p1, p2, p3) in &steps {
+            if opcode.contains("Open") || opcode == "ReopenIdx" {
+                open.insert(*p1, *p2);
+            } else if opcode == "Variable" || opcode == "Integer" {
+                written.insert(*p2, opcode.as_str());
+            } else if opcode.starts_with("Seek") && open.get(p1) == Some(&root) {
+                seeks += 1;
+                assert_eq!(
+                    written.get(p3),
+                    Some(&"Variable"),
+                    "the spent index seek does not start at the fork height: {sql}"
+                );
+            }
+        }
+        assert!(seeks > 0, "the spent index is not used by: {sql}");
     }
 }

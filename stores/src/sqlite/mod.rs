@@ -172,7 +172,7 @@ impl SqliteStore {
                 .pragma("temp_store", "FILE")
                 .pragma("cache_size", "-16384")
                 .pragma("mmap_size", "0")
-                .pragma("threads", "2")
+                .pragma("threads", index_sort_threads().to_string())
                 .pragma("wal_autocheckpoint", "0"),
             schema_gate: Arc::new(Mutex::new(())),
         })
@@ -208,7 +208,13 @@ impl SqliteStore {
         if kib == 0 || kib > i32::MAX as u64 {
             return Err(StoreError::Batch("writer cache KiB is out of range".into()));
         }
-        let mut guard = self.writer.lock().await;
+        // The writer can be held for many minutes (a WAL reset at open, an index build).
+        // Record the size and let the queued re-profile apply it, so startup does not wait.
+        let Ok(mut guard) = self.writer.try_lock() else {
+            self.bulk_cache_kib.store(kib, Ordering::Relaxed);
+            self.apply_writer_cache_profile();
+            return Ok(());
+        };
         self.bulk_cache_kib.store(kib, Ordering::Relaxed);
         if !self.near_tip.load(Ordering::Relaxed) {
             // Only the range-checked u64 above is formatted, never SQL text from a caller.
@@ -247,6 +253,13 @@ impl SqliteStore {
     }
 }
 
+/// Sorter threads for an index build. The sort dominates `CREATE INDEX` on a large table and
+/// scales to SQLite's compiled limit of 8; each thread's memory is bounded by the maintenance
+/// connection's 16 MiB cache.
+pub(crate) fn index_sort_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8))
+}
+
 async fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
     sqlx::raw_sql(include_str!("../../migrations/sqlite/0001_coin_record.sql"))
         .execute(&mut *conn)
@@ -254,8 +267,21 @@ async fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
     sqlx::raw_sql(include_str!("../../migrations/sqlite/0002_block.sql"))
         .execute(&mut *conn)
         .await?;
-    // Defer 0003 (service) and 0006 (rollback) to the selected at-tip build.
-    // Reorgs can request 0006 on demand during catch-up.
+    // The rollback indexes (0006) cost a few percent of bulk-sync write time, so a new database
+    // has them from its first coin and a reorg never waits for a build. A database that
+    // already holds coins without them keeps deferring: creating them here would scan the
+    // whole table before the node could start. Its first reorg, or the at-tip build, adds them.
+    let empty: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM coin_record)")
+        .fetch_one(&mut *conn)
+        .await?;
+    if empty {
+        sqlx::raw_sql(include_str!(
+            "../../migrations/sqlite/0006_reorg_indexes.sql"
+        ))
+        .execute(&mut *conn)
+        .await?;
+    }
+    // Defer 0003 (service) to the selected at-tip build.
     #[cfg(feature = "hint")]
     sqlx::raw_sql(include_str!("../../migrations/sqlite/0004_hint.sql"))
         .execute(&mut *conn)

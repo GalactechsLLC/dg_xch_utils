@@ -22,6 +22,23 @@ impl<T: CoinStore + Send + Sync> CoinStore for Arc<T> {
         (**self).supports_wallet_sync()
     }
 
+    fn supports_coin_browse(&self) -> bool {
+        (**self).supports_coin_browse()
+    }
+
+    async fn coin_counts(&self) -> Result<(u64, u64), StoreError> {
+        (**self).coin_counts().await
+    }
+
+    #[cfg(feature = "coin-index")]
+    async fn coin_list(
+        &self,
+        request: &dg_xch_core::protocols::explorer::CoinListRequest,
+        height: u32,
+    ) -> Result<(u64, Vec<CoinRecord>), StoreError> {
+        (**self).coin_list(request, height).await
+    }
+
     async fn wallet_coin_records(
         &self,
         request: &dg_xch_core::protocols::wallet_sync::WalletCoinRecordsRequest,
@@ -202,6 +219,11 @@ impl<T: CoinStore + Send + Sync> CoinStore for Arc<T> {
 
 #[async_trait]
 impl<T: BlockStore + Send + Sync> BlockStore for Arc<T> {
+    async fn block_count_metrics(
+        &self,
+    ) -> Result<dg_xch_core::protocols::full_node::BlockCountMetrics, StoreError> {
+        (**self).block_count_metrics().await
+    }
     async fn prepare_archive(
         &self,
         records: Vec<(BlockRecord, BlockStatus)>,

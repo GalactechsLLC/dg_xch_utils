@@ -30,26 +30,36 @@ fn put_peak(view: &mut View<'_>, id: &Bytes32, h: u32) {
 
 fn write_records(view: &mut View<'_>, records: &[BlockRecord]) -> Result<(), StoreError> {
     for r in records {
-        if let Some(old) = record(view, &r.header_hash)?
-            && old.height != r.height
-        {
-            view.delete(index(MISSING, old.height.to_be_bytes(), &r.header_hash));
-            if view.get(&key(MAIN, old.height.to_be_bytes()))?.as_deref()
-                == Some(r.header_hash.as_ref())
-            {
-                view.delete(key(MAIN, old.height.to_be_bytes()));
-                view.put(
-                    key(MAIN, r.height.to_be_bytes()),
-                    r.header_hash.bytes().to_vec(),
-                );
+        // A record that changes height takes its height-keyed entries with it.
+        let moved = match record(view, &r.header_hash)? {
+            Some(old) if old.height != r.height => {
+                let on_main = view.get(&key(MAIN, old.height.to_be_bytes()))?.as_deref()
+                    == Some(r.header_hash.as_ref());
+                if on_main {
+                    counts::set_main(view, old.height, None)?;
+                }
+                view.delete(index(MISSING, old.height.to_be_bytes(), &r.header_hash));
+                let bulky = index(UNCOMPACT, old.height.to_be_bytes(), &r.header_hash);
+                if view.get(&bulky)?.is_some() {
+                    view.delete(bulky);
+                    view.put(
+                        index(UNCOMPACT, r.height.to_be_bytes(), &r.header_hash),
+                        Vec::new(),
+                    );
+                }
+                on_main
             }
-        }
+            _ => false,
+        };
         view.put(key(RECORD, r.header_hash), r.to_bytes(VERSION)?);
         if view.get(&key(BODY, r.header_hash))?.is_none() {
             view.put(
                 index(MISSING, r.height.to_be_bytes(), &r.header_hash),
                 Vec::new(),
             );
+        }
+        if moved {
+            counts::set_main(view, r.height, Some(&r.header_hash))?;
         }
     }
     Ok(())
@@ -63,7 +73,7 @@ fn set_status(view: &mut View<'_>, id: &Bytes32, status: BlockStatus) -> Result<
 }
 
 fn retire(view: &mut View<'_>, floor: Option<u32>) -> Result<u64, StoreError> {
-    let mut keys = Vec::new();
+    let mut heights = Vec::new();
     let start = match floor {
         Some(floor) => match floor.checked_add(1) {
             Some(first) => key(MAIN, first.to_be_bytes()),
@@ -72,13 +82,12 @@ fn retire(view: &mut View<'_>, floor: Option<u32>) -> Result<u64, StoreError> {
         None => vec![MAIN],
     };
     view.scan_from(&[MAIN], &start, |k, _| {
-        height(&k[1..])?;
-        keys.push(k.to_vec());
+        heights.push(height(&k[1..])?);
         Ok(true)
     })?;
-    let count = keys.len() as u64;
-    for key in keys {
-        view.delete(key);
+    let count = heights.len() as u64;
+    for h in heights {
+        counts::set_main(view, h, None)?;
     }
     Ok(count)
 }
@@ -107,7 +116,7 @@ fn set_peak(view: &mut View<'_>, id: &Bytes32) -> Result<u64, StoreError> {
     retire(view, fork)?;
     let links = branch.len() as u64;
     for (h, hh) in branch {
-        view.put(key(MAIN, h.to_be_bytes()), hh.bytes().to_vec());
+        counts::set_main(view, h, Some(&hh))?;
     }
     put_peak(view, id, tip.height);
     Ok(links)
@@ -121,8 +130,30 @@ fn body(view: &View<'_>, id: &Bytes32) -> Result<Option<FullBlock>, StoreError> 
 
 #[async_trait]
 impl BlockStore for RocksDbStore {
+    async fn block_count_metrics(
+        &self,
+    ) -> Result<dg_xch_core::protocols::full_node::BlockCountMetrics, StoreError> {
+        self.read("block_counts", |view| {
+            if view.get(BLOCK_SCAN)?.is_some() {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "Block counts are still being built for this database; retry later",
+                )));
+            }
+            let [compact_blocks, uncompact_blocks] =
+                counts::pair(view.get(BLOCK_COUNTS)?.as_deref())?;
+            let [hint_count, _] = counts::pair(view.get(HINT_COUNT)?.as_deref())?;
+            Ok(dg_xch_core::protocols::full_node::BlockCountMetrics {
+                compact_blocks,
+                uncompact_blocks,
+                hint_count,
+            })
+        })
+        .await
+    }
+
     async fn get_mmr_checkpoint(&self, hash: &Bytes32) -> Result<Option<Vec<u8>>, StoreError> {
-        let k = key(b'M', hash);
+        let k = key(CHECKPOINT, hash);
         self.read("mmr_checkpoint", move |view| view.get(&k)).await
     }
     async fn put_mmr_checkpoint_in(
@@ -131,7 +162,7 @@ impl BlockStore for RocksDbStore {
         hash: &Bytes32,
         peaks: &[u8],
     ) -> Result<(), StoreError> {
-        let k = key(b'M', hash);
+        let k = key(CHECKPOINT, hash);
         let bytes = peaks.to_vec();
         self.mutate(batch, "mmr_checkpoint", move |view| {
             view.put(k, bytes);
@@ -256,6 +287,7 @@ impl BlockStore for RocksDbStore {
                     .ok_or_else(|| StoreError::Batch("body has no block record".into()))?;
                 let encoded = zstd::encode_all(&block.to_bytes(VERSION)?[..], 3)?;
                 bytes += encoded.len();
+                counts::classify_body(view, r.height, &id, block)?;
                 view.put(key(BODY, id), encoded);
                 view.delete(index(MISSING, r.height.to_be_bytes(), &id));
             }
@@ -283,11 +315,13 @@ impl BlockStore for RocksDbStore {
             let _handle = batch;
             let mut pending = state.state.lock().map_err(|_| StoreError::Batch("rocksdb batch mutex poisoned".into()))?;
             if pending.failed || state.in_flight.load(Ordering::SeqCst) != 0 { return Err(StoreError::Batch("cannot commit failed rocksdb batch".into())); }
+            let families = families(&state.db)?;
             let mut writes = WriteBatch::default();
             let mut ordered: Vec<_> = pending.pending.iter().collect();
             ordered.sort_unstable_by_key(|(k, _)| *k);
             for (k, value) in ordered {
-                match value { Some(value) => writes.put(k, value), None => writes.delete(k) }
+                let family = families[family(k)];
+                match value { Some(value) => writes.put_cf(family, k, value), None => writes.delete_cf(family, k) }
             }
             let bytes = writes.size_in_bytes();
             let started = Instant::now();
@@ -339,7 +373,7 @@ impl BlockStore for RocksDbStore {
         let hh = *hh;
         self.mutate(batch, "set_peak", move |view| {
             let touched = set_peak(view, &hh)?;
-            log::info!("rocksdb set_peak links={touched}");
+            log::debug!("rocksdb set_peak links={touched}");
             Ok(touched)
         })
         .await
@@ -358,7 +392,7 @@ impl BlockStore for RocksDbStore {
             for hh in &extension {
                 let r = record(view, hh)?
                     .ok_or_else(|| StoreError::Corrupt("extend_peak: missing record".into()))?;
-                view.put(key(MAIN, r.height.to_be_bytes()), hh.bytes().to_vec());
+                counts::set_main(view, r.height, Some(hh))?;
             }
             put_peak(view, last, new_height);
             Ok(extension.len() as u64)
@@ -444,14 +478,8 @@ impl BlockStore for RocksDbStore {
         .await?;
         self.commit(batch).await
     }
+    // Every index is written with its coin, so there is nothing to build or shed.
     async fn build_indexes(&self) -> Result<(), StoreError> {
-        #[cfg(feature = "coin-index")]
-        self.build_service_indexes().await?;
-        Ok(())
-    }
-    async fn shed_service_indexes(&self) -> Result<(), StoreError> {
-        #[cfg(feature = "coin-index")]
-        self.defer_service_indexes().await?;
         Ok(())
     }
 }

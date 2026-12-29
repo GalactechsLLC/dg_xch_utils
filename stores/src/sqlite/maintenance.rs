@@ -19,7 +19,47 @@ struct ActiveSchema(Arc<StoreTelemetry>);
 
 impl Drop for ActiveSchema {
     fn drop(&mut self) {
-        self.0.schema_active.store(0, Ordering::Release);
+        self.0.schema_active.fetch_sub(1, Ordering::Release);
+    }
+}
+
+// The longest a step with no progress signal of its own is vouched for. The largest reset
+// seen took 13 minutes for a 31 GiB log.
+const TICKING_LIMIT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+// Runs a step SQLite reports no progress for (a checkpoint, a wait for the writer) and
+// keeps the maintenance progress clock moving while it does. The clock stops at
+// `TICKING_LIMIT`, so a step that never returns is still reported as stalled.
+pub(super) async fn ticking<F: std::future::Future>(telemetry: &StoreTelemetry, step: F) -> F::Output {
+    tokio::pin!(step);
+    let started = std::time::Instant::now();
+    loop {
+        tokio::select! {
+            output = &mut step => return output,
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                if started.elapsed() < TICKING_LIMIT {
+                    telemetry.schema_progress_unix.store(now(), Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+// Marks the store as under maintenance for a step outside the schema runner.
+pub(super) struct Maintenance(Arc<StoreTelemetry>);
+
+impl Maintenance {
+    pub(super) fn begin(telemetry: Arc<StoreTelemetry>) -> Self {
+        telemetry.schema_started_unix.store(now(), Ordering::Relaxed);
+        telemetry.schema_progress_unix.store(now(), Ordering::Relaxed);
+        telemetry.schema_active.fetch_add(1, Ordering::Release);
+        Self(telemetry)
+    }
+}
+
+impl Drop for Maintenance {
+    fn drop(&mut self) {
+        self.0.schema_active.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -53,15 +93,24 @@ pub(super) fn index_sql(indexes: SqliteIndexes) -> String {
                 "../../migrations/sqlite/0003_service_indexes.sql"
             ));
             for statement in service.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                if indexes == SqliteIndexes::Basic
-                    && matches!(
-                        index_name(statement),
-                        Some(
-                            "coin_record_history_page"
-                                | "coin_record_parent_page"
-                                | "coin_record_summary_cursor"
-                        )
+                // Full builds the paging indexes, which already answer every lookup the two
+                // plain ones do: on this WITHOUT ROWID table `(puzzle_hash)` is physically
+                // `(puzzle_hash, coin_name)`, the summary cursor, and `(coin_parent)` is a prefix
+                // of the parent page. Basic builds the plain pair instead.
+                let paging = matches!(
+                    index_name(statement),
+                    Some(
+                        "coin_record_history_page"
+                            | "coin_record_parent_page"
+                            | "coin_record_summary_cursor"
                     )
+                );
+                let plain = matches!(
+                    index_name(statement),
+                    Some("coin_record_puzzle_hash" | "coin_record_coin_parent")
+                );
+                if (indexes == SqliteIndexes::Basic && paging)
+                    || (indexes == SqliteIndexes::Full && plain)
                 {
                     continue;
                 }
@@ -139,7 +188,7 @@ impl SqliteStore {
             });
             telemetry.schema_started_unix.store(now(), Ordering::Relaxed);
             telemetry.schema_progress_unix.store(now(), Ordering::Relaxed);
-            telemetry.schema_active.store(1, Ordering::Release);
+            telemetry.schema_active.fetch_add(1, Ordering::Release);
             let _active = ActiveSchema(telemetry.clone());
             let mut outcome = Ok(true);
             let mut executed = false;
@@ -175,7 +224,7 @@ impl SqliteStore {
                     break;
                 }
                 let started = Instant::now();
-                log::info!("SQLite index statement started temp_store=FILE cache_mib=16 sort_threads=2 sql={statement}");
+                log::info!("SQLite index statement started temp_store=FILE cache_mib=16 sort_threads={} sql={statement}", super::index_sort_threads());
                 // run_schema is crate-private and called only with embedded migrations or
                 // fixed index statements; no request data or identifiers are interpolated.
                 let result = sqlx::query(sqlx::AssertSqlSafe(statement)).execute(&mut connection).await;
@@ -195,6 +244,24 @@ impl SqliteStore {
                 }
                 log::info!("SQLite index statement completed elapsed_ms={} sql={statement}", started.elapsed().as_millis());
                 executed = true;
+                // A build leaves its whole index in the WAL (48 GB for one mainnet index).
+                // Until that is copied back, every page read searches the WAL index first,
+                // which made the next build and the next rollback many times slower. Copy
+                // it back before the writer is released. A reader that pins an older
+                // snapshot only makes this pass partial; the checkpointer finishes it.
+                if index.is_some() {
+                    let reset = Instant::now();
+                    let outcome = ticking(
+                        &telemetry,
+                        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").fetch_one(&mut connection),
+                    )
+                    .await;
+                    match outcome {
+                        Ok(_) => log::info!("SQLite WAL reset after index build elapsed_ms={}", reset.elapsed().as_millis()),
+                        Err(error) => log::warn!("SQLite WAL reset after index build failed elapsed_ms={} error={error}", reset.elapsed().as_millis()),
+                    }
+                    telemetry.schema_progress_unix.store(now(), Ordering::Relaxed);
+                }
                 drop(_writer_guard);
                 checkpoint.notify_one();
                 tokio::task::yield_now().await;

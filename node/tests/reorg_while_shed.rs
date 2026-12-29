@@ -141,7 +141,7 @@ async fn sqlite_reorg_while_shed_rebuilds_the_reorg_tier_and_lands_beside_a_writ
     // …then run the shed + reorg + writer core.
     run_reorg_while_shed(store).await;
 
-    // Catalog probe: both reorg indexes rebuilt on demand; the service tier stays shed.
+    // Catalog probe: both reorg indexes survived the shed; the service tier stays shed.
     let mut conn = <sqlx::sqlite::SqliteConnection as sqlx::Connection>::connect(&format!(
         "sqlite://{}",
         path.display()
@@ -157,14 +157,14 @@ async fn sqlite_reorg_while_shed_rebuilds_the_reorg_tier_and_lands_beside_a_writ
     let names: Vec<&str> = rows.iter().map(|(n,)| n.as_str()).collect();
     assert!(
         names.contains(&"coin_record_confirmed_index"),
-        "the reorg rebuilt the confirmed_index btree on demand, got {names:?}"
+        "the shed must keep the confirmed_index btree, got {names:?}"
     );
     assert!(
         names.contains(&"coin_record_spent_index"),
-        "the reorg rebuilt the spent_index btree on demand, got {names:?}"
+        "the shed must keep the spent_index btree, got {names:?}"
     );
     assert!(
-        !names.contains(&"coin_record_puzzle_hash"),
+        !names.contains(&"coin_record_summary_cursor"),
         "the service tier stays shed — its rebuild belongs to the rising edge, got {names:?}"
     );
 }

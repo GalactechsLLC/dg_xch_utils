@@ -31,7 +31,8 @@ pub(in crate::node) async fn follow_fill_claimed<
     // Fill toward the same forward target used by the driver and tip follower.
     let target = node.sync_target().await?;
     let claimed = target.height;
-    let peak = node.store.get_peak().await.ok().flatten();
+    // An unreadable peak is not an empty chain: fill nothing this round.
+    let peak = node.store.get_peak().await.ok()?;
     let local = peak.map_or(0, |(_, h)| h);
     let has_peak = peak.is_some();
     if node.config.sync_from > 0 && !has_peak && !node.sync_from_anchored().await {

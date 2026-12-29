@@ -214,6 +214,9 @@ pub struct FullNode<S = SqliteStore> {
     constants: ConsensusConstants,
     primitives: ChainPrimitives,
     claimed_peak: Arc<AtomicU32>,
+    // Live outbound connections as last counted by the sync progress task, which holds the
+    // peer registry. Read by the per-block log line.
+    outbound_peer_count: Arc<AtomicU32>,
     // Retain competing peer claims and publish the forward sync target's height to
     // `claimed_peak` for sync progress and lag reporting.
     peak_book: Arc<PeakBook>,
@@ -341,7 +344,13 @@ fn in_near_tip_band(local: u32, claimed: u32, has_peak: bool) -> bool {
     gap > 0 && gap <= SHORT_SYNC_BLOCKS_BEHIND_THRESHOLD
 }
 
-fn database_near_tip(local: u32, claimed: u32, has_peak: bool, was_near_tip: bool) -> bool {
+// `claimed` is `None` when no live peer claim exists at all. That says nothing about how far
+// behind the node is, so the database keeps its current write profile instead of dropping a
+// catch-up into the small-cache, per-block near-tip one.
+fn database_near_tip(local: u32, claimed: Option<u32>, has_peak: bool, was_near_tip: bool) -> bool {
+    let Some(claimed) = claimed else {
+        return has_peak && was_near_tip;
+    };
     has_peak
         && claimed.saturating_sub(local)
             <= if was_near_tip {

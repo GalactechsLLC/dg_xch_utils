@@ -81,15 +81,49 @@ mod get_block_record;
 mod get_block_record_by_height;
 mod get_block_records;
 mod get_block_spends;
+mod get_block_count_metrics;
 mod get_block_spends_with_conditions;
 mod get_blockchain_state;
 mod get_blocks;
 #[cfg(feature = "coin-index")]
 mod get_coin_page;
+mod get_coin_counts;
+#[cfg(feature = "coin-index")]
+mod get_coin_list;
 mod get_coin_record_by_name;
 #[cfg(feature = "coin-index")]
 mod get_coin_summary;
 static EXPLORER_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+// A chain-wide answer belongs to one peak: the one the caller named, which must still be
+// the node's peak when the read starts and when it ends.
+async fn pinned_peak(node: &Node, wanted: &Bytes32) -> Result<(Bytes32, u32), RpcError> {
+    if !node.synced.load(Ordering::Relaxed) {
+        return Err(RpcError::BadRequest(
+            "Node is syncing; explorer queries unavailable".into(),
+        ));
+    }
+    let peak = node
+        .store
+        .get_peak()
+        .await?
+        .ok_or_else(|| RpcError::BadRequest("Node peak unavailable".into()))?;
+    if peak.0 != *wanted {
+        return Err(RpcError::BadRequest(
+            "Node checkpoint changed; retry".into(),
+        ));
+    }
+    Ok(peak)
+}
+
+async fn still_pinned(node: &Node, peak: (Bytes32, u32)) -> Result<(), RpcError> {
+    if node.store.get_peak().await? != Some(peak) {
+        return Err(RpcError::BadRequest(
+            "Node checkpoint changed; retry".into(),
+        ));
+    }
+    Ok(())
+}
 #[cfg(feature = "hint")]
 mod get_coin_records_by_hint;
 #[cfg(feature = "hint")]
@@ -266,6 +300,10 @@ pub fn route_names() -> Vec<&'static str> {
         get_coin_page::PATH,
         #[cfg(feature = "coin-index")]
         get_coin_summary::PATH,
+        get_coin_counts::PATH,
+        #[cfg(feature = "coin-index")]
+        get_coin_list::PATH,
+        get_block_count_metrics::PATH,
         #[cfg(feature = "coin-index")]
         get_coin_records_by_parent_ids::PATH,
         #[cfg(feature = "coin-index")]

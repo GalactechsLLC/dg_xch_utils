@@ -11,6 +11,7 @@ const BULK_INTERVAL: Duration = Duration::from_secs(2);
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const STALL_INTERVAL: Duration = Duration::from_secs(30);
 const ESCALATION_INTERVAL: Duration = Duration::from_secs(60);
+const STARTUP_RESET_BYTES: u64 = 1024 * 1024 * 1024;
 const IDLE_WAL_RECLAIM_BYTES: u64 = 128 * 1024 * 1024;
 const IDLE_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 // At 1 GiB of allocated WAL, take a turn between writes even during bulk sync.
@@ -208,7 +209,30 @@ pub(super) fn spawn_checkpointer(
     page_size: u64,
     wal_path: std::path::PathBuf,
 ) -> tokio::task::JoinHandle<()> {
+    // A WAL this large at open was left by a process that stopped before its checkpoint
+    // finished. Hold the writer until it is copied back: a write that starts first pins
+    // the WAL and then reads every page through its index, which is orders slower.
+    let startup = (std::fs::metadata(&wal_path).map_or(0, |metadata| metadata.len())
+        >= STARTUP_RESET_BYTES)
+        .then(|| writer.clone().try_lock_owned().ok())
+        .flatten();
     tokio::spawn(async move {
+        if let Some(_writer_guard) = startup {
+            let started = Instant::now();
+            let _maintenance = super::maintenance::Maintenance::begin(telemetry.clone());
+            log::info!("SQLite WAL reset at open started, writes wait until it completes");
+            let mut checkpointed = 0;
+            let outcome = super::maintenance::ticking(
+                &telemetry,
+                checkpoint_pass(&mut conn, &telemetry, &mut checkpointed, "TRUNCATE"),
+            )
+            .await;
+            log::info!(
+                "SQLite WAL reset at open finished elapsed_ms={} complete={}",
+                started.elapsed().as_millis(),
+                outcome.is_some_and(CheckpointOutcome::fully_checkpointed)
+            );
+        }
         let mut tick = tokio::time::interval(MIN_PASS_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut schedule = Schedule::new(Instant::now());

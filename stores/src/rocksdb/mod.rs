@@ -1,16 +1,21 @@
-//! Embedded full-node storage with atomic write batches and deferred wallet indexes during sync.
+//! Embedded full-node storage: atomic write batches, every index maintained with the write.
+//!
+//! Nothing is deferred. A coin and all of its index entries land in one batch, so there is
+//! no index build after sync and no step that holds the writer for longer than a commit.
 mod block;
-mod coin;
 #[cfg(feature = "coin-index")]
-mod indexes;
+mod browse;
+mod coin;
+mod counts;
 
 use crate::{BatchHandle, StoreError};
-use ::rocksdb::{DB, Direction, IteratorMode, Options, Snapshot, WriteBatch, WriteOptions};
+use ::rocksdb::{
+    BlockBasedOptions, Cache, ColumnFamily, ColumnFamilyDescriptor, DB, Direction, IteratorMode,
+    Options, Snapshot, WriteBatch, WriteOptions,
+};
 use dg_xch_core::blockchain::sized_bytes::Bytes32;
 use dg_xch_core::traits::SizedBytes;
 use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
-#[cfg(feature = "coin-index")]
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
@@ -22,7 +27,26 @@ use tokio::sync::{OwnedMutexGuard, Semaphore};
 const VERSION: ChiaProtocolVersion = ChiaProtocolVersion::Chia0_0_37;
 type Pending = HashMap<Vec<u8>, Option<Vec<u8>>>;
 
-// One column family with distinct key prefixes avoids per-family memory budgets in v1.
+// A key is one prefix byte and its payload. The prefix selects the column family, so
+// each kind of data gets its own memtable, compaction and table options.
+//
+// coin    c  coin id                      -> CoinRecord
+// height  a  confirmed height, coin id    -> empty
+//         d  spent height, coin id        -> empty (spent coins only)
+// puzzle  p  puzzle hash, coin id         -> confirmed height, spent height, amount
+// parent  q  parent coin id, coin id      -> empty
+// hint    h  hint, coin id                -> empty
+// block   r  header hash                  -> BlockRecord
+//         s  header hash                  -> status byte
+//         m  height                       -> main-chain header hash
+//         n  height, header hash          -> empty (record without a body)
+//         e  header hash                  -> sub-epoch segments
+//         k  header hash                  -> MMR checkpoint
+//         u  height, header hash          -> empty (body with a VDF proof not yet compact)
+// body    b  header hash                  -> zstd FullBlock, stored in blob files
+// amount  v  spent flag, amount, coin id  -> empty
+//         w  spent flag, confirmed height, coin id -> empty
+// default !  metadata
 const COIN: u8 = b'c';
 const RECORD: u8 = b'r';
 const BODY: u8 = b'b';
@@ -31,18 +55,159 @@ const MAIN: u8 = b'm';
 const MISSING: u8 = b'n';
 const CONFIRMED: u8 = b'a';
 const SPENT: u8 = b'd';
-#[cfg(feature = "coin-index")]
 const PUZZLE: u8 = b'p';
-#[cfg(feature = "coin-index")]
 const PARENT: u8 = b'q';
-#[cfg(feature = "hint")]
 const HINT: u8 = b'h';
 const SEGMENTS: u8 = b'e';
+const CHECKPOINT: u8 = b'k';
+const UNCOMPACT: u8 = b'u';
+const AMOUNT: u8 = b'v';
+const STATE: u8 = b'w';
 const PEAK: &[u8] = b"!peak";
+// Coins in total and spent, as two big-endian u64.
+const COIN_COUNTS: &[u8] = b"!coins";
+// Main-chain blocks with a body: fully compact, and not.
+const BLOCK_COUNTS: &[u8] = b"!blocks";
+const HINT_COUNT: &[u8] = b"!hints";
+// Present while a database from schema 2 is brought up to date in the background.
+// `!coin-build` holds the last coin id folded into the counts and the amount index (empty
+// before the first), `!block-scan` the next height to classify. Absent means complete.
+const COIN_BUILD: &[u8] = b"!coin-build";
+const BLOCK_SCAN: &[u8] = b"!block-scan";
 const SCHEMA: &[u8] = b"!schema";
 const FEATURES: &[u8] = b"!features";
-#[cfg(feature = "coin-index")]
-const SERVICE_INDEXES: &[u8] = b"!service_indexes";
+const SCHEMA_VERSION: &[u8] = b"4";
+// Upgraded in place: the counts and the amount index are built from the existing coins.
+const UPGRADABLE_SCHEMA: &[u8] = b"2";
+
+const FAMILIES: [&str; 9] = [
+    "default", "coin", "height", "puzzle", "parent", "hint", "block", "body", "amount",
+];
+
+fn family(key: &[u8]) -> usize {
+    match key.first() {
+        Some(&COIN) => 1,
+        Some(&(CONFIRMED | SPENT)) => 2,
+        Some(&PUZZLE) => 3,
+        Some(&PARENT) => 4,
+        Some(&HINT) => 5,
+        Some(&(RECORD | STATUS | MAIN | MISSING | SEGMENTS | CHECKPOINT | UNCOMPACT)) => 6,
+        Some(&BODY) => 7,
+        Some(&(AMOUNT | STATE)) => 8,
+        _ => 0,
+    }
+}
+
+type Families<'a> = [&'a ColumnFamily; FAMILIES.len()];
+
+fn families(db: &DB) -> Result<Families<'_>, StoreError> {
+    let mut handles = Vec::with_capacity(FAMILIES.len());
+    for name in FAMILIES {
+        handles.push(db.cf_handle(name).ok_or_else(|| {
+            StoreError::Corrupt(format!("rocksdb column family {name} is missing"))
+        })?);
+    }
+    handles
+        .try_into()
+        .map_err(|_| StoreError::Corrupt("rocksdb column family set".into()))
+}
+
+/// Memory and file limits for one store.
+#[derive(Clone, Copy, Debug)]
+pub struct RocksDbConfig {
+    /// Shared block cache for every column family, in bytes.
+    pub block_cache_bytes: usize,
+}
+
+impl Default for RocksDbConfig {
+    fn default() -> Self {
+        Self {
+            block_cache_bytes: 2 << 30,
+        }
+    }
+}
+
+// Half the soft descriptor limit, so peers and RPC keep the rest.
+fn open_file_budget() -> i32 {
+    let soft = std::fs::read_to_string("/proc/self/limits")
+        .ok()
+        .and_then(|limits| {
+            limits
+                .lines()
+                .find(|line| line.starts_with("Max open files"))
+                .and_then(|line| line.split_whitespace().nth(3)?.parse::<i64>().ok())
+        })
+        .unwrap_or(1024);
+    (soft / 2).clamp(256, 16_384) as i32
+}
+
+fn table(cache: &Cache, point_lookups: bool) -> BlockBasedOptions {
+    let mut table = BlockBasedOptions::default();
+    table.set_block_cache(cache);
+    table.set_block_size(16 * 1024);
+    // Index and filter blocks count against the cache, so memory stays bounded as files grow.
+    table.set_cache_index_and_filter_blocks(true);
+    table.set_pin_l0_filter_and_index_blocks_in_cache(true);
+    if point_lookups {
+        // Most coin and block lookups during sync are for keys that do not exist yet.
+        table.set_bloom_filter(10.0, false);
+    }
+    table
+}
+
+// A directory written before the column-family layout holds everything in the default
+// family. Opening it with the families below would add them to its manifest, after which the
+// build that wrote it could no longer open it either. Look first, without writing.
+fn refuse_other_layout(path: &Path) -> Result<(), StoreError> {
+    if !path.join("CURRENT").exists() {
+        return Ok(());
+    }
+    let present = DB::list_cf(&Options::default(), path)?;
+    if FAMILIES.iter().all(|name| present.iter().any(|have| have == name)) {
+        return Ok(());
+    }
+    let db = DB::open_for_read_only(&Options::default(), path, false)?;
+    let schema = db.get(SCHEMA)?;
+    if matches!(schema.as_deref(), Some(version) if version == SCHEMA_VERSION || version == UPGRADABLE_SCHEMA) {
+        return Ok(());
+    }
+    if schema.is_some() || db.iterator(IteratorMode::Start).next().transpose()?.is_some() {
+        return Err(StoreError::Corrupt(
+            "unsupported rocksdb schema version; the directory was left unchanged".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn family_options(name: &str, cache: &Cache) -> Options {
+    let mut options = Options::default();
+    // Keys and values are hashes and already-compressed bodies. Compressing them again
+    // costs CPU on every compaction and saves nothing.
+    options.set_compression_type(::rocksdb::DBCompressionType::None);
+    options.set_level_compaction_dynamic_level_bytes(true);
+    let (buffer_mib, point_lookups) = match name {
+        "coin" => (256, true),
+        "puzzle" | "parent" => (128, false),
+        // A hint is looked up before it is written, so that the hint count stays exact.
+        "block" | "body" | "hint" => (64, true),
+        _ => (64, false),
+    };
+    options.set_write_buffer_size(buffer_mib << 20);
+    options.set_max_write_buffer_number(4);
+    options.set_target_file_size_base(128 << 20);
+    options.set_max_bytes_for_level_base(1 << 30);
+    options.set_block_based_table_factory(&table(cache, point_lookups));
+    if name == "body" {
+        // Bodies are large and never change. Blob files keep them out of compaction,
+        // which would otherwise rewrite every block several times.
+        options.set_enable_blob_files(true);
+        options.set_min_blob_size(512);
+        options.set_blob_file_size(256 << 20);
+        options.set_blob_compression_type(::rocksdb::DBCompressionType::None);
+        options.set_enable_blob_gc(true);
+    }
+    options
+}
 
 pub struct RocksDbStore {
     db: Arc<DB>,
@@ -52,6 +217,14 @@ pub struct RocksDbStore {
     near_tip: AtomicBool,
     coin_workers: Arc<rayon::ThreadPool>,
     telemetry: Arc<crate::telemetry::StoreTelemetry>,
+    // Ends the background builders of an upgraded database.
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for RocksDbStore {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 pub(crate) struct RocksBatch {
@@ -139,6 +312,7 @@ fn decode<T: ChiaSerialize>(bytes: &[u8]) -> Result<T, StoreError> {
 
 struct View<'a> {
     snapshot: Snapshot<'a>,
+    families: Families<'a>,
     pending: &'a mut Pending,
 }
 
@@ -146,7 +320,7 @@ impl View<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         match self.pending.get(key) {
             Some(value) => Ok(value.clone()),
-            None => Ok(self.snapshot.get(key)?),
+            None => Ok(self.snapshot.get_cf(self.families[family(key)], key)?),
         }
     }
 
@@ -161,7 +335,11 @@ impl View<'_> {
             }
         }
         if !missing.is_empty() {
-            let values = self.snapshot.multi_get(missing.iter().map(|(_, key)| key));
+            let values = self.snapshot.multi_get_cf(
+                missing
+                    .iter()
+                    .map(|(_, key)| (self.families[family(key)], key)),
+            );
             for ((i, _), value) in missing.into_iter().zip(values) {
                 result[i] = value?;
             }
@@ -194,7 +372,10 @@ impl View<'_> {
     ) -> Result<(), StoreError> {
         let mut disk = self
             .snapshot
-            .iterator(IteratorMode::From(start, Direction::Forward))
+            .iterator_cf(
+                self.families[family(prefix)],
+                IteratorMode::From(start, Direction::Forward),
+            )
             .peekable();
         let mut staged: Vec<_> = self
             .pending
@@ -250,49 +431,75 @@ impl View<'_> {
 }
 
 impl RocksDbStore {
+    /// Open or create the store with the default memory budget.
+    ///
+    /// # Errors
+    /// Returns a store error if the directory cannot be opened or holds another schema.
     pub async fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::open_with(path, RocksDbConfig::default()).await
+    }
+
+    /// Open or create the store.
+    ///
+    /// # Errors
+    /// Returns a store error if the directory cannot be opened or holds another schema.
+    pub async fn open_with(path: &Path, config: RocksDbConfig) -> Result<Self, StoreError> {
         let path = path.to_owned();
         let (db, options) = tokio::task::spawn_blocking(move || -> Result<(DB, Options), StoreError> {
             let started = Instant::now();
             std::fs::create_dir_all(&path)?;
+            let cores = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+            let jobs = cores.div_ceil(2).clamp(2, 16);
+            refuse_other_layout(&path)?;
+            let cache_bytes = config.block_cache_bytes.max(64 << 20);
+            let cache = Cache::new_lru_cache(cache_bytes);
+            // Memtables are charged to the block cache, so the cache size bounds both. Without
+            // this the eight families could hold several GiB of write buffers on top of it.
+            let write_buffers = ::rocksdb::WriteBufferManager::new_write_buffer_manager_with_cache(
+                (cache_bytes / 2).clamp(32 << 20, 2 << 30),
+                false,
+                cache.clone(),
+            );
             let mut options = Options::default();
+            options.set_write_buffer_manager(&write_buffers);
             options.create_if_missing(true);
+            options.create_missing_column_families(true);
             options.enable_statistics();
-            // Leave room for peers and background file opens even under a 1024-FD shell limit.
-            options.set_max_open_files(512);
-            let background_jobs = std::thread::available_parallelism()
-                .map_or(2, std::num::NonZeroUsize::get)
-                .div_ceil(4)
-                .clamp(2, 8);
-            options.increase_parallelism(background_jobs as i32);
-            options.set_compression_type(::rocksdb::DBCompressionType::None);
-            let db = DB::open(&options, &path)?;
-            // Refuse feature upgrades that would silently omit historical hint data or indexes;
-            // deferred indexes retain the original feature tier and are rebuilt explicitly.
+            options.set_max_open_files(open_file_budget());
+            options.set_max_background_jobs(jobs as i32);
+            options.set_max_subcompactions((jobs / 2).max(1) as u32);
+            options.set_bytes_per_sync(1 << 20);
+            // Force a flush of the oldest column family before the WAL grows past this, so
+            // recovery after a crash replays a bounded log.
+            options.set_max_total_wal_size(2 << 30);
+            let descriptors = FAMILIES
+                .iter()
+                .map(|name| ColumnFamilyDescriptor::new(*name, family_options(name, &cache)));
+            let db = DB::open_cf_descriptors(&options, &path, descriptors)?;
+            // The feature tier is fixed when the directory is created. A different tier would
+            // either leave index entries out or leave stale ones behind.
             let features = [u8::from(cfg!(feature = "coin-index")), u8::from(cfg!(feature = "hint"))];
             match db.get(SCHEMA)? {
-                Some(version) if version != b"1" => return Err(StoreError::Corrupt("unsupported rocksdb schema version".into())),
-                Some(_) => {
+                Some(version) if version != SCHEMA_VERSION && version != UPGRADABLE_SCHEMA => return Err(StoreError::Corrupt("unsupported rocksdb schema version".into())),
+                Some(version) => {
                     let stored = db.get(FEATURES)?.ok_or_else(|| StoreError::Corrupt("missing rocksdb feature metadata".into()))?;
-                    if stored.len() != features.len() || stored.iter().zip(features).any(|(old, new)| *old < new) {
-                        return Err(StoreError::Batch("rocksdb service tier upgrade requires a fresh database in v1".into()));
-                    }
-                    // Downgrades are also refused: otherwise subsequent writes leave stale indexes.
                     if stored != features { return Err(StoreError::Batch("rocksdb feature tier differs from the database; use the original tier or a fresh directory".into())); }
+                    if version == UPGRADABLE_SCHEMA { counts::begin_upgrade(&db)?; }
                 }
                 None => {
                     if db.iterator(IteratorMode::Start).next().transpose()?.is_some() {
                         return Err(StoreError::Corrupt("rocksdb schema marker missing from nonempty database".into()));
                     }
                     let mut batch = WriteBatch::default();
-                    batch.put(SCHEMA, b"1");
+                    batch.put(SCHEMA, SCHEMA_VERSION);
                     batch.put(FEATURES, features);
+                    for counter in [COIN_COUNTS, BLOCK_COUNTS, HINT_COUNT] { batch.put(counter, [0u8; 16]); }
                     let mut write = WriteOptions::default();
                     write.set_sync(true);
                     db.write_opt(batch, &write)?;
                 }
             }
-            log::info!("rocksdb open path={} schema=1 coin_index={} hint={} wal=true sync=true elapsed_ms={}", path.display(), features[0], features[1], started.elapsed().as_millis());
+            log::info!("rocksdb open path={} schema=4 coin_index={} hint={} block_cache_mib={} background_jobs={jobs} max_open_files={} elapsed_ms={}", path.display(), features[0], features[1], config.block_cache_bytes >> 20, open_file_budget(), started.elapsed().as_millis());
             Ok((db, options))
         }).await.map_err(|e| StoreError::Batch(format!("rocksdb open worker: {e}")))??;
         let coin_workers = rayon::ThreadPoolBuilder::new()
@@ -305,13 +512,19 @@ impl RocksDbStore {
             .thread_name(|index| format!("dg-rocks-coin-{index}"))
             .build()
             .map_err(|e| StoreError::Batch(format!("rocksdb coin workers: {e}")))?;
+        let db = Arc::new(db);
+        let writer = Arc::new(tokio::sync::Mutex::new(()));
+        let coin_workers = Arc::new(coin_workers);
+        let stop = Arc::new(AtomicBool::new(false));
+        counts::spawn_builders(&db, &writer, &stop);
         Ok(Self {
-            db: Arc::new(db),
+            db,
             options: Arc::new(options),
-            writer: Arc::new(tokio::sync::Mutex::new(())),
+            writer,
+            stop,
             workers: Arc::new(Semaphore::new(8)),
             near_tip: AtomicBool::new(false),
-            coin_workers: Arc::new(coin_workers),
+            coin_workers,
             telemetry: crate::telemetry::StoreTelemetry::new(),
         })
     }
@@ -334,6 +547,7 @@ impl RocksDbStore {
             let mut pending = Pending::new();
             let view = View {
                 snapshot: db.snapshot(),
+                families: families(&db)?,
                 pending: &mut pending,
             };
             let result = f(&view);
@@ -392,6 +606,7 @@ impl RocksDbStore {
             }
             let mut view = View {
                 snapshot: batch.db.snapshot(),
+                families: families(&batch.db)?,
                 pending: &mut state.pending,
             };
             let result = f(&mut view);
@@ -427,12 +642,20 @@ impl RocksDbStore {
             options.get_ticker_count(Ticker::BlockCacheMiss)
         );
         let get = |name| db.property_int_value(name).ok().flatten().unwrap_or(0);
+        // Per-family figures: the default family holds only metadata.
+        let sum = |name| -> u64 {
+            FAMILIES
+                .iter()
+                .filter_map(|family| db.cf_handle(family))
+                .map(|handle| db.property_int_value_cf(handle, name).ok().flatten().unwrap_or(0))
+                .sum()
+        };
         log::debug!(
             "rocksdb stats memtable_bytes={} block_cache_bytes={} pending_compaction_bytes={} live_sst_bytes={} running_compactions={} running_flushes={} write_stopped={} background_errors={}",
-            get("rocksdb.cur-size-all-mem-tables"),
+            sum("rocksdb.cur-size-all-mem-tables"),
             get("rocksdb.block-cache-usage"),
-            get("rocksdb.estimate-pending-compaction-bytes"),
-            get("rocksdb.live-sst-files-size"),
+            sum("rocksdb.estimate-pending-compaction-bytes"),
+            sum("rocksdb.live-sst-files-size"),
             get("rocksdb.num-running-compactions"),
             get("rocksdb.num-running-flushes"),
             get("rocksdb.is-write-stopped"),

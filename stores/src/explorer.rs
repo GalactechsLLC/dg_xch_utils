@@ -46,6 +46,41 @@ impl Summary {
         self.activity = Some(self.activity.map_or(activity, |v| v.max(activity)));
         Ok(())
     }
+    /// The same totals from an index entry, which carries no timestamp. The caller supplies
+    /// the first and last timestamps with [`Summary::seen`].
+    #[cfg(feature = "rocksdb")]
+    pub fn add_entry(
+        &mut self,
+        confirmed: u32,
+        spent_height: u32,
+        amount: u64,
+        height: u32,
+    ) -> Result<(), StoreError> {
+        if confirmed > height {
+            return Ok(());
+        }
+        let spent = spent_height != 0 && spent_height <= height;
+        let amount = u128::from(amount);
+        self.received = self
+            .received
+            .checked_add(amount)
+            .ok_or_else(|| StoreError::Corrupt("Amount aggregate overflow".into()))?;
+        if spent {
+            self.spent += amount;
+        } else {
+            self.balance += amount;
+            self.unspent += 1;
+        }
+        self.count += 1;
+        let activity = confirmed.max(if spent { spent_height } else { 0 });
+        self.activity = Some(self.activity.map_or(activity, |v| v.max(activity)));
+        Ok(())
+    }
+    #[cfg(feature = "rocksdb")]
+    pub fn seen(&mut self, first: u64, last: u64) {
+        self.first = Some(first);
+        self.last = Some(last);
+    }
     pub fn finish(self) -> CoinSummary {
         CoinSummary {
             balance: self.balance.to_string(),

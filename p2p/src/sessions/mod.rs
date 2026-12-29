@@ -177,7 +177,7 @@ async fn outbound_slot(
                     .handshake
                     .as_ref()
                     .map_or("unknown", |handshake| handshake.software_version.as_str());
-                log::info!(
+                log::debug!(
                     "outbound peer connected endpoint={}:{} stage=established dial_ms={} protocol={} software={:?}",
                     addr.host,
                     addr.port,
@@ -289,7 +289,7 @@ async fn manual_slot(
         match result {
             Ok(client) => {
                 let connected_at = std::time::Instant::now();
-                log::info!(
+                log::debug!(
                     "manual peer connected endpoint={}:{} stage=established dial_ms={}",
                     endpoint.0,
                     endpoint.1,

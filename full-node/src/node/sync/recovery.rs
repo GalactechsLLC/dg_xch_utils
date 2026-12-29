@@ -5,13 +5,19 @@ use super::*;
 mod tests;
 
 // The confirmed head the queue should rebase to = engine peak + 1, or the follow base when no peak yet.
+// `None` when the peak could not be read: rebasing to the follow base then would restart the
+// queue from genesis under a populated chain.
 pub(in crate::node) async fn follow_head<S: BlockStore + CoinStore + Send + Sync + 'static>(
     node: &Arc<FullNode<S>>,
-) -> u32 {
-    match node.store.get_peak().await.ok().flatten() {
-        Some((_, h)) => h.saturating_add(1),
-        None if node.config.sync_from > 0 => node.config.sync_from.saturating_sub(63),
-        None => 0,
+) -> Option<u32> {
+    match node.store.get_peak().await {
+        Ok(Some((_, h))) => Some(h.saturating_add(1)),
+        Ok(None) if node.config.sync_from > 0 => Some(node.config.sync_from.saturating_sub(63)),
+        Ok(None) => Some(0),
+        Err(e) => {
+            warn!("could not read the chain peak; leaving the block queue where it is error={e}");
+            None
+        }
     }
 }
 
@@ -162,8 +168,9 @@ async fn rebase_to_peak<S: BlockStore + CoinStore + Send + Sync + 'static>(
     queue: &Arc<BlockQueue>,
 ) {
     node.seed_ref_cache.lock().await.clear();
-    let head = follow_head(node).await;
-    queue.rebase(head);
+    if let Some(head) = follow_head(node).await {
+        queue.rebase(head);
+    }
 }
 
 // Service one consumer recovery request with the driver's peer (the peer-mediated half of recovery). Runs the

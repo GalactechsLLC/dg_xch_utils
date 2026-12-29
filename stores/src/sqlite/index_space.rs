@@ -15,24 +15,34 @@ struct Estimate {
     sort: u64,
 }
 
-fn estimate(
-    name: &str,
-    page_size: u64,
-    pages: u64,
-    free: u64,
-    existing: u64,
-    file_len: u64,
-) -> Estimate {
-    // WITHOUT ROWID indexes carry the coin ID plus the indexed key. The wider
-    // hash indexes occupied 36% of the base in #80 and up to 49% on a synthetic
-    // million-coin store. Height keys are smaller. Discount each existing index
-    // by 25% of the base to limit compounding as the build progresses.
-    let percent = match name {
-        "coin_record_confirmed_index" | "coin_record_spent_index" => 40,
-        _ => 50,
+/// Coin rows, and how many of them are spent, estimated without reading the table.
+#[derive(Clone, Copy)]
+struct Rows {
+    coins: u64,
+    spent: u64,
+}
+
+/// Bytes the finished index occupies.
+///
+/// An index entry is its key columns plus the 32-byte coin name the table is keyed by, and a
+/// sorted build fills its pages. The per-entry sizes include record and cell overhead; the
+/// result carries a 25% margin. The measured cost is 71 bytes per coin for a puzzle-hash
+/// index and 75 for a paging index.
+fn index_bytes(name: &str, rows: Rows, page_size: u64) -> u64 {
+    let (entries, entry_bytes) = match name {
+        "coin_record_confirmed_index" => (rows.coins, 48),
+        "coin_record_spent_index" => (rows.spent, 48),
+        "coin_record_unspent_by_ph" => (rows.coins.saturating_sub(rows.spent), 76),
+        "coin_record_history_page" | "coin_record_parent_page" => (rows.coins, 82),
+        // Hints are not sampled: their keys are chosen by spenders and are not uniform. A coin
+        // rarely carries more than one, so the coin count bounds them.
+        _ => (rows.coins, 76),
     };
-    let live = pages.saturating_sub(free);
-    let index_pages = (live * percent).div_ceil(100 + 25 * existing).max(16);
+    (entries * entry_bytes * 5 / 4).max(16 * page_size)
+}
+
+fn estimate(index: u64, page_size: u64, pages: u64, free: u64, file_len: u64) -> Estimate {
+    let index_pages = index.div_ceil(page_size);
     let index = index_pages * page_size;
     // Uncheckpointed pages are visible in page_count before the main file has grown.
     // Reusable pages reduce only that file's growth. They still need WAL frames.
@@ -44,6 +54,38 @@ fn estimate(
         // The external merge sort may have both input and output runs on disk.
         sort: 2 * index,
     }
+}
+
+/// Estimate the coin table's row counts from a slice of its key space.
+///
+/// Coin names are hashes, so the rows whose name starts with two zero bytes are a uniform
+/// 1-in-65,536 sample, read as one short range of the primary key. A table too small for that
+/// sample to mean anything is sampled at 1 in 256, and below that counted outright.
+async fn sample_rows(connection: &mut SqliteConnection) -> Result<Rows, StoreError> {
+    const ENOUGH: i64 = 256;
+    for (bound, scale) in [(&[0u8, 1][..], 65_536u64), (&[1u8][..], 256)] {
+        let (coins, spent): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), coalesce(sum(spent_index > 0), 0) FROM coin_record \
+             WHERE coin_name < ?",
+        )
+        .bind(bound)
+        .fetch_one(&mut *connection)
+        .await?;
+        if coins >= ENOUGH {
+            return Ok(Rows {
+                coins: coins as u64 * scale,
+                spent: spent as u64 * scale,
+            });
+        }
+    }
+    let (coins, spent): (i64, i64) =
+        sqlx::query_as("SELECT count(*), coalesce(sum(spent_index > 0), 0) FROM coin_record")
+            .fetch_one(&mut *connection)
+            .await?;
+    Ok(Rows {
+        coins: coins as u64,
+        spent: spent as u64,
+    })
 }
 
 fn check(
@@ -189,19 +231,16 @@ pub(super) async fn preflight(
     connection: &mut SqliteConnection,
     index: &str,
 ) -> Result<(), StoreError> {
-    // Only the database header and schema are consulted. Counting coin rows or
-    // walking individual b-trees would itself be a large maintenance operation.
-    let (file, size, pages, free, existing): (String, i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT file, page_size, page_count, freelist_count,
-          (SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN (
-            'coin_record_confirmed_index', 'coin_record_spent_index', 'coin_record_puzzle_hash',
-            'coin_record_coin_parent', 'coin_record_unspent_by_ph', 'coin_record_history_page',
-            'coin_record_summary_cursor', 'coin_record_parent_page', 'coin_hint_coin_name'))
+    // The database header gives the file's page counts. The coin table is sized from a
+    // sample of its rows: the file also holds the block tables, which no coin index covers.
+    let (file, size, pages, free): (String, i64, i64, i64) = sqlx::query_as(
+        "SELECT file, page_size, page_count, freelist_count
          FROM pragma_database_list, pragma_page_size, pragma_page_count, pragma_freelist_count
          WHERE name='main'",
     )
     .fetch_one(&mut *connection)
     .await?;
+    let rows = sample_rows(connection).await?;
     let db = Path::new(&file);
     let dir = db.parent().ok_or_else(|| {
         io::Error::other("SQLite index maintenance requires a file-backed database")
@@ -221,11 +260,10 @@ pub(super) async fn preflight(
     let (db_free, db_id) = probe(dir)?;
     let (temp_free, temp_id) = probe(&temp)?;
     let plan = estimate(
-        index,
+        index_bytes(index, rows, size as u64),
         size as u64,
         pages as u64,
         free as u64,
-        existing as u64,
         db.metadata()?.len(),
     );
     check(
@@ -242,50 +280,85 @@ pub(super) async fn preflight(
 mod tests {
     use super::*;
 
+    const MILLION: Rows = Rows {
+        coins: 1_000_000,
+        spent: 600_000,
+    };
+
     #[test]
-    fn prior_indexes_do_not_compound_the_next_estimate() {
-        const GIB: u64 = 1 << 30;
-        let plan = |gib: u64, indexes: u64| {
-            estimate(
-                "coin_record_puzzle_hash",
-                4096,
-                gib * GIB / 4096,
-                0,
-                indexes,
-                gib * GIB,
+    fn an_index_is_sized_from_coin_rows_not_from_the_database_file() {
+        // Growth measured building each index over a million coins.
+        for (name, growth) in [
+            ("coin_record_summary_cursor", 70_696_960),
+            ("coin_record_history_page", 74_559_488),
+        ] {
+            let bytes = index_bytes(name, MILLION, 4096);
+            assert!(bytes >= growth, "{name}");
+            assert!(bytes < growth * 3 / 2, "{name}");
+        }
+        // The estimate has no input for the file's size, so block data cannot inflate it.
+    }
+
+    #[tokio::test]
+    async fn row_counts_come_from_a_sample_once_the_table_is_large_enough() {
+        use sqlx::Connection;
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(include_str!("../../migrations/sqlite/0001_coin_record.sql"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let fill = |rows: u32| {
+            format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) \
+                 INSERT INTO coin_record SELECT randomblob(32), i, (i % 5 < 2) * i, 0, \
+                 randomblob(32), randomblob(32), zeroblob(8), 0 FROM n"
             )
         };
-        let first = plan(190, 0);
-        assert_eq!(first.index, 95 * GIB);
-        // Eight existing indexes at a quarter of the base each.
-        assert_eq!(plan(570, 8).index, first.index);
-        // A nearly indexed database at the projected average.
-        let last = plan(635, 8);
-        assert!((105 * GIB..106 * GIB).contains(&last.index));
+        // Too few rows for either sample: counted exactly.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(fill(1_000)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let small = sample_rows(&mut conn).await.unwrap();
+        assert_eq!((small.coins, small.spent), (1_000, 400));
+        // Enough rows for the 1-in-256 sample: the estimate lands near the truth.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(fill(199_000)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let large = sample_rows(&mut conn).await.unwrap();
+        assert_eq!(large.coins % 256, 0, "scaled from the sample");
+        assert!((150_000..250_000).contains(&large.coins), "{}", large.coins);
+        assert!((50_000..115_000).contains(&large.spent), "{}", large.spent);
     }
 
     #[test]
-    fn wide_indexes_cover_measured_growth_on_a_coin_heavy_store() {
-        // Live database bytes before each statement and actual growth for a
-        // million coins and 100,000 hints, including restart after index four.
-        for (name, live, existing, growth) in [
-            ("coin_record_puzzle_hash", 235_466_752, 2, 70_696_960),
-            ("coin_record_history_page", 391_008_256, 5, 74_559_488),
-        ] {
-            assert!(estimate(name, 4096, live / 4096, 0, existing, live).index >= growth);
-        }
+    fn partial_indexes_count_only_the_rows_they_hold() {
+        let all = index_bytes("coin_record_confirmed_index", MILLION, 4096);
+        let spent = index_bytes("coin_record_spent_index", MILLION, 4096);
+        assert_eq!(spent * 10, all * 6);
+        let unspent = index_bytes("coin_record_unspent_by_ph", MILLION, 4096);
+        assert_eq!(
+            unspent * 10,
+            index_bytes("coin_record_summary_cursor", MILLION, 4096) * 4
+        );
+        let empty = Rows { coins: 0, spent: 0 };
+        assert_eq!(
+            index_bytes("coin_record_spent_index", empty, 4096),
+            16 * 4096
+        );
     }
 
     #[test]
     fn freelist_offsets_database_growth_but_not_wal_or_sort() {
-        let name = "coin_record_confirmed_index";
-        let base = estimate(name, 4096, 1000, 0, 0, 1000 * 4096);
-        let reused = estimate(name, 4096, 1500, 500, 0, 1500 * 4096);
+        let index = 400 * 4096;
+        let base = estimate(index, 4096, 1000, 0, 1000 * 4096);
+        let reused = estimate(index, 4096, 1500, 500, 1500 * 4096);
         assert_eq!(base.growth, 400 * 4096);
         assert_eq!(reused.growth, 0);
         assert_eq!(reused.wal, 32 + 400 * (4096 + 24));
         assert_eq!(reused.sort, 2 * base.index);
-        let pending = estimate(name, 4096, 1500, 500, 0, 1400 * 4096);
+        let pending = estimate(index, 4096, 1500, 500, 1400 * 4096);
         assert_eq!(pending.growth, 100 * 4096);
     }
 

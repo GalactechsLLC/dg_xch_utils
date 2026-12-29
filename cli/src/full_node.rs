@@ -6,6 +6,9 @@ use std::io::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Data directory of a containerised node, used when neither `--db` nor a profile names one.
+const DEFAULT_DATA_DIR: &str = "/data";
+
 #[derive(Args, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FullNodeArgs {
@@ -41,9 +44,14 @@ pub struct FullNodeArgs {
     /// External WAN address advertised for peer gossip behind NAT.
     #[arg(env = "DGX_FULL_NODE_ADVERTISE", long)]
     advertise: Option<String>,
-    /// Storage URL: `sqlite://<path>`, `postgres://...`, `rocksdb://<directory>`, or `mmap://<directory>`.
+    /// Storage URL: `rocksdb://<directory>` (the default store), `postgres://...`,
+    /// `mmap://<directory>`, or the legacy `sqlite://<path>`.
     #[arg(env = "DGX_FULL_NODE_DB", long)]
     db: Option<String>,
+    /// Directory holding the default store when `--db` is not given: RocksDB in `rocks`, or an
+    /// existing legacy SQLite `chain.db` when that is all the directory holds.
+    #[arg(env = "DGX_FULL_NODE_DATA_DIR", long = "data-dir")]
+    data_dir: Option<std::path::PathBuf>,
     /// Network id selecting consensus constants.
     #[arg(env = "DGX_FULL_NODE_NETWORK", long)]
     network: Option<String>,
@@ -111,6 +119,12 @@ pub struct FullNodeArgs {
         help = "SQLite bulk writer cache budget in MiB; default 256, near-tip remains 64"
     )]
     sqlite_writer_cache_mb: Option<u64>,
+    #[arg(
+        env = "DGX_FULL_NODE_ROCKSDB_CACHE_MB",
+        long,
+        help = "RocksDB block cache in MiB, shared by all column families; default 2048"
+    )]
+    rocksdb_cache_mb: Option<u64>,
     /// Automatic SQLite indexes at tip. Basic omits the three paging indexes.
     /// Reorg builds only rollback indexes. Off leaves rollback indexes to on-demand recovery.
     #[arg(env = "DGX_FULL_NODE_SQLITE_INDEXES", long, default_value = "full", value_parser = ["full", "basic", "reorg", "off"])]
@@ -125,8 +139,11 @@ pub struct FullNodeArgs {
     #[arg(
         env = "DGX_FULL_NODE_COALESCE_COIN_WRITES",
         long,
-        default_value_t = false,
-        help = "Coalesce coin writes within each bulk confirmation transaction"
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        help = "Coalesce coin writes within each bulk confirmation transaction (=false to disable)"
     )]
     coalesce_coin_writes: bool,
     /// Total outbound slots, including those reserved by --peer while offline.
@@ -244,9 +261,15 @@ impl FullNodeArgs {
         if self.print_chain_info {
             return Ok(());
         }
+        if self.db.is_none()
+            && let Some(data_dir) = &self.data_dir
+        {
+            self.db = Some(dg_full_node::Backend::default_url(data_dir));
+        }
         if self.document_loaded && !root.join("dgx.json").try_exists()? {
-            self.db
-                .get_or_insert_with(|| "sqlite:///data/chain.db".to_owned());
+            self.db.get_or_insert_with(|| {
+                dg_full_node::Backend::default_url(std::path::Path::new(DEFAULT_DATA_DIR))
+            });
             self.ssl_dir
                 .get_or_insert_with(|| root.join("ssl").display().to_string());
         }
@@ -255,9 +278,8 @@ impl FullNodeArgs {
             let profile = dg_xch_servers::app_config::AppConfig::load(root)?;
             self.ssl_dir
                 .get_or_insert_with(|| root.join("ssl").display().to_string());
-            self.db.get_or_insert_with(|| {
-                format!("sqlite://{}", profile.data_dir.join("chain.db").display())
-            });
+            self.db
+                .get_or_insert_with(|| dg_full_node::Backend::default_url(&profile.data_dir));
         }
         if self.introducer.is_none()
             && self.peer.is_empty()
@@ -306,7 +328,9 @@ impl FullNodeArgs {
             self.introducer.as_deref(),
             &self.peer,
             self.advertise.as_deref(),
-            self.db.as_deref().unwrap_or("sqlite:///data/chain.db"),
+            &self.db.clone().unwrap_or_else(|| {
+                dg_full_node::Backend::default_url(std::path::Path::new(DEFAULT_DATA_DIR))
+            }),
             network,
             self.capture_dir.as_deref(),
             self.genesis_sync,
@@ -340,6 +364,7 @@ impl FullNodeArgs {
         config.performance.confirm_transaction_coin_changes = self.confirm_transaction_coin_changes;
         config.performance.confirm_transaction_coin_mb = self.confirm_transaction_coin_mb;
         config.performance.sqlite_writer_cache_mb = self.sqlite_writer_cache_mb;
+        config.performance.rocksdb_cache_mb = self.rocksdb_cache_mb;
         config.performance.sqlite_indexes = self.sqlite_indexes.parse().map_err(Error::other)?;
         config.performance.sqlite_shed_indexes = self.sqlite_shed_indexes;
         if !matches!(config.backend, dg_full_node::Backend::Sqlite(_))
@@ -404,8 +429,8 @@ mod network_tests {
         assert_eq!(
             args.db,
             Some(format!(
-                "sqlite://{}",
-                profile.data_dir.join("chain.db").display()
+                "rocksdb://{}",
+                profile.data_dir.join("rocks").display()
             ))
         );
         assert_eq!(
@@ -431,6 +456,38 @@ mod network_tests {
         assert_eq!(args.db.as_deref(), Some("sqlite://explicit.db"));
         assert_eq!(args.ssl_dir.as_deref(), Some("explicit-ssl"));
         assert!(args.introducer.is_none());
+    }
+
+    #[test]
+    fn a_data_directory_supplies_the_store_and_keeps_a_lone_legacy_database() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let parse = || {
+            let cli = Cli::try_parse_from([
+                "dgx",
+                "full-node",
+                "--data-dir",
+                data.path().to_str().unwrap(),
+                "--ssl-dir",
+                "/secrets/ssl",
+            ])
+            .unwrap();
+            let RootCommands::FullNode(mut args) = cli.action else {
+                panic!("wrong command")
+            };
+            args.apply_profile(root.path()).unwrap();
+            args.db.unwrap()
+        };
+        assert_eq!(
+            parse(),
+            format!("rocksdb://{}", data.path().join("rocks").display())
+        );
+        std::fs::write(data.path().join("chain.db"), b"sqlite").unwrap();
+        assert_eq!(
+            parse(),
+            format!("sqlite://{}", data.path().join("chain.db").display())
+        );
+        assert!(!root.path().join("dgx.json").exists());
     }
 
     #[test]
@@ -473,6 +530,8 @@ mod network_tests {
         let basic = config(&[
             "dgx",
             "full-node",
+            "--db",
+            "sqlite:///data/chain.db",
             "--sqlite-indexes",
             "basic",
             "--sqlite-shed-indexes",
@@ -505,7 +564,7 @@ mod network_tests {
             panic!("wrong command")
         };
         args.apply_document(
-            serde_json::json!({"sqlite_indexes":"reorg","sqlite_shed_indexes":true}),
+            serde_json::json!({"db":"sqlite:///data/chain.db","sqlite_indexes":"reorg","sqlite_shed_indexes":true}),
         )
         .unwrap();
         let parsed = args.config().unwrap().performance;

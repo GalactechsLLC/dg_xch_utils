@@ -3167,10 +3167,11 @@ where
     ) -> Result<AddBlockOutcome, NodeError> {
         // A reorg's rollback (`rollback_to_in`: DELETE WHERE confirmed_index > $1 / UPDATE WHERE
         // spent_index > $1) and its rolled-back-state read (`rolled_back_coin_states`: per-height
-        // confirmed_index/spent_index lookups) filter coin_record by columns whose indexes the SQL
-        // backends DEFER to the sync->tip build (write-amp on the forward path). But a reorg can land
-        // below tip, so request them here too. If SQLite's disk estimate prevents creation,
-        // it can still load wallet changes in one scan and run the rollback without indexes.
+        // confirmed_index/spent_index lookups) filter coin_record by indexed columns. A database
+        // created by this version has those indexes from the start and this call returns at once.
+        // An older one may still be without them mid-sync, so they are built here, once. If
+        // SQLite's disk estimate prevents creation, it can still load wallet changes in one scan
+        // and run the rollback without indexes.
         self.store.ensure_reorg_indexes().await?;
         self.pending.insert(delta.header_hash, delta.clone());
         let branch = self.candidate_branch(delta).await?;

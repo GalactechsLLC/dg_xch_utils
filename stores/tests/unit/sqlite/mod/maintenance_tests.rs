@@ -30,12 +30,44 @@ async fn deferred(store: &SqliteStore) -> Vec<String> {
     ).fetch_all(&store.read).await.unwrap()
 }
 
+// A database created before the rollback indexes were made at open: it holds coins and has
+// neither index, so reopening it does not create them.
+async fn as_older_database(store: &SqliteStore) {
+    let mut conn = store.maintenance_options.connect().await.unwrap();
+    sqlx::raw_sql(
+        "DROP INDEX coin_record_confirmed_index; DROP INDEX coin_record_spent_index; \
+         INSERT INTO coin_record VALUES (zeroblob(32), 1, 0, 0, zeroblob(32), zeroblob(32), \
+         zeroblob(8), 0)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_new_database_has_the_rollback_indexes_and_shedding_keeps_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("new.db")).await.unwrap();
+    let reorg = ["coin_record_confirmed_index", "coin_record_spent_index"];
+    assert_eq!(deferred(&store).await, reorg);
+    store.shed_service_indexes().await.unwrap();
+    assert_eq!(deferred(&store).await, reorg);
+    // Nothing to build, so the reorg path's request does no schema work.
+    let before = store.telemetry.schema_statements.load(Ordering::Relaxed);
+    store.ensure_reorg_indexes().await.unwrap();
+    assert_eq!(
+        store.telemetry.schema_statements.load(Ordering::Relaxed),
+        before
+    );
+}
+
 #[tokio::test]
 async fn deferred_indexes_resume_one_at_a_time_without_repeating_completed_work() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("resume.db");
     {
         let store = SqliteStore::open(&path).await.unwrap();
+        as_older_database(&store).await;
         assert!(store.build_index_step(SqliteIndexes::Off).await.unwrap());
         assert!(deferred(&store).await.is_empty());
         assert!(!store.build_index_step(SqliteIndexes::Reorg).await.unwrap());
@@ -53,8 +85,6 @@ async fn deferred_indexes_resume_one_at_a_time_without_repeating_completed_work(
     assert!(store.build_index_step(SqliteIndexes::Reorg).await.unwrap());
     assert_eq!(store.telemetry.schema_statements.load(Ordering::Relaxed), 1);
     store.shed_service_indexes().await.unwrap();
-    assert!(deferred(&store).await.is_empty());
-    store.ensure_reorg_indexes().await.unwrap();
     assert_eq!(deferred(&store).await.len(), 2);
 }
 
@@ -65,7 +95,9 @@ async fn basic_keeps_service_indexes_and_full_adds_only_paging_indexes() {
     let store = SqliteStore::open(&dir.path().join("tiers.db"))
         .await
         .unwrap();
-    let mut count = 0;
+    // The two rollback indexes exist from the first open.
+    let mut count = deferred(&store).await.len();
+    assert_eq!(count, 2);
     loop {
         let done = store.build_index_step(SqliteIndexes::Basic).await.unwrap();
         count += 1;
@@ -140,7 +172,7 @@ async fn maintenance_has_an_isolated_disk_backed_sort_profile() {
         ("PRAGMA temp_store", 1i64),
         ("PRAGMA cache_size", -16384),
         ("PRAGMA mmap_size", 0),
-        ("PRAGMA threads", 2),
+        ("PRAGMA threads", crate::sqlite::index_sort_threads() as i64),
     ] {
         let value: i64 = sqlx::query_scalar(pragma)
             .fetch_one(&mut maintenance)
@@ -148,6 +180,7 @@ async fn maintenance_has_an_isolated_disk_backed_sort_profile() {
             .unwrap();
         assert_eq!(value, expected, "{pragma}");
     }
+    as_older_database(&store).await;
     store.build_indexes().await.unwrap();
     assert_eq!(store.writer_cache_size().await.unwrap(), -262_144);
     assert_eq!(store.telemetry.schema_active.load(Ordering::Relaxed), 0);

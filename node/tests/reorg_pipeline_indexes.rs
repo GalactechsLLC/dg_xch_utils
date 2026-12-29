@@ -148,11 +148,23 @@ async fn reorg_through_confirm_pipeline_builds_reorg_indexes_below_tip() {
         AddBlockOutcome::Orphan { height: H }
     );
 
-    // The reorg-tier indexes are DEFERRED (never created at open) — the below-tip regime this
-    // test exercises, where a rollback query would otherwise seq-scan.
+    // A database created before the reorg indexes were made at open reaches a below-tip reorg
+    // without them. Drop them to stand in for it: a rollback query would otherwise seq-scan.
+    {
+        let mut conn = <sqlx::sqlite::SqliteConnection as sqlx::Connection>::connect(&format!(
+            "sqlite://{}",
+            path.display()
+        ))
+        .await
+        .expect("catalog connection");
+        sqlx::raw_sql("DROP INDEX coin_record_confirmed_index; DROP INDEX coin_record_spent_index")
+            .execute(&mut conn)
+            .await
+            .expect("drop the reorg indexes");
+    }
     assert!(
         !index_exists(&path, "coin_record_confirmed_index").await,
-        "reorg indexes must be deferred (absent) before the reorg"
+        "reorg indexes must be absent before the reorg"
     );
     assert!(!index_exists(&path, "coin_record_spent_index").await);
 

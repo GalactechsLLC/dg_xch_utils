@@ -1565,7 +1565,9 @@ impl ReadStream {
                                                 }
                                             }
                                             if !matched{
-                                                error!(
+                                                // Routine: a reply that lost a race between peers,
+                                                // or arrived after its request timed out.
+                                                debug!(
                                                     "No Matches for Message: msg_type={:?} id={:?} payload_bytes={} peer_id={}",
                                                     msg_arc.msg_type,
                                                     msg_arc.id,
