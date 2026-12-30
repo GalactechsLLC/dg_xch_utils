@@ -27,9 +27,9 @@ required-features = ["server"]
 clap = { version = "4.5.60", features = ["derive"], optional = true }
 serde_json = "1.0.154"
 zeroize = { version = "1.9.1", optional = true }
-dg_xch_core = { path = "../core", version = "3.0.0", default-features = false, features = ["network", "aws-lc", "bls"] }
-dg_xch_keys = { path = "../keys", version = "3.0.0" }
-dg_xch_node = { path = "../node", version = "3.0.0" }
+dg_xch_core = { path = "../core", version = "3.0.1", default-features = false, features = ["network", "aws-lc", "bls"] }
+dg_xch_keys = { path = "../keys", version = "3.0.1" }
+dg_xch_node = { path = "../node", version = "3.0.1" }
 # The full-node server, reused (behind the `server` feature) to serve the peer/wallet protocol from
 # the simulator's own store — a wallet syncs against the sim as if it were a mainnet node. `hint`
 # pulls the coin-index + hint secondary indexes a wallet needs to discover coins and CAT/NFT assets.
@@ -37,11 +37,11 @@ dg_full_node = { path = "../full-node", features = ["hint"], optional = true }
 rustls = { version = "0.23.46", optional = true }
 num-bigint = { version = "0.4.6", optional = true }
 async-trait = { version = "0.1.89", optional = true }
-dg_xch_pos = { path = "../proof_of_space", version = "3.0.0" }
-dg_xch_serialize = { path = "../serialize", version = "3.0.0" }
-dg_xch_stores = { path = "../stores", version = "3.0.0" }
-dg_xch_vdf = { path = "../vdf", version = "3.0.0" }
-dg_logger = { path="../logging", version="3.0.0" }
+dg_xch_pos = { path = "../proof_of_space", version = "3.0.1" }
+dg_xch_serialize = { path = "../serialize", version = "3.0.1" }
+dg_xch_stores = { path = "../stores", version = "3.0.1" }
+dg_xch_vdf = { path = "../vdf", version = "3.0.1" }
+dg_logger = { path="../logging", version="3.0.1" }
 blake3 = "1.8.3"
 dg_xch_plotter = { path = "../plotter", optional = true }
 tempfile = "3"

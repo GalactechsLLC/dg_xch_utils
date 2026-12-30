@@ -146,7 +146,7 @@ fn download(
             // SAFETY: this worker owns the pinned block and waits for the
             // stream before transferring ownership to the writer.
             unsafe {
-                cuda_core::simt::memory::memcpy_dtoh_async(
+                cuda_core::memory::memcpy_dtoh_async(
                     part.as_mut_ptr(),
                     packed.cu_deviceptr() + copied as u64,
                     part.len(),

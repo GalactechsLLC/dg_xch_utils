@@ -1,6 +1,6 @@
 //! Transfer the standard solver's k28 generation hits in bounded batches.
 use crate::{CudaHasher, gpu_error};
-use cuda_core::{DeviceBuffer, IntoResult, simt::LaunchConfig};
+use cuda_core::{DeviceBuffer, IntoResult, LaunchConfig};
 use dg_xch_pos2::{
     ProofParams,
     compute::{GenerationSink, allocate, check_cancelled},

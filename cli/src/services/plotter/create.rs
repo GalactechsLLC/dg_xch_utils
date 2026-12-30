@@ -122,6 +122,13 @@ impl Hardware {
             if helper.is_file() {
                 return Ok(Selection::Cuda(helper.canonicalize()?));
             }
+            // Nothing configured or installed: use the helper this build carries, if any.
+            if self.cuda_helper.is_none()
+                && std::env::var_os("DGX_PLOTTER_CUDA").is_none()
+                && let Some(bundled) = dg_xch_plotter::cuda_helper::bundled()?
+            {
+                return Ok(Selection::Cuda(bundled));
+            }
             if required {
                 return Err(Error::new(
                     ErrorKind::NotFound,

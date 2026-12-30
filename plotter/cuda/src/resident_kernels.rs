@@ -737,7 +737,7 @@ unsafe fn section_range(index: &[u32], key: u32) -> (u32, u32, u32) {
 #[test]
 #[ignore = "requires an explicitly selected CUDA device"]
 fn cuda_sections_index_wraps_bytes_and_rejects_checkpoint_overflow() {
-    use cuda_core::{CudaContext, DeviceBuffer, simt::LaunchConfig};
+    use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
 
     let ordinal = std::env::var("DGX_CUDA_TEST_DEVICE")
         .unwrap()

@@ -5,11 +5,11 @@ use crate::{
         t2_bucket_slot,
     },
 };
-use cuda_core::simt::{
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer, IntoResult, PinnedHostBuffer};
+use cuda_core::{
     LaunchConfig,
     memory::{memcpy_dtod_async, memcpy_dtoh_async, memcpy_htod_async},
 };
-use cuda_core::{CudaContext, CudaStream, DeviceBuffer, IntoResult, PinnedHostBuffer};
 use dg_xch_pos2::compute::check_cancelled;
 use std::io::{Error, ErrorKind};
 use std::sync::Arc;

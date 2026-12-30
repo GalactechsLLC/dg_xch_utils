@@ -3,8 +3,8 @@ use crate::{
     gpu_error,
     resident_kernels::{SECTION_INDEX_WORDS, kernels},
 };
-use cuda_core::simt::{LaunchConfig, memory::memcpy_dtod_async};
 use cuda_core::{CudaStream, DeviceBuffer};
+use cuda_core::{LaunchConfig, memory::memcpy_dtod_async};
 use std::io::Error;
 use std::ops::Range;
 
@@ -483,7 +483,7 @@ impl PackedSections {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuda_core::{CudaContext, simt::memory::memcpy_htod_sync};
+    use cuda_core::{CudaContext, memory::memcpy_htod_sync};
     use dg_xch_pos2::{ProofCore, ProofParams};
 
     #[test]

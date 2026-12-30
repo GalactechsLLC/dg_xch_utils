@@ -1,6 +1,6 @@
 use crate::{gpu_error, resident_kernels::kernels};
-use cuda_core::simt::{LaunchConfig, memory};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, IntoResult};
+use cuda_core::{LaunchConfig, memory};
 use dg_xch_pos2::compact::CompactPlot;
 use dg_xch_pos2::compact::resident::{
     Backend, BatchStatus, Entry, INDEX_BYTES, OUTPUT_ENTRIES, TRANSFER_BYTES,

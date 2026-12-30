@@ -178,7 +178,15 @@ pub async fn run_cli_with(mut cli: Cli) -> Result<(), Error> {
             return services::pool::run(&args.arguments).await;
         }
         RootCommands::Simulator(args) => {
-            return setup::launch("dg_xch_simulator", args, &config_root).await;
+            // The simulator is built in; it is configured through SIMULATOR_HOSTNAME and SIMULATOR_PORT.
+            dg_xch_servers::app_config::AppConfig::load(&config_root)?;
+            if !args.arguments.is_empty() {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "dgx simulator takes no arguments; set SIMULATOR_HOSTNAME and SIMULATOR_PORT",
+                ));
+            }
+            return dg_xch_simulator_lib::start_simulator().await;
         }
         _ => {}
     }

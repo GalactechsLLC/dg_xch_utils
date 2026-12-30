@@ -8,7 +8,7 @@ use crate::{
     radix_kernels::kernels as radix,
     rectangle_kernels::LABELS,
 };
-use cuda_core::{CudaContext, CudaStream, DeviceBuffer, IntoResult, simt::LaunchConfig};
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer, IntoResult, LaunchConfig};
 use dg_xch_plotter::packed::{LayeredMember, RectangleTable};
 use dg_xch_pos2::compute::{allocate, check_cancelled, config};
 use rayon::iter::{IndexedParallelIterator, repeat_n};

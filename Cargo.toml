@@ -38,10 +38,10 @@ members = [
 
 [workspace.dependencies]
 blake3 = "1.8.3"
-dg_xch_core = { path = "core", version = "3.0.0", default-features = false }
+dg_xch_core = { path = "core", version = "3.0.1", default-features = false }
 
 [workspace.package]
-version = "3.0.0"
+version = "3.0.1"
 edition = "2024"
 authors = ["James Hoerr jhoerr@galactechs.com"]
 license = "Apache-2.0"

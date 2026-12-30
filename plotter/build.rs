@@ -5,7 +5,36 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/c30_memory.hpp");
     println!("cargo:rerun-if-changed=../proof_of_space/pos1/src/gigahorse_gpu/kernel.inc");
     println!("cargo:rerun-if-env-changed=CUDACXX");
+    bundle_plotter_cuda();
     if env::var_os("CARGO_FEATURE_CUDA").is_none() {
+        return;
+    }
+    println!("cargo:rerun-if-env-changed=DGX_PREBUILT_GH3_CUDA");
+    // A cross-compiled build cannot run nvcc for its target. It takes the five helpers,
+    // built on that target, from the directory this names.
+    if let Some(directory) = env::var_os("DGX_PREBUILT_GH3_CUDA").filter(|value| !value.is_empty())
+    {
+        let directory = PathBuf::from(directory)
+            .canonicalize()
+            .expect("DGX_PREBUILT_GH3_CUDA must name an existing directory");
+        println!("cargo:rerun-if-changed={}", directory.display());
+        let suffix = if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows") {
+            ".exe"
+        } else {
+            ""
+        };
+        for level in 29..=33 {
+            let helper = directory.join(format!("dgx-c{level}-cuda{suffix}"));
+            assert!(
+                helper.is_file(),
+                "DGX_PREBUILT_GH3_CUDA is missing {}",
+                helper.display()
+            );
+            println!(
+                "cargo:rustc-env=DGX_C{level}_EMBEDDED_HELPER={}",
+                helper.display()
+            );
+        }
         return;
     }
     let compiler = env::var_os("CUDACXX")
@@ -67,4 +96,68 @@ fn main() {
             output.display()
         );
     }
+}
+
+/// Records the prebuilt PoS2 CUDA helpers named by `DGX_BUNDLED_PLOTTER_CUDA` so that
+/// `cuda_helper` can carry them. Without the variable the generated list is empty.
+fn bundle_plotter_cuda() {
+    println!("cargo:rerun-if-env-changed=DGX_BUNDLED_PLOTTER_CUDA");
+    let mut entries = Vec::new();
+    // FNV-1a over names and contents names the unpack directory, so a new build never
+    // reuses another build's files.
+    let mut id = 0xcbf2_9ce4_8422_2325_u64;
+    let mut mix = |bytes: &[u8]| {
+        for byte in bytes {
+            id = (id ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    if let Some(directory) =
+        env::var_os("DGX_BUNDLED_PLOTTER_CUDA").filter(|value| !value.is_empty())
+    {
+        let directory = PathBuf::from(directory)
+            .canonicalize()
+            .expect("DGX_BUNDLED_PLOTTER_CUDA must name an existing directory");
+        println!("cargo:rerun-if-changed={}", directory.display());
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&directory)
+            .expect("cannot list DGX_BUNDLED_PLOTTER_CUDA")
+            .map(|entry| entry.expect("cannot list DGX_BUNDLED_PLOTTER_CUDA").path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("dg_xch_plotter_cuda"))
+            })
+            .collect();
+        paths.sort();
+        let launcher = if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows") {
+            "dg_xch_plotter_cuda.exe"
+        } else {
+            "dg_xch_plotter_cuda"
+        };
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.file_name().is_some_and(|name| name == launcher)),
+            "DGX_BUNDLED_PLOTTER_CUDA must contain {launcher}"
+        );
+        for path in paths {
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            mix(name.as_bytes());
+            mix(&std::fs::read(&path).expect("cannot read a bundled CUDA helper"));
+            entries.push(format!(
+                "({name:?}, include_bytes!({:?}) as &[u8])",
+                path.display().to_string()
+            ));
+        }
+    }
+    let generated = format!(
+        "const BUNDLE_ID: u64 = {id};\nstatic FILES: &[(&str, &[u8])] = &[{}];\n",
+        entries.join(", ")
+    );
+    std::fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("bundled_cuda.rs"),
+        generated,
+    )
+    .expect("cannot write bundled_cuda.rs");
 }

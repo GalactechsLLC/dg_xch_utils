@@ -12,10 +12,10 @@ repository.workspace = true
 zeroize = "1.9.1"
 async-trait = "0.1.89"
 blst = { version = "0.3.16", features = ["portable"] }
-dg_xch_core = {path = "../core", version = "3.0.0", default-features = false, features = ["network", "bls"]}
-dg_xch_keys = {path = "../keys", version="3.0.0"}
-dg_xch_pos = {path = "../proof_of_space", version="3.0.0", default-features = false}
-dg_xch_serialize = {path = "../serialize", version="3.0.0"}
+dg_xch_core = {path = "../core", version = "3.0.1", default-features = false, features = ["network", "bls"]}
+dg_xch_keys = {path = "../keys", version="3.0.1"}
+dg_xch_pos = {path = "../proof_of_space", version="3.0.1", default-features = false}
+dg_xch_serialize = {path = "../serialize", version="3.0.1"}
 futures-util = "0.3.32"
 hex = "0.4.3"
 log = "0.4.29"

@@ -1727,7 +1727,11 @@ async fn run_cuda_inner(
     progress: Option<&mut (dyn FnMut() -> Result<(), Error> + Send)>,
 ) -> Result<String, Error> {
     use tokio::io::AsyncReadExt;
-    let executable = PathBuf::from(&settings.cuda_executable);
+    // With no path in Preferences, use the helper this build carries, if any.
+    let executable = match dg_xch_plotter::cuda_helper::bundled()? {
+        Some(bundled) if settings.cuda_executable.trim().is_empty() => bundled,
+        _ => PathBuf::from(&settings.cuda_executable),
+    };
     if !executable.is_absolute() || !executable.is_file() {
         return Err(Error::other(
             "set an absolute path to the trusted cuda-oxide executable in Preferences",

@@ -13,7 +13,14 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 #include <vector>
 
 // Lossless, partition-local storage. F1--F3 proof leaves can be recovered
@@ -249,16 +256,28 @@ public:
   explicit Store(uint64_t limit) : limit_(limit / chunk * chunk) {
     free_chunks.reserve(limit_ / chunk);
     if (limit_) {
+#ifdef _WIN32
+      void *memory = VirtualAlloc(nullptr, limit_, MEM_RESERVE | MEM_COMMIT,
+                                  PAGE_READWRITE);
+      if (!memory)
+        throw std::runtime_error("cannot reserve RAM table-cache arena");
+#else
       void *memory = mmap(nullptr, limit_, PROT_READ | PROT_WRITE,
                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
       if (memory == MAP_FAILED)
         throw std::runtime_error("cannot reserve RAM table-cache arena");
+#endif
       arena = static_cast<uint8_t *>(memory);
     }
   }
   ~Store() {
+#ifdef _WIN32
+    if (arena)
+      VirtualFree(arena, 0, MEM_RELEASE);
+#else
     if (arena)
       munmap(arena, limit_);
+#endif
   }
   void trim() {
     std::lock_guard<std::mutex> guard(arena_mutex);
@@ -268,8 +287,17 @@ public:
       while (end < free_chunks.size() &&
              free_chunks[end] == free_chunks[end - 1] + chunk)
         ++end;
+#ifdef _WIN32
+      // Decommit and recommit: the physical pages go back to Windows and
+      // the range reads as zeros again, as MADV_DONTNEED leaves it on Linux.
+      if (!VirtualFree(free_chunks[start], (end - start) * chunk, MEM_DECOMMIT) ||
+          !VirtualAlloc(free_chunks[start], (end - start) * chunk, MEM_COMMIT,
+                        PAGE_READWRITE))
+        throw std::runtime_error("cannot release unused RAM cache pages");
+#else
       if (madvise(free_chunks[start], (end - start) * chunk, MADV_DONTNEED))
         throw std::runtime_error("cannot release unused RAM cache pages");
+#endif
       start = end;
     }
   }
@@ -362,7 +390,12 @@ public:
       else {
         if (!disk)
           disk.reset(std::fopen(path.c_str(), "rb"));
-        if (!disk || fseeko(disk.get(), s.offset + offset, SEEK_SET) ||
+#ifdef _WIN32
+        const bool lost = !disk || _fseeki64(disk.get(), s.offset + offset, SEEK_SET);
+#else
+        const bool lost = !disk || fseeko(disk.get(), s.offset + offset, SEEK_SET);
+#endif
+        if (lost ||
             std::fread(data, 1, n, disk.get()) != n)
           throw std::runtime_error("RAM overflow read failed");
         read_ += n;

@@ -11,9 +11,9 @@ repository.workspace = true
 [dependencies]
 hex = "0.4.3"
 blst = { version = "0.3.16", features = ["portable"] }
-dg_xch_core = {path = "../core", version = "3.0.0", default-features = false, features = ["bls"]}
-dg_xch_serialize = {path = "../serialize", version="3.0.0"}
-dg_parser_macro = {path = "../parser_macro", version="3.0.0"}
+dg_xch_core = {path = "../core", version = "3.0.1", default-features = false, features = ["bls"]}
+dg_xch_serialize = {path = "../serialize", version="3.0.1"}
+dg_parser_macro = {path = "../parser_macro", version="3.0.1"}
 lazy_static = "1.5.1"
 log = "0.4.29"
 num-bigint = "0.4.6"

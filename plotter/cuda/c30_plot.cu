@@ -10,16 +10,27 @@
 #include <cstring>
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <intrin.h>
+#include <io.h>
+#include <windows.h>
+#include <psapi.h>
+#include <fcntl.h>
+#else
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/vfs.h>
 #include <unistd.h>
-#include <vector>
+#endif
 #define GH_PRIMITIVES_ONLY
 #include "../../proof_of_space/pos1/src/gigahorse_gpu/kernel.inc"
 
@@ -687,7 +698,11 @@ std::array<uint, 16> recover_fifth(const uint *target, bool archive = false) {
   }
   uint selected = 0;
   for (uint word : bitmap)
+#ifdef _WIN32
+    selected += __popcnt(word);
+#else
     selected += __builtin_popcount(word);
+#endif
   uint capacity = selected * 8192 * 2 + 65536;
   std::vector<uint> host;
   {
@@ -1055,11 +1070,19 @@ void progress(const std::string &message) {
 void marker(const fs::path &root, uint phase) {
   if (ram_store) {
     ram_store->trim();
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS usage{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &usage, sizeof usage))
+      throw std::runtime_error("cannot read peak RAM usage");
+    progress("Host peak RSS=" + std::to_string(usage.PeakWorkingSetSize >> 20) +
+             " MiB");
+#else
     struct rusage usage{};
     if (getrusage(RUSAGE_SELF, &usage))
       throw std::runtime_error("cannot read peak RAM usage");
     progress("Host peak RSS=" + std::to_string(usage.ru_maxrss / 1024) +
              " MiB");
+#endif
     progress(
         "RAM phase " + std::to_string(phase) +
         ": resident=" + std::to_string(ram_store->resident() >> 20) +
@@ -1380,7 +1403,7 @@ void final_sort(const fs::path &root) {
   FILE *sink = stdout;
   if (!stream_bitmaps) {
     auto path = auxiliary_path(root, "f7.bin", 0);
-    output.reset(std::fopen(path.c_str(), "wb"));
+    output.reset(std::fopen(path.string().c_str(), "wb"));
     if (!output)
       throw std::runtime_error("cannot create F7 output");
     sink = output.get();
@@ -1845,6 +1868,10 @@ void compact_checks(const fs::path &root, KernelParameters config) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+  // The bitmap stream on stdout is binary; text mode would rewrite 0x0A bytes.
+  _setmode(_fileno(stdout), _O_BINARY);
+#endif
   try {
     if (argc == 2 && std::string(argv[1]) == "--level") {
       std::printf("%u\n", c30::level);
@@ -1907,26 +1934,40 @@ int main(int argc, char **argv) {
       uint64_t mib = std::stoull(budget);
       if (mib < 256 || mib > (1ull << 30))
         throw std::runtime_error("invalid RAM budget");
+      uint64_t available_kib = 0;
+#ifdef _WIN32
+      MEMORYSTATUSEX memory_status{};
+      memory_status.dwLength = sizeof memory_status;
+      if (GlobalMemoryStatusEx(&memory_status))
+        available_kib = memory_status.ullAvailPhys >> 10;
+#else
       std::ifstream meminfo("/proc/meminfo");
       std::string line;
-      uint64_t available_kib = 0;
       while (std::getline(meminfo, line)) {
         unsigned long long value;
         if (std::sscanf(line.c_str(), "MemAvailable: %llu kB", &value) == 1)
           available_kib = value;
       }
+#endif
       if (!available_kib || mib + 6144 > available_kib / 1024)
         throw std::runtime_error("RAM budget must leave at least 6 GiB of "
                                  "currently available host memory for staging");
       for (const auto &path : {root, fast_scratch, secondary_scratch}) {
         if (path.empty())
           continue;
+#ifdef _WIN32
+        // Windows has no tmpfs; a RAM disk shows up as its own drive type.
+        if (GetDriveTypeW(fs::absolute(path).root_path().c_str()) == DRIVE_RAMDISK)
+          throw std::runtime_error("RAM-mode overflow must use a disk-backed "
+                                   "filesystem, not a RAM disk");
+#else
         struct statfs filesystem{};
         if (statfs(path.c_str(), &filesystem))
           throw std::runtime_error("cannot inspect spill filesystem");
         if (filesystem.f_type == 0x01021994 || filesystem.f_type == 0x858458f6)
           throw std::runtime_error("RAM-mode overflow must use a disk-backed "
                                    "filesystem, not tmpfs/ramfs");
+#endif
       }
       auto marker_path = root / "ram-mode.started";
       if (fs::exists(marker_path) || done(root, 1))

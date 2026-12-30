@@ -371,8 +371,10 @@ pub fn finish_from_scratch(scratch: &Path, output: &Path, device: usize) -> Resu
 
 #[cfg(feature = "cuda")]
 fn materialize_helper(directory: &Path) -> Result<tempfile::TempPath, Error> {
+    // Windows starts a program only from a file named as one.
     let mut helper = tempfile::Builder::new()
         .prefix(".dgx-c30-cuda-")
+        .suffix(std::env::consts::EXE_SUFFIX)
         .tempfile_in(directory)?;
     helper.write_all(EMBEDDED_HELPER)?;
     helper.flush()?;
