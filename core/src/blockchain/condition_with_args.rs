@@ -7,7 +7,7 @@ use crate::constants::NULL_SEXP;
 use crate::errors::ClvmError;
 use crate::formatting::{
     number_from_slice, saturating_u32_from_bigint, saturating_u64_from_bigint, u32_from_slice,
-    u64_from_bigint,
+    u64_from_bigint, u64_to_bytes,
 };
 use dg_xch_serialize::{ChiaProtocolVersion, ChiaSerialize};
 use log::warn;
@@ -184,6 +184,9 @@ pub enum ConditionWithArgs {
     AssertBeforeSecondsAbsolute(u64),
     AssertBeforeHeightRelative(u32),
     AssertBeforeHeightAbsolute(u32),
+    /// The cost the condition adds, in cost units. The condition itself carries it in units of
+    /// 10000, so only a multiple of 10000 can be written: the byte form refuses any other
+    /// cost, and the CLVM form rounds it down.
     SoftFork(u64),
 }
 impl<'a> TryFrom<&'a SExp<'a>> for ConditionWithArgs {
@@ -339,7 +342,10 @@ impl ConditionWithArgs {
                 ConditionOpcode::AssertBeforeHeightAbsolute,
                 vec![height.into()],
             ),
-            ConditionWithArgs::SoftFork(cost) => (ConditionOpcode::SoftFork, vec![cost.into()]),
+            ConditionWithArgs::SoftFork(cost) => (
+                ConditionOpcode::SoftFork,
+                vec![(cost / SOFT_FORK_COST_UNIT).into()],
+            ),
         }
     }
 
@@ -422,401 +428,80 @@ impl ConditionWithArgs {
     }
 }
 
+/// A `SOFTFORK` condition carries its cost in units of this many, and reading one scales it.
+const SOFT_FORK_COST_UNIT: u64 = 10000;
+
 impl ChiaSerialize for ConditionWithArgs {
+    /// The opcode, then the arguments as `from_bytes` reads them: a list of byte strings, each
+    /// the atom the condition carries in CLVM. An integer is a CLVM integer and a message is
+    /// its bytes. The memos of a `CREATE_COIN` are one argument, their serialized CLVM list.
     fn to_bytes(&self, version: ChiaProtocolVersion) -> Result<Vec<u8>, Error>
     where
         Self: Sized,
     {
-        match self {
-            ConditionWithArgs::Unknown => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(&ConditionOpcode::Unknown, version)?);
-                Ok(bytes)
+        let args: Vec<Vec<u8>> = match self {
+            ConditionWithArgs::Unknown | ConditionWithArgs::AssertEphemeral => vec![],
+            ConditionWithArgs::Remark(args) => args.clone(),
+            ConditionWithArgs::AggSigParent(key, msg)
+            | ConditionWithArgs::AggSigPuzzle(key, msg)
+            | ConditionWithArgs::AggSigAmount(key, msg)
+            | ConditionWithArgs::AggSigPuzzleAmount(key, msg)
+            | ConditionWithArgs::AggSigParentAmount(key, msg)
+            | ConditionWithArgs::AggSigParentPuzzle(key, msg)
+            | ConditionWithArgs::AggSigUnsafe(key, msg)
+            | ConditionWithArgs::AggSigMe(key, msg) => {
+                vec![key.to_vec(), msg.as_ref().to_vec()]
             }
-            ConditionWithArgs::Remark(args) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(&ConditionOpcode::Remark, version)?);
-                //written as `from_bytes` reads them back: the list of arguments, each as given
-                bytes.extend(ChiaSerialize::to_bytes(args, version)?);
-                Ok(bytes)
+            ConditionWithArgs::CreateCoin(puzzle_hash, amount, memos) => vec![
+                puzzle_hash.to_vec(),
+                u64_to_bytes(*amount),
+                sexp_to_bytes(&memos_to_sexp(memos))?.as_ref().to_vec(),
+            ],
+            ConditionWithArgs::ReserveFee(value)
+            | ConditionWithArgs::AssertMyAmount(value)
+            | ConditionWithArgs::AssertMyBirthSeconds(value)
+            | ConditionWithArgs::AssertSecondsRelative(value)
+            | ConditionWithArgs::AssertSecondsAbsolute(value)
+            | ConditionWithArgs::AssertBeforeSecondsRelative(value)
+            | ConditionWithArgs::AssertBeforeSecondsAbsolute(value) => vec![u64_to_bytes(*value)],
+            ConditionWithArgs::CreateCoinAnnouncement(msg)
+            | ConditionWithArgs::CreatePuzzleAnnouncement(msg) => vec![msg.as_ref().to_vec()],
+            ConditionWithArgs::AssertCoinAnnouncement(hash)
+            | ConditionWithArgs::AssertPuzzleAnnouncement(hash)
+            | ConditionWithArgs::AssertConcurrentSpend(hash)
+            | ConditionWithArgs::AssertConcurrentPuzzle(hash)
+            | ConditionWithArgs::AssertMyCoinId(hash)
+            | ConditionWithArgs::AssertMyParentId(hash)
+            | ConditionWithArgs::AssertMyPuzzlehash(hash) => vec![hash.to_vec()],
+            ConditionWithArgs::SendMessage(mode, msg, msg_args)
+            | ConditionWithArgs::ReceiveMessage(mode, msg, msg_args) => {
+                // The mode is always one byte, where CLVM would write a mode of 0 as nil.
+                let mut args = vec![vec![*mode], msg.as_ref().to_vec()];
+                args.extend(message_args_bytes(msg_args));
+                args
             }
-            ConditionWithArgs::AggSigParent(key, msg) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AggSigParent,
-                    version,
-                )?);
-                let vars = vec![
-                    ChiaSerialize::to_bytes(key, version)?,
-                    ChiaSerialize::to_bytes(msg, version)?,
-                ];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AggSigPuzzle(key, msg) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AggSigPuzzle,
-                    version,
-                )?);
-                let vars = vec![
-                    ChiaSerialize::to_bytes(key, version)?,
-                    ChiaSerialize::to_bytes(msg, version)?,
-                ];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AggSigAmount(key, msg) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AggSigAmount,
-                    version,
-                )?);
-                let vars = vec![
-                    ChiaSerialize::to_bytes(key, version)?,
-                    ChiaSerialize::to_bytes(msg, version)?,
-                ];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AggSigPuzzleAmount(key, msg) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AggSigPuzzleAmount,
-                    version,
-                )?);
-                let vars = vec![
-                    ChiaSerialize::to_bytes(key, version)?,
-                    ChiaSerialize::to_bytes(msg, version)?,
-                ];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AggSigParentAmount(key, msg) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AggSigParentAmount,
-                    version,
-                )?);
-                let vars = vec![
-                    ChiaSerialize::to_bytes(key, version)?,
-                    ChiaSerialize::to_bytes(msg, version)?,
-                ];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AggSigParentPuzzle(key, msg) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AggSigParentPuzzle,
-                    version,
-                )?);
-                let vars = vec![
-                    ChiaSerialize::to_bytes(key, version)?,
-                    ChiaSerialize::to_bytes(msg, version)?,
-                ];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AggSigUnsafe(key, msg) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AggSigUnsafe,
-                    version,
-                )?);
-                let vars = vec![
-                    ChiaSerialize::to_bytes(key, version)?,
-                    ChiaSerialize::to_bytes(msg, version)?,
-                ];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AggSigMe(key, msg) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AggSigMe,
-                    version,
-                )?);
-                let vars = vec![
-                    ChiaSerialize::to_bytes(key, version)?,
-                    ChiaSerialize::to_bytes(msg, version)?,
-                ];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::CreateCoin(puzzle_hash, amount, memos) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::CreateCoin,
-                    version,
-                )?);
-                let mut vars = vec![
-                    ChiaSerialize::to_bytes(puzzle_hash, version)?,
-                    ChiaSerialize::to_bytes(amount, version)?,
-                ];
-                vars.push(sexp_to_bytes(&memos_to_sexp(memos))?.as_ref().to_vec());
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::ReserveFee(fee) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::ReserveFee,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(fee, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::CreateCoinAnnouncement(msg) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::CreateCoinAnnouncement,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(msg, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertCoinAnnouncement(puzzle_hash) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertCoinAnnouncement,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(puzzle_hash, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::CreatePuzzleAnnouncement(msg) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::CreatePuzzleAnnouncement,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(msg, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertPuzzleAnnouncement(puzzle_hash) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertPuzzleAnnouncement,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(puzzle_hash, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertConcurrentSpend(puzzle_hash) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertConcurrentSpend,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(puzzle_hash, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertConcurrentPuzzle(puzzle_hash) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertConcurrentPuzzle,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(puzzle_hash, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::SendMessage(mode, msg, msg_args) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::SendMessage,
-                    version,
-                )?);
-                let mut vars = vec![
-                    ChiaSerialize::to_bytes(mode, version)?,
-                    ChiaSerialize::to_bytes(msg, version)?,
-                ];
-                vars.extend(message_args_bytes(msg_args, version)?);
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::ReceiveMessage(mode, msg, msg_args) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::ReceiveMessage,
-                    version,
-                )?);
-                let mut vars = vec![
-                    ChiaSerialize::to_bytes(mode, version)?,
-                    ChiaSerialize::to_bytes(msg, version)?,
-                ];
-                vars.extend(message_args_bytes(msg_args, version)?);
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertMyCoinId(puzzle_hash) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertMyCoinId,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(puzzle_hash, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertMyParentId(puzzle_hash) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertMyParentId,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(puzzle_hash, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertMyPuzzlehash(puzzle_hash) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertMyPuzzlehash,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(puzzle_hash, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertMyAmount(amount) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertMyAmount,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(amount, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertMyBirthSeconds(seconds) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertMyBirthSeconds,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(seconds, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertMyBirthHeight(height) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertMyBirthHeight,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(height, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertEphemeral => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertEphemeral,
-                    version,
-                )?);
-                let vars: Vec<u8> = Vec::with_capacity(0);
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertSecondsRelative(seconds) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertSecondsRelative,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(seconds, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertSecondsAbsolute(seconds) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertSecondsAbsolute,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(seconds, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertHeightRelative(height) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertHeightRelative,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(height, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertHeightAbsolute(height) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertHeightAbsolute,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(height, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertBeforeSecondsRelative(seconds) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertBeforeSecondsRelative,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(seconds, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertBeforeSecondsAbsolute(seconds) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertBeforeSecondsAbsolute,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(seconds, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertBeforeHeightRelative(height) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertBeforeHeightRelative,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(height, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
-            }
-            ConditionWithArgs::AssertBeforeHeightAbsolute(height) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::AssertBeforeHeightAbsolute,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(height, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
+            // Read back without a sign, so the four bytes are written as they are.
+            ConditionWithArgs::AssertMyBirthHeight(height) => vec![height.to_be_bytes().to_vec()],
+            ConditionWithArgs::AssertHeightRelative(height)
+            | ConditionWithArgs::AssertHeightAbsolute(height)
+            | ConditionWithArgs::AssertBeforeHeightRelative(height)
+            | ConditionWithArgs::AssertBeforeHeightAbsolute(height) => {
+                vec![u64_to_bytes(u64::from(*height))]
             }
             ConditionWithArgs::SoftFork(cost) => {
-                let mut bytes = vec![];
-                bytes.extend(ChiaSerialize::to_bytes(
-                    &ConditionOpcode::SoftFork,
-                    version,
-                )?);
-                let vars = vec![ChiaSerialize::to_bytes(cost, version)?];
-                bytes.extend(ChiaSerialize::to_bytes(&vars, version)?);
-                Ok(bytes)
+                // The condition carries its cost in units of 10000, and the reader scales it.
+                if cost % SOFT_FORK_COST_UNIT != 0 {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("SoftFork cost {cost} is not a multiple of {SOFT_FORK_COST_UNIT}"),
+                    ));
+                }
+                vec![u64_to_bytes(cost / SOFT_FORK_COST_UNIT)]
             }
-        }
+        };
+        let mut bytes = ChiaSerialize::to_bytes(&self.op_code(), version)?;
+        bytes.extend(ChiaSerialize::to_bytes(&args, version)?);
+        Ok(bytes)
     }
 
     fn from_bytes(bytes: &mut Cursor<&[u8]>, version: ChiaProtocolVersion) -> Result<Self, Error>
@@ -1290,7 +975,13 @@ fn from_opcode_with_args(
             } else {
                 let cost_bytes = args.pop().unwrap_or_default();
                 let cost = u64_from_bigint(&number_from_slice(&cost_bytes))?;
-                ConditionWithArgs::SoftFork(cost * 10000)
+                // An argument too large to scale is far past any cost limit, and the reference
+                // node rejects it by its size alone.
+                let cost = cost.checked_mul(SOFT_FORK_COST_UNIT).ok_or(Error::new(
+                    ErrorKind::InvalidData,
+                    "Invalid Cost for SoftFork",
+                ))?;
+                ConditionWithArgs::SoftFork(cost)
             }
         }
     })
@@ -1340,35 +1031,25 @@ fn msg_args_sexp_ary(msg_args: &MessageArgs) -> Vec<SExp<'static>> {
         } => vec![SExp::from(puzzle_hash), SExp::from(amount)],
     }
 }
-fn message_args_bytes(
-    msg_args: &MessageArgs,
-    version: ChiaProtocolVersion,
-) -> Result<Vec<Vec<u8>>, Error> {
-    Ok(match msg_args {
+fn message_args_bytes(msg_args: &MessageArgs) -> Vec<Vec<u8>> {
+    match msg_args {
         MessageArgs::None => vec![],
-        MessageArgs::CoinId(coin_id) => vec![ChiaSerialize::to_bytes(coin_id, version)?],
-        MessageArgs::Parent(parent) => vec![ChiaSerialize::to_bytes(parent, version)?],
-        MessageArgs::Puzzle(puzzle_hash) => vec![ChiaSerialize::to_bytes(puzzle_hash, version)?],
-        MessageArgs::Amount(amount) => vec![ChiaSerialize::to_bytes(amount, version)?],
+        MessageArgs::CoinId(hash) | MessageArgs::Parent(hash) | MessageArgs::Puzzle(hash) => {
+            vec![hash.to_vec()]
+        }
+        MessageArgs::Amount(amount) => vec![u64_to_bytes(*amount)],
         MessageArgs::ParentPuzzle {
             parent,
             puzzle_hash,
-        } => vec![
-            ChiaSerialize::to_bytes(parent, version)?,
-            ChiaSerialize::to_bytes(puzzle_hash, version)?,
-        ],
-        MessageArgs::ParentAmount { parent, amount } => vec![
-            ChiaSerialize::to_bytes(parent, version)?,
-            ChiaSerialize::to_bytes(amount, version)?,
-        ],
+        } => vec![parent.to_vec(), puzzle_hash.to_vec()],
+        MessageArgs::ParentAmount { parent, amount } => {
+            vec![parent.to_vec(), u64_to_bytes(*amount)]
+        }
         MessageArgs::PuzzleAmount {
             puzzle_hash,
             amount,
-        } => vec![
-            ChiaSerialize::to_bytes(puzzle_hash, version)?,
-            ChiaSerialize::to_bytes(amount, version)?,
-        ],
-    })
+        } => vec![puzzle_hash.to_vec(), u64_to_bytes(*amount)],
+    }
 }
 
 fn message_args(
