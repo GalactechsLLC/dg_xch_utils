@@ -212,3 +212,59 @@ fn repeated_pattern_name_in_later_dialects() {
 fn unknown_dialect() {
     assert!(compile("(mod (X) (include *standard-cl-23.2*) (+ X 1))").is_err());
 }
+
+fn assert_fixture(cases: &str) {
+    let cases: serde_json::Value = serde_json::from_str(cases).unwrap();
+    let mut failures = vec![];
+    for case in cases.as_array().unwrap() {
+        let source = case["source"].as_str().unwrap();
+        let expected = case["hex"].as_str().unwrap();
+        match compile(source) {
+            Ok(got) if got == expected => {}
+            Ok(got) => failures.push(format!("{source}\n  got      {got}\n  expected {expected}")),
+            Err(error) => failures.push(format!("{source}\n  error: {error}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `defconst`, `com`, `@` and the number 1 as quote, in the dialects from cl-21 to cl-26.
+#[test]
+fn defconst_and_com_reference_bytes() {
+    assert_fixture(include_str!("fixtures/compiler_defconst_com.json"));
+}
+
+/// A program whose body reads constants and calls no function is written without a table,
+/// and one that does more keeps it.
+#[test]
+fn environment_reference_bytes() {
+    assert_fixture(include_str!("fixtures/compiler_environment.json"));
+}
+
+/// A constant that needs its own value is an error. The Chia compiler runs out of stack on it.
+#[test]
+fn defconst_dependency_cycles() {
+    for source in [
+        "(mod () (include *standard-cl-26*) (defconst A (+ B 1)) (defconst B (+ A 1)) A)",
+        "(mod () (include *standard-cl-26*) (defun get-b () B) (defconst A (get-b)) (defconst B A) A)",
+        "(mod () (include *standard-cl-23*) (defconst A (c A 1)) A)",
+    ] {
+        let error = compile(source).unwrap_err();
+        assert!(
+            error.to_string().contains("Dependency cycle in defconst"),
+            "{source}: {error}"
+        );
+    }
+}
+
+/// `com` needs an expression and `(@ n)` takes one positive path.
+#[test]
+fn malformed_com_and_environment_paths() {
+    for source in [
+        "(mod (X) (include *standard-cl-26*) (a (com) @))",
+        "(mod (X) (include *standard-cl-26*) (c X (@ X)))",
+        "(mod (X) (include *standard-cl-26*) (c X (@ 2 3)))",
+    ] {
+        assert!(compile(source).is_err(), "{source}");
+    }
+}

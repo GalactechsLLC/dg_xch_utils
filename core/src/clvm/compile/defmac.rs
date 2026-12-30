@@ -308,6 +308,7 @@ pub fn expand<'a>(
         compiler,
         macros: &macros,
         functions: HashMap::new(),
+        evaluating: vec![],
         remaining: 1_000_000,
     };
     let mut stream = tokens.into_iter().peekable();
@@ -327,6 +328,7 @@ pub fn expand<'a>(
 /// Evaluate a `defconst` expression into the data it stands for.
 pub fn evaluate<'a>(
     compiler: &'a Compiler<'a>,
+    name: &[u8],
     tokens: Vec<Token<'a>>,
 ) -> Result<Vec<Token<'a>>, Error> {
     let form = read(&mut tokens.into_iter().peekable())?
@@ -336,6 +338,7 @@ pub fn evaluate<'a>(
         compiler,
         macros: &macros,
         functions: HashMap::new(),
+        evaluating: vec![name.to_vec()],
         remaining: 1_000_000,
     };
     let value = expander.eval(&form, &vec![], 0)?;
@@ -348,6 +351,8 @@ struct Expander<'a, 'b> {
     compiler: &'a Compiler<'a>,
     macros: &'b [Defmac<'a>],
     functions: HashMap<Vec<u8>, Option<(Form<'a>, Form<'a>)>>,
+    /// The constants whose definitions are being evaluated, outermost first.
+    evaluating: Vec<Vec<u8>>,
     remaining: usize,
 }
 
@@ -503,10 +508,26 @@ impl<'a> Expander<'a, '_> {
         let form = read(&mut tokens.into_iter().peekable())?
             .ok_or_else(|| invalid("Expected a constant value"))?;
         if evaluated {
-            Ok(Some(form))
-        } else {
-            self.eval(&form, &vec![], depth + 1).map(Some)
+            return Ok(Some(form));
         }
+        // A definition that needs its own value never ends, so name the constants instead of
+        // recursing until the stack runs out.
+        if self.evaluating.iter().any(|pending| pending == name) {
+            let mut names: Vec<_> = self
+                .evaluating
+                .iter()
+                .map(|pending| String::from_utf8_lossy(pending).into_owned())
+                .collect();
+            names.push(String::from_utf8_lossy(name).into_owned());
+            return Err(invalid(format!(
+                "Dependency cycle in defconst: {}",
+                names.join(" -> ")
+            )));
+        }
+        self.evaluating.push(name.to_vec());
+        let value = self.eval(&form, &vec![], depth + 1);
+        self.evaluating.pop();
+        value.map(Some)
     }
 
     fn eval(
@@ -541,6 +562,13 @@ impl<'a> Expander<'a, '_> {
                 Some(parts) => parts,
             },
         };
+        // The number 1 is the quote operator, as it is in compiled code.
+        let numeric_quote = matches!(&head, Form::Leaf(token)
+            if kind(&token.bytes) == Kind::Number
+                && parse_value(&token.bytes).is_ok_and(|value| value == QUOTE_SEXP));
+        if numeric_quote {
+            return Ok(arguments);
+        }
         let Some(operator) = symbol(&head).map(<[u8]>::to_vec) else {
             return Err(invalid("Expected an operator name in a macro"));
         };
