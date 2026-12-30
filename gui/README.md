@@ -12,7 +12,7 @@ dgx init
 dgx gui
 ```
 
-On Windows, install with `cargo install --path cli --locked --no-default-features --features desktop,vulkan` instead. Windows desktop builds connect to a separate node.
+On Windows with the MSVC toolchain, install with `cargo install --path cli --locked --no-default-features --features desktop,vulkan` instead; that build connects to a separate node. The published `dgx.exe` is built with the GNU toolchain and includes the node.
 
 See the [root guide](../readme.md) for build prerequisites and the visual walkthrough. Start a local node with `dgx full-node` in another terminal.
 

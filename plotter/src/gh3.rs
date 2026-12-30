@@ -228,9 +228,9 @@ pub(crate) fn check_level(
 }
 
 fn cpu_entries(plot_id: &[u8; 32], bitmap: &[u64]) -> Result<Vec<C30Table5Entry>, Error> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let budget = available_memory_mib()?.saturating_sub(4096).min(40960) << 20;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let budget = 12 << 30;
     reconstruct_gh3_table5_checked(plot_id, bitmap, budget, &|| Ok(()))
 }
@@ -268,6 +268,23 @@ pub fn default_memory_mib() -> Result<u64, Error> {
     Ok(cache)
 }
 
+#[cfg(windows)]
+fn available_memory_mib() -> Result<u64, Error> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: MEMORYSTATUSEX is plain data, and the call writes only into the struct whose
+    // size dwLength states.
+    let status = unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut status) == 0 {
+            return Err(Error::last_os_error());
+        }
+        status
+    };
+    Ok(status.ullAvailPhys >> 20)
+}
+
+#[cfg(not(windows))]
 fn available_memory_mib() -> Result<u64, Error> {
     let info = std::fs::read_to_string("/proc/meminfo")?;
     let available = info

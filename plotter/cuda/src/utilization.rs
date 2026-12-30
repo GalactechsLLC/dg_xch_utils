@@ -246,7 +246,9 @@ pub(super) fn companion(exe: &Path, ordinal: usize) -> io::Result<Option<PathBuf
     if exe.file_stem().and_then(|name| name.to_str()) != Some("dg_xch_plotter_cuda") {
         return Ok(None);
     }
-    let device = Device::raw_device(ordinal).map_err(gpu_error)?;
+    let device = Device::new(ordinal)
+        .map(|device| device.cu_device())
+        .map_err(gpu_error)?;
     // SAFETY: raw_device returned a valid driver handle for this visible ordinal.
     let sm = unsafe { cuda_core::get_device_sm_name(device) }.map_err(gpu_error)?;
     let path = exe.with_file_name(format!(

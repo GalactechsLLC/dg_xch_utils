@@ -1,8 +1,8 @@
 //! Compress grouped k28 regions directly from sorted CUDA fragments. The CPU
 //! writes the directory and streams the compacted bytes to the file.
 use crate::{gpu_error, group_kernels, packing::wait, radix_kernels::kernels as radix};
-use cuda_core::simt::{LaunchConfig, memory};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, PinnedHostBuffer};
+use cuda_core::{LaunchConfig, memory};
 use dg_xch_plotter::format::{group_encoding_tables, write_encoded_group};
 use dg_xch_pos2::compute::{allocate, check_cancelled};
 use dg_xch_pos2::params::ProofParams;

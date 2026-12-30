@@ -1,0 +1,159 @@
+# syntax=docker/dockerfile:1.7
+# Release builds of dgx. Every published file comes out of this Dockerfile, so the C library,
+# compilers and CUDA toolkit are the pinned ones below and never the build machine's own.
+#
+#   docker/build-release.sh            # writes dist/<version>/{amd64,arm64,windows} and SHA256SUMS
+#
+# Linux files link against the glibc of Ubuntu 22.04 (2.35) and run on that or anything newer.
+ARG CUDA_BUILD_IMAGE=nvidia/cuda:13.0.2-devel-ubuntu22.04@sha256:6b6617592b94e7dcc6ffbe6d00720eed27bc6e3b4f06b26b93b4070c31f57391
+ARG WINDOWS_BUILD_IMAGE=rust:1.99.1-trixie
+
+# ---------------------------------------------------------------------------------------------
+# Shared Linux toolchain: pinned Rust, LLVM 22 and the CUDA 13.0 toolkit on Ubuntu 22.04.
+FROM ${CUDA_BUILD_IMAGE} AS linux-toolchain
+ARG TARGETARCH
+ARG RUST_STABLE=1.99.1
+ARG RUSTUP_VERSION=1.29.2
+ARG RUSTUP_SHA256=5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4
+ENV DEBIAN_FRONTEND=noninteractive \
+    CUDA_TOOLKIT_PATH=/usr/local/cuda \
+    CUDACXX=/usr/local/cuda/bin/nvcc \
+    CUDA_OXIDE_LLC=/usr/bin/llc-22 \
+    LIBCLANG_PATH=/usr/lib/llvm-22/lib \
+    CARGO_HOME=/opt/cargo \
+    RUSTUP_HOME=/opt/rustup \
+    PATH=/opt/cargo/bin:/usr/lib/llvm-22/bin:/usr/local/cuda/bin:${PATH}
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN test "${TARGETARCH}" = amd64 || { printf '%s\n' 'Release builds run on a linux/amd64 builder.' >&2; exit 1; }
+RUN apt-get update && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends ca-certificates curl git gnupg build-essential cmake m4 \
+       pkg-config xz-utils python3 glslang-tools libssl-dev libzstd-dev libxkbcommon-dev libwayland-dev \
+       gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross \
+    && curl --proto '=https' --tlsv1.2 -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+       | gpg --dearmor -o /usr/share/keyrings/llvm.gpg \
+    && printf '%s\n' 'deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-22 main' \
+       > /etc/apt/sources.list.d/llvm.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends clang-22 libclang-22-dev llvm-22 \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl --proto '=https' --tlsv1.2 -fsSL \
+       "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init" \
+       -o /tmp/rustup-init \
+    && printf '%s  /tmp/rustup-init\n' "${RUSTUP_SHA256}" | sha256sum --check \
+    && chmod 0755 /tmp/rustup-init \
+    && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "${RUST_STABLE}" \
+       --target aarch64-unknown-linux-gnu \
+    && rm /tmp/rustup-init
+
+# ---------------------------------------------------------------------------------------------
+# The PoS2 CUDA plotter, one build for each GPU architecture. The first architecture becomes the
+# launcher, dg_xch_plotter_cuda; it starts a sibling named dg_xch_plotter_cuda-sm_XX when the
+# visible GPU has one.
+FROM linux-toolchain AS cuda-helpers
+ARG CUDA_ARCHES="sm_86 sm_120"
+ARG CARGO_BUILD_JOBS=16
+ARG CUDA_OXIDE_TAG=cuda-oxide/v0.5.0
+# cuda-oxide builds on the pinned stable toolchain with the compiler's own crates unlocked.
+RUN rustup component add rust-src rustc-dev llvm-tools \
+    && RUSTC_BOOTSTRAP=1 cargo install --locked \
+       --git https://github.com/NVlabs/cuda-oxide.git --tag "${CUDA_OXIDE_TAG}" cargo-oxide
+WORKDIR /build
+COPY . .
+WORKDIR /build/plotter/cuda
+RUN --mount=type=cache,id=dgx-release-cuda-target,target=/build/plotter/cuda/target \
+    --mount=type=cache,id=dgx-release-cuda-registry,target=/opt/cargo/registry \
+    mkdir -p /out \
+    && first=1 \
+    && for arch in ${CUDA_ARCHES}; do \
+         cargo oxide build --arch "${arch}" --materialize-cubin -- --locked --release || exit 1; \
+         if [ "${first}" = 1 ]; then name=dg_xch_plotter_cuda; first=0; else name="dg_xch_plotter_cuda-${arch}"; fi; \
+         install -m 755 target/release/dg_xch_plotter_cuda "/out/${name}" || exit 1; \
+       done \
+    && ls -l /out
+
+# ---------------------------------------------------------------------------------------------
+# Linux x64: every feature, with the Gigahorse 3 and PoS2 CUDA plotters carried inside dgx.
+FROM linux-toolchain AS linux-amd64
+ARG CARGO_BUILD_JOBS=16
+WORKDIR /build
+COPY . .
+COPY --from=cuda-helpers /out/ /opt/dgx-cuda-helpers/
+ENV DGX_BUNDLED_PLOTTER_CUDA=/opt/dgx-cuda-helpers
+RUN --mount=type=cache,id=dgx-release-amd64-target,target=/build/target \
+    --mount=type=cache,id=dgx-release-registry,target=/opt/cargo/registry \
+    cargo build --locked --release -p dg_xch_cli --bin dgx --features cuda \
+    && install -D -m 755 target/release/dgx /out/amd64/dgx
+
+# ---------------------------------------------------------------------------------------------
+# Linux ARM64: the farmer and command-line tools, cross-compiled.
+FROM linux-toolchain AS linux-arm64
+ARG CARGO_BUILD_JOBS=16
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+    CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ \
+    AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+RUN for tool in gcc g++ ar ranlib nm strip ld; do \
+      ln -sf "/usr/bin/aarch64-linux-gnu-${tool}" "/usr/local/bin/aarch64-unknown-linux-gnu-${tool}"; \
+    done
+WORKDIR /build
+COPY . .
+RUN --mount=type=cache,id=dgx-release-arm64-target,target=/build/target \
+    --mount=type=cache,id=dgx-release-registry,target=/opt/cargo/registry \
+    cargo build --locked --release -p dg_xch_cli --bin dgx \
+       --target aarch64-unknown-linux-gnu --no-default-features \
+    && install -D -m 755 target/aarch64-unknown-linux-gnu/release/dgx /out/arm64/dgx
+
+# ---------------------------------------------------------------------------------------------
+# Windows CUDA helpers. nvcc for Windows needs MSVC, so these are built on a Windows machine
+# (plotter/cuda/build-windows.ps1) and passed in with
+#   --build-context windows-cuda=<directory holding gh3/dgx-c29-cuda.exe ... dgx-c33-cuda.exe
+#   and pos2/dg_xch_plotter_cuda.exe with its dg_xch_plotter_cuda-sm_XX.exe siblings>
+# Without that option this empty stage stands in and dgx.exe is built without CUDA plotting.
+FROM scratch AS windows-cuda
+
+# Windows x64: the same features as Linux x64, cross-compiled with MinGW-w64.
+FROM ${WINDOWS_BUILD_IMAGE} AS windows-amd64
+ARG CARGO_BUILD_JOBS=16
+ARG WINDOWS_FEATURES="hint,desktop,vulkan,farmer-cuda,timelord"
+RUN apt-get update && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends cmake m4 pkg-config clang libclang-dev python3 \
+       glslang-tools nasm mingw-w64 \
+    && rm -rf /var/lib/apt/lists/* \
+    && update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix \
+    && update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix \
+    && rustup target add x86_64-pc-windows-gnu
+# RocksDB needs the POSIX-threads flavour of MinGW. Link its runtime statically so dgx.exe
+# stays a single file with no DLLs beside it.
+# Native libraries ask for the shared C++ runtime by name. Answer that name with the static
+# archives, so no libstdc++-6.dll or libwinpthread-1.dll is needed on the user's machine.
+RUN mkdir -p /opt/mingw-static \
+    && for lib in stdc++ winpthread; do \
+         cp "$(x86_64-w64-mingw32-g++ -print-file-name=lib${lib}.a)" "/opt/mingw-static/lib${lib}.dll.a"; \
+       done
+ENV CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-C force-frame-pointers=yes -C target-feature=+crt-static -L native=/opt/mingw-static"
+COPY --from=windows-cuda / /opt/windows-cuda/
+WORKDIR /build
+COPY . .
+RUN --mount=type=cache,id=dgx-release-windows-target,target=/build/target \
+    --mount=type=cache,id=dgx-release-windows-registry,target=/usr/local/cargo/registry \
+    features="${WINDOWS_FEATURES}" \
+    && if [ -d /opt/windows-cuda/gh3 ]; then \
+         export DGX_PREBUILT_GH3_CUDA=/opt/windows-cuda/gh3; features="${features},cuda"; \
+       fi \
+    && if [ -d /opt/windows-cuda/pos2 ]; then \
+         export DGX_BUNDLED_PLOTTER_CUDA=/opt/windows-cuda/pos2; \
+       fi \
+    && cargo build --locked --release -p dg_xch_cli --bin dgx \
+       --target x86_64-pc-windows-gnu --no-default-features --features "${features}" \
+    && install -D -m 755 target/x86_64-pc-windows-gnu/release/dgx.exe /out/windows/dgx.exe
+
+# ---------------------------------------------------------------------------------------------
+# Export stages hold only the finished files. docker/build-release.sh writes them to dist/.
+FROM scratch AS export-amd64
+COPY --from=linux-amd64 /out/ /
+
+FROM scratch AS export-arm64
+COPY --from=linux-arm64 /out/ /
+
+FROM scratch AS export-windows
+COPY --from=windows-amd64 /out/ /

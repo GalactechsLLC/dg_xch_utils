@@ -6,7 +6,7 @@ use crate::{
     sections::{self, PackedSections, Sections},
     targets,
 };
-use cuda_core::simt::LaunchConfig;
+use cuda_core::LaunchConfig;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, IntoResult, PinnedHostBuffer};
 use dg_xch_pos2::compact::resident::{INDEX_BYTES, OUTPUT_ENTRIES};
 use dg_xch_pos2::compact::{CompactPlot, Entry};
@@ -2801,7 +2801,7 @@ mod tests {
         number: u32,
         pass: MatchPass,
     ) -> Result<(), Error> {
-        use cuda_core::simt::memory;
+        use cuda_core::memory;
         use dg_xch_pos2::device::{self, Record};
 
         let config = dg_xch_pos2::compute::config(params);

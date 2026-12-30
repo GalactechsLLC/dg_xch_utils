@@ -427,7 +427,7 @@ mod tests {
     #[ignore = "requires an explicitly selected CUDA device"]
     fn group_transfer_packed_preserves_prefix_and_slot_guards() -> Result<(), std::io::Error> {
         use crate::gpu_error;
-        use cuda_core::{CudaContext, DeviceBuffer, simt::LaunchConfig};
+        use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
         use std::io::Error;
 
         let ordinal = std::env::var("DGX_CUDA_TEST_DEVICE")

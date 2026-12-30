@@ -1,6 +1,6 @@
 use crate::{gpu_error, packing_kernels::kernels};
-use cuda_core::simt::{LaunchConfig, memory};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, PinnedHostBuffer};
+use cuda_core::{LaunchConfig, memory};
 use dg_xch_plotter::format::{PackedChunk, write_packed_chunks};
 use dg_xch_pos2::compact::resident::TRANSFER_BYTES;
 use dg_xch_pos2::compute::{allocate, check_cancelled};

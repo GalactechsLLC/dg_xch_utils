@@ -4,21 +4,46 @@ use super::*;
 // read that does not expose it (the deployed node is Linux; local dev may see 0).
 // jemalloc's cached stats refresh on epoch advance; reads report the linked jemalloc's view
 // (near-zero when a test binary runs on the system allocator instead).
+#[cfg(unix)]
 pub(super) fn jemalloc_stat_allocated() -> u64 {
     let _ = tikv_jemalloc_ctl::epoch::advance();
     tikv_jemalloc_ctl::stats::allocated::read().map_or(0, |v| v as u64)
 }
 
+#[cfg(unix)]
 pub(super) fn jemalloc_stat_resident() -> u64 {
     tikv_jemalloc_ctl::stats::resident::read().map_or(0, |v| v as u64)
 }
 
+#[cfg(unix)]
 pub(super) fn jemalloc_stat_active() -> u64 {
     tikv_jemalloc_ctl::stats::active::read().map_or(0, |v| v as u64)
 }
 
+#[cfg(unix)]
 pub(super) fn jemalloc_stat_retained() -> u64 {
     tikv_jemalloc_ctl::stats::retained::read().map_or(0, |v| v as u64)
+}
+
+// Windows builds run on the system allocator, which has no jemalloc statistics.
+#[cfg(not(unix))]
+pub(super) fn jemalloc_stat_allocated() -> u64 {
+    0
+}
+
+#[cfg(not(unix))]
+pub(super) fn jemalloc_stat_resident() -> u64 {
+    0
+}
+
+#[cfg(not(unix))]
+pub(super) fn jemalloc_stat_active() -> u64 {
+    0
+}
+
+#[cfg(not(unix))]
+pub(super) fn jemalloc_stat_retained() -> u64 {
+    0
 }
 
 /// One structured startup memory self-report, logged by the server right after the engine walk cache

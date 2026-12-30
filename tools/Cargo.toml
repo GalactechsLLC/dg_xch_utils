@@ -1,6 +1,6 @@
 [package]
 name = "dg_xch_dev_tools"
-version = "3.0.0"
+version = "3.0.1"
 edition = "2024"
 authors = ["James Hoerr"]
 description = "Developer diagnostics for dg_xch: node inspection, corpus management, weight-proof and coin-root tooling"
@@ -24,14 +24,14 @@ serde_yaml = { package = "serde_norway", version = "0.9.42" }
 zeroize = "1.9.1"
 async-trait = "0.1.89"
 clap = { version = "4.5.60", features = ["derive", "env"] }
-dg_xch_clients = { path = "../clients", version = "3.0.0" }
-dg_xch_core = { path = "../core", version = "3.0.0", default-features = false, features = ["network", "aws-lc", "bls", "sqlite", "postgres"] }
-dg_xch_node = { path = "../node", version = "3.0.0" }
-dg_full_node = { path = "../full-node", version = "3.0.0" }
-dg_xch_p2p = { path = "../p2p", version = "3.0.0" }
-dg_xch_serialize = { path = "../serialize", version = "3.0.0" }
-dg_xch_stores = { path = "../stores", version = "3.0.0" }
-dg_xch_weight_proof = { path = "../weight-proof", version = "3.0.0" }
+dg_xch_clients = { path = "../clients", version = "3.0.1" }
+dg_xch_core = { path = "../core", version = "3.0.1", default-features = false, features = ["network", "aws-lc", "bls", "sqlite", "postgres"] }
+dg_xch_node = { path = "../node", version = "3.0.1" }
+dg_full_node = { path = "../full-node", version = "3.0.1" }
+dg_xch_p2p = { path = "../p2p", version = "3.0.1" }
+dg_xch_serialize = { path = "../serialize", version = "3.0.1" }
+dg_xch_stores = { path = "../stores", version = "3.0.1" }
+dg_xch_weight_proof = { path = "../weight-proof", version = "3.0.1" }
 rustls = { version = "0.23.46", features = ["ring"] }
 uuid = { version = "1.29.0", features = ["v4"] }
 zstd = "0.14.3"
@@ -43,7 +43,7 @@ futures-util = "0.3.32"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "signal", "macros", "time", "net"] }
 
 [dev-dependencies]
-dg_xch_stores = { path = "../stores", version = "3.0.0", features = ["mmap"] }
+dg_xch_stores = { path = "../stores", version = "3.0.1", features = ["mmap"] }
 tempfile = "3"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "json"] }

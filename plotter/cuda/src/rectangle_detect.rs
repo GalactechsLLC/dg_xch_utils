@@ -9,7 +9,7 @@ use crate::{
         EMPTY_HALF, FULL, HALVES, INVALID, LABELS, MARKED, MISSING, PER_BIN, kernels,
     },
 };
-use cuda_core::simt::LaunchConfig;
+use cuda_core::LaunchConfig;
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, IntoResult};
 use dg_xch_pos2::{
     ProofParams,

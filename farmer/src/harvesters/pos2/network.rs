@@ -394,6 +394,9 @@ impl Pos2Harvester {
                     config.cuda_helper = Some(helper);
                 }
             }
+            if config.cuda_helper.is_none() {
+                config.cuda_helper = dg_xch_plotter::cuda_helper::bundled()?;
+            }
         }
         config.validate()?;
         if matches!(

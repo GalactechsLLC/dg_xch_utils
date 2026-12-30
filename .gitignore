@@ -72,3 +72,4 @@ optimization-audit-*.json
 /artifacts/cni-market-maker-full-2026-10-29/
 /artifacts/cni-prefarm-2026-10-28/
 /artifacts/.cni-mm-working/
+dist/

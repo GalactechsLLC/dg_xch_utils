@@ -4,7 +4,7 @@
 use crate::gpu_error;
 use cuda_core::{
     CudaContext, CudaStream, DeviceBuffer, PinnedHostBuffer,
-    simt::memory::{memcpy_dtoh_async, memcpy_htod_async},
+    memory::{memcpy_dtoh_async, memcpy_htod_async},
 };
 use dg_xch_pos2::{aes_hash::AES_MATCHING_TARGET_ROUNDS, device};
 use rayon::prelude::*;
@@ -294,7 +294,7 @@ impl Stage {
         unsafe {
             module.resident_stage_meta(
                 &self.transfer,
-                cuda_core::simt::LaunchConfig::for_num_elems(rows as u32),
+                cuda_core::LaunchConfig::for_num_elems(rows as u32),
                 src,
                 start as u32,
                 rows as u32,

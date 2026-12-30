@@ -19,7 +19,8 @@ Keep Cargo's bin directory on your `PATH`.
 
 - **Linux:** needs a C/C++ toolchain, CMake, m4, pkg-config, OpenSSL headers, libxkbcommon, and X11/Wayland development libraries.
 - **macOS:** needs Xcode command-line tools.
-- **Windows:** use `cargo install --path cli --locked --no-default-features --features desktop,vulkan` instead. The desktop connects to a separate node; local full-node and timelord builds currently require Linux/macOS.
+- **Windows:** the full node and timelord need the GNU toolchain (`x86_64-pc-windows-gnu`, MinGW-w64 with POSIX threads), because GMP does not build with MSVC. `docker/build-release.sh windows` cross-compiles the published `dgx.exe` that way. With the MSVC toolchain, use `cargo install --path cli --locked --no-default-features --features desktop,vulkan`; that desktop connects to a separate node.
+- **Release builds:** `docker/build-release.sh` builds the Linux x64, Linux ARM64 and Windows x64 files in containers with pinned toolchains and writes them, with checksums, to `dist/<version>/`.
 
 The standard install includes the desktop, node, farmer, CPU/Vulkan plotter, pool, introducer, and CPU timelord. NVIDIA CUDA uses an [optional helper](plotter/cuda/README.md); AMD compute uses Vulkan.
 

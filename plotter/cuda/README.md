@@ -1,6 +1,6 @@
 # dg_xch_plotter_cuda
 
-Optional NVIDIA PoS2 backend. The helper uses NVIDIA CUB and Rust kernels built with cuda-oxide revision `b9847e9515ed3a23096f22567d3eaf0a6e3e440c`.
+Optional NVIDIA PoS2 backend. The helper uses NVIDIA CUB and Rust kernels built with cuda-oxide release `cuda-oxide/v0.5.0`, on Linux and on Windows x64 (MSVC).
 
 ## Install and connect
 
@@ -11,9 +11,9 @@ cargo install --path cli --locked
 dgx init
 ```
 
-To build the CUDA helper, install the NVIDIA driver, CUDA toolkit and the pinned [cuda-oxide toolchain](https://github.com/NVlabs/cuda-oxide/tree/b9847e9515ed3a23096f22567d3eaf0a6e3e440c), including its LLVM/Clang prerequisites.
+To build the CUDA helper, install the NVIDIA driver, CUDA toolkit and the pinned [cuda-oxide toolchain](https://github.com/NVlabs/cuda-oxide/tree/cuda-oxide/v0.5.0), including its LLVM/Clang prerequisites. On Windows follow cuda-oxide's Windows setup guide, then run `build-windows.ps1` in this directory: it builds this helper and the Gigahorse 3 helpers for the release build to embed.
 
-Build the helper from `plotter/cuda`. Use your GPU's architecture, such as `sm_86` for an RTX 3070 Ti or `sm_120` for an RTX 5090. This directory pins `nightly-2026-08-28`.
+Build the helper from `plotter/cuda`. Use your GPU's architecture, such as `sm_86` for an RTX 3070 Ti or `sm_120` for an RTX 5090. This directory pins Rust `1.99.1`, the toolchain cuda-oxide v0.5.0 builds on.
 
 ```sh
 cargo oxide build --arch sm_86 --materialize-cubin -- --release --locked
